@@ -1,0 +1,1523 @@
+--- a/mt_wifi/chips/mt7981.c	2022-11-27 21:58:55.000000000 +0800
++++ b/mt_wifi/chips/mt7981.c	2026-11-27 03:42:06.862901036 +0800
+@@ -11882,7 +11882,7 @@
+ 		chip_cap->RxSwRpsEnable = TRUE;
+ 		chip_cap->RxSwRpsTpThreshold = 600;
+ 		chip_cap->sw_rps_tp_thd_dl = 1500;
+-		chip_cap->RxSwRpsCpu = 2;
++		chip_cap->RxSwRpsCpu = 1;
+ 	}
+ 
+ 	chip_cap->qos.wmm_detect_method = WMM_DETECT_METHOD1;
+--- a/mt_wifi/embedded/ap/ap.c	2026-11-27 03:42:06.682298017 +0800
++++ b/mt_wifi/embedded/ap/ap.c	2026-11-27 03:42:06.859357848 +0800
+@@ -3906,7 +3906,7 @@
+ #if defined(IGMP_SNOOPING_NON_OFFLOAD) && defined(WHNAT_SUPPORT)
+ 				|| (que && (pEntry->per_err_times >= CONTD_PER_ERR_CNT_MC
+ 					&& atomic_read(&que->free_token_cnt) <= MIN_FREE_TKN_CNT
+-					&& tr_entry->token_cnt >= MAX_TKN_CNT_PER_STA
++					&& atomic_read(&tr_entry->token_cnt) >= MAX_TKN_CNT_PER_STA
+ 					&& pAd->CommonCfg.whnat_en))
+ #endif
+ 		) {
+@@ -3934,7 +3934,7 @@
+ #ifdef IGMP_SNOOPING_NON_OFFLOAD
+ 				MTWF_DBG(pAd, DBG_CAT_MLME, DBG_SUBCAT_ALL, DBG_LVL_WARN,
+ 						"per_err_times = %d, token used by current wcid = %d, rest of token = %d\n",
+-						pEntry->per_err_times, tr_entry->token_cnt, que ? atomic_read(&que->free_token_cnt) : 0);
++						pEntry->per_err_times, atomic_read(&tr_entry->token_cnt), que ? atomic_read(&que->free_token_cnt) : 0);
+ #endif
+ 				MTWF_DBG(pAd, DBG_CAT_MLME, DBG_SUBCAT_ALL, DBG_LVL_WARN,
+ 						"per_err_times = %d, tx continue fail cnt = %lu\n",
+--- a/mt_wifi/embedded/ap/ap_data.c	2026-11-27 03:42:06.722028974 +0800
++++ b/mt_wifi/embedded/ap/ap_data.c	2026-11-27 03:42:06.863732090 +0800
+@@ -829,7 +829,7 @@
+ {
+ 	struct qm_ctl *qm_ctl = &pAd->qm_ctl;
+ 	struct qm_ops *qm_ops = pAd->qm_ops;
+-	UINT16 occupy_cnt = (tr_entry->token_cnt + tr_entry->enqCount);
++	UINT16 occupy_cnt = ((UINT16)atomic_read(&tr_entry->token_cnt) + tr_entry->enqCount);
+ 
+ 	if (occupy_cnt >= SQ_ENQ_PS_MAX) {
+ 		if ((tr_entry->ps_queue.Number < SQ_ENQ_PSQ_MAX) &&
+@@ -3206,8 +3206,6 @@
+ #endif /* SW_CONNECT_SUPPORT */
+ 	UINT16 wcid = RTMP_GET_PACKET_WCID(tx_blk->pPacket);
+ 
+-	if (RTMP_GET_PACKET_WCID(tx_blk->pPacket) != 0)
+-
+ 	if (!wdev) {
+ 		tr_cnt->wdev_null_drop++;
+ 		RELEASE_NDIS_PACKET(pAd, tx_blk->pPacket, NDIS_STATUS_FAILURE);
+--- a/mt_wifi/embedded/common/ba_action.c	2026-11-27 03:42:06.706810816 +0800
++++ b/mt_wifi/embedded/common/ba_action.c	2026-11-27 03:42:06.860530124 +0800
+@@ -188,14 +188,11 @@
+ }
+ 
+ 
+-static void ba_refresh_reordering_mpdus(RTMP_ADAPTER *pAd, struct ba_control *ba_ctl, BA_REC_ENTRY *pBAEntry)
++static void ba_indicate_local_list(RTMP_ADAPTER *pAd, struct ba_control *ba_ctl, struct reordering_list *local_list)
+ {
+ 	struct reordering_mpdu *mpdu_blk, *msdu_blk;
+ 
+-	NdisAcquireSpinLock(&pBAEntry->RxReRingLock);
+-
+-	/* dequeue in-order frame from reodering list */
+-	while ((mpdu_blk = ba_reordering_mpdu_dequeue(&pBAEntry->list))) {
++	while ((mpdu_blk = ba_reordering_mpdu_dequeue(local_list))) {
+ 		announce_ba_reorder_pkt(pAd, mpdu_blk);
+ 
+ 		while ((msdu_blk = ba_reordering_mpdu_dequeue(&mpdu_blk->AmsduList))) {
+@@ -203,14 +200,29 @@
+ 			ba_mpdu_blk_free(ba_ctl, msdu_blk);
+ 		}
+ 
+-		pBAEntry->LastIndSeq = mpdu_blk->Sequence;
+ 		ba_mpdu_blk_free(ba_ctl, mpdu_blk);
+-		/* update last indicated sequence */
+ 	}
++}
+ 
++static void ba_refresh_reordering_mpdus(RTMP_ADAPTER *pAd, struct ba_control *ba_ctl, BA_REC_ENTRY *pBAEntry)
++{
++	struct reordering_list local_list;
++	struct reordering_mpdu *mpdu_blk;
++
++	local_list.next = NULL;
++	local_list.tail = NULL;
++	local_list.qlen = 0;
++
++	NdisAcquireSpinLock(&pBAEntry->RxReRingLock);
++	while ((mpdu_blk = ba_reordering_mpdu_dequeue(&pBAEntry->list))) {
++		pBAEntry->LastIndSeq = mpdu_blk->Sequence;
++		ba_enqueue_tail(&local_list, mpdu_blk);
++	}
+ 	ASSERT(pBAEntry->list.qlen == 0);
+ 	pBAEntry->CurMpdu = NULL;
+ 	NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
++
++	ba_indicate_local_list(pAd, ba_ctl, &local_list);
+ }
+ 
+ static VOID ba_ori_session_setup_timeout(
+@@ -710,35 +722,27 @@
+ 		PBA_REC_ENTRY pBAEntry,
+ 		USHORT StartSeq)
+ {
+-	struct reordering_mpdu *mpdu_blk, *msdu_blk;
+-	USHORT  LastIndSeq = INVALID_RCV_SEQ;
++	struct reordering_list local_list;
++	struct reordering_mpdu *mpdu_blk;
++	USHORT LastIndSeq = INVALID_RCV_SEQ;
+ 
+-	NdisAcquireSpinLock(&pBAEntry->RxReRingLock);
++	local_list.next = NULL;
++	local_list.tail = NULL;
++	local_list.qlen = 0;
+ 
++	NdisAcquireSpinLock(&pBAEntry->RxReRingLock);
+ 	while ((mpdu_blk = ba_reordering_mpdu_probe(&pBAEntry->list))) {
+-		/* find in-order frame */
+ 		if (!SEQ_STEPONE(mpdu_blk->Sequence, StartSeq, MAXSEQ))
+ 			break;
+ 
+-		/* dequeue in-order frame from reodering list */
+ 		mpdu_blk = ba_reordering_mpdu_dequeue(&pBAEntry->list);
+-		/* pass this frame up */
+-		announce_ba_reorder_pkt(pAd, mpdu_blk);
+-		/* move to next sequence */
+ 		StartSeq = mpdu_blk->Sequence;
+ 		LastIndSeq = StartSeq;
+-
+-		while ((msdu_blk = ba_reordering_mpdu_dequeue(&mpdu_blk->AmsduList))) {
+-			announce_ba_reorder_pkt(pAd, msdu_blk);
+-			ba_mpdu_blk_free(ba_ctl, msdu_blk);
+-		}
+-
+-		/* free mpdu_blk */
+-		ba_mpdu_blk_free(ba_ctl, mpdu_blk);
++		ba_enqueue_tail(&local_list, mpdu_blk);
+ 	}
+-
+ 	NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
+-	/* update last indicated sequence */
++
++	ba_indicate_local_list(pAd, ba_ctl, &local_list);
+ 	return LastIndSeq;
+ }
+ 
+@@ -747,30 +751,24 @@
+ 		PBA_REC_ENTRY pBAEntry,
+ 		USHORT Sequence)
+ {
+-	struct reordering_mpdu *mpdu_blk, *msdu_blk = NULL;
++	struct reordering_list local_list;
++	struct reordering_mpdu *mpdu_blk;
+ 
+-	NdisAcquireSpinLock(&pBAEntry->RxReRingLock);
++	local_list.next = NULL;
++	local_list.tail = NULL;
++	local_list.qlen = 0;
+ 
++	NdisAcquireSpinLock(&pBAEntry->RxReRingLock);
+ 	while ((mpdu_blk = ba_reordering_mpdu_probe(&pBAEntry->list))) {
+-		/* find in-order frame */
+ 		if ((mpdu_blk->Sequence == Sequence) || SEQ_SMALLER(mpdu_blk->Sequence, Sequence, MAXSEQ)) {
+-			/* dequeue in-order frame from reodering list */
+ 			mpdu_blk = ba_reordering_mpdu_dequeue(&pBAEntry->list);
+-			/* pass this frame up */
+-			announce_ba_reorder_pkt(pAd, mpdu_blk);
+-
+-			while ((msdu_blk = ba_reordering_mpdu_dequeue(&mpdu_blk->AmsduList))) {
+-				announce_ba_reorder_pkt(pAd, msdu_blk);
+-				ba_mpdu_blk_free(ba_ctl, msdu_blk);
+-			}
+-
+-			/* free mpdu_blk */
+-			ba_mpdu_blk_free(ba_ctl, mpdu_blk);
++			ba_enqueue_tail(&local_list, mpdu_blk);
+ 		} else
+ 			break;
+ 	}
+-
+ 	NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
++
++	ba_indicate_local_list(pAd, ba_ctl, &local_list);
+ }
+ 
+ #ifdef RX_RPS_SUPPORT
+@@ -786,23 +784,18 @@
+ 
+ 	NdisGetSystemUpTime(&now);
+ 
+-	for (idx0 = 0; idx0 < BA_TIMEOUT_BITMAP_LEN; idx0++) {
+-		idx1 = 0;
+-		while ((ba_ctl->ba_timeout_bitmap_per_cpu[cpu][idx0] != 0) && (idx1 < 32)) {
+-			if (ba_ctl->ba_timeout_bitmap_per_cpu[cpu][idx0] & 0x1) {
+-				pBAEntry = &ba_ctl->BARecEntry[(idx0 << 5) + idx1];
+-				the_cpu = cap->RxSwRpsCpuMap[((pBAEntry->Wcid-1) % cap->RxSwRpsNum)];
++	WRITE_ONCE(ba_ctl->ba_timeout_check_per_cpu[cpu], FALSE);
++	smp_mb();
+ 
+-				if (cpu == the_cpu)
+-					ba_flush_reordering_timeout_mpdus(pAd, ba_ctl, pBAEntry, now);
+-			}
+-
+-			ba_ctl->ba_timeout_bitmap_per_cpu[cpu][idx0] >>= 1;
+-			idx1++;
++	for_each_set_bit(idx0, ba_ctl->ba_timeout_bitmap_per_cpu[cpu], MAX_LEN_OF_BA_REC_TABLE) {
++		if (test_and_clear_bit(idx0, ba_ctl->ba_timeout_bitmap_per_cpu[cpu])) {
++			pBAEntry = &ba_ctl->BARecEntry[idx0];
++			the_cpu = cap->RxSwRpsCpuMap[((pBAEntry->Wcid - 1) % cap->RxSwRpsNum)];
++			if (cpu == the_cpu)
++				ba_flush_reordering_timeout_mpdus(pAd, ba_ctl, pBAEntry, now);
+ 		}
+ 	}
+-
+-	ba_ctl->ba_timeout_check_per_cpu[cpu] = FALSE;
++	(void)idx1;
+ }
+ 
+ void ba_timeout_monitor_per_cpu(PRTMP_ADAPTER pAd)
+@@ -830,16 +823,17 @@
+ #endif
+ 				{
+ 					need_check[cpu] = TRUE;
+-					ba_ctl->ba_timeout_bitmap_per_cpu[cpu][(idx >> 5)] |= (1 << (idx % 32));
++					set_bit(idx, ba_ctl->ba_timeout_bitmap_per_cpu[cpu]);
+ 				}
+ 
+ 			}
+ 		}
+ 	}
+ 
++	smp_wmb();
+ 	for (cpu = 0; cpu < NR_CPUS; cpu++) {
+ 		if (need_check[cpu])
+-			ba_ctl->ba_timeout_check_per_cpu[cpu] = need_check[cpu];
++			WRITE_ONCE(ba_ctl->ba_timeout_check_per_cpu[cpu], TRUE);
+ 
+ 	}
+ }
+@@ -860,21 +854,16 @@
+ 		return ba_timeout_flush_by_cpu(pAd);
+ #endif
+ 	NdisGetSystemUpTime(&now);
++	WRITE_ONCE(ba_ctl->ba_timeout_check, FALSE);
++	smp_mb();
+ 
+-	for (idx0 = 0; idx0 < BA_TIMEOUT_BITMAP_LEN; idx0++) {
+-		idx1 = 0;
+-		while ((ba_ctl->ba_timeout_bitmap[idx0] != 0) && (idx1 < 32)) {
+-			if (ba_ctl->ba_timeout_bitmap[idx0] & 0x1) {
+-				pBAEntry = &ba_ctl->BARecEntry[(idx0 << 5) + idx1];
+-				ba_flush_reordering_timeout_mpdus(pAd, ba_ctl, pBAEntry, now);
+-			}
+-
+-			ba_ctl->ba_timeout_bitmap[idx0] >>= 1;
+-			idx1++;
++	for_each_set_bit(idx0, ba_ctl->ba_timeout_bitmap, MAX_LEN_OF_BA_REC_TABLE) {
++		if (test_and_clear_bit(idx0, ba_ctl->ba_timeout_bitmap)) {
++			pBAEntry = &ba_ctl->BARecEntry[idx0];
++			ba_flush_reordering_timeout_mpdus(pAd, ba_ctl, pBAEntry, now);
+ 		}
+ 	}
+-
+-	ba_ctl->ba_timeout_check = FALSE;
++	(void)idx1;
+ }
+ 
+ void ba_timeout_monitor(PRTMP_ADAPTER pAd)
+@@ -891,7 +880,7 @@
+ 	if (cap->rx_qm_en)
+ 		return ba_timeout_monitor_per_cpu(pAd);
+ #endif
+-	if (!ba_ctl->ba_timeout_check) {
++	if (!READ_ONCE(ba_ctl->ba_timeout_check)) {
+ 		NdisGetSystemUpTime(&now);
+ 		for (idx = 0; idx < MAX_LEN_OF_BA_REC_TABLE; idx++) {
+ 			pBAEntry = &ba_ctl->BARecEntry[idx];
+@@ -906,13 +895,16 @@
+ #endif
+ 				{
+ 					need_check = TRUE;
+-					ba_ctl->ba_timeout_bitmap[(idx >> 5)] |= (1 << (idx % 32));
++					set_bit(idx, ba_ctl->ba_timeout_bitmap);
+ 				}
+ 
+ 			}
+ 		}
+ 
+ 		if (need_check) {
++			smp_wmb();
++			WRITE_ONCE(ba_ctl->ba_timeout_check, need_check);
++			smp_wmb();
+ #ifdef RTMP_MAC_PCI
+ 			if (IS_PCI_INF(pAd) || IS_RBUS_INF(pAd)) {
+ 				struct hdev_ctrl *hdev_ctrl = pAd->hdev_ctrl;
+@@ -926,7 +918,6 @@
+ 					sched_ops->schedule_rx_data_done(&hif_chip->task_group);
+ 			}
+ #endif
+-			ba_ctl->ba_timeout_check = need_check;
+ 		}
+ 	}
+ }
+@@ -2372,9 +2363,9 @@
+ 	NdisAllocateSpinLock(pAd, &ba_ctl->BATabLock);
+ 	ba_ctl->ba_timeout_check = FALSE;
+ 	ba_ctl->dbg_flag |= SN_HISTORY;
+-	os_zero_mem((UCHAR *)&ba_ctl->ba_timeout_bitmap[0], sizeof(UINT32) * BA_TIMEOUT_BITMAP_LEN);
++	bitmap_zero(ba_ctl->ba_timeout_bitmap, MAX_LEN_OF_BA_REC_TABLE);
+ #ifdef RX_RPS_SUPPORT
+-	os_zero_mem((UCHAR *)&ba_ctl->ba_timeout_bitmap_per_cpu[0][0], sizeof(UINT32) * BA_TIMEOUT_BITMAP_LEN * NR_CPUS);
++	os_zero_mem((UCHAR *)&ba_ctl->ba_timeout_bitmap_per_cpu[0][0], sizeof(ba_ctl->ba_timeout_bitmap_per_cpu));
+ #endif
+ 	for (i = 0; i < MAX_LEN_OF_BA_REC_TABLE; i++) {
+ 		ba_ctl->BARecEntry[i].REC_BA_Status = Recipient_NONE;
+--- a/mt_wifi/embedded/common/cmm_mac_pci.c	2022-11-27 21:58:55.000000000 +0800
++++ b/mt_wifi/embedded/common/cmm_mac_pci.c	2026-11-27 03:42:06.861616770 +0800
+@@ -309,8 +309,10 @@
+ #endif /* #if defined(VOW_SUPPORT) && defined(VOW_DVT) */
+ 
+ 		if ((tx_blk->amsdu_state == TX_AMSDU_ID_NO) ||
+-			(tx_blk->amsdu_state == TX_AMSDU_ID_LAST))
+-			asic_write_tx_resource(pAd, tx_blk, TRUE, &free_cnt);
++			(tx_blk->amsdu_state == TX_AMSDU_ID_LAST)) {
++			if (asic_write_tx_resource(pAd, tx_blk, TRUE, &free_cnt) == 0xffff)
++				return NDIS_STATUS_FAILURE;
++		}
+ 	} else {
+ 		INT dot11_meta_hdr_len, tx_hw_hdr_len;
+ 		PNDIS_PACKET pkt;
+@@ -734,6 +736,19 @@
+ #endif
+ 
+ 	dma_cb->DmaBuf.AllocPa = PCI_MAP_SINGLE(pAd, pDMAHeaderBufVA, dma_cb->DmaBuf.AllocSize, 0, RTMP_PCI_DMA_TODEVICE);
++	if (!dma_cb->DmaBuf.AllocPa) {
++		CR4_TXP_MSDU_INFO *cr4_txp = (CR4_TXP_MSDU_INFO *)&pTxBlk->HeaderBuf[cap->tx_hw_hdr_len];
++		PKT_TOKEN_CB *ct_cb = hc_get_ct_cb(pAd->hdev_ctrl);
++		struct token_tx_pkt_queue *que = token_tx_get_queue_by_band(ct_cb, HcGetBandByWdev(pTxBlk->wdev));
++		UCHAR Type;
++		PNDIS_PACKET pkt = token_tx_deq(pAd, que, le2cpu16(cr4_txp->msdu_token), &Type);
++
++		if (pkt)
++			RELEASE_NDIS_PACKET(pAd, pkt, NDIS_STATUS_FAILURE);
++		dma_cb->pNextNdisPacket = NULL;
++		dma_cb->PacketPa = 0;
++		return 0xffff;
++	}
+ 	pTxD->SDPtr0 = dma_cb->DmaBuf.AllocPa;
+ 	pTxD->SDLen0 = dma_cb->DmaBuf.AllocSize;
+ 	pTxD->SDPtr1 = dma_cb->PacketPa;
+--- a/mt_wifi/embedded/common/hif_pci.c	2026-11-27 03:42:06.709219608 +0800
++++ b/mt_wifi/embedded/common/hif_pci.c	2026-11-27 03:42:06.868255135 +0800
+@@ -1403,15 +1403,7 @@
+ 		/* update done bit of all rx scatter-gather cells to zero. */
+ 		MTWF_DBG(NULL, DBG_CAT_ALL, DBG_SUBCAT_ALL, DBG_LVL_DEBUG, "%s: pCurRxD->SDL0 = %d, \n", __func__, pCurRxD->SDL0);
+ 
+-#if (KERNEL_VERSION(4, 10, 0) <= LINUX_VERSION_CODE)
+-		MEM_DBG_PKT_FREE_INC(pCurRxCell->pNdisPacket);
+-		page_frag_free(pCurRxCell->pNdisPacket);
+-#elif (KERNEL_VERSION(4, 3, 0) < LINUX_VERSION_CODE)
+-		MEM_DBG_PKT_FREE_INC(pCurRxCell->pNdisPacket);
+-		__free_page_frag(pCurRxCell->pNdisPacket);
+-#else
+-		DEV_FREE_FRAG_BUF(pCurRxCell->pNdisPacket);
+-#endif
++		RELEASE_NDIS_PACKET_IRQ(pAd, pCurRxCell->pNdisPacket, NDIS_STATUS_FAILURE);
+ 
+ 
+ 		pCurRxCell->pNdisPacket = RTMP_AllocateRxPacketBuffer(rx_ring,
+@@ -1603,7 +1595,7 @@
+ 	UINT32 gather_size = 0;
+ 	UINT32 build_skb_len = 0;
+ 	PKT_TOKEN_CB *cb = hc_get_ct_cb(pAd->hdev_ctrl);
+-	static UINT8 ddone_check;
++
+ 	BOOLEAN drop_pkt = FALSE;
+ 	pRxCell = &rx_ring->Cell[rx_ring->RxSwReadIdx];
+ 
+@@ -1628,15 +1620,15 @@
+ 			if (rx_ring->RxDmaIdx == rx_ring->RxSwReadIdx) {
+ 				bReschedule = FALSE;
+ 			} else {
+-				ddone_check++;
++				rx_ring->ddone_check++;
+ 				bReschedule = TRUE;
+ 			}
+ 		}
+ 
+-		if (ddone_check < MAX_DDONE_CHECK_TIMES)
++		if (rx_ring->ddone_check < MAX_DDONE_CHECK_TIMES)
+ 			goto done;
+ 	} else {
+-		ddone_check = 0;
++		rx_ring->ddone_check = 0;
+ 	}
+ 
+ 	build_skb_len = SKB_DATA_ALIGN(SKB_BUF_HEADROOM_RSV + pRxCell->DmaBuf.AllocSize) +
+@@ -1682,21 +1674,22 @@
+ 									&cur_alloc_va, &cur_alloc_pa);
+ 		}
+ 
+-		PCI_UNMAP_SINGLE(pAd, cur_alloc_pa,
+-						 pRxCell->DmaBuf.AllocSize, RTMP_PCI_DMA_FROMDEVICE);
+-
+ 		RTMP_DCACHE_FLUSH(cur_alloc_pa, pRxCell->DmaBuf.AllocSize);
+ 
+ 		if (scatterCnt > 1) {
+ 			if (rx_scatter_gather_dynamic_page(pAd, resource_idx, pRxCell,
+ 				pRxD, scatterCnt,
+ 				gather_size, &build_skb_len) == FALSE)	{
+-				RELEASE_NDIS_PACKET_IRQ(pAd, pNewPacket, NDIS_STATUS_SUCCESS);
++				PCI_UNMAP_SINGLE(pAd, AllocPa, pRxCell->DmaBuf.AllocSize, RTMP_PCI_DMA_FROMDEVICE);
++				page_frag_free(pNewPacket);
+ 				bReschedule = TRUE;
+ 				goto done;
+ 			}
+ 		}
+ 
++		PCI_UNMAP_SINGLE(pAd, cur_alloc_pa,
++						 pRxCell->DmaBuf.AllocSize, RTMP_PCI_DMA_FROMDEVICE);
++
+ 		if (cur_pkt) {
+ 			build_rx_pkt_skb(&skb_pkt, (VOID *)cur_pkt,
+ 									build_skb_len, gather_size);
+@@ -1733,9 +1726,9 @@
+ 
+ 		/*avoid dummy packet received before System Ready*/
+ 		if (!RTMP_TEST_FLAG(pAd, fRTMP_ADAPTER_SYSEM_READY) ||
+-				ddone_check >= MAX_DDONE_CHECK_TIMES || drop_pkt) {
++				rx_ring->ddone_check >= MAX_DDONE_CHECK_TIMES || drop_pkt) {
+ 			MTWF_DBG(NULL, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_DEBUG, "%s(): drop rx pkt.\n", __func__);
+-			ddone_check = 0;
++			rx_ring->ddone_check = 0;
+ 
+ 			if (skb_pkt) {
+ 				RELEASE_NDIS_PACKET_IRQ(pAd, skb_pkt, NDIS_STATUS_SUCCESS);
+@@ -1774,7 +1767,7 @@
+ 	RXD_STRUC *pRxD,
+ 	UINT scatterCnt,
+ 	PNDIS_PACKET cp_skb_pkt,
+-	BOOLEAN drop_scatter,
++	BOOLEAN *drop_scatter,
+ 	UINT32 max_buf_len)
+ {
+ 	UINT LoopCnt;
+@@ -1854,12 +1847,12 @@
+ 			MTWF_DBG(pAd, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_DEBUG, "%s: token id:%d\n", __func__, tkn_rx_id);
+ 			token_rx_dmad_lookup(&cb->rx_que, tkn_rx_id, &skb_pkt, &cur_alloc_va, &cur_alloc_pa);
+ #if defined(CONFIG_WIFI_PAGE_ALLOC_SKB)
+-			if (drop_scatter == FALSE) {
++			if (!(*drop_scatter)) {
+ 				UINT32 copy_len = pCurRxD->SDL0;
+ 
+ 				if (copy_len > rx_ring->RxBufferSize || !cur_alloc_va ||
+ 				    (buf_idx + copy_len) > (SKB_BUF_HEADROOM_RSV + max_buf_len)) {
+-					drop_scatter = TRUE;
++					*drop_scatter = TRUE;
+ 				} else {
+ 					dma_sync_single_for_cpu((struct device *)(((POS_COOKIE)(pAd->OS_Cookie))->pDev),
+ 											(dma_addr_t)pCurRxD->SDP0, copy_len, DMA_FROM_DEVICE);
+@@ -1884,12 +1877,12 @@
+ 		MTWF_DBG(NULL, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_DEBUG, "%s: token id:%d\n", __func__, tkn_rx_id);
+ 		token_rx_dmad_lookup(&cb->rx_que, tkn_rx_id, &skb_pkt, &cur_alloc_va, &cur_alloc_pa);
+ #if defined(CONFIG_WIFI_PAGE_ALLOC_SKB)
+-		if (drop_scatter == FALSE) {
++		if (!(*drop_scatter)) {
+ 			UINT32 copy_len = pCurRxD->SDL0;
+ 
+ 			if (copy_len > rx_ring->RxBufferSize || !cur_alloc_va ||
+ 			    (buf_idx + copy_len) > (SKB_BUF_HEADROOM_RSV + max_buf_len)) {
+-				drop_scatter = TRUE;
++				*drop_scatter = TRUE;
+ 			} else {
+ 				dma_sync_single_for_cpu((struct device *)(((POS_COOKIE)(pAd->OS_Cookie))->pDev),
+ 										(dma_addr_t)pCurRxD->SDP0, copy_len, DMA_FROM_DEVICE);
+@@ -1921,7 +1914,7 @@
+ 	/* update pRxRing->RxSwReadIdx do last cell of rx scatter-gather. */
+ 	rx_ring->RxSwReadIdx = RxCellIdx;
+ 
+-	if (drop_scatter == TRUE)
++	if (*drop_scatter)
+ 		return FALSE;
+ 	else
+ 		return TRUE;
+@@ -1964,7 +1957,7 @@
+ 	UINT32 adjust_gather_size = 0;
+ 	UINT32 build_skb_len = 0;
+ 	PKT_TOKEN_CB *cb = hc_get_ct_cb(pAd->hdev_ctrl);
+-	static UINT8 ddone_check;
++
+ 	BOOLEAN drop_pkt = FALSE;
+ 	BOOLEAN drop_pkt_len_err = FALSE;
+ 	BOOLEAN drop_scatter = FALSE;
+@@ -1994,15 +1987,15 @@
+ 			if (rx_ring->RxDmaIdx == rx_ring->RxSwReadIdx) {
+ 				bReschedule = FALSE;
+ 			} else {
+-				ddone_check++;
++				rx_ring->ddone_check++;
+ 				bReschedule = TRUE;
+ 			}
+ 		}
+ 
+-		if (ddone_check < MAX_DDONE_CHECK_TIMES)
++		if (rx_ring->ddone_check < MAX_DDONE_CHECK_TIMES)
+ 			goto done;
+ 	} else {
+-		ddone_check = 0;
++		rx_ring->ddone_check = 0;
+ 	}
+ 
+ #ifdef RXD_WED_SCATTER_SUPPORT
+@@ -2043,7 +2036,10 @@
+ 		if (tkn_rx_id >= cb->rx_que.pkt_tkid_cnt) {
+ 			MTWF_DBG(pAd, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
+ 				" Invalid tkn_rx_id: %d.\n", tkn_rx_id);
+-			goto done;
++#ifdef RXD_WED_SCATTER_SUPPORT
++			pAd->rxd_total_drop_cnt++;
++#endif
++			goto skip_drop;
+ 		}
+ 
+ 		/* Due to SDP1's value will be overwritten as the last MSDU's DMAD content,
+@@ -2112,10 +2108,13 @@
+ 			DEV_ALLOC_SKB(cp_skb_pkt, build_skb_len);
+ #endif	/* End of CONFIG_WIFI_PAGE_ALLOC_SKB */
+ 		} else {
+-			bReschedule = TRUE;
++			MTWF_DBG(pAd, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
++				" NULL rx token pkt tkn_rx_id=%u\n", tkn_rx_id);
+ #ifdef RXD_WED_SCATTER_SUPPORT
+-			#endif /* RXD_WED_SCATTER_SUPPORT */
+-			goto done;
++			pAd->rxd_total_drop_cnt++;
++#endif
++			bReschedule = TRUE;
++			goto skip_drop;
+ 		}
+ 
+ 		if (cp_skb_pkt) {
+@@ -2198,7 +2197,7 @@
+ 						"@@ Scatter Log : scatterCnt=%u, gather_size =%u, rx_byte_cnt=%u, build_skb_len=%u\n", scatterCnt, gather_size, rx_byte_cnt, build_skb_len);
+ #endif /* RXD_WED_SCATTER_SUPPORT */
+ 				if (rx_scatter_gather_copy(pAd, resource_idx, pRxCell,
+-					pRxD, scatterCnt, cp_skb_pkt, drop_scatter, adjust_gather_size) == FALSE) {
++					pRxD, scatterCnt, cp_skb_pkt, &drop_scatter, adjust_gather_size) == FALSE) {
+ #if defined(CONFIG_WIFI_PAGE_ALLOC_SKB)
+ #if (KERNEL_VERSION(4, 10, 0) <= LINUX_VERSION_CODE)
+ 					MEM_DBG_PKT_FREE_INC(cp_skb_pkt);
+@@ -2213,15 +2212,15 @@
+ 					RELEASE_NDIS_PACKET_IRQ(pAd, cp_skb_pkt, NDIS_STATUS_FAILURE);
+ #endif	/* End of CONFIG_WIFI_PAGE_ALLOC_SKB */
+ 					bReschedule = TRUE;
+-#ifdef RXD_WED_SCATTER_SUPPORT
+ 					if (drop_scatter == TRUE) {
++#ifdef RXD_WED_SCATTER_SUPPORT
+ 						pAd->rxd_scat_drop_cnt++;
+ 						MTWF_DBG(pAd, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_DEBUG,
+ 								"@@ Scatter drop : scatterCnt=%u, gather_size =%u, rx_byte_cnt=%u, build_skb_len=%u\n", scatterCnt, gather_size, rx_byte_cnt, build_skb_len);
+-						skb_pkt = NULL;
+-						goto skip;
+-					} else
+ #endif /* RXD_WED_SCATTER_SUPPORT */
++						skb_pkt = NULL;
++						goto skip_drop;
++					}
+ 					goto done;
+ 				}
+ 			}
+@@ -2247,13 +2246,13 @@
+ #endif
+ 			/*avoid dummy packet received before System Ready*/
+ 			if ((skb_pkt) && (!RTMP_TEST_FLAG(pAd, fRTMP_ADAPTER_SYSEM_READY) ||
+-					ddone_check >= MAX_DDONE_CHECK_TIMES || drop_pkt
++					rx_ring->ddone_check >= MAX_DDONE_CHECK_TIMES || drop_pkt
+ #ifdef RXD_WED_SCATTER_SUPPORT
+ 					|| drop_pkt_len_err
+ #endif /* RXD_WED_SCATTER_SUPPORT */
+ 					)) {
+ 				MTWF_DBG(NULL, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_DEBUG, "%s(): drop rx pkt. drop_pkt=%d. drop_pkt_len_err=%d\n", __func__, drop_pkt, drop_pkt_len_err);
+-				ddone_check = 0;
++				rx_ring->ddone_check = 0;
+ 
+ 				RELEASE_NDIS_PACKET_IRQ(pAd, skb_pkt, NDIS_STATUS_SUCCESS);
+ 				skb_pkt = NULL;
+@@ -2268,9 +2267,7 @@
+ 			goto done;
+ 		}
+ 	}
+-#ifdef RXD_WED_SCATTER_SUPPORT
+-skip:
+-#endif /* RXD_WED_SCATTER_SUPPORT */
++skip_drop:
+ 	/* reset DMAD content to initial value */
+ 	if (tkn_rx_id_pa != cb->rx_que.pkt_tkid_cnt) {
+ #ifdef RXD_WED_SCATTER_SUPPORT
+@@ -2331,7 +2328,7 @@
+ 	UINT scatterCnt;
+ 	UINT32 gather_size = 0;
+ 	UINT32 build_skb_len = 0;
+-	static UINT8 ddone_check;
++
+ 
+ 	pRxCell = &rx_ring->Cell[rx_ring->RxSwReadIdx];
+ 
+@@ -2354,15 +2351,15 @@
+ 			if (rx_ring->RxDmaIdx == rx_ring->RxSwReadIdx) {
+ 				bReschedule = FALSE;
+ 			} else {
+-				ddone_check++;
++				rx_ring->ddone_check++;
+ 				bReschedule = TRUE;
+ 			}
+ 		}
+ 
+-		if (ddone_check < MAX_DDONE_CHECK_TIMES)
++		if (rx_ring->ddone_check < MAX_DDONE_CHECK_TIMES)
+ 			goto done;
+ 	} else {
+-		ddone_check = 0;
++		rx_ring->ddone_check = 0;
+ 	}
+ 
+ 	build_skb_len = SKB_DATA_ALIGN(SKB_BUF_HEADROOM_RSV + pRxCell->DmaBuf.AllocSize) +
+@@ -2382,21 +2379,22 @@
+ 
+ 
+ 	if (pNewPacket) {
+-		PCI_UNMAP_SINGLE(pAd, pRxCell->DmaBuf.AllocPa,
+-						 pRxCell->DmaBuf.AllocSize, RTMP_PCI_DMA_FROMDEVICE);
+-
+ 		RTMP_DCACHE_FLUSH(pRxCell->DmaBuf.AllocPa, pRxCell->DmaBuf.AllocSize);
+ 
+ 		if (scatterCnt > 1) {
+ 			if (rx_scatter_gather_dynamic_page(pAd, resource_idx, pRxCell,
+ 				pRxD, scatterCnt,
+ 				gather_size, &build_skb_len) == FALSE)	{
+-				RELEASE_NDIS_PACKET_IRQ(pAd, pNewPacket, NDIS_STATUS_SUCCESS);
++				PCI_UNMAP_SINGLE(pAd, AllocPa, pRxCell->DmaBuf.AllocSize, RTMP_PCI_DMA_FROMDEVICE);
++				page_frag_free(pNewPacket);
+ 				bReschedule = TRUE;
+ 				goto done;
+ 			}
+ 		}
+ 
++		PCI_UNMAP_SINGLE(pAd, pRxCell->DmaBuf.AllocPa,
++						 pRxCell->DmaBuf.AllocSize, RTMP_PCI_DMA_FROMDEVICE);
++
+ 		if (pRxCell->pNdisPacket) {
+ 			build_rx_pkt_skb(&pRxPacket, (VOID *)pRxCell->pNdisPacket,
+ 									build_skb_len, gather_size);
+@@ -2441,9 +2439,9 @@
+ 
+ 		/*avoid dummy packet received before System Ready*/
+ 		if (!RTMP_TEST_FLAG(pAd, fRTMP_ADAPTER_SYSEM_READY) ||
+-						ddone_check >= MAX_DDONE_CHECK_TIMES) {
++						rx_ring->ddone_check >= MAX_DDONE_CHECK_TIMES) {
+ 			MTWF_DBG(NULL, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_DEBUG, "%s(): system is not ready, rx pkt drop it.\n", __func__);
+-			ddone_check = 0;
++			rx_ring->ddone_check = 0;
+ 
+ 			if (pRxPacket) {
+ 				RELEASE_NDIS_PACKET_IRQ(pAd, pRxPacket, NDIS_STATUS_SUCCESS);
+@@ -2567,8 +2565,6 @@
+ 				&AllocVa, &AllocPa);
+ 
+ 	if (pNewPacket) {
+-		PCI_UNMAP_SINGLE(pAd, pRxCell->DmaBuf.AllocPa,
+-						 pRxCell->DmaBuf.AllocSize, RTMP_PCI_DMA_FROMDEVICE);
+ 		/* flush dcache if no consistent memory is supported */
+ 		RTMP_DCACHE_FLUSH(pRxCell->DmaBuf.AllocPa, pRxCell->DmaBuf.AllocSize);
+ 
+@@ -2576,12 +2572,16 @@
+ 			if (rx_scatter_gather_dynamic_page(pAd, resource_idx, pRxCell,
+ 				pRxD, scatterCnt,
+ 				gather_size, &build_skb_len) == FALSE)	{
+-				RELEASE_NDIS_PACKET_IRQ(pAd, pNewPacket, NDIS_STATUS_SUCCESS);
++				PCI_UNMAP_SINGLE(pAd, AllocPa, pRxCell->DmaBuf.AllocSize, RTMP_PCI_DMA_FROMDEVICE);
++				page_frag_free(pNewPacket);
+ 				bReschedule = TRUE;
+ 				goto done;
+ 			}
+ 		}
+ 
++		PCI_UNMAP_SINGLE(pAd, pRxCell->DmaBuf.AllocPa,
++						 pRxCell->DmaBuf.AllocSize, RTMP_PCI_DMA_FROMDEVICE);
++
+ 		if (pRxCell->pNdisPacket) {
+ 			build_rx_pkt_skb(&pRxPacket, (VOID *)pRxCell->pNdisPacket,
+ 									build_skb_len, gather_size);
+@@ -2961,7 +2961,7 @@
+ #endif
+ 	UINT scatterCnt;
+ 	UINT32 gather_size = 0;
+-	static UINT8 ddone_check;
++
+ 
+ 	pRxCell = &rx_ring->Cell[rx_ring->RxSwReadIdx];
+ 
+@@ -2984,15 +2984,15 @@
+ 			if (rx_ring->RxDmaIdx == rx_ring->RxSwReadIdx) {
+ 				bReschedule = FALSE;
+ 			} else {
+-				ddone_check++;
++				rx_ring->ddone_check++;
+ 				bReschedule = TRUE;
+ 			}
+ 		}
+ 
+-		if (ddone_check < MAX_DDONE_CHECK_TIMES)
++		if (rx_ring->ddone_check < MAX_DDONE_CHECK_TIMES)
+ 			goto done;
+ 	} else {
+-		ddone_check = 0;
++		rx_ring->ddone_check = 0;
+ 	}
+ 
+ 	scatterCnt = rx_scatter_info(rx_ring, pRxD, &gather_size);
+@@ -3037,8 +3037,8 @@
+ 		pRxD->SDP0 = pRxCell->DmaBuf.AllocPa;
+ 		pRxD->SDL0 = rx_ring->RxBufferSize;
+ 
+-		if (ddone_check >= MAX_DDONE_CHECK_TIMES) {
+-			ddone_check = 0;
++		if (rx_ring->ddone_check >= MAX_DDONE_CHECK_TIMES) {
++			rx_ring->ddone_check = 0;
+ 
+ 			if (pRxPacket) {
+ 				pRxPacket = NULL;
+@@ -3747,7 +3747,11 @@
+ 
+ 		}
+ #else
+-			smp_call_function_single(cap->RxSwRpsCpu, (smp_call_func_t)RTMPRxDataDeqOffloadToOtherCPU, pAd, 0);
++			if (cap->RxSwRpsCpu < NR_CPUS && cpu_online(cap->RxSwRpsCpu) &&
++			    cap->RxSwRpsCpu != smp_processor_id())
++				smp_call_function_single(cap->RxSwRpsCpu, (smp_call_func_t)RTMPRxDataDeqOffloadToOtherCPU, pAd, 0);
++			else
++				tm_ops->schedule_task(pAd, RX_DEQ_TASK, 0);
+ #endif
+ 		else
+ 			tm_ops->schedule_task(pAd, RX_DEQ_TASK, 0);
+@@ -3986,7 +3990,6 @@
+ static VOID pci_rx_data_done_func(unsigned long data)
+ {
+ 	unsigned long flags;
+-	static unsigned long need_reschdule;
+ 	struct pci_hif_chip *pci_hif_chip = (struct pci_hif_chip *)data;
+ 	struct _PCI_HIF_T *pci_hif = pci_hif_chip->hif;
+ 	struct _RTMP_ADAPTER *pAd = RTMP_OS_NETDEV_GET_PRIV(pci_hif->net_dev);
+@@ -4036,15 +4039,15 @@
+ 		struct hif_pci_rx_ring *rx_ring;
+ 
+ 		rx_ring = &pci_hif_chip->RxRing[ring_idx[i]];
+-		if ((int_pending & rx_ring->hw_int_mask) || (test_and_clear_bit(i, &need_reschdule))) {
++		if ((int_pending & rx_ring->hw_int_mask) || (test_and_clear_bit(i, &pci_hif_chip->rx_data_resched))) {
+ 			if (pci_hif->dma_done_handle[HIF_RX_DATA](pAd, rx_ring->resource_idx))
+-				set_bit(i, &need_reschdule);
++				set_bit(i, &pci_hif_chip->rx_data_resched);
+ 		}
+ 	}
+ 
+ 	RTMP_INT_LOCK(&pci_hif_chip->LockInterrupt, flags);
+ 
+-	if ((pci_hif_chip->IntPending & int_mask) || need_reschdule) {
++	if ((pci_hif_chip->IntPending & int_mask) || pci_hif_chip->rx_data_resched) {
+ 		sched_ops->schedule_rx_data_done(task_group);
+ 		RTMP_INT_UNLOCK(&pci_hif_chip->LockInterrupt, flags);
+ 		return;
+@@ -4166,7 +4169,6 @@
+ static VOID pci_rx_event_done_func(unsigned long data)
+ {
+ 	unsigned long flags;
+-	static unsigned long need_reschdule;
+ 	struct pci_hif_chip *pci_hif_chip = (struct pci_hif_chip *)data;
+ 	struct _PCI_HIF_T *pci_hif = pci_hif_chip->hif;
+ 	struct _RTMP_ADAPTER *pAd = RTMP_OS_NETDEV_GET_PRIV(pci_hif->net_dev);
+@@ -4200,16 +4202,16 @@
+ 		struct hif_pci_rx_ring *rx_ring;
+ 
+ 		rx_ring = &pci_hif_chip->RxRing[ring_idx[i]];
+-		if ((int_pending & rx_ring->hw_int_mask) || (test_and_clear_bit(i, &need_reschdule))) {
++		if ((int_pending & rx_ring->hw_int_mask) || (test_and_clear_bit(i, &pci_hif_chip->rx_event_resched))) {
+ 			if (pci_hif->dma_done_handle[HIF_RX_EVENT](pAd, rx_ring->resource_idx))
+-				set_bit(i, &need_reschdule);
++				set_bit(i, &pci_hif_chip->rx_event_resched);
+ 		}
+ 	}
+ 
+ 	RTMP_INT_LOCK(&pci_hif_chip->LockInterrupt, flags);
+ 
+ 	/* double check to avoid rotting packet  */
+-	if ((pci_hif_chip->IntPending & int_mask) || need_reschdule) {
++	if ((pci_hif_chip->IntPending & int_mask) || pci_hif_chip->rx_event_resched) {
+ 		sched_ops->schedule_rx_event_done(task_group);
+ 		RTMP_INT_UNLOCK(&pci_hif_chip->LockInterrupt, flags);
+ 		return;
+@@ -4230,7 +4232,6 @@
+ 	struct _PCI_HIF_T *pci_hif = pci_hif_chip->hif;
+ 	struct _RTMP_ADAPTER *pAd = RTMP_OS_NETDEV_GET_PRIV(pci_hif->net_dev);
+ 	UINT32 int_pending = 0;
+-	static BOOLEAN resch_data = FALSE, resch_event = FALSE;
+ 	struct hif_pci_ring_bh_group *bh_group = &pci_hif_chip->rx_bh_group;
+ 	UINT32 i, ring_num, int_mask;
+ 	struct pci_task_group *task_group = &pci_hif_chip->task_group;
+@@ -4283,15 +4284,15 @@
+ 		rx_ring = &pci_hif_chip->RxRing[i];
+ 
+ 		if (rx_ring->ring_attr == HIF_RX_DATA) {
+-			if ((int_pending & rx_ring->hw_int_mask) || resch_data) {
+-				resch_data = pci_hif->dma_done_handle[HIF_RX_DATA](pAd, 0);
+-				resch_event = pci_hif->dma_done_handle[HIF_RX_EVENT](pAd, 1);
++			if ((int_pending & rx_ring->hw_int_mask) || pci_hif_chip->rx_dly_resch_data) {
++				pci_hif_chip->rx_dly_resch_data = pci_hif->dma_done_handle[HIF_RX_DATA](pAd, 0);
++				pci_hif_chip->rx_dly_resch_event = pci_hif->dma_done_handle[HIF_RX_EVENT](pAd, 1);
+ 				break;
+ 			}
+ 		} else if (rx_ring->ring_attr == HIF_RX_EVENT) {
+-			if ((int_pending & rx_ring->hw_int_mask) || resch_event) {
+-				resch_event = pci_hif->dma_done_handle[HIF_RX_EVENT](pAd, 1);
+-				resch_data = pci_hif->dma_done_handle[HIF_RX_DATA](pAd, 0);
++			if ((int_pending & rx_ring->hw_int_mask) || pci_hif_chip->rx_dly_resch_event) {
++				pci_hif_chip->rx_dly_resch_event = pci_hif->dma_done_handle[HIF_RX_EVENT](pAd, 1);
++				pci_hif_chip->rx_dly_resch_data = pci_hif->dma_done_handle[HIF_RX_DATA](pAd, 0);
+ 				break;
+ 			}
+ 		}
+@@ -4301,8 +4302,8 @@
+ 	RTMP_INT_LOCK(&pci_hif_chip->LockInterrupt, flags);
+ 
+ 	/* double check to avoid rotting packet  */
+-	if ((pci_hif_chip->IntPending & int_mask)
+-				|| resch_data || resch_event) {
++	if ((pci_hif_chip->IntPending & int_mask) ||
++	    pci_hif_chip->rx_dly_resch_data || pci_hif_chip->rx_dly_resch_event) {
+ 		sched_ops->schedule_rx_dly_done(task_group);
+ 		RTMP_INT_UNLOCK(&pci_hif_chip->LockInterrupt, flags);
+ 		return;
+--- a/mt_wifi/embedded/common/token.c	2026-11-27 03:42:06.710220893 +0800
++++ b/mt_wifi/embedded/common/token.c	2026-11-27 03:42:06.859701390 +0800
+@@ -107,7 +107,8 @@
+ 		/* allocate freeid */
+ 		os_alloc_mem(pAd, (UCHAR **)&que->free_id, sizeof(UINT16) * que->pkt_tkid_aray);
+ 		if (!que->free_id) {
+-			que->token_inited = TRUE;
++			NdisFreeSpinLock(&que->enq_lock);
++			NdisFreeSpinLock(&que->deq_lock);
+ 			MTWF_DBG(pAd, DBG_CAT_ALL, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
+ 			         "%s(): token que free_id inited fail!\n",  __func__);
+ 			return NDIS_STATUS_RESOURCES;
+@@ -116,7 +117,10 @@
+ 		/* allocate pkt_token */
+ 		os_alloc_mem(pAd, (UCHAR **)&que->pkt_token, sizeof(struct token_tx_pkt_entry) * cap->tkn_info.token_tx_cnt);
+ 		if (!que->pkt_token) {
+-			que->token_inited = TRUE;
++			os_free_mem(que->free_id);
++			que->free_id = NULL;
++			NdisFreeSpinLock(&que->enq_lock);
++			NdisFreeSpinLock(&que->deq_lock);
+ 			MTWF_DBG(pAd, DBG_CAT_ALL, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
+ 			         "%s(): token que pkt_token inited fail!\n",  __func__);
+ 			return NDIS_STATUS_RESOURCES;
+@@ -207,7 +211,8 @@
+ 		/* allocate freeid */
+ 		os_alloc_mem(pAd, (UCHAR **)&que->free_id, sizeof(UINT16) * que->pkt_tkid_aray);
+ 		if (!que->free_id) {
+-			que->token_inited = TRUE;
++			NdisFreeSpinLock(&que->enq_lock);
++			NdisFreeSpinLock(&que->deq_lock);
+ 			MTWF_DBG(pAd, DBG_CAT_ALL, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
+ 			         "%s(): token que free_id inited fail!\n",  __func__);
+ 			return NDIS_STATUS_RESOURCES;
+@@ -216,7 +221,10 @@
+ 		/* allocate pkt_token */
+ 		os_alloc_mem(pAd, (UCHAR **)&que->pkt_token, sizeof(struct token_tx_pkt_entry) * cap->tkn_info.token_tx_cnt);
+ 		if (!que->pkt_token) {
+-			que->token_inited = TRUE;
++			os_free_mem(que->free_id);
++			que->free_id = NULL;
++			NdisFreeSpinLock(&que->enq_lock);
++			NdisFreeSpinLock(&que->deq_lock);
+ 			MTWF_DBG(pAd, DBG_CAT_ALL, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
+ 			         "%s(): token que pkt_token inited fail!\n",  __func__);
+ 			return NDIS_STATUS_RESOURCES;
+@@ -322,14 +330,20 @@
+ 
+ 				entry->pkt_buf = NULL;
+ 				PCI_UNMAP_SINGLE(pAd, entry->pkt_phy_addr, entry->pkt_len, RTMP_PCI_DMA_TODEVICE);
+-				entry->Type = TOKEN_NONE;
+-				entry->wcid = WCID_INVALID;
+-				entry->pkt_len = 0;
+-				que->free_id[que->id_tail] = token;
+-				INC_INDEX(que->id_tail, que->pkt_tkid_aray);
++				{
++					INT16 next_tail;
++
++					(void)smp_load_acquire(&que->id_head);
++					entry->Type = TOKEN_NONE;
++					entry->wcid = WCID_INVALID;
++					entry->pkt_len = 0;
++					que->free_id[que->id_tail] = token;
++					next_tail = (que->id_tail + 1 >= que->pkt_tkid_aray) ? 0 : (que->id_tail + 1);
++					smp_store_release(&que->id_tail, next_tail);
++				}
+ 				atomic_inc(&que->free_token_cnt);
+ 				que->total_deq_cnt++;
+-				tr_entry->token_cnt--;
++				atomic_dec_if_positive(&tr_entry->token_cnt);
+ 
+ 				band_idx = RTMP_GET_BAND_IDX(pkt_buf);
+ 
+@@ -369,7 +383,8 @@
+ 
+ 	if (que->token_inited == TRUE) {
+ 		idx = que->id_head;
+-		token = que->free_id[idx];
++		if (idx != smp_load_acquire(&que->id_tail))
++			token = que->free_id[idx];
+ 
+ 		if (token >= que->pkt_tkid_start && token <= que->pkt_tkid_end) {
+ 			if (que->band_idx == 0)
+@@ -388,11 +403,12 @@
+ 			entry->pkt_phy_addr = pkt_phy_addr;
+ 			entry->pkt_len = pkt_len;
+ 			que->free_id[idx] = que->pkt_tkid_invalid;
+-			INC_INDEX(que->id_head, que->pkt_tkid_aray);
++			smp_store_release(&que->id_head,
++				((INT16)(idx + 1) >= que->pkt_tkid_aray) ? 0 : (INT16)(idx + 1));
+ 			atomic_dec(&que->free_token_cnt);
+ 			que->total_enq_cnt++;
+ 
+-			tr_entry->token_cnt++;
++			atomic_inc(&tr_entry->token_cnt);
+ 
+ 			band_idx = RTMP_GET_BAND_IDX(pkt);
+ 
+--- a/mt_wifi/embedded/include/tr.h	2022-11-27 21:58:55.000000000 +0800
++++ b/mt_wifi/embedded/include/tr.h	2026-11-27 03:42:06.859840441 +0800
+@@ -217,10 +217,10 @@
+ 	struct reordering_mpdu_pool mpdu_blk_pool[2];
+ #define BA_TIMEOUT_BITMAP_LEN (MAX_LEN_OF_BA_REC_TABLE/32)
+ 	BOOLEAN ba_timeout_check;
+-	UINT32 ba_timeout_bitmap[BA_TIMEOUT_BITMAP_LEN];
++	DECLARE_BITMAP(ba_timeout_bitmap, MAX_LEN_OF_BA_REC_TABLE);
+ #ifdef RX_RPS_SUPPORT
+ 	BOOLEAN ba_timeout_check_per_cpu[NR_CPUS];
+-	UINT32 ba_timeout_bitmap_per_cpu[NR_CPUS][BA_TIMEOUT_BITMAP_LEN];
++	unsigned long ba_timeout_bitmap_per_cpu[NR_CPUS][BITS_TO_LONGS(MAX_LEN_OF_BA_REC_TABLE)];
+ #endif
+ 	ULONG numAsRecipient;	/*  I am recipient of numAsRecipient clients. These client are in the BARecEntry[] */
+ 	ULONG numAsOriginator;	/*  I am originator of   numAsOriginator clients. These clients are in the BAOriEntry[] */
+@@ -467,7 +467,7 @@
+ 	UINT32 amsdu_8;
+ 	UINT32 amsdu_8_rec[TIME_SLOT_NUMS];
+ #endif
+-	UINT16 token_cnt;
++	atomic_t token_cnt;
+ #ifdef FQ_SCH_SUPPORT
+ 	struct fq_stainfo_type	fq_sta_rec;
+ #endif
+--- a/mt_wifi/embedded/plug_in/warp_proxy/chips/warp_wifi_mt7981.c	2022-11-27 21:58:55.000000000 +0800
++++ b/mt_wifi/embedded/plug_in/warp_proxy/chips/warp_wifi_mt7981.c	2026-11-27 03:42:06.857630680 +0800
+@@ -53,6 +53,7 @@
+ 	.token_rx_dmad_init = client_token_rx_dmad_init,
+ 	.token_rx_dmad_lookup = client_token_rx_dmad_lookup,
+ 	.rxinfo_wrapper = client_rxinfo_wrapper,
++	.do_wifi_reset = client_do_wifi_reset,
+ 	.update_wo_rxcnt = client_update_wo_rxcnt
+ };
+ 
+--- a/mt_wifi/embedded/plug_in/warp_proxy/warp_proxy.c	2026-11-27 03:42:06.710450014 +0800
++++ b/mt_wifi/embedded/plug_in/warp_proxy/warp_proxy.c	2026-11-27 03:42:06.858112472 +0800
+@@ -89,9 +89,10 @@
+ static inline u32
+ client_get_axi_slot_id(void *vad)
+ {
+-#ifdef MT7986
++#if defined(MT7986) || defined(MT7981)
+ 	struct _RTMP_ADAPTER *ad = (struct _RTMP_ADAPTER *) vad;
+ 
++	(void)ad;
+ 	return 0; /* previousl ad->wfsys_id; */
+ #endif
+ 	proxy_print("%s(): wrong BUS_TYPE\n", __func__);
+@@ -194,6 +195,11 @@
+ 		info->wcid = txblk->pMacEntry->wcid;
+ 	else
+ #endif /* A4_CONN */
++#ifdef WDS_SUPPORT
++	if (txblk->pMacEntry && IS_ENTRY_WDS(txblk->pMacEntry))
++		info->wcid = txblk->pMacEntry->wcid;
++	else
++#endif /* WDS_SUPPORT */
+ 	{
+ 		info->wcid = 0x3ff;
+ 	}
+@@ -231,6 +237,15 @@
+ 	if (wlan_operate_get_frag_thld(wdev) != DEFAULT_FRAG_THLD)
+ 		return false;
+ 
++#if defined(WARP_512_SUPPORT) && defined(WDS_SUPPORT)
++	{
++		struct _RTMP_ADAPTER *ad = (struct _RTMP_ADAPTER *)wdev->sys_handle;
++
++		if (ad && ad->Warp512Support && IS_ENTRY_WDS(txblk->pMacEntry))
++			return false;
++	}
++#endif
++
+ 	return true;
+ }
+ 
+@@ -276,9 +291,25 @@
+ void client_tx_ring_info_dump(void *priv_data, u8 ring_id, u32 idx)
+ {
+ 	struct _RTMP_ADAPTER *ad = (struct _RTMP_ADAPTER *) priv_data;
+-	struct _PCI_HIF_T *pci_cfg = hc_get_hif_ctrl(ad->hdev_ctrl);
+-	struct hif_pci_tx_ring *tx_ring = pci_get_tx_ring_by_ridx(pci_cfg, ring_id);
+-	RTMP_DMACB *cb = &tx_ring->Cell[idx];
++	struct _PCI_HIF_T *pci_cfg;
++	struct hif_pci_tx_ring *tx_ring;
++	RTMP_DMACB *cb;
++
++	if (!ad || !ad->hdev_ctrl) {
++		proxy_print("%s(): invalid adapter\n", __func__);
++		return;
++	}
++	pci_cfg = hc_get_hif_ctrl(ad->hdev_ctrl);
++	if (!pci_cfg || ring_id >= pci_cfg->tx_res_num) {
++		proxy_print("%s(): invalid ring_id=%u\n", __func__, ring_id);
++		return;
++	}
++	tx_ring = pci_get_tx_ring_by_ridx(pci_cfg, ring_id);
++	if (!tx_ring || !tx_ring->Cell || idx >= tx_ring->ring_size) {
++		proxy_print("%s(): invalid tx_ring or idx=%u\n", __func__, idx);
++		return;
++	}
++	cb = &tx_ring->Cell[idx];
+ 
+ 	proxy_print("AllocPA\t: %pad\n", &cb->AllocPa);
+ 	proxy_print("AllocVa\t: %p\n", cb->AllocVa);
+@@ -333,12 +364,17 @@
+ 				void **alloc_va, dma_addr_t *alloc_pa)
+ {
+ 	struct _RTMP_ADAPTER *ad = (struct _RTMP_ADAPTER *)priv_data;
+-	PKT_TOKEN_CB *cb = hc_get_ct_cb(ad->hdev_ctrl);
++	PKT_TOKEN_CB *cb;
+ 
+-	token_rx_dmad_lookup(&cb->rx_que, tkn_rx_id, pkt,
+-			     alloc_va, alloc_pa);
++	if (!ad || !ad->hdev_ctrl)
++		return -1;
+ 
+-	return 0;
++	cb = hc_get_ct_cb(ad->hdev_ctrl);
++	if (!cb)
++		return -1;
++
++	return token_rx_dmad_lookup(&cb->rx_que, tkn_rx_id, pkt,
++				    alloc_va, alloc_pa);
+ }
+ 
+ /*
+@@ -564,7 +600,7 @@
+ 
+ void fw_cmd_rsp_handler(char *msg, u16 msg_len, void *user_data) {
+ 
+-	int cmd_id = *(int *)user_data;
++	int cmd_id = (int)(uintptr_t)user_data;
+ 	struct wo_cmd_rxstat_para *rxstat_p;
+ 
+ 	if (cmd_id == WO_CMD_WED_RX_STAT &&
+@@ -627,7 +663,7 @@
+ 	cmd.param.wait_type = WARP_MSG_WAIT_TYPE_RSP_STATUS;
+ 	cmd.param.timeout = 3000;
+ 	cmd.param.rsp_hdlr = fw_cmd_rsp_handler;
+-	cmd.param.user_data = (void *)&cmd_id;
++	cmd.param.user_data = (void *)(uintptr_t)cmd_id;
+ 	cmd.msg = info->msg;
+ 	cmd.msg_len = info->msg_len;
+ 
+--- a/mt_wifi/include/hif/mt_hif_pci.h	2022-11-27 21:58:55.000000000 +0800
++++ b/mt_wifi/include/hif/mt_hif_pci.h	2026-11-27 03:42:06.864148502 +0800
+@@ -437,6 +437,7 @@
+ 	struct dly_ctl_cfg *ul_dly_ctl_tbl;
+ 	UINT32 ul_dly_ctl_tbl_size;
+ 	UINT32 event_type;
++	UINT8 ddone_check;
+ } ____cacheline_aligned;
+ 
+ enum {
+@@ -597,6 +598,11 @@
+ 	struct pci_hif_chip_cfg cfg;
+ #endif /* MT7986 || MT7916 || MT7981*/
+ 
++	unsigned long rx_data_resched;
++	unsigned long rx_event_resched;
++	BOOLEAN rx_dly_resch_data;
++	BOOLEAN rx_dly_resch_event;
++	UINT8 rx_poll_ring_idx;
+ 	/* task management */
+ 	struct pci_task_group task_group;
+ 	struct pci_schedule_task_ops *schedule_task_ops;
+--- a/mt_wifi/include/mac/mac_mt/fmac/fmac_rxd.h	2022-11-27 21:58:55.000000000 +0800
++++ b/mt_wifi/include/mac/mac_mt/fmac/fmac_rxd.h	2026-11-27 03:42:06.863606340 +0800
+@@ -66,7 +66,7 @@
+ #define RXD_BN (1 << 28)
+ #define RXD_SPP_EN (1 << 29)
+ #define RXD_ADD_OM (1 << 30)
+-#define RXD_SEC_DONE (1 < 31)
++#define RXD_SEC_DONE (1U << 31)
+ 
+ /* RXD DW2 */
+ #define RXD_BSSID_MASK (0x3f)
+--- a/mt_wifi/include/os/rt_linux_txrx_hook.h	2022-11-27 21:58:55.000000000 +0800
++++ b/mt_wifi/include/os/rt_linux_txrx_hook.h	2026-11-27 03:42:06.859750240 +0800
+@@ -39,8 +39,8 @@
+ 
+ 
+ struct mt_wlan_hook_ops {
+-
+-	struct _DL_LIST list;
++	struct list_head list;
++	struct rcu_head rcu;
+ 	const char name[MT_WLAN_NAME_MAX];
+ 	unsigned int (*fun)(unsigned short hook, void *ad, void *priv);
+ 	unsigned short priority;
+@@ -48,7 +48,7 @@
+ };
+ 
+ struct mt_wlan_hook_ctrl {
+-	struct _DL_LIST hook_head;
++	struct list_head hook_head;
+ };
+ 
+ void mt_wlan_hook_init(void);
+--- a/mt_wifi/mac/mt_fmac.c	2022-11-27 21:58:55.000000000 +0800
++++ b/mt_wifi/mac/mt_fmac.c	2026-11-27 03:42:06.861400979 +0800
+@@ -2114,30 +2114,34 @@
+ 
+ 	RTMP_SET_BAND_IDX(tx_blk->pPacket, band_idx);
+ 
+-	if ((tx_blk->frame_idx & 0x1) == 0x0) {
+-		txp_ptr_len->u4Ptr0 = cpu2le32(PCI_MAP_SINGLE(pAd, tx_blk, 0, 1, RTMP_PCI_DMA_TODEVICE));
++	{
++		NDIS_PHYSICAL_ADDRESS map_pa = PCI_MAP_SINGLE(pAd, tx_blk, 0, 1, RTMP_PCI_DMA_TODEVICE);
+ 
+-		if (RTMP_GET_PACKET_MGMT_PKT(tx_blk->pPacket)) {
+-			token = token_tx_enq(pAd, que, tx_blk->pPacket, TOKEN_TX_MGT, tx_blk->Wcid,
+-							txp_ptr_len->u4Ptr0, GET_OS_PKT_LEN(tx_blk->pPacket));
+-		} else {
+-			token = token_tx_enq(pAd, que, tx_blk->pPacket, TOKEN_TX_DATA, tx_blk->Wcid,
+-							txp_ptr_len->u4Ptr0, GET_OS_PKT_LEN(tx_blk->pPacket));
++		if (!map_pa) {
++			RELEASE_NDIS_PACKET(pAd, tx_blk->pPacket, NDIS_STATUS_FAILURE);
++			return NDIS_STATUS_FAILURE;
+ 		}
+ 
+-		txp_ptr_len->u2Len0 = cpu2le16((tx_blk->SrcBufLen & TXD_LEN_MASK_V2) | TXD_LEN_ML_V2);
+-	} else {
+-		txp_ptr_len->u4Ptr1 = cpu2le32(PCI_MAP_SINGLE(pAd, tx_blk, 0, 1, RTMP_PCI_DMA_TODEVICE));
+-
+-		if (RTMP_GET_PACKET_MGMT_PKT(tx_blk->pPacket)) {
++		if (RTMP_GET_PACKET_MGMT_PKT(tx_blk->pPacket))
+ 			token = token_tx_enq(pAd, que, tx_blk->pPacket, TOKEN_TX_MGT, tx_blk->Wcid,
+-							txp_ptr_len->u4Ptr1, GET_OS_PKT_LEN(tx_blk->pPacket));
+-		} else {
++					     map_pa, GET_OS_PKT_LEN(tx_blk->pPacket));
++		else
+ 			token = token_tx_enq(pAd, que, tx_blk->pPacket, TOKEN_TX_DATA, tx_blk->Wcid,
+-							txp_ptr_len->u4Ptr1, GET_OS_PKT_LEN(tx_blk->pPacket));
++					     map_pa, GET_OS_PKT_LEN(tx_blk->pPacket));
++
++		if (token == que->pkt_tkid_invalid) {
++			PCI_UNMAP_SINGLE(pAd, map_pa, GET_OS_PKT_LEN(tx_blk->pPacket), RTMP_PCI_DMA_TODEVICE);
++			RELEASE_NDIS_PACKET(pAd, tx_blk->pPacket, NDIS_STATUS_FAILURE);
++			return NDIS_STATUS_FAILURE;
+ 		}
+ 
+-		txp_ptr_len->u2Len1 = cpu2le16((tx_blk->SrcBufLen & TXD_LEN_MASK_V2) | TXD_LEN_ML_V2);
++		if ((tx_blk->frame_idx & 0x1) == 0x0) {
++			txp_ptr_len->u4Ptr0 = cpu2le32(map_pa);
++			txp_ptr_len->u2Len0 = cpu2le16((tx_blk->SrcBufLen & TXD_LEN_MASK_V2) | TXD_LEN_ML_V2);
++		} else {
++			txp_ptr_len->u4Ptr1 = cpu2le32(map_pa);
++			txp_ptr_len->u2Len1 = cpu2le16((tx_blk->SrcBufLen & TXD_LEN_MASK_V2) | TXD_LEN_ML_V2);
++		}
+ 	}
+ 
+ 	if (tx_blk->frame_idx < 4)
+@@ -2201,16 +2205,26 @@
+ 	}
+ #endif
+ 
+-	dma_addr = PCI_MAP_SINGLE(pAd, pTxBlk, 0, 1, RTMP_PCI_DMA_TODEVICE);
+ 	pl_cnt = pTxBlk->SrcBufLen / MAX_TXP_LEN;
+ 	if ((pTxBlk->SrcBufLen % MAX_TXP_LEN) != 0)
+ 		pl_cnt++;
+ 
++	if (pl_cnt == 0 || pl_cnt > MAX_BUF_NUM_PER_PKT) {
++		RELEASE_NDIS_PACKET(pAd, pTxBlk->pPacket, NDIS_STATUS_FAILURE);
++		return NDIS_STATUS_FAILURE;
++	}
++
++	dma_addr = PCI_MAP_SINGLE(pAd, pTxBlk, 0, 1, RTMP_PCI_DMA_TODEVICE);
++	if (!dma_addr) {
++		RELEASE_NDIS_PACKET(pAd, pTxBlk->pPacket, NDIS_STATUS_FAILURE);
++		return NDIS_STATUS_FAILURE;
++	}
++
+ 	last_pl_len = (pTxBlk->SrcBufLen % MAX_TXP_LEN != 0)
+ 			? pTxBlk->SrcBufLen % MAX_TXP_LEN : MAX_TXP_LEN;
+ 
+ 	for (index = 0; index < pl_cnt; index++) {
+-		cr4_txp_msdu_info->buf_ptr[index] = cpu2le32(dma_addr + MAX_TXP_LEN*index);
++		cr4_txp_msdu_info->buf_ptr[index] = cpu2le32(dma_addr + MAX_TXP_LEN * index);
+ 
+ 		if (index == (pl_cnt - 1))
+ 			cr4_txp_msdu_info->buf_len[index] = cpu2le16((last_pl_len & TXD_LEN_MASK_V2));
+@@ -2223,10 +2237,16 @@
+ 	if (RTMP_GET_PACKET_MGMT_PKT(pTxBlk->pPacket)) {
+ 		cr4_txp_msdu_info->type_and_flags |= CT_INFO_MGN_FRAME;
+ 		token = token_tx_enq(pAd, que, pTxBlk->pPacket, TOKEN_TX_MGT, pTxBlk->Wcid,
+-					cr4_txp_msdu_info->buf_ptr[0], GET_OS_PKT_LEN(pTxBlk->pPacket));
++				     dma_addr, GET_OS_PKT_LEN(pTxBlk->pPacket));
+ 	} else {
+ 		token = token_tx_enq(pAd, que, pTxBlk->pPacket, TOKEN_TX_DATA, pTxBlk->Wcid,
+-					cr4_txp_msdu_info->buf_ptr[0], GET_OS_PKT_LEN(pTxBlk->pPacket));
++				     dma_addr, GET_OS_PKT_LEN(pTxBlk->pPacket));
++	}
++
++	if (token == que->pkt_tkid_invalid) {
++		PCI_UNMAP_SINGLE(pAd, dma_addr, GET_OS_PKT_LEN(pTxBlk->pPacket), RTMP_PCI_DMA_TODEVICE);
++		RELEASE_NDIS_PACKET(pAd, pTxBlk->pPacket, NDIS_STATUS_FAILURE);
++		return NDIS_STATUS_FAILURE;
+ 	}
+ 
+ 	MEM_DBG_PKT_RECORD(pTxBlk->pPacket, 1<<5);
+@@ -2312,6 +2332,7 @@
+ 	pTxBlk->txp_len = sizeof(CR4_TXP_MSDU_INFO);
+ 
+ 	if (cr4_txp_msdu_info->type_and_flags == 0) {
++		pTxBlk->DropPkt = FALSE;
+ #ifdef WFDMA_WED_COMPATIBLE
+ 		if (pAd->CommonCfg.whnat_en)
+ 			pTxBlk->dbdc_band = band_idx;
+@@ -2319,6 +2340,13 @@
+ #endif
+ 			pTxBlk->dbdc_band = pTxBlk->resource_idx;
+ 		WLAN_HOOK_CALL(WLAN_HOOK_TX, pAd, pTxBlk);
++		if (pTxBlk->DropPkt == TRUE) {
++			UCHAR Type;
++
++			token_tx_deq(pAd, que, token, &Type);
++			RELEASE_NDIS_PACKET(pAd, pTxBlk->pPacket, NDIS_STATUS_SUCCESS);
++			return NDIS_STATUS_FAILURE;
++		}
+ 	}
+ 
+ 	cr4_txp_msdu_info->type_and_flags |= cpu2le16(CT_INFO_PKT_FR_HOST);
+--- a/mt_wifi/os/linux/rt_linux.c	2026-11-27 03:42:06.711886501 +0800
++++ b/mt_wifi/os/linux/rt_linux.c	2026-11-27 03:42:06.863956632 +0800
+@@ -5625,33 +5625,24 @@
+ {
+ 	struct netdev_queue *txq;
+ 	struct Qdisc *q;
+-	struct sk_buff *skb;
+-	int i = 0, j = 0, k = 0;
+-	struct page *p;
+-	size_t page_size;
+-	int len;
++	unsigned int i;
+ 
++	if (!dev)
++		return;
++
++	rcu_read_lock();
+ 	for (i = 0; i < dev->num_tx_queues; i++) {
+ 		txq = netdev_get_tx_queue(dev, i);
+ 		q = rcu_dereference(txq->qdisc);
+-		len = qdisc_qlen(q);
+-		printk("%s(): devname:%s, q=%p, qlen=%d, page size:%lu\n", __func__, dev->name, q, len, PAGE_SIZE);
+-		skb = q->ops->peek(q);
+-		/* If we run with a TX queue, check if the queue is too long*/
+-		for (j = 0; j < len; j++) {
+-			printk("%s(): skb=%p,len:%d, skb->head: %p,%p , dev:%s,\n",
+-				__func__, skb, skb->len, skb->data, skb->data, skb->dev->name);
+-			if (skb->head) {
+-				p = virt_to_head_page(skb->head);
+-				page_size = PAGE_SIZE << compound_order(p);
+-				printk("%s(): index:%d, page:%p ,rfcnt:%d, page size:%zu, order:%u\n", __func__, k++, p,OS_PAGE_REF(p), page_size, (unsigned int) compound_order(p));
+-			}
+-			skb = skb->next;
+-		}
+-		printk("%s(): qdisc stats!\n", __func__);
+-		printk("%s(): qlen: %d, backlog: %d\n", __func__, q->qstats.qlen, q->qstats.backlog);
+-		printk("%s(): drops: %d, requeues: %d, overlimits:% d\n", __func__, q->qstats.drops, q->qstats.requeues, q->qstats.overlimits);
++		if (!q)
++			continue;
++		printk("%s(): devname:%s, q=%p, qlen=%u, page size:%lu\n",
++		       __func__, dev->name, q, qdisc_qlen(q), PAGE_SIZE);
++		printk("%s(): qdisc stats qlen=%u backlog=%u drops=%u requeues=%u overlimits=%u\n",
++		       __func__, q->qstats.qlen, q->qstats.backlog,
++		       q->qstats.drops, q->qstats.requeues, q->qstats.overlimits);
+ 	}
++	rcu_read_unlock();
+ }
+ #endif /*CONFIG_DBG_QDISC*/
+ 
+--- a/mt_wifi/os/linux/rt_main_dev.c	2026-11-27 03:42:06.629188173 +0800
++++ b/mt_wifi/os/linux/rt_main_dev.c	2026-11-27 03:42:06.863541840 +0800
+@@ -738,6 +738,7 @@
+ 	if (wdev == NULL) {
+ 		MTWF_DBG(NULL, DBG_CAT_INIT, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "wdev is NULL!\n");
+ 		ASSERT(wdev);
++		RELEASE_NDIS_PACKET(NULL, pPacket, NDIS_STATUS_FAILURE);
+ 		return status;
+ 	}
+ 
+--- a/mt_wifi/os/linux/rt_txrx_hook.c	2022-11-27 21:58:55.000000000 +0800
++++ b/mt_wifi/os/linux/rt_txrx_hook.c	2026-11-27 03:42:06.859793540 +0800
+@@ -1,88 +1,107 @@
++#include <linux/list.h>
++#include <linux/mutex.h>
++#include <linux/rculist.h>
++#include <linux/srcu.h>
+ #include <os/rt_linux_txrx_hook.h>
+ 
+ struct mt_wlan_hook_ctrl wlan_hook;
++static DEFINE_MUTEX(wlan_hook_mutex);
++DEFINE_STATIC_SRCU(wlan_hook_srcu);
+ 
+-/*
+-*
+-*/
+-void mt_wlan_hook_init(void)
++static inline bool mt_wlan_hook_is_atomic(unsigned short hook)
+ {
+-	os_zero_mem(&wlan_hook, sizeof(struct mt_wlan_hook_ctrl));
+-	DlListInit(&wlan_hook.hook_head);
++	return hook == WLAN_HOOK_TX ||
++	       hook == WLAN_HOOK_RX ||
++	       hook == WLAN_HOOK_ISR;
+ }
+ 
++void mt_wlan_hook_init(void)
++{
++	mutex_lock(&wlan_hook_mutex);
++	INIT_LIST_HEAD(&wlan_hook.hook_head);
++	mutex_unlock(&wlan_hook_mutex);
++}
+ 
+-/*
+-*
+-*/
+ int mt_wlan_hook_call(unsigned short hook, void *ad, void *priv)
+ {
+ 	struct mt_wlan_hook_ops *cur;
+ 
+-	cur = DlListEntry((&wlan_hook.hook_head)->Next, struct mt_wlan_hook_ops, list);
+-	if (cur) {
+-		DlListForEach(cur, &wlan_hook.hook_head, struct mt_wlan_hook_ops, list)
++	if (hook >= WLAN_HOOK_END)
++		return -1;
+ 
+-		if (cur->hooks & 1 << hook)
+-			cur->fun(hook, ad, priv);
++	if (mt_wlan_hook_is_atomic(hook)) {
++		rcu_read_lock();
++		list_for_each_entry_rcu(cur, &wlan_hook.hook_head, list) {
++			if (cur->fun && (cur->hooks & BIT(hook)))
++				cur->fun(hook, ad, priv);
++		}
++		rcu_read_unlock();
++	} else {
++		int idx = srcu_read_lock(&wlan_hook_srcu);
++
++		list_for_each_entry_srcu(cur, &wlan_hook.hook_head, list,
++					 srcu_read_lock_held(&wlan_hook_srcu)) {
++			if (cur->fun && (cur->hooks & BIT(hook)))
++				cur->fun(hook, ad, priv);
++		}
++		srcu_read_unlock(&wlan_hook_srcu, idx);
+ 	}
+ 
+ 	return 0;
+ }
+ 
+-
+-/*
+-*
+-*/
+ int mt_wlan_hook_register(struct mt_wlan_hook_ops *ops)
+ {
+-	struct mt_wlan_hook_ops *next = NULL;
+-	struct mt_wlan_hook_ops *cur = NULL;
++	struct mt_wlan_hook_ops *cur;
++	struct list_head *prev;
+ 
+ 	if (!ops)
+ 		return -1;
+ 
+-	cur = DlListEntry((&wlan_hook.hook_head)->Next, struct mt_wlan_hook_ops, list);
+-	if (cur) {
+-		DlListForEachSafe(cur, next, &wlan_hook.hook_head,
+-						  struct mt_wlan_hook_ops, list)
+-
+-		if (cur && ops->priority > cur->priority) {
+-			(ops->list).Next = &next->list;
+-			cur->list.Next = &ops->list;
++	INIT_LIST_HEAD(&ops->list);
++	mutex_lock(&wlan_hook_mutex);
++	list_for_each_entry(cur, &wlan_hook.hook_head, list) {
++		if (cur == ops) {
++			mutex_unlock(&wlan_hook_mutex);
+ 			return 0;
+ 		}
+-
+-		/*add first entry*/
+-		DlListAdd(&wlan_hook.hook_head, &ops->list);
+ 	}
++	prev = &wlan_hook.hook_head;
++	list_for_each_entry(cur, &wlan_hook.hook_head, list) {
++		if (ops->priority > cur->priority)
++			break;
++		prev = &cur->list;
++	}
++	list_add_rcu(&ops->list, prev);
++	mutex_unlock(&wlan_hook_mutex);
+ 
+ 	return 0;
+ }
+ EXPORT_SYMBOL(mt_wlan_hook_register);
+ 
+-
+-/*
+-*
+-*/
+ int mt_wlan_hook_unregister(struct mt_wlan_hook_ops *ops)
+ {
+-	struct mt_wlan_hook_ops *next, *cur;
++	struct mt_wlan_hook_ops *cur;
++	bool found = false;
+ 
+ 	if (!ops)
+ 		return -1;
+ 
+-	cur = DlListEntry((&wlan_hook.hook_head)->Next, struct mt_wlan_hook_ops, list);
+-	if (cur) {
+-		DlListForEachSafe(cur, next, &wlan_hook.hook_head,
+-						  struct mt_wlan_hook_ops, list)
+-
++	mutex_lock(&wlan_hook_mutex);
++	list_for_each_entry(cur, &wlan_hook.hook_head, list) {
+ 		if (ops == cur) {
+-			DlListDel(&ops->list);
+-			return 0;
++			list_del_rcu(&ops->list);
++			found = true;
++			break;
+ 		}
+ 	}
++	mutex_unlock(&wlan_hook_mutex);
++
++	if (!found)
++		return -1;
+ 
+-	return -1;
++	synchronize_rcu();
++	synchronize_srcu(&wlan_hook_srcu);
++	return 0;
+ }
+ EXPORT_SYMBOL(mt_wlan_hook_unregister);
+--- a/mt_wifi/rate_ctrl/ra_ctrl_mt_drv.c	2022-11-27 21:58:55.000000000 +0800
++++ b/mt_wifi/rate_ctrl/ra_ctrl_mt_drv.c	2026-11-27 03:42:06.861681480 +0800
+@@ -608,12 +608,12 @@
+ 	INT32 ret = 0;
+ 	struct cmd_msg *msg = NULL;
+ 	struct _CMD_ATTRIBUTE attr = {0};
+-	CMD_FIX_RATE_WO_STA_UPDATE_T param;
++	CMD_FIX_RATE_WO_STA_UPDATE_T param = {0};
+ 
+ 	os_move_mem(&param.FixedRateCfg, pFixedRateCfg, sizeof(*pFixedRateCfg));
+ 	param.u1ShortPreamble = u1ShortPreamble;
+ 	param.u1SpeEn = u1SpeEn;
+-	WCID_SET_H_L(param.u1WcidL, param.u1WcidHnVer, u2Wcid);
++	WCID_SET_H_L(param.u1WcidHnVer, param.u1WcidL, u2Wcid);
+ 
+ 	msg = AndesAllocCmdMsg(pAd, sizeof(param));
+ 	if (!msg) {
+--- a/mt_wifi_ap/Makefile	2026-11-27 03:42:06.716615872 +0800
++++ b/mt_wifi_ap/Makefile	2026-11-27 03:42:06.862011532 +0800
+@@ -40,8 +40,8 @@
+ 
+ SRC_DIR = ../mt_wifi
+ 
+-ccflags-y += $(call cc-option,-fmacro-prefix-map=$(shell dirname $(realpath $(lastword $(MAKEFILE_LIST))))=)
+-ccflags-y += $(call cc-option,-fstrict-flex-arrays=0)
++EXTRA_CFLAGS += $(call cc-option,-fmacro-prefix-map=$(shell dirname $(realpath $(lastword $(MAKEFILE_LIST))))=)
++EXTRA_CFLAGS += $(call cc-option,-fstrict-flex-arrays=0)
+ 
+ SRC_EMBEDDED_DIR = ../mt_wifi/embedded
+ SERV_DIR = ../wlan_service
+@@ -2541,6 +2541,7 @@
+ EXTRA_CFLAGS += -DMT7981 -DMT_BBP -DMT_RF -DRTMP_RF_RW_SUPPORT -DMT_MAC -DRTMP_MAC_PCI
+ EXTRA_CFLAGS += -DMT_DMAC -DMT_FMAC -DDATA_TXPWR_CTRL
+ EXTRA_CFLAGS += -DICAP_FW_SUPPORT
++EXTRA_CFLAGS += -DDELAY_TCP_ACK_V2
+ EXTRA_CFLAGS += -DPS_STA_FLUSH_SUPPORT
+ EXTRA_CFLAGS += -DDFS_MT7981_DEDICATED_ZW
+ EXTRA_CFLAGS += -DDFS_ADJ_BW_ZERO_WAIT
+@@ -2598,6 +2599,8 @@
+ #EXTRA_CFLAGS += -DTHERMAL_PROTECT_SUPPORT
+ EXTRA_CFLAGS += -DCONFIG_HW_HAL_OFFLOAD
+ EXTRA_CFLAGS += -DRX_SCATTER
++EXTRA_CFLAGS += -DRXD_WED_SCATTER_SUPPORT
++EXTRA_CFLAGS += -DSINGLE_DMAD_FIX
+ EXTRA_CFLAGS += -DPKT_BUDGET_CTRL_SUPPORT
+ EXTRA_CFLAGS += -DHW_TX_AMSDU_SUPPORT
+ EXTRA_CFLAGS += -DDBG_AMSDU

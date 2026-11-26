@@ -1,0 +1,283 @@
+--- a/mt_wifi/embedded/common/hif_pci.c	2026-11-27 03:42:06.868255135 +0800
++++ b/mt_wifi/embedded/common/hif_pci.c	2026-11-27 03:42:07.149031494 +0800
+@@ -1870,8 +1870,10 @@
+ 				pAd->rxd_unkown_drop_cnt++;
+ 		}
+ 
+-		INC_RING_INDEX(pAd->rxd_log_idx, MAX_RECORD);
+-		NdisMoveMemory((UCHAR *)&(pAd->RxDHisLog[pAd->rxd_log_idx].RxD_dump), (UCHAR *)pCurRxD, RXD_SIZE);
++		if (DebugLevel >= DBG_LVL_INFO) {
++			INC_RING_INDEX(pAd->rxd_log_idx, MAX_RECORD);
++			NdisMoveMemory((UCHAR *)&(pAd->RxDHisLog[pAd->rxd_log_idx].RxD_dump), (UCHAR *)pCurRxD, RXD_SIZE);
++		}
+ #else /* RXD_WED_SCATTER_SUPPORT */
+ 		tkn_rx_id = ((pCurRxD->SDP1 & RX_TOKEN_ID_MASK) >> RX_TOKEN_ID_SHIFT);
+ 		MTWF_DBG(NULL, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_DEBUG, "%s: token id:%d\n", __func__, tkn_rx_id);
+@@ -2073,8 +2075,13 @@
+ 									&cur_alloc_va, &cur_alloc_pa);
+ 		}
+ 
+-		dma_sync_single_for_cpu((struct device *)(((POS_COOKIE)(pAd->OS_Cookie))->pDev),
+-								(dma_addr_t)pRxD->SDP0, rx_ring->RxBufferSize, DMA_FROM_DEVICE);
++		{
++			u32 sync_len = (pRxD->SDL0 > 0 && pRxD->SDL0 <= rx_ring->RxBufferSize) ?
++				       pRxD->SDL0 : rx_ring->RxBufferSize;
++
++			dma_sync_single_for_cpu((struct device *)(((POS_COOKIE)(pAd->OS_Cookie))->pDev),
++						(dma_addr_t)pRxD->SDP0, sync_len, DMA_FROM_DEVICE);
++		}
+ 
+ 		RTMP_DCACHE_FLUSH(cur_alloc_pa, pRxCell->DmaBuf.AllocSize);
+ 
+@@ -2139,8 +2146,10 @@
+ 			{
+ 				/* backup DMAD */
+ 				/* move on record idx */
+-				INC_RING_INDEX(pAd->rxd_log_idx, MAX_RECORD);
+-				NdisMoveMemory((UCHAR *)&(pAd->RxDHisLog[pAd->rxd_log_idx].RxD_dump), (UCHAR *)pRxD, RXD_SIZE);
++				if (DebugLevel >= DBG_LVL_INFO) {
++					INC_RING_INDEX(pAd->rxd_log_idx, MAX_RECORD);
++					NdisMoveMemory((UCHAR *)&(pAd->RxDHisLog[pAd->rxd_log_idx].RxD_dump), (UCHAR *)pRxD, RXD_SIZE);
++				}
+ 				/* NdisMoveMemory((UCHAR *)&(pAd->RxDHisLog[rxd_log_idx].buffer), (UCHAR *)cpy_alloc_va, 20); */
+ 				rx_pkt_type = mtf_get_packet_type(pAd, (VOID *)cpy_alloc_va);
+ 				rx_byte_cnt = mtf_get_packet_rxbytes(pAd, (VOID *)cpy_alloc_va);
+@@ -2171,6 +2180,8 @@
+ 						pAd->rxd_len_error_searh_pa_cnt++;
+ 												/* Correct non-scatter cases !! , actually should not happen here as kown issues */
+ 						pRxD->SDP1 = (tkn_rx_id_pa << RX_TOKEN_ID_SHIFT);
++						dma_sync_single_for_cpu((struct device *)(((POS_COOKIE)(pAd->OS_Cookie))->pDev),
++									(dma_addr_t)pRxD->SDP0, rx_ring->RxBufferSize, DMA_FROM_DEVICE);
+ 						goto copy;
+ 					} else
+ #endif /* SINGLE_DMAD_FIX */
+@@ -2294,6 +2305,9 @@
+ 	rx_ring->sw_read_idx_inc++;
+ 	rx_ring->RxCpuIdx = (rx_ring->RxSwReadIdx == 0)
+ 						? (rx_ring->ring_size - 1) : (rx_ring->RxSwReadIdx - 1);
++#ifdef CONFIG_WIFI_PREFETCH_RXDATA
++	prefetch(rx_ring->Cell[rx_ring->RxSwReadIdx].AllocVa);
++#endif
+ 
+ done:
+ 	*pbReschedule = bReschedule;
+--- a/mt_wifi/embedded/include/he_cfg.h	2022-11-27 21:58:55.000000000 +0800
++++ b/mt_wifi/embedded/include/he_cfg.h	2026-11-27 03:42:07.150503409 +0800
+@@ -1,16 +1,16 @@
+ #ifndef __HE_CFG_H__
+ #define __HE_CFG_H__
+ 
+-#ifdef CFG_SUPPORT_FALCON_TXCMD_DBG
+-
+ #define MAX_NUM_TXCMD_RU_INFO			16
+-#define MAX_NUM_TXCMD_TX_USER           	16
+-#define MAX_NUM_TXCMD_RX_USER           	16
++#define MAX_NUM_TXCMD_TX_USER			16
++#define MAX_NUM_TXCMD_RX_USER			16
+ #define MAX_NUM_TXCMD_USER_INFO			MAX_NUM_TXCMD_TX_USER
+ #define MAX_NUM_TXCMD_USER_ACK_INFO		MAX_NUM_TXCMD_RX_USER
+ #define MAX_NUM_TXCMD_TF_BASIC_USER		MAX_NUM_TXCMD_RX_USER
+ #define MAX_NUM_TXCMD_SW_FID_INFO		16
+ 
++#ifdef CFG_SUPPORT_FALCON_TXCMD_DBG
++
+ 
+ enum txcmd_dbg_cmm_id {
+ 	SET_TXCMD_DBG_CTRL,
+--- a/mt_wifi/os/linux/rt_profile.c	2026-11-27 03:42:06.723561701 +0800
++++ b/mt_wifi/os/linux/rt_profile.c	2026-11-27 03:42:07.148863373 +0800
+@@ -1441,6 +1441,9 @@
+ 	if (pAd == NULL || pPacket == NULL)
+ 		return;
+ 	MEM_DBG_PKT_FREE_INC(pPacket);
++#ifdef CONFIG_WIFI_PREFETCH_RXDATA
++	prefetch(GET_OS_PKT_DATAPTR(pPacket));
++#endif
+ 
+ #ifdef STATS_COUNT_SUPPORT
+ 	{
+@@ -1465,9 +1468,7 @@
+ 	}
+ #endif /* STATS_COUNT_SUPPORT */
+ 
+-#ifdef CONFIG_WIFI_PREFETCH_RXDATA
+-	prefetch(GET_OS_PKT_DATAPTR(pPacket));
+-#endif /* CONFIG_WIFI_PREFETCH_RXDATA */
++/* prefetched above stats access */
+ 
+ #ifdef APCLI_AS_WDS_STA_SUPPORT
+ 		if (pAd->StaCfg[0].wdev.wds_enable == 0) {
+--- a/mt_wifi_ap/Makefile	2026-11-27 03:42:06.862011532 +0800
++++ b/mt_wifi_ap/Makefile	2026-11-27 03:42:07.150400919 +0800
+@@ -1837,7 +1837,6 @@
+ EXTRA_CFLAGS += -DRATE_ADAPT_AGBS_SUPPORT
+ EXTRA_CFLAGS += -DRACTRL_FW_OFFLOAD_SUPPORT
+ EXTRA_CFLAGS += -DCONFIG_TX_DELAY
+-EXTRA_CFLAGS += -DDBG_AMSDU
+ EXTRA_CFLAGS += -DPRE_CAL_MT7622_SUPPORT
+ CONFIG_PROPRIETARY_DRIVER=y
+ 
+@@ -1921,7 +1920,6 @@
+ #EXTRA_CFLAGS += -DRX_SCATTER
+ EXTRA_CFLAGS += -DPKT_BUDGET_CTRL_SUPPORT
+ EXTRA_CFLAGS += -DHW_TX_AMSDU_SUPPORT
+-EXTRA_CFLAGS += -DDBG_AMSDU
+ EXTRA_CFLAGS += -DAXE_ASIC_WORKAROUND
+ #WFLAGS += -DCONFIG_CSO_SUPPORT
+ #WFLAGS += -DMSP_UTILITY
+@@ -2023,7 +2021,6 @@
+ EXTRA_CFLAGS += -DRX_SCATTER
+ EXTRA_CFLAGS += -DPKT_BUDGET_CTRL_SUPPORT
+ EXTRA_CFLAGS += -DHW_TX_AMSDU_SUPPORT
+-EXTRA_CFLAGS += -DDBG_AMSDU
+ EXTRA_CFLAGS += -DFW_LOG_DUMP
+ EXTRA_CFLAGS += -DDOT11V_MBSSID_SUPPORT
+ EXTRA_CFLAGS += -DA_BAND_SUPPORT
+@@ -2105,8 +2102,7 @@
+ EXTRA_CFLAGS += -DRX_RPS_SUPPORT
+ endif
+ EXTRA_CFLAGS += -DPKTLOSS_CHK
+-EXTRA_CFLAGS += -DVERIFICATION_MODE
+-EXTRA_CFLAGS += -DWIFI_MODULE_DVT
++# VERIFICATION_MODE moved under CONFIG_WIFI_SYSDVT
+ EXTRA_CFLAGS += -DDABS_QOS
+ 
+ CONFIG_PRE_CAL_SUPPORT=y
+@@ -2138,8 +2134,6 @@
+                 $(SRC_EMBEDDED_DIR)/common/ee_efuse.o\
+                 $(SRC_EMBEDDED_DIR)/common/token.o\
+                 $(SRC_EMBEDDED_DIR)/common/dbg_ctrl.o\
+-                $(SRC_EMBEDDED_DIR)/common/verification_mode.o\
+-                $(SRC_EMBEDDED_DIR)/common/mdvt.o\
+                 $(SRC_DIR)/protocol/tmr.o\
+                 $(SRC_DIR)/os/linux/rt_rbus_pci_drv.o\
+                 $(SRC_DIR)/os/linux/pci_main_dev.o
+@@ -2179,7 +2173,6 @@
+ #EXTRA_CFLAGS += -DSNR_NOISE_SUPPORT
+ 
+ #Add for default debug driver INT done issue
+-EXTRA_CFLAGS += -DCONFIG_TP_DBG
+ 
+ ifeq ($(CONFIG_7986_USE_PCI),y)
+ EXTRA_CFLAGS += -DRTMP_PCI_SUPPORT
+@@ -2224,7 +2217,6 @@
+ 
+ EXTRA_CFLAGS += -DPKT_BUDGET_CTRL_SUPPORT
+ EXTRA_CFLAGS += -DHW_TX_AMSDU_SUPPORT
+-EXTRA_CFLAGS += -DDBG_AMSDU
+ EXTRA_CFLAGS += -DFW_LOG_DUMP
+ EXTRA_CFLAGS += -DDOT11V_MBSSID_SUPPORT
+ EXTRA_CFLAGS += -DA_BAND_SUPPORT
+@@ -2311,8 +2303,7 @@
+ EXTRA_CFLAGS += -DKERNEL_RPS_ADJUST
+ EXTRA_CFLAGS += -DRX_RPS_SUPPORT
+ endif
+-EXTRA_CFLAGS += -DVERIFICATION_MODE
+-EXTRA_CFLAGS += -DWIFI_MODULE_DVT
++# VERIFICATION_MODE moved under CONFIG_WIFI_SYSDVT
+ 
+ CONFIG_PRE_CAL_SUPPORT=y
+ ifeq ($(CONFIG_PRE_CAL_SUPPORT),y)
+@@ -2347,8 +2338,6 @@
+                 $(SRC_EMBEDDED_DIR)/common/ee_efuse.o\
+                 $(SRC_EMBEDDED_DIR)/common/token.o\
+                 $(SRC_EMBEDDED_DIR)/common/dbg_ctrl.o\
+-                $(SRC_EMBEDDED_DIR)/common/verification_mode.o\
+-                $(SRC_EMBEDDED_DIR)/common/mdvt.o\
+                 $(SRC_DIR)/protocol/tmr.o\
+                 $(SRC_DIR)/os/linux/rt_rbus_pci_drv.o\
+                 $(SRC_DIR)/hw_ctrl/cmm_fw_uni_cmd.o\
+@@ -2405,7 +2394,6 @@
+ EXTRA_CFLAGS += -DRX_SCATTER
+ EXTRA_CFLAGS += -DPKT_BUDGET_CTRL_SUPPORT
+ EXTRA_CFLAGS += -DHW_TX_AMSDU_SUPPORT
+-EXTRA_CFLAGS += -DDBG_AMSDU
+ EXTRA_CFLAGS += -DFW_LOG_DUMP
+ EXTRA_CFLAGS += -DDOT11V_MBSSID_SUPPORT
+ EXTRA_CFLAGS += -DA_BAND_SUPPORT
+@@ -2487,8 +2475,7 @@
+ EXTRA_CFLAGS += -DKERNEL_RPS_ADJUST
+ EXTRA_CFLAGS += -DRX_RPS_SUPPORT
+ endif
+-EXTRA_CFLAGS += -DVERIFICATION_MODE
+-EXTRA_CFLAGS += -DWIFI_MODULE_DVT
++# VERIFICATION_MODE moved under CONFIG_WIFI_SYSDVT
+ 
+ CONFIG_PRE_CAL_SUPPORT=y
+ ifeq ($(CONFIG_PRE_CAL_SUPPORT),y)
+@@ -2523,8 +2510,6 @@
+                 $(SRC_EMBEDDED_DIR)/common/ee_efuse.o\
+                 $(SRC_EMBEDDED_DIR)/common/token.o\
+                 $(SRC_EMBEDDED_DIR)/common/dbg_ctrl.o\
+-                $(SRC_EMBEDDED_DIR)/common/verification_mode.o\
+-                $(SRC_EMBEDDED_DIR)/common/mdvt.o\
+                 $(SRC_DIR)/protocol/tmr.o\
+                 $(SRC_DIR)/os/linux/rt_rbus_pci_drv.o\
+ 
+@@ -2557,7 +2542,6 @@
+ endif
+ EXTRA_CFLAGS += -DCONFIG_3_WIRE_SUPPORT
+ #Add for default debug driver INT done issue
+-EXTRA_CFLAGS += -DCONFIG_TP_DBG
+ 
+ # Turn on PCI for FPGA stage.
+ CONFIG_7981_USE_PCI=n
+@@ -2603,7 +2587,6 @@
+ EXTRA_CFLAGS += -DSINGLE_DMAD_FIX
+ EXTRA_CFLAGS += -DPKT_BUDGET_CTRL_SUPPORT
+ EXTRA_CFLAGS += -DHW_TX_AMSDU_SUPPORT
+-EXTRA_CFLAGS += -DDBG_AMSDU
+ EXTRA_CFLAGS += -DFW_LOG_DUMP
+ EXTRA_CFLAGS += -DDOT11V_MBSSID_SUPPORT
+ EXTRA_CFLAGS += -DA_BAND_SUPPORT
+@@ -2685,8 +2668,7 @@
+ EXTRA_CFLAGS += -DKERNEL_RPS_ADJUST
+ EXTRA_CFLAGS += -DRX_RPS_SUPPORT
+ endif
+-EXTRA_CFLAGS += -DVERIFICATION_MODE
+-EXTRA_CFLAGS += -DWIFI_MODULE_DVT
++# VERIFICATION_MODE moved under CONFIG_WIFI_SYSDVT
+ 
+ CONFIG_PRE_CAL_SUPPORT=y
+ ifeq ($(CONFIG_PRE_CAL_SUPPORT),y)
+@@ -2721,8 +2703,6 @@
+                 $(SRC_EMBEDDED_DIR)/common/ee_efuse.o\
+                 $(SRC_EMBEDDED_DIR)/common/token.o\
+                 $(SRC_EMBEDDED_DIR)/common/dbg_ctrl.o\
+-                $(SRC_EMBEDDED_DIR)/common/verification_mode.o\
+-                $(SRC_EMBEDDED_DIR)/common/mdvt.o\
+                 $(SRC_DIR)/protocol/tmr.o\
+                 $(SRC_DIR)/os/linux/rt_rbus_pci_drv.o\
+                 $(SRC_DIR)/hw_ctrl/cmm_fw_uni_cmd.o\
+@@ -2820,6 +2800,7 @@
+ endif
+ #CONFIG_WIFI_SYSDVT=n
+ ifeq ($(CONFIG_WIFI_SYSDVT), y)
++$(DRV_NAME)-objs += $(SRC_EMBEDDED_DIR)/common/verification_mode.o
+ EXTRA_CFLAGS += -DVERIFICATION_MODE
+ DVT_DIR=$(WIFI_DRV_PATH)/mt_wifi/embedded/dvt
+ DVT_OBJ_PATH=$(SRC_EMBEDDED_DIR)/dvt
+@@ -2829,7 +2810,7 @@
+ EXTRA_CFLAGS += -I$(DVT_DIR)/include
+ endif
+ 
+-CONFIG_WIFI_DBG_TXCMD=y
++CONFIG_WIFI_DBG_TXCMD=n
+ ifeq ($(CONFIG_WIFI_DBG_TXCMD), y)
+ DBG_TXCMD_DIR=$(WIFI_DRV_PATH)/mt_wifi/embedded/dbg_txcmd
+ DBG_TXCMD_OBJ_PATH=$(SRC_EMBEDDED_DIR)/dbg_txcmd
+@@ -2922,7 +2903,6 @@
+ 
+ ifeq ($(CONFIG_RALINK_MT7621),y)
+ EXTRA_CFLAGS += -DRACTRL_LIMIT_MAX_PHY_RATE=1300
+-EXTRA_CFLAGS += -DCONFIG_TP_DBG
+ endif
+ 
+ ifeq ($(CONFIG_FAST_NAT_SUPPORT),y)
+@@ -3027,6 +3007,5 @@
+ CFLAGS_$(SRC_EMBEDDED_DIR)/common/wnm.o += -Os
+ CFLAGS_$(SRC_DIR)/os/linux/ap_ioctl.o += -Os
+ CFLAGS_$(SRC_DIR)/os/linux/sta_ioctl.o += -Os
+-CFLAGS_$(SRC_DIR)/os/linux/rt_profile.o += -Os
+ CFLAGS_$(SRC_EMBEDDED_DIR)/../os/linux/cfg80211/cfg80211.o += -Os
+ CFLAGS_$(SRC_DIR)/os/linux/cfg80211/cfg80211.o += -Os
