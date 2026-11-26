@@ -1,0 +1,2184 @@
+--- a/regs/coda/wed_hw.h	2022-12-09 10:21:35.000000000 +0800
++++ b/regs/coda/wed_hw.h	2026-11-27 03:15:52.879311055 +0800
+@@ -870,6 +870,7 @@
+ #define WED_PCIE_INT_CTRL_FLD_IRQ_MSI_SEL                      REG_FLD(1, 25)
+ #define WED_PCIE_INT_CTRL_FLD_MSI_EN                      	   REG_FLD(1, 24)
+ #define WED_PCIE_INT_CTRL_FLD_CLR_PCIE_BF_WPDMA                REG_FLD(1, 22)
++#define WED_PCIE_INT_CTRL_FLD_IRQ_FILTER                       REG_FLD(1, 21)
+ #define WED_PCIE_INT_CTRL_FLD_MSK_EN_POLA                      REG_FLD(1, 20)
+ #define WED_PCIE_INT_CTRL_FLD_EXT_INCPT_DIS                    REG_FLD(1, 18)
+ #define WED_PCIE_INT_CTRL_FLD_SRC_SEL                          REG_FLD(2, 16)
+--- a/regs/reg_v2/warp_hw_v2.c	2026-11-26 22:04:55.140923442 +0800
++++ b/regs/reg_v2/warp_hw_v2.c	2026-11-27 03:15:52.886664099 +0800
+@@ -65,6 +65,21 @@
+ 	} while(0)
+ 
+ #define WDMA_MIN_RING_LEN (0x6)
++#if IS_ENABLED(CONFIG_NET_MEDIATEK_HNAT)
++extern int (*hnat_set_wdma_pse_port_state)(u32 wdma_idx, bool up);
++#endif
++
++static void
++wdma_pse_port_config_state(u8 wdma_idx, bool up_state)
++{
++#if IS_ENABLED(CONFIG_NET_MEDIATEK_HNAT)
++	int (*fn)(u32 wdma_idx, bool up) = READ_ONCE(hnat_set_wdma_pse_port_state);
++
++	if (fn)
++		fn(wdma_idx, up_state);
++#endif
++}
++
+ /*Local function*/
+ 
+ /*
+@@ -154,11 +169,11 @@
+ static void
+ wed_dma_ctrl(struct wed_entry *wed, u8 txrx)
+ {
++	struct warp_entry *warp = (struct warp_entry *)wed->warp;
+ 	u32 wed_cfg;
+ 	u32 wed_wdma_cfg;
+ 	u32 wed_wpdma_cfg;
+ #ifdef WED_RX_D_SUPPORT
+-	struct warp_entry *warp = (struct warp_entry *)wed->warp;
+ 	struct wifi_entry *wifi = &warp->wifi;
+ 	struct wifi_hw *hw = &wifi->hw;
+ 	struct wed_rx_ring_ctrl *ring_ctrl = &wed->res_ctrl.rx_ctrl.ring_ctrl;
+@@ -177,7 +192,8 @@
+ 			   (1 << WED_WPDMA_GLO_CFG_FLD_RX_DRV_RING0_CRX_SYNC));
+ 
+ 	warp_io_read32(wed, WED_WDMA_GLO_CFG, &wed_wdma_cfg);
+-	wed_wdma_cfg &= ~(1 << WED_WDMA_GLO_CFG_FLD_RX_DRV_EN);
++	wed_wdma_cfg &= ~((1 << WED_WDMA_GLO_CFG_FLD_TX_DRV_EN) |
++			  (1 << WED_WDMA_GLO_CFG_FLD_RX_DRV_EN));
+ #ifdef WED_RX_D_SUPPORT
+ 	warp_io_read32(wed, WED_WPDMA_RX_D_GLO_CFG, &d_cfg);
+ 	d_cfg &= ~(1 << WED_WPDMA_RX_D_GLO_CFG_FLD_RX_DRV_EN);
+@@ -188,6 +204,20 @@
+ #endif
+ 
+ 	switch (txrx) {
++	case WARP_DMA_DISABLE:
++		warp_dbg(WARP_DBG_INF, "%s(): DISABLE DMA.\n", __func__);
++		warp_io_write32(wed, WED_GLO_CFG, wed_cfg);
++#ifdef WED_HW_TX_SUPPORT
++		warp_io_write32(wed, WED_WDMA_GLO_CFG, wed_wdma_cfg);
++#endif
++		warp_io_write32(wed, WED_WPDMA_GLO_CFG, wed_wpdma_cfg);
++#ifdef WED_RX_D_SUPPORT
++		warp_io_write32(wed, WED_WPDMA_RX_D_GLO_CFG, d_cfg);
++#endif
++		if (warp)
++			wdma_pse_port_config_state(warp->idx, false);
++		break;
++
+ 	case WARP_DMA_TX:
+ 		warp_dbg(WARP_DBG_INF, "%s(): %s DMA TX.\n", __func__,
+ 			 (txrx ? "ENABLE" : "DISABLE"));
+@@ -222,6 +252,7 @@
+ #ifdef WED_RX_D_SUPPORT
+ 		warp_io_write32(wed, WED_WPDMA_RX_D_GLO_CFG, d_cfg);
+ #endif
++		wdma_pse_port_config_state(warp->idx, true);
+ 		break;
+ 
+ 	case WARP_DMA_RX:
+@@ -324,20 +355,26 @@
+ 		warp_io_write32(wed, WED_WPDMA_RX_D_GLO_CFG, d_cfg);
+ 
+ #if 1
+-		for (i = 0; i < ring_ctrl->ring_num; i++) {
+-			j = 0;
+-			while(j < 3) {
+-				mdelay(10);
++		{
++			bool all_ready = true;
++
++			for (i = 0; i < ring_ctrl->ring_num; i++) {
+ 				ring = &ring_ctrl->ring[i];
+-				warp_io_read32(wifi, ring->hw_cidx_addr, &d_cfg);
+-				if (d_cfg == (ring_ctrl->ring_len - 1))
+-					break;
+-				else
++				j = 0;
++				while (j < 3) {
++					warp_io_read32(wifi, ring->hw_cidx_addr, &d_cfg);
++					if (d_cfg == (ring_ctrl->ring_len - 1))
++						break;
++					mdelay(10);
+ 					j++;
++				}
++				if (j >= 3) {
++					all_ready = false;
++					break;
++				}
+ 			}
+-		}
+ 
+-		if (j < 3) {
++		if (all_ready) {
+ 			warp_io_read32(wifi, hw->rx_dma_glo_cfg, &d_cfg);
+ 			d_cfg |= (0x1 << 2);
+ 			warp_io_write32(wifi, hw->rx_dma_glo_cfg, d_cfg);
+@@ -345,8 +382,10 @@
+ 			warp_dbg(WARP_DBG_ERR,
+ 				 "%s(): wfdma rx data dma enable fail\n", __func__);
+ 		}
++		}
+ #endif
+ #endif
++		wdma_pse_port_config_state(warp->idx, true);
+ 		break;
+ 	default:
+ 		warp_dbg(WARP_DBG_INF,
+@@ -595,13 +634,15 @@
+ 		warp_io_write32(wed, cr, 0xffffffff);
+ 	}
+ 
+-	value = 0;
+-	cr += 4;
++	if (cnt) {
++		value = 0;
++		cr = WED_BMF_VALID_TABLE_START + 4 * grp;
+ 
+-	for (i = 0; i < cnt; i++)
+-		value |= (1 << cnt);
++		for (i = 0; i < cnt; i++)
++			value |= (1 << i);
+ 
+-	warp_io_write32(wed, cr, value);
++		warp_io_write32(wed, cr, value);
++	}
+ 	/*Disable SRAM Mapping*/
+ 	warp_io_write32(wed, WED_DBG_CTRL, 0);
+ 	/*Disable PAUSE*/
+@@ -852,20 +893,20 @@
+ 	/* Configure PMTR for read DRAM state */
+ 	warp_io_read32(wed, WED_PMTR_TGT, &pmtr_tgt);
+ 	if (direction == WED_DRAM_PROF_TX) {
+-		pmtr_tgt &= (0x1f << WED_PMTR_TGT_FLD_MST0);	/* clear first*/
++		pmtr_tgt &= ~(0x1f << WED_PMTR_TGT_FLD_MST0);	/* clear first*/
+ 		pmtr_tgt |= (0x8 << WED_PMTR_TGT_FLD_MST0); 	/* set 0x8 */
+ 	} else {
+-		pmtr_tgt &= (0x1f << WED_PMTR_TGT_FLD_MST1);	/* clear first*/
++		pmtr_tgt &= ~(0x1f << WED_PMTR_TGT_FLD_MST1);	/* clear first*/
+ 		pmtr_tgt |= (0x5 << WED_PMTR_TGT_FLD_MST1); 	/* set 0x5 */
+ 	}
+ 	warp_io_write32(wed, WED_PMTR_TGT, pmtr_tgt);
+ 
+ 	warp_io_read32(wed, WED_PMTR_TGT_ST, &pmtr_tgt_st);
+ 	if (direction == WED_DRAM_PROF_TX) {
+-		pmtr_tgt_st &= (0xff << WED_PMTR_TGT_ST_FLD_MST0);	/* clear first*/
++		pmtr_tgt_st &= ~(0xff << WED_PMTR_TGT_ST_FLD_MST0);	/* clear first*/
+ 		pmtr_tgt_st |= (0x6 << WED_PMTR_TGT_ST_FLD_MST0);	/* set 0x6 */
+ 	} else {
+-		pmtr_tgt_st &= (0xff << WED_PMTR_TGT_ST_FLD_MST1);	/* clear first*/
++		pmtr_tgt_st &= ~(0xff << WED_PMTR_TGT_ST_FLD_MST1);	/* clear first*/
+ 		pmtr_tgt_st |= (0x6 << WED_PMTR_TGT_ST_FLD_MST1);	/* set 0x6 */
+ 	}
+ 	warp_io_write32(wed, WED_PMTR_TGT_ST, pmtr_tgt_st);
+@@ -936,7 +977,7 @@
+ 	/* Disable WED_WPDMA_RX_D_DRV */
+ 	warp_io_read32(wed, WED_WPDMA_RX_D_GLO_CFG, &wed_wpdma_cfg);
+ 	wed_wpdma_cfg &= ~(1 << WED_WPDMA_RX_D_GLO_CFG_FLD_RX_DRV_EN);
+-	warp_io_write32(wed, WED_WPDMA_GLO_CFG, wed_wpdma_cfg);
++	warp_io_write32(wed, WED_WPDMA_RX_D_GLO_CFG, wed_wpdma_cfg);
+ 	/* Disable PMTR */
+ 	warp_io_read32(wed, WED_PMTR_CTRL, &pmtr_ctrl);
+ 	pmtr_ctrl &= ~(1 << WED_PMTR_CTRL_FLD_EN);
+@@ -967,13 +1008,13 @@
+ 	u32 wed_wdma_cfg = 0, pmtr_ctrl = 0, wed_wpdma_cfg = 0;
+ 
+ 	/* Disable WED_WPDMA_RX_D_DRV */
+-	warp_io_read32(wed, WED_WPDMA_RX_D_GLO_CFG, &wed_wdma_cfg);
+-	wed_wdma_cfg &= ~(1 << WED_WPDMA_RX_D_GLO_CFG_FLD_RX_DRV_EN);
+-	warp_io_write32(wed, WED_WPDMA_GLO_CFG, wed_wdma_cfg);
++	warp_io_read32(wed, WED_WPDMA_RX_D_GLO_CFG, &wed_wpdma_cfg);
++	wed_wpdma_cfg &= ~(1 << WED_WPDMA_RX_D_GLO_CFG_FLD_RX_DRV_EN);
++	warp_io_write32(wed, WED_WPDMA_RX_D_GLO_CFG, wed_wpdma_cfg);
+ 	/* Disable WED_WDMA_RX_DRV */
+-	warp_io_read32(wed, WED_WDMA_GLO_CFG, &wed_wpdma_cfg);
+-	wed_wpdma_cfg &= ~(1 << WED_WDMA_GLO_CFG_FLD_RX_DRV_EN);
+-	warp_io_write32(wed, WED_WDMA_GLO_CFG, wed_wpdma_cfg);
++	warp_io_read32(wed, WED_WDMA_GLO_CFG, &wed_wdma_cfg);
++	wed_wdma_cfg &= ~(1 << WED_WDMA_GLO_CFG_FLD_RX_DRV_EN);
++	warp_io_write32(wed, WED_WDMA_GLO_CFG, wed_wdma_cfg);
+ 	/* Disable PMTR */
+ 	warp_io_read32(wed, WED_PMTR_CTRL, &pmtr_ctrl);
+ 	pmtr_ctrl &= ~(1 << WED_PMTR_CTRL_FLD_EN);
+@@ -1211,35 +1252,39 @@
+ reset_tx_traffic(struct wed_entry *wed, u32 reset_type)
+ {
+ 	int ret = 0;
++	struct warp_entry *warp = (struct warp_entry *)wed->warp;
+ 	struct wed_ser_ctrl *ser_ctrl = &wed->ser_ctrl;
+ 	struct wed_ser_moudle_busy_cnt *busy_cnt = &ser_ctrl->ser_busy_cnt;
+ 
++	if (warp)
++		wdma_pse_port_config_state(warp->idx, false);
++
+ 	/*host tx dma*/
+-	ret = reset_wed_tx_dma(wed, reset_type);
+-	if (ret < 0) {
++	if (reset_wed_tx_dma(wed, reset_type) < 0) {
+ 		warp_dbg(WARP_DBG_ERR, "%s(): wed_tx_dma is busy do module reset\n", __func__);
+-		busy_cnt->reset_wdma_tx++;
++		busy_cnt->reset_wed_tx_dma++;
++		ret = -1;
+ 	}
+ 
+ 	/*wdma rx dma and rx driver*/
+-	ret = reset_wed_rx_drv(wed, reset_type);
+-	if (ret < 0) {
++	if (reset_wed_rx_drv(wed, reset_type) < 0) {
+ 		warp_dbg(WARP_DBG_ERR, "%s(): wed_wdma_rx_drv is busy do module reset\n", __func__);
+ 		busy_cnt->reset_wed_wdma_rx_drv++;
++		ret = -1;
+ 	}
+ 
+ 	/*wed txbm*/
+-	ret = reset_wed_tx_bm(wed);
+-	if (ret < 0) {
++	if (reset_wed_tx_bm(wed) < 0) {
+ 		warp_dbg(WARP_DBG_ERR, "%s(): wed_tx_bm is busy\n", __func__);
+ 		busy_cnt->reset_wed_tx_bm++;
++		ret = -1;
+ 	}
+ 
+ 	/*wpdma tx driver*/
+-	ret = reset_wed_tx_drv(wed, reset_type);
+-	if (ret < 0) {
++	if (reset_wed_tx_drv(wed, reset_type) < 0) {
+ 		warp_dbg(WARP_DBG_ERR, "%s(): wed_tx_drv is busy do module reset\n", __func__);
+ 		busy_cnt->reset_wed_wpdma_tx_drv++;
++		ret = -1;
+ 	}
+ 
+ 	return ret;
+@@ -1462,11 +1507,15 @@
+ 	u32 value;
+ 	int ret = 0;
+ 
++	warp_io_read32(wed, WED_GLO_CFG, &value);
++	value &= ~(1 << WED_GLO_CFG_FLD_RX_DMA_EN);
++	warp_io_write32(wed, WED_GLO_CFG, value);
++
+ 	do {
+ 		udelay(100);
+ 		warp_io_read32(wed, WED_GLO_CFG, &value);
+ 
+-		if (!(value & WED_GLO_CFG_FLD_RX_DMA_BUSY))
++		if (!(value & (1 << WED_GLO_CFG_FLD_RX_DMA_BUSY)))
+ 			break;
+ 	} while (cnt++ < WED_POLL_MAX);
+ 
+@@ -1474,9 +1523,6 @@
+ 		warp_dbg(WARP_DBG_ERR, "%s(): reset_wed_rx_dma is busy, force reset\n", __func__);
+ 		ret = -1;
+ 	}
+-	warp_io_read32(wed, WED_GLO_CFG, &value);
+-	value &= ~(1 << WED_GLO_CFG_FLD_RX_DMA_EN);
+-	warp_io_write32(wed, WED_GLO_CFG, value);
+ 
+ 	if (reset_type == WARP_RESET_IDX_ONLY && ret == 0) {
+ 		warp_io_read32(wed, WED_RST_IDX, &value);
+@@ -1551,12 +1597,8 @@
+ 		warp_dbg(WARP_DBG_ERR, "%s(): reset_wdma_tx_drv busy check fail,FE reset?\n", __func__);
+ 		ret = -1;
+ 	}
+-	warp_io_read32(wed, WED_MOD_RST, &value);
+-	value |= (1 << WED_MOD_RST_FLD_WDMA_TX_DRV);
+-	warp_io_write32(wed, WED_MOD_RST, value);
+-	warp_io_read32(wed, WED_MOD_RST, &value);
+-	value &= ~(1 << WED_MOD_RST_FLD_WDMA_TX_DRV);
+-	warp_io_write32(wed, WED_MOD_RST, value);
++	value = (1 << WED_MOD_RST_FLD_WDMA_TX_DRV);
++	WHNAT_RESET(wed, WED_MOD_RST, value);
+ 
+ 	return ret;
+ }
+@@ -1565,6 +1607,7 @@
+ static int
+ reset_rx_d_traffic(struct wed_entry *wed, u32 reset_type)
+ {
++	int ret = 0;
+ 	struct warp_entry *warp;
+ 	struct wdma_entry *wdma;
+ 	struct wed_ser_ctrl *ser_ctrl;
+@@ -1578,59 +1621,50 @@
+ 	warp = wed->warp;
+ 	wdma = &warp->wdma;
+ 
+-	int ret = 0;
+-
+ 	/* WOCPU Enter SER */
+ 	warp_woctrl_enter_state((struct warp_entry *)wed->warp, WO_STATE_SER_RESET);
+ 	warp_dbg(WARP_DBG_INF, "%s(): WOCPU Enter SER\n", __func__);
+ 
+-	ret = reset_wed_rx_d_drv(wed, reset_type);
+-
+-	if (ret < 0) {
+-		warp_dbg(WARP_DBG_ERR, "%s(): reset_wed_rx_d_drv busy check fail,ret=%d\n", __func__, ret);
++	if (reset_wed_rx_d_drv(wed, reset_type) < 0) {
++		warp_dbg(WARP_DBG_ERR, "%s(): reset_wed_rx_d_drv busy check fail\n", __func__);
+ 		busy_cnt->reset_wed_wpdma_rx_d_drv++;
++		ret = -1;
+ 	}
+ 
+-	ret = reset_wed_rx_rro_qm(wed, reset_type);
+-
+-	if (ret < 0) {
+-		warp_dbg(WARP_DBG_ERR, "%s(): reset_wed_rx_rro_qm busy check fail,ret=%d\n", __func__, ret);
++	if (reset_wed_rx_rro_qm(wed, reset_type) < 0) {
++		warp_dbg(WARP_DBG_ERR, "%s(): reset_wed_rx_rro_qm busy check fail\n", __func__);
+ 		busy_cnt->reset_wed_rx_rro_qm++;
++		ret = -1;
+ 	}
+ 
+-	ret = reset_wed_rx_route_qm(wed, reset_type);
+-
+-	if (ret < 0) {
+-		warp_dbg(WARP_DBG_ERR, "%s(): reset_wed_rx_route_qm busy check fail,ret=%d\n", __func__, ret);
++	if (reset_wed_rx_route_qm(wed, reset_type) < 0) {
++		warp_dbg(WARP_DBG_ERR, "%s(): reset_wed_rx_route_qm busy check fail\n", __func__);
+ 		busy_cnt->reset_wed_rx_route_qm++;
++		ret = -1;
+ 	}
+ 
+-	ret = reset_wdma_tx(wdma);
+-
+-	if (ret < 0) {
+-		warp_dbg(WARP_DBG_ERR, "%s(): reset_wdma_tx busy check fail,ret=%d\n", __func__, ret);
++	if (reset_wdma_tx(wdma) < 0) {
++		warp_dbg(WARP_DBG_ERR, "%s(): reset_wdma_tx busy check fail\n", __func__);
+ 		busy_cnt->reset_wdma_tx++;
++		ret = -1;
+ 	}
+ 
+-	ret = reset_wdma_tx_drv(wed, reset_type);
+-
+-	if (ret < 0) {
+-		warp_dbg(WARP_DBG_ERR, "%s(): reset_wed_wdma_tx_drv busy check fail,ret=%d\n", __func__, ret);
++	if (reset_wdma_tx_drv(wed, reset_type) < 0) {
++		warp_dbg(WARP_DBG_ERR, "%s(): reset_wed_wdma_tx_drv busy check fail\n", __func__);
+ 		busy_cnt->reset_wdma_tx_drv++;
++		ret = -1;
+ 	}
+ 
+-	ret = reset_wed_rx_dma(wed, reset_type);
+-
+-	if (ret < 0) {
+-		warp_dbg(WARP_DBG_ERR, "%s(): reset_wed_rx_dma fail busy check fail,ret=%d\n", __func__, ret);
++	if (reset_wed_rx_dma(wed, reset_type) < 0) {
++		warp_dbg(WARP_DBG_ERR, "%s(): reset_wed_rx_dma fail busy check fail\n", __func__);
+ 		busy_cnt->reset_wed_rx_dma++;
++		ret = -1;
+ 	}
+ 
+-	ret = reset_wed_rx_bm(wed, reset_type);
+-
+-	if (ret < 0) {
+-		warp_dbg(WARP_DBG_ERR, "%s(): reset_wed_rx_bm fail busy check fail,ret=%d\n", __func__, ret);
++	if (reset_wed_rx_bm(wed, reset_type) < 0) {
++		warp_dbg(WARP_DBG_ERR, "%s(): reset_wed_rx_bm fail busy check fail\n", __func__);
+ 		busy_cnt->reset_wed_rx_bm++;
++		ret = -1;
+ 	}
+ 
+ 	/* WOCPU Enter SER */
+@@ -1653,6 +1687,9 @@
+ 	u32 check_wo_heart_cnt = 0;
+ 	struct warp_entry *warp = wed->warp;
+ 
++	if (warp)
++		wdma_pse_port_config_state(warp->idx, false);
++
+ #ifdef WED_HW_TX_SUPPORT
+ 	/* Reset WDMA RX */
+ 	reset_wdma_rx(wdma);
+@@ -1760,6 +1797,8 @@
+ 	warp_io_read32(wed, WED_GLO_CFG, &value);
+ 	value |= (1 << WED_GLO_CFG_FLD_TX_DMA_EN);
+ 	warp_io_write32(wed, WED_GLO_CFG, value);
++	if (wed->warp)
++		wdma_pse_port_config_state(((struct warp_entry *)wed->warp)->idx, true);
+ #endif /*WED_HW_TX_SUPPORT*/
+ }
+ 
+@@ -2628,7 +2667,8 @@
+ 	struct warp_dma_cb *cb = &wed->res_ctrl.rx_ctrl.res.ring->cell[0];
+ 
+ 	warp_io_read32(wed, WED_RX_BM_RX_DMAD, &value);
+-	value |= (hw->rx_pkt_size << WED_RX_BM_RX_DMAD_FLD_SDL0);
++	value &= ~(0x3fff << WED_RX_BM_RX_DMAD_FLD_SDL0);
++	value |= ((hw->rx_pkt_size & 0x3fff) << WED_RX_BM_RX_DMAD_FLD_SDL0);
+ 	warp_io_write32(wed, WED_RX_BM_RX_DMAD, value);
+ 
+ 	value = (cb->alloc_pa << WED_RX_BM_BASE_FLD_PTR);
+@@ -2693,29 +2733,22 @@
+ 		warp_io_write32(wed, WED_RROQM_MIOD_CFG, value);
+ 
+ 		/* Specify the MID/MOD Ring */
+-		warp_io_read32(wed, WED_RROQM_MIOD_CTRL0, &value);
+-		value |= (rro_ctrl->miod_desc_base_pa << WED_RROQM_MIOD_CTRL0_FLD_BASE_PTR);
+-		warp_io_write32(wed, WED_RROQM_MIOD_CTRL0, value);
+-
+-		warp_io_read32(wed, WED_RROQM_MIOD_CTRL1, &value);
+-		value |= (rro_ctrl->miod_cnt << WED_RROQM_MIOD_CTRL1_FLD_MAX_CNT);
+-		warp_io_write32(wed, WED_RROQM_MIOD_CTRL1, value);
++		warp_io_write32(wed, WED_RROQM_MIOD_CTRL0,
++				((u32)rro_ctrl->miod_desc_base_pa << WED_RROQM_MIOD_CTRL0_FLD_BASE_PTR));
++		warp_io_write32(wed, WED_RROQM_MIOD_CTRL1,
++				(rro_ctrl->miod_cnt << WED_RROQM_MIOD_CTRL1_FLD_MAX_CNT));
+ 
+ 		/* Specify the Feedback Command Ring */
+-		warp_io_read32(wed, WED_RROQM_FDBK_CTRL0, &value);
+-		value |= (rro_ctrl->fdbk_desc_base_pa << WED_RROQM_FDBK_CTRL0_FLD_BASE_PTR);
+-		warp_io_write32(wed, WED_RROQM_FDBK_CTRL0, value);
+-
+-		warp_io_read32(wed, WED_RROQM_FDBK_CTRL1, &value);
+-		value |= (rro_ctrl->fdbk_cnt << WED_RROQM_FDBK_CTRL1_FLD_MAX_CNT);
+-		warp_io_write32(wed, WED_RROQM_FDBK_CTRL1, value);
++		warp_io_write32(wed, WED_RROQM_FDBK_CTRL0,
++				((u32)rro_ctrl->fdbk_desc_base_pa << WED_RROQM_FDBK_CTRL0_FLD_BASE_PTR));
++		warp_io_write32(wed, WED_RROQM_FDBK_CTRL1,
++				(rro_ctrl->fdbk_cnt << WED_RROQM_FDBK_CTRL1_FLD_MAX_CNT));
+ 
+ 		warp_io_write32(wed, WED_RROQM_FDBK_CTRL2, 0);
+ 
+ 		/* Specify the RRO Queue */
+-		warp_io_read32(wed, WED_RROQ_BASE_L, &value);
+-		value |= (rro_ctrl->rro_que_base_pa << WED_RROQ_BASE_L_FLD_PTR);
+-		warp_io_write32(wed, WED_RROQ_BASE_L, value);
++		warp_io_write32(wed, WED_RROQ_BASE_L,
++				((u32)rro_ctrl->rro_que_base_pa << WED_RROQ_BASE_L_FLD_PTR));
+ 
+ 		/* Reset the Index of Rings */
+ 		warp_io_read32(wed, WED_RROQM_RST_IDX, &value);
+@@ -2811,35 +2844,28 @@
+ 	struct wed_rx_bm_res *res = &wed->res_ctrl.rx_ctrl.res;
+ 	struct wed_rx_bm_res *extra_res = &wed->res_ctrl.rx_ctrl.extra;
+ 
+-	dma_sync_single_for_cpu(&wed->pdev->dev, desc->alloc_pa,
+-							res->rxd_len*extra_res->ring_len, DMA_FROM_DEVICE);
+-
+ 	if ((0xffff - extra_res->ring_len) >= stop_idx) {
+-		dma_sync_single_for_cpu(&wed->pdev->dev, (dma_addr_t)(res->desc->alloc_pa + stop_idx*res->rxd_len),
+-								res->rxd_len*extra_res->ring_len, DMA_FROM_DEVICE);
+ 		memcpy((u8 *)desc->alloc_va,
+-				(u8 *)res->desc->alloc_va + stop_idx*res->rxd_len,
+-				res->rxd_len*extra_res->ring_len);
++		       (u8 *)res->desc->alloc_va + stop_idx * res->rxd_len,
++		       res->rxd_len * extra_res->ring_len);
+ 	} else {
+ 		u32 break_cnt = 0xffff - stop_idx + 1;
+ 
+-		dma_sync_single_for_cpu(&wed->pdev->dev, (dma_addr_t)(res->desc->alloc_pa + stop_idx*res->rxd_len),
+-								res->rxd_len*break_cnt, DMA_FROM_DEVICE);
+-		dma_sync_single_for_cpu(&wed->pdev->dev, res->desc->alloc_pa,
+-								res->rxd_len*(extra_res->ring_len-break_cnt), DMA_FROM_DEVICE);
+-
+ 		memcpy((u8 *)desc->alloc_va,
+-				(u8 *)res->desc->alloc_va+stop_idx*res->rxd_len,
+-				res->rxd_len*break_cnt);
+-		memcpy((u8 *)desc->alloc_va+break_cnt*res->rxd_len,
+-				(u8 *)res->desc->alloc_va,
+-				res->rxd_len*(extra_res->ring_len-break_cnt));
++		       (u8 *)res->desc->alloc_va + stop_idx * res->rxd_len,
++		       res->rxd_len * break_cnt);
++		memcpy((u8 *)desc->alloc_va + break_cnt * res->rxd_len,
++		       (u8 *)res->desc->alloc_va,
++		       res->rxd_len * (extra_res->ring_len - break_cnt));
+ #ifdef WARP_DVT
+ 		warp_dbg(WARP_DBG_OFF, "%s(): fetch %d DMAD before FIFO end, and %d DMADs from FIFO start!(%d)\n",
+-				__func__, break_cnt, (extra_res->ring_len-break_cnt), stop_idx);
++				__func__, break_cnt, (extra_res->ring_len - break_cnt), stop_idx);
+ #endif	/* WARP_DVT */
+ 	}
+ 
++	dma_sync_single_for_device(&wed->pdev->dev, desc->alloc_pa,
++				    res->rxd_len * extra_res->ring_len, DMA_TO_DEVICE);
++
+ #ifdef WARP_DVT
+ 	rxdmad = (struct warp_bm_rxdmad *)desc->alloc_va;
+ 	warp_dbg(WARP_DBG_OFF, "%s(): recycle token start:%d!\n", __func__,
+@@ -2930,17 +2956,25 @@
+ 	struct wdma_entry *wdma = &warp->wdma;
+ 	u32 value;
+ 
+-	/* Reset RX_ROUTE_QM */
+-	value = (1 << WED_MOD_RST_FLD_RX_ROUTE_QM);
+-	warp_io_write32(wed, WED_MOD_RST, value);
++	{
++		u32 cnt = 0;
+ 
+-	do {
+-		udelay(100);
+-		warp_io_read32(wed, WED_MOD_RST, &value);
++		/* Reset RX_ROUTE_QM */
++		value = (1 << WED_MOD_RST_FLD_RX_ROUTE_QM);
++		warp_io_write32(wed, WED_MOD_RST, value);
+ 
+-		if (!(value & WED_MOD_RST_FLD_RX_ROUTE_QM))
+-			break;
+-	} while (1);
++		do {
++			udelay(100);
++			warp_io_read32(wed, WED_MOD_RST, &value);
++
++			if (!(value & (1 << WED_MOD_RST_FLD_RX_ROUTE_QM)))
++				break;
++		} while (cnt++ < WED_POLL_MAX);
++
++		if (cnt >= WED_POLL_MAX)
++			warp_dbg(WARP_DBG_ERR, "%s(): WED_MOD_RST_FLD_RX_ROUTE_QM timeout\n",
++				 __func__);
++	}
+ 
+ 	/* Configure RX_ROUTE_QM */
+ 	warp_io_read32(wed, WED_RTQM_GLO_CFG, &value);
+@@ -3019,9 +3053,13 @@
+ warp_trace_set_hw(struct warp_cputracer *tracer)
+ {
+ 	u32 value = 0;
++
++	if (!tracer || !tracer->base_addr)
++		return;
++
+ 	/*enable cpu tracer*/
+ 	warp_io_write32(tracer, CPU_TRACER_WP_ADDR, tracer->trace_addr);
+-	warp_io_write32(tracer, CPU_TRACER_WP_ADDR, tracer->trace_mask);
++	warp_io_write32(tracer, CPU_TRACER_WP_MASK, tracer->trace_mask);
+ 
+ 	if (tracer->trace_en) {
+ 		value = (1 << CPU_TRACER_CON_BUS_DBG_EN) |
+@@ -3813,6 +3851,7 @@
+ 	} else
+ 		seq_printf(output, "DDR access latency profiling is not enabled!\n");
+ #endif	/* CONFIG_WARP_HW_DDR_PROF */
++	return;
+ 
+ err:
+ 	warp_dbg(WARP_DBG_ERR, "%s(): seq_file's output is NULL\n", __func__);
+--- a/regs/reg_v2/warp_mt7981.c	2026-11-26 22:04:55.141291754 +0800
++++ b/regs/reg_v2/warp_mt7981.c	2026-11-27 03:15:52.885021192 +0800
+@@ -45,11 +45,15 @@
+ 	unsigned long addr;
+ 	u32 value = 0;
+ 
+-	addr = (unsigned long)ioremap(WOCPU_WHOLE_MCUSYS_RESET_ADDR, 4);
++	addr = (unsigned long)ioremap(WOCPU_MCUSYS_RESET_ADDR, 4);
++	if (!addr) {
++		warp_dbg(WARP_DBG_ERR, "%s(): ioremap failed\n", __func__);
++		return;
++	}
+ 	value = readl((void *)addr);
+-	value |= WOCPU_WHOLE_MCUSYS_RESET_MASK;
++	value |= WOCPU_WO0_MCUSYS_RESET_MASK;
+ 	writel(value, (void *)addr);
+-	value &= ~WOCPU_WHOLE_MCUSYS_RESET_MASK;
++	value &= ~WOCPU_WO0_MCUSYS_RESET_MASK;
+ 	writel(value, (void *)addr);
+ 	iounmap((void *)addr);
+ 	warp_dbg(WARP_DBG_INF, "%s()\n", __func__);
+@@ -67,6 +71,10 @@
+ 	u32 value = 0;
+ 
+ 	addr = (unsigned long)ioremap(WOCPU_MCUSYS_RESET_ADDR, 4);
++	if (!addr) {
++		warp_dbg(WARP_DBG_ERR, "%s(): ioremap failed\n", __func__);
++		return;
++	}
+ 	value = readl((void *)addr);
+ 	warp_dbg(WARP_DBG_INF, "%s(): wed_idx=%d\n", __func__, wed_idx);
+ 	switch(wed_idx) {
+@@ -295,33 +303,39 @@
+ *
+ */
+ static void
+-warp_bus_set_hw_pcie(struct wed_entry *wed, struct warp_bus *bus, int idx)
++warp_bus_set_hw_pcie(struct wed_entry *wed, struct warp_bus *bus, int idx, bool msi_enable)
+ {
+ #define WED_PCIE_DEVICE_NODE "mediatek,wed_pcie"
+ #define WED_PCIE_INT_MASK 0x0
+ 	/* 1. Switch WED processed IRQ to Platform Interrupt Controller, to instead PCIe original IRQ. */
+-	struct device_node *node = of_find_compatible_node(NULL, NULL, WED_PCIE_DEVICE_NODE);
++	struct device_node *node;
+ 	struct infra_dts {
+ 		unsigned long base_addr;
+ 	};
+ 	struct infra_dts infra;
+ 	u32 value = 0;
+ 
++	if (idx < 0 || idx >= bus->warp_num) {
++		warp_dbg(WARP_DBG_ERR, "%s(): invalid wed idx=%d\n", __func__, idx);
++		return;
++	}
++
++	node = of_find_compatible_node(NULL, NULL, WED_PCIE_DEVICE_NODE);
+ 	if (node == NULL) {
+-		warp_dbg(WARP_DBG_ERR, "%s(): get device_node faill\n", __func__);
++		warp_dbg(WARP_DBG_ERR, "%s(): get device_node fail\n", __func__);
+ 		return;
+ 	}
+ 
+ 	infra.base_addr = (unsigned long)of_iomap(node, 0);
++	of_node_put(node);
+ 	if (!infra.base_addr) {
+-		of_node_put(node);
++		warp_dbg(WARP_DBG_ERR, "%s(): of_iomap fail\n", __func__);
+ 		return;
+ 	}
+ 	warp_io_read32(&infra, WED_PCIE_INT_MASK, &value);
+ 	value |= (1 << 0);
+ 	warp_io_write32(&infra, WED_PCIE_INT_MASK, value);
+ 	iounmap((void *)infra.base_addr);
+-	of_node_put(node);
+ 
+ 	/* bus interrupt control */
+ 	warp_io_read32(wed, WED_WPDMA_INT_CTRL, &value);
+@@ -333,28 +347,27 @@
+ 	warp_io_write32(wed, WED_PCIE_INT_CTRL, value);
+ #endif /* WED_WORK_AROUND_INT_POLL */
+ 
+-	/* pcie interrupt control: pola/source selection */
++	/* pcie interrupt control: pola/irq filter/source selection (keep MSI_EN=0 on WED v2) */
+ 	warp_io_read32(wed, WED_PCIE_INT_CTRL, &value);
+-	value |= (1 << WED_PCIE_INT_CTRL_FLD_MSK_EN_POLA);
+-	value |= (idx << WED_PCIE_INT_CTRL_FLD_SRC_SEL);
++	value |= (1 << WED_PCIE_INT_CTRL_FLD_MSK_EN_POLA) |
++		 (1 << WED_PCIE_INT_CTRL_FLD_IRQ_FILTER);
++	value &= ~(0x3 << WED_PCIE_INT_CTRL_FLD_SRC_SEL);
++	value |= ((idx & 0x3) << WED_PCIE_INT_CTRL_FLD_SRC_SEL);
++	value &= ~(1 << WED_PCIE_INT_CTRL_FLD_MSI_EN);
+ 	warp_io_write32(wed, WED_PCIE_INT_CTRL, value);
+-	warp_io_read32(wed, WED_PCIE_INT_CTRL, &value);
+-
+-	warp_io_read32(wed, WED_PCIE_CFG_ADDR_INTM, &value);
+-	warp_io_read32(wed, WED_PCIE_CFG_ADDR_INTS, &value);
+-	warp_io_write32(wed, WED_PCIE_CFG_ADDR_INTM, bus->pcie_intm[idx]);
+-	warp_io_write32(wed, WED_PCIE_CFG_ADDR_INTS, bus->pcie_ints[idx]);
++	if (msi_enable) {
++		warp_io_write32(wed, WED_PCIE_CFG_ADDR_INTM, bus->pcie_msim[idx]);
++		warp_io_write32(wed, WED_PCIE_CFG_ADDR_INTS, bus->pcie_msis[idx]);
++		warp_io_write32(wed, WED_PCIE_INTS_TRIG, bus->pcie_msis_offset);
++	} else {
++		warp_io_write32(wed, WED_PCIE_CFG_ADDR_INTM, bus->pcie_intm[idx]);
++		warp_io_write32(wed, WED_PCIE_CFG_ADDR_INTS, bus->pcie_ints[idx]);
++		warp_io_write32(wed, WED_PCIE_INTS_TRIG, bus->pcie_ints_offset);
++	}
+ 	warp_io_read32(wed, WED_PCIE_CFG_ADDR_INTM, &value);
+ 	warp_io_read32(wed, WED_PCIE_CFG_ADDR_INTS, &value);
+-	/* pcie interrupt status trigger register */
+-	warp_io_write32(wed, WED_PCIE_INTS_TRIG, bus->pcie_ints_offset);
+ 	warp_io_read32(wed, WED_PCIE_INTS_TRIG, &value);
+ 
+-	/* pola setting */
+-	warp_io_read32(wed, WED_PCIE_INT_CTRL, &value);
+-	value |= (1 << WED_PCIE_INT_CTRL_FLD_MSK_EN_POLA);
+-	warp_io_write32(wed, WED_PCIE_INT_CTRL, value);
+-
+ 	return;
+ }
+ 
+@@ -402,7 +415,7 @@
+ 			int idx, bool msi_enable, u32 hif_type)
+ {
+ 	if (hif_type == BUS_TYPE_PCIE)
+-		warp_bus_set_hw_pcie(wed, bus, idx);
++		warp_bus_set_hw_pcie(wed, bus, idx, msi_enable);
+ 	else if (hif_type == BUS_TYPE_AXI)
+ 		warp_bus_set_hw_axi(wed, bus, idx);
+ 	else
+@@ -418,16 +431,20 @@
+ bus_setup(struct warp_bus *bus)
+ {
+ #define PCIE_BASE_ADDR0 0x11280000
+-	bus->pcie_base[0] = PCIE_BASE_ADDR0;
++	u32 i;
+ 
+-	bus->pcie_intm[0] = bus->pcie_base[0] | 0x180;
+-	bus->pcie_ints[0] = bus->pcie_base[0] | 0x184;
++	for (i = 0; i < bus->warp_num; i++) {
++		bus->pcie_base[i] = PCIE_BASE_ADDR0;
+ 
+-	bus->pcie_msim[0] = bus->pcie_base[0] | 0xC08;
+-	bus->pcie_msis[0] = bus->pcie_base[0] | 0xC04;
++		bus->pcie_intm[i] = bus->pcie_base[i] | 0x180;
++		bus->pcie_ints[i] = bus->pcie_base[i] | 0x184;
+ 
+-	/* default valule will run time overlap it */
+-	bus->wpdma_base[0] = WPDMA_BASE_ADDR0;
++		bus->pcie_msim[i] = bus->pcie_base[i] | 0xC08;
++		bus->pcie_msis[i] = bus->pcie_base[i] | 0xC04;
++
++		/* default valule will run time overlap it */
++		bus->wpdma_base[i] = WPDMA_BASE_ADDR0;
++	}
+ 
+ 	bus->pcie_ints_offset = (1 << 24);
+ 	bus->pcie_msis_offset = (1 << 8);
+--- a/regs/reg_v2/warp_mt7986.c	2026-11-26 22:04:55.141447500 +0800
++++ b/regs/reg_v2/warp_mt7986.c	2026-11-27 03:15:52.884880491 +0800
+@@ -49,11 +49,15 @@
+ 	unsigned long addr;
+ 	u32 value = 0;
+ 
+-	addr = (unsigned long)ioremap(WOCPU_WHOLE_MCUSYS_RESET_ADDR, 4);
++	addr = (unsigned long)ioremap(WOCPU_MCUSYS_RESET_ADDR, 4);
++	if (!addr) {
++		warp_dbg(WARP_DBG_ERR, "%s(): ioremap failed\n", __func__);
++		return;
++	}
+ 	value = readl((void *)addr);
+-	value |= WOCPU_WHOLE_MCUSYS_RESET_MASK;
++	value |= (WOCPU_WO0_MCUSYS_RESET_MASK | WOCPU_WO1_MCUSYS_RESET_MASK);
+ 	writel(value, (void *)addr);
+-	value &= ~WOCPU_WHOLE_MCUSYS_RESET_MASK;
++	value &= ~(WOCPU_WO0_MCUSYS_RESET_MASK | WOCPU_WO1_MCUSYS_RESET_MASK);
+ 	writel(value, (void *)addr);
+ 	iounmap((void *)addr);
+ 	warp_dbg(WARP_DBG_INF, "%s()\n", __func__);
+@@ -69,6 +73,10 @@
+ 	u32 value = 0;
+ 
+ 	addr = (unsigned long)ioremap(WOCPU_MCUSYS_RESET_ADDR, 4);
++	if (!addr) {
++		warp_dbg(WARP_DBG_ERR, "%s(): ioremap failed\n", __func__);
++		return;
++	}
+ 	value = readl((void *)addr);
+ 	warp_dbg(WARP_DBG_INF, "%s(): wed_idx=%d\n", __func__, wed_idx);
+ 	switch(wed_idx) {
+@@ -102,34 +110,40 @@
+ 	u32 value = 0;
+ 	u32 i = 0;
+ 
+-	if(wed_idx == 0) {
+-		for(i = 0; i <= 32; i++) {
++	if (wed_idx == 0) {
++		for (i = 0; i <= 32; i++) {
+ 			addr = (unsigned long)ioremap(WOCPU_WO0_DBG_PC_LOG_CTL + (i * 0x4), 4);
++			if (!addr)
++				continue;
+ 			value = readl((void *)addr);
+ 			iounmap((void *)addr);
+ 			warp_dbg(WARP_DBG_ERR, "(PC:0x0%x): 0x0%x\n", WOCPU_WO0_DBG_PC_LOG_CTL + (i * 0x4), value);
+ 		}
+-		for(i = 0; i <= 32; i++) {
++		for (i = 0; i <= 32; i++) {
+ 			addr = (unsigned long)ioremap(WOCPU_WO0_DBG_GPR_LOG_CTL + (i * 0x4), 4);
++			if (!addr)
++				continue;
+ 			value = readl((void *)addr);
+ 			iounmap((void *)addr);
+-			warp_dbg(WARP_DBG_ERR, "(LR:0x0%x): 0x0%x\n", WOCPU_WO0_DBG_PC_LOG_CTL + (i * 0x4), value);
++			warp_dbg(WARP_DBG_ERR, "(LR:0x0%x): 0x0%x\n", WOCPU_WO0_DBG_GPR_LOG_CTL + (i * 0x4), value);
+ 		}
+-	}
+-	else {
+-		for(i = 0; i <= 32; i++) {
++	} else {
++		for (i = 0; i <= 32; i++) {
+ 			addr = (unsigned long)ioremap(WOCPU_WO1_DBG_PC_LOG_CTL + (i * 0x4), 4);
++			if (!addr)
++				continue;
+ 			value = readl((void *)addr);
+ 			iounmap((void *)addr);
+-			warp_dbg(WARP_DBG_ERR, "(PC:0x0%x): 0x0%x\n", WOCPU_WO0_DBG_PC_LOG_CTL + (i * 0x4), value);
++			warp_dbg(WARP_DBG_ERR, "(PC:0x0%x): 0x0%x\n", WOCPU_WO1_DBG_PC_LOG_CTL + (i * 0x4), value);
+ 		}
+-		for(i = 0; i <= 32; i++) {
++		for (i = 0; i <= 32; i++) {
+ 			addr = (unsigned long)ioremap(WOCPU_WO1_DBG_GPR_LOG_CTL + (i * 0x4), 4);
++			if (!addr)
++				continue;
+ 			value = readl((void *)addr);
+ 			iounmap((void *)addr);
+-			warp_dbg(WARP_DBG_ERR, "(LR:0x0%x): 0x0%x\n", WOCPU_WO0_DBG_PC_LOG_CTL + (i * 0x4), value);
++			warp_dbg(WARP_DBG_ERR, "(LR:0x0%x): 0x0%x\n", WOCPU_WO1_DBG_GPR_LOG_CTL + (i * 0x4), value);
+ 		}
+-
+ 	}
+ }
+ 
+@@ -328,33 +342,39 @@
+ *
+ */
+ static void
+-warp_bus_set_hw_pcie(struct wed_entry *wed, struct warp_bus *bus, int idx)
++warp_bus_set_hw_pcie(struct wed_entry *wed, struct warp_bus *bus, int idx, bool msi_enable)
+ {
+ #define WED_PCIE_DEVICE_NODE "mediatek,wed_pcie"
+ #define WED_PCIE_INT_MASK 0x0
+ 	/* 1. Switch WED processed IRQ to Platform Interrupt Controller, to instead PCIe original IRQ. */
+-	struct device_node *node = of_find_compatible_node(NULL, NULL, WED_PCIE_DEVICE_NODE);
++	struct device_node *node;
+ 	struct infra_dts {
+ 		unsigned long base_addr;
+ 	};
+ 	struct infra_dts infra;
+ 	u32 value = 0;
+ 
++	if (idx < 0 || idx >= bus->warp_num) {
++		warp_dbg(WARP_DBG_ERR, "%s(): invalid wed idx=%d\n", __func__, idx);
++		return;
++	}
++
++	node = of_find_compatible_node(NULL, NULL, WED_PCIE_DEVICE_NODE);
+ 	if (node == NULL) {
+-		warp_dbg(WARP_DBG_ERR, "%s(): get device_node faill\n", __func__);
++		warp_dbg(WARP_DBG_ERR, "%s(): get device_node fail\n", __func__);
+ 		return;
+ 	}
+ 
+ 	infra.base_addr = (unsigned long)of_iomap(node, 0);
++	of_node_put(node);
+ 	if (!infra.base_addr) {
+-		of_node_put(node);
++		warp_dbg(WARP_DBG_ERR, "%s(): of_iomap fail\n", __func__);
+ 		return;
+ 	}
+ 	warp_io_read32(&infra, WED_PCIE_INT_MASK, &value);
+ 	value |= (1 << 0);
+ 	warp_io_write32(&infra, WED_PCIE_INT_MASK, value);
+ 	iounmap((void *)infra.base_addr);
+-	of_node_put(node);
+ 
+ 	/* pcie interrupt agent control */
+ #ifdef WED_WORK_AROUND_INT_POLL
+@@ -362,28 +382,27 @@
+ 	warp_io_write32(wed, WED_PCIE_INT_CTRL, value);
+ #endif /* WED_WORK_AROUND_INT_POLL */
+ 
+-	/* pcie interrupt control: pola/source selection */
++	/* pcie interrupt control: pola/irq filter/source selection (keep MSI_EN=0 on WED v2) */
+ 	warp_io_read32(wed, WED_PCIE_INT_CTRL, &value);
+-	value |= (1 << WED_PCIE_INT_CTRL_FLD_MSK_EN_POLA);
+-	value |= (idx << WED_PCIE_INT_CTRL_FLD_SRC_SEL);
++	value |= (1 << WED_PCIE_INT_CTRL_FLD_MSK_EN_POLA) |
++		 (1 << WED_PCIE_INT_CTRL_FLD_IRQ_FILTER);
++	value &= ~(0x3 << WED_PCIE_INT_CTRL_FLD_SRC_SEL);
++	value |= ((idx & 0x3) << WED_PCIE_INT_CTRL_FLD_SRC_SEL);
++	value &= ~(1 << WED_PCIE_INT_CTRL_FLD_MSI_EN);
+ 	warp_io_write32(wed, WED_PCIE_INT_CTRL, value);
+-	warp_io_read32(wed, WED_PCIE_INT_CTRL, &value);
+-
+-	warp_io_read32(wed, WED_PCIE_CFG_ADDR_INTM, &value);
+-	warp_io_read32(wed, WED_PCIE_CFG_ADDR_INTS, &value);
+-	warp_io_write32(wed, WED_PCIE_CFG_ADDR_INTM, bus->pcie_intm[idx]);
+-	warp_io_write32(wed, WED_PCIE_CFG_ADDR_INTS, bus->pcie_ints[idx]);
++	if (msi_enable) {
++		warp_io_write32(wed, WED_PCIE_CFG_ADDR_INTM, bus->pcie_msim[idx]);
++		warp_io_write32(wed, WED_PCIE_CFG_ADDR_INTS, bus->pcie_msis[idx]);
++		warp_io_write32(wed, WED_PCIE_INTS_TRIG, bus->pcie_msis_offset);
++	} else {
++		warp_io_write32(wed, WED_PCIE_CFG_ADDR_INTM, bus->pcie_intm[idx]);
++		warp_io_write32(wed, WED_PCIE_CFG_ADDR_INTS, bus->pcie_ints[idx]);
++		warp_io_write32(wed, WED_PCIE_INTS_TRIG, bus->pcie_ints_offset);
++	}
+ 	warp_io_read32(wed, WED_PCIE_CFG_ADDR_INTM, &value);
+ 	warp_io_read32(wed, WED_PCIE_CFG_ADDR_INTS, &value);
+-	/* pcie interrupt status trigger register */
+-	warp_io_write32(wed, WED_PCIE_INTS_TRIG, bus->pcie_ints_offset);
+ 	warp_io_read32(wed, WED_PCIE_INTS_TRIG, &value);
+ 
+-	/* pola setting */
+-	warp_io_read32(wed, WED_PCIE_INT_CTRL, &value);
+-	value |= (1 << WED_PCIE_INT_CTRL_FLD_MSK_EN_POLA);
+-	warp_io_write32(wed, WED_PCIE_INT_CTRL, value);
+-
+ 	return;
+ }
+ 
+@@ -421,7 +440,7 @@
+ 			int idx, bool msi_enable, u32 hif_type)
+ {
+ 	if (hif_type == BUS_TYPE_PCIE)
+-		warp_bus_set_hw_pcie(wed, bus, idx);
++		warp_bus_set_hw_pcie(wed, bus, idx, msi_enable);
+ 	else if (hif_type == BUS_TYPE_AXI)
+ 		warp_bus_set_hw_axi(wed, bus, idx);
+ 	else
+@@ -446,16 +465,20 @@
+ bus_setup(struct warp_bus *bus)
+ {
+ #define PCIE_BASE_ADDR0 0x11280000
+-	bus->pcie_base[0] = PCIE_BASE_ADDR0;
++	u32 i;
+ 
+-	bus->pcie_intm[0] = bus->pcie_base[0] | 0x180;
+-	bus->pcie_ints[0] = bus->pcie_base[0] | 0x184;
++	for (i = 0; i < bus->warp_num; i++) {
++		bus->pcie_base[i] = PCIE_BASE_ADDR0;
+ 
+-	bus->pcie_msim[0] = bus->pcie_base[0] | 0xC08;
+-	bus->pcie_msis[0] = bus->pcie_base[0] | 0xC04;
++		bus->pcie_intm[i] = bus->pcie_base[i] | 0x180;
++		bus->pcie_ints[i] = bus->pcie_base[i] | 0x184;
+ 
+-	/*default valule will run time overlap it*/
+-	bus->wpdma_base[0] = WPDMA_BASE_ADDR0;
++		bus->pcie_msim[i] = bus->pcie_base[i] | 0xC08;
++		bus->pcie_msis[i] = bus->pcie_base[i] | 0xC04;
++
++		/*default valule will run time overlap it*/
++		bus->wpdma_base[i] = WPDMA_BASE_ADDR0;
++	}
+ 
+ 	bus->pcie_ints_offset = (1 << 24);
+ 	bus->pcie_msis_offset = (1 << 8);
+--- a/warp_bm_v2.c
++++ b/warp_bm_v2.c
+@@ -1,9 +1,12 @@
++#include "warp.h"
+ #include "wed.h"
+ #include "warp_bm.h"
+ #include "warp_hw.h"
+ #include "wdma.h"
+ #include <linux/version.h>
+ #include <linux/pci.h>
++#include <linux/mm.h>
++#include <linux/slab.h>
+ 
+ #define DYBM_RX_EXT_POLLING_CNT	(0)//(50) /*50 times of polling approximately cost 5us */
+ #define TX_BM_HTH_DELAY_INT_INTERVAL	2000	/* 2 seconds */
+@@ -32,6 +35,7 @@
+ 	struct wed_bm_group_info *grp = NULL;
+ 	struct list_head *grp_cur = NULL, *pkt_cur = NULL;
+ 
++	spin_lock_bh(&res->bm_lock);
+ 	list_for_each(grp_cur, &res->grp_head) {
+ 		grp = list_entry(grp_cur, struct wed_bm_group_info, list);
+ 
+@@ -83,6 +87,7 @@
+ 		}
+ 	}
+ #endif	/* WED_DYNAMIC_TXBM_SUPPORT */
++	spin_unlock_bh(&res->bm_lock);
+ }
+ 
+ /*
+@@ -256,34 +261,32 @@
+ 	if (!res->des_buf.alloc_va)
+ 		return;
+ 
+-	list_for_each_safe(cur, next, &res->grp_head) {
+-		struct wed_bm_group_info *grp = list_entry(cur, struct wed_bm_group_info, list);
++#ifdef WED_DYNAMIC_TXBM_SUPPORT
++	(void)sw_conf;
++	if (IS_WED_HW_CAP(wed, WED_HW_CAP_DYN_TXBM))
++		del_timer_sync(&res->bm2high_monitor);
++#endif
+ 
+-		if (grp) {
+-			grp_info_free(wed, res, &grp->pkt_head);
+-			list_del(&grp->list);
+-			memset(grp, 0, sizeof(*grp));
+-			warp_os_free_mem(grp);
+-		}
+-	}
++	{
++		LIST_HEAD(free_grps);
+ 
++		spin_lock_bh(&res->bm_lock);
++		list_splice_init(&res->grp_head, &free_grps);
+ #ifdef WED_DYNAMIC_TXBM_SUPPORT
+-	if(IS_WED_HW_CAP(wed, WED_HW_CAP_DYN_TXBM)) {
+-		if (sw_conf->txbm.enable == true)
+-			del_timer_sync(&res->bm2high_monitor);
++		if (IS_WED_HW_CAP(wed, WED_HW_CAP_DYN_TXBM))
++			list_splice_tail_init(&res->budget_head, &free_grps);
++#endif
++		spin_unlock_bh(&res->bm_lock);
+ 
+-		list_for_each_safe(cur, next, &res->budget_head) {
++		list_for_each_safe(cur, next, &free_grps) {
+ 			struct wed_bm_group_info *grp = list_entry(cur, struct wed_bm_group_info, list);
+ 
+-			if (grp) {
+-				grp_info_free(wed, res, &grp->pkt_head);
+-				list_del(&grp->list);
+-				memset(grp, 0, sizeof(*grp));
+-				warp_os_free_mem(grp);
+-			}
++			grp_info_free(wed, res, &grp->pkt_head);
++			list_del(&grp->list);
++			memset(grp, 0, sizeof(*grp));
++			warp_os_free_mem(grp);
+ 		}
+ 	}
+-#endif	/* WED_DYNAMIC_TXBM_SUPPORT */
+ 
+ 	if (res->tx_page.va) {
+ 		page = virt_to_page(res->tx_page.va);
+@@ -422,19 +425,28 @@
+ 
+ 		if (grp_info == NULL) {
+ 			warp_dbg(WARP_DBG_ERR, "%s(): allocate group %d info fail!\n", __func__, i);
++			break;
+ 		} else {
+ 			grp_info->skb_id_start = i*res->bm_grp_sz;
+ 			INIT_LIST_HEAD(&grp_info->pkt_head);
+ 
+ 			if (grp_info_alloc(wed, res, grp_info->skb_id_start, res->bm_grp_sz, &grp_info->pkt_head) < 0) {
++				warp_os_free_mem(grp_info);
+ 				res->dybm_stat.budget_refill_failed++;
+ 				warp_dbg(WARP_DBG_ERR, "%s(): allocate packet %d info fail!\n", __func__, i);
++				break;
+ 			} else {
++				u32 added_grps = 0;
+ 				grp_buf_init(wed, res, &grp_info->pkt_head);
+ 
++				spin_lock_bh(&res->bm_lock);
+ 				list_add_tail(&grp_info->list, &res->budget_head);
+ 				warp_dbg(WARP_DBG_INF, "%s(): budge extend with group %u!\n", __func__, grp_info->skb_id_start);
+ 				res->budget_grp++;
++				added_grps = 1;
++				res->dybm_stat.budget_refill += added_grps;
++				res->pkt_num += added_grps * res->bm_grp_sz;
++				spin_unlock_bh(&res->bm_lock);
+ 			}
+ 		}
+ 	}
+@@ -444,8 +456,7 @@
+ 	after = sched_clock();
+ #endif	/* WARP_DVT */
+ 	if (quota) {
+-		res->dybm_stat.budget_refill += (i-res->pkt_num/res->bm_grp_sz);
+-		res->pkt_num += (i-res->pkt_num/res->bm_grp_sz)*res->bm_grp_sz;
++		/* pkt_num and budget_refill are updated per group atomically under bm_lock */
+ 		warp_dbg(WARP_DBG_INF, "%s(): Enlarge %d group(s)!\n", __func__, quota);
+ #ifdef WARP_DVT
+ 		warp_dbg(WARP_DBG_OFF, "%s(): process time: %ld us\n", __func__, (after-now)/1000);
+@@ -464,23 +475,30 @@
+ 	u32 quota = 0;
+ 	struct wed_entry *wed = (struct wed_entry *)data;
+ 	struct wed_buf_res *res = &wed->res_ctrl.tx_ctrl.res;
+-	struct wed_bm_group_info *grp_info = list_last_entry(&res->budget_head, struct wed_bm_group_info, list);
++	struct wed_bm_group_info *grp_info;
++	LIST_HEAD(free_list);
+ 
++	spin_lock_bh(&res->bm_lock);
+ 	if (res->budget_grp > wed->sw_conf->txbm.budget_limit) {
+ 		quota = res->budget_grp - wed->sw_conf->txbm.budget_limit;
+-		res->dybm_stat.budget_release += quota;
+-		res->pkt_num -= quota*res->bm_grp_sz;
+-
+ 		warp_dbg(WARP_DBG_INF, "%s(): Release %d group(s)!\n", __func__, quota);
+ 	}
+ 
+-	while(quota > 0 && grp_info != NULL) {
+-			list_del(&grp_info->list);
+-			grp_info_free(wed, res, &grp_info->pkt_head);
+-			warp_os_free_mem(grp_info);
+-			res->budget_grp--;
+-			quota--;
+-			grp_info = list_last_entry(&res->budget_head, struct wed_bm_group_info, list);
++	while (quota > 0 && !list_empty(&res->budget_head)) {
++		grp_info = list_last_entry(&res->budget_head, struct wed_bm_group_info, list);
++		list_move_tail(&grp_info->list, &free_list);
++		res->budget_grp--;
++		res->dybm_stat.budget_release++;
++		res->pkt_num -= res->bm_grp_sz;
++		quota--;
++	}
++	spin_unlock_bh(&res->bm_lock);
++
++	while (!list_empty(&free_list)) {
++		grp_info = list_first_entry(&free_list, struct wed_bm_group_info, list);
++		list_del(&grp_info->list);
++		grp_info_free(wed, res, &grp_info->pkt_head);
++		warp_os_free_mem(grp_info);
+ 	}
+ }
+ 
+@@ -488,23 +506,22 @@
+ *
+ */
+ static int
+-bm_buf_extend(struct wed_entry *wed, u32 grp_num)
++bm_buf_extend_locked(struct wed_entry *wed, u32 grp_num)
+ {
+ 	int ret = -1;
+ 	struct wed_tx_ctrl *tx_ctrl = &wed->res_ctrl.tx_ctrl;
+ 	struct wed_buf_res *res = &tx_ctrl->res;
+-	struct wed_bm_group_info *grp_info = list_first_entry(&res->budget_head, struct wed_bm_group_info, list);
++	struct wed_bm_group_info *grp_info;
+ 
+ 	if (!list_empty(&res->budget_head)) {
+ 		warp_dbg(WARP_DBG_INF, "%s(): Occupy %d group(s) from budge!\n", __func__, grp_num);
+ 
+-		while (grp_num > 0 && grp_info != NULL) {
++		while (grp_num > 0 && !list_empty(&res->budget_head)) {
++			grp_info = list_first_entry(&res->budget_head, struct wed_bm_group_info, list);
+ 			list_move(&grp_info->list, &res->grp_head);
+ 			grp_num--;
+ 			res->bm_vld_grp++;
+ 			res->budget_grp--;
+-			grp_info = list_first_entry(&res->budget_head, struct wed_bm_group_info, list);
+-
+ 		}
+ 
+ 		if (res->bm_vld_grp > res->dybm_stat.max_vld_grp)
+@@ -522,27 +539,24 @@
+ *
+ */
+ static void
+-bm_buf_reduce(struct wed_entry *wed, u32 grp_num)
++bm_buf_reduce_locked(struct wed_entry *wed, u32 grp_num)
+ {
+ 	struct wed_tx_ctrl *tx_ctrl = &wed->res_ctrl.tx_ctrl;
+ 	struct wed_buf_res *res = &tx_ctrl->res;
+-	struct wed_bm_group_info *grp_info = list_first_entry(&res->grp_head, struct wed_bm_group_info, list);
++	struct wed_bm_group_info *grp_info;
+ 
+ 	warp_dbg(WARP_DBG_INF, "%s(): Recycle %d group(s) from budge!\n", __func__, grp_num);
+ 
+-	while (grp_num > 0 && grp_info != NULL) {
+-
++	while (grp_num > 0 && !list_empty(&res->grp_head)) {
++		grp_info = list_first_entry(&res->grp_head, struct wed_bm_group_info, list);
+ 		list_move(&grp_info->list, &res->budget_head);
+ 		grp_num--;
+ 		res->bm_vld_grp--;
+ 		res->budget_grp++;
+-		grp_info = list_first_entry(&res->grp_head, struct wed_bm_group_info, list);
+ 		warp_dbg(WARP_DBG_INF, "%s(): Recycle grp of %u to budge pool!\n", __func__, grp_info->skb_id_start);
+ 	}
+ 
+-	if (res->dybm_stat.min_vld_grp == 0)
+-		res->dybm_stat.min_vld_grp = res->bm_vld_grp;
+-	else if (res->bm_vld_grp < res->dybm_stat.min_vld_grp)
++	if (res->bm_vld_grp < res->dybm_stat.min_vld_grp)
+ 		res->dybm_stat.min_vld_grp = res->bm_vld_grp;
+ 
+ 	wed->tbuf_free_times++;
+@@ -554,7 +568,7 @@
+ void
+ buf_free_task(struct wed_entry *wed)
+ {
+-	struct wed_buf_res *res = &wed->res_ctrl.tx_ctrl.res;
++	struct wed_buf_res *res;
+ 	u32 reduce_grp = 0, value = 0;
+ 
+ 	if (wed == NULL) {
+@@ -562,8 +576,10 @@
+ 		return;
+ 	}
+ 
++	res = &wed->res_ctrl.tx_ctrl.res;
+ 	value = warp_get_recycle_grp_idx(wed);
+ 
++	spin_lock_bh(&res->bm_lock);
+ 	/* turn on low buffer interrupt	*/
+ 	if (res->dybm_stat.off_low_buf_int == true) {
+ 		res->dybm_stat.off_low_buf_int = false;
+@@ -585,7 +601,7 @@
+ 	if (reduce_grp) {
+ 		warp_dbg(WARP_DBG_INF, "%s(): recycle index:0x%x, rsv_group:0x%x, vld_group:0x%x, reduce:%d\n",
+ 				 __func__, value, res->bm_rsv_grp, res->bm_vld_grp, reduce_grp);
+-		bm_buf_reduce(wed, reduce_grp);
++		bm_buf_reduce_locked(wed, reduce_grp);
+ 		warp_bfm_update_hw(wed, true);
+ 		warp_dbg(WARP_DBG_INF, "%s(): update packet num:%d\n", __func__, res->pkt_num);
+ 
+@@ -604,6 +620,7 @@
+ 		warp_dbg(WARP_DBG_INF, "%s(): packet num remain:%d\n", __func__, res->pkt_num);
+ 		res->dybm_stat.shk_unhanlded++;
+ 	}
++	spin_unlock_bh(&res->bm_lock);
+ }
+ 
+ /*
+@@ -617,6 +634,7 @@
+ 	u32 tkn_quota = 0, value= 0;
+ 
+ 	value = warp_get_recycle_grp_idx(wed);
++	spin_lock_bh(&res->bm_lock);
+ 	if (res->recycle_grp_idx == value) {
+ 		warp_dbg(WARP_DBG_INF, "%s(): recycle idx:%d is not changed!\n", __func__, value);
+ 	} else
+@@ -627,7 +645,7 @@
+ 	warp_dbg(WARP_DBG_INF, "%s(): old packet num:%d\n", __func__, res->pkt_num);
+ 
+ 	if (res->budget_grp >= wed->sw_conf->txbm.alt_quota) {
+-		if (bm_buf_extend(wed, wed->sw_conf->txbm.alt_quota) == 0) {
++		if (bm_buf_extend_locked(wed, wed->sw_conf->txbm.alt_quota) == 0) {
+ 			warp_bfm_update_hw(wed, false);
+ 
+ 			tkn_quota = (res->token_num - (res->tkn_vld_grp*res->tkn_grp_sz));
+@@ -673,11 +691,11 @@
+ 		res->dybm_stat.off_low_buf_int = true;
+ 		warp_dbg(WARP_DBG_INF, "%s(): buf_low chage to %d!, disable interrupt\n", __func__, value);
+ 	}
+-done:
+ 	if (res->dybm_stat.off_low_buf_int == true)
+ 		dybm_eint_ctrl(wed, false, WARP_DYBM_EINT_BM_L);
+ 	else
+ 		dybm_eint_ctrl(wed, true, WARP_DYBM_EINT_BM_L);
++	spin_unlock_bh(&res->bm_lock);
+ }
+ 
+ /*
+@@ -692,6 +710,7 @@
+ 	u32 buf_lmt = 0, tkn_quota = 0;
+ 	unsigned long now = jiffies;
+ 
++	spin_lock_bh(&res->bm_lock);
+ 	tkn_quota = (res->token_num - (res->tkn_vld_grp*res->tkn_grp_sz));
+ 
+ 	if (tkn_quota) {
+@@ -716,7 +735,7 @@
+ 		warp_dbg(WARP_DBG_INF, "%s(): old packet num:%d\n", __func__, res->pkt_num);
+ 
+ 		if (size <= buf_lmt) {
+-			if (bm_buf_extend(wed, wed->sw_conf->txbm.alt_quota) == 0) {
++			if (bm_buf_extend_locked(wed, wed->sw_conf->txbm.alt_quota) == 0) {
+ 				warp_bfm_update_hw(wed, false);
+ 				warp_dbg(WARP_DBG_INF, "%s(): update packet num:%d(+%d packets/%d group)\n",
+ 						 __func__, res->pkt_num, wed->sw_conf->txbm.alt_quota*res->bm_grp_sz, wed->sw_conf->txbm.alt_quota);
+@@ -729,6 +748,7 @@
+ 		} else
+ 			warp_dbg(WARP_DBG_INF, "%s(): memory required exceed capability! dismissed!\n", __func__);
+ 	}
++	spin_unlock_bh(&res->bm_lock);
+ 
+ 	warp_dbg(WARP_DBG_INF, "%s(): process time:%ld(%ld-%ld)\n",
+ 				 __func__, jiffies-now, jiffies, now);
+@@ -836,6 +856,7 @@
+ 	struct wed_buf_res *res = &tx_ctrl->res;
+ 	struct sw_conf_t *sw_conf = wed->sw_conf;
+ 	u32 init_grp = 0;
++	spin_lock_init(&res->bm_lock);
+ 	/*tx resource allocate*/
+ 	/* H/W capability */
+ 	res->tkn_max_grp = 0x40;	/* 64 groups, 8192 tokens */
+@@ -943,6 +964,14 @@
+ 	struct wed_rx_bm_res *res = &rx_ctrl->res;
+ 	struct pci_dev *wdev = res->hif_dev;
+ 
++	if (dma_cb->rx_token_owned) {
++		struct warp_bm_rxdmad *dmad = (struct warp_bm_rxdmad *)dma_cb->alloc_va;
++
++		if (dmad &&
++		    wed_release_rx_token(wed, (le32_to_cpu(dmad->token) >> RX_TOKEN_ID_SHIFT)) == 0)
++			dma_cb->rx_token_owned = false;
++	}
++
+ 	if (!dma_cb->rx_token_owned && dma_cb->pkt) {
+ 		if (wdev && dma_cb->pkt_pa &&
+ 		    !dma_mapping_error(&wdev->dev, dma_cb->pkt_pa))
+@@ -1140,10 +1169,14 @@
+ 		u32 tkn_rx_id = 0;
+ 		struct warp_bm_rxdmad *dmad = NULL;
+ 
++		if (!cb[pkt_idx].rx_token_owned)
++			continue;
++
+ 		dmad = (struct warp_bm_rxdmad *)cb[pkt_idx].alloc_va;
+-		tkn_rx_id = (dmad->token >> RX_TOKEN_ID_SHIFT);
++		tkn_rx_id = (le32_to_cpu(dmad->token) >> RX_TOKEN_ID_SHIFT);
+ 		/* register packet information once switch DMAD bwtween host/warp */
+ 		if (wed_release_rx_token(wed, tkn_rx_id) == 0) {
++			cb[pkt_idx].rx_token_owned = false;
+ #ifdef WARP_DVT
+ 			if (pkt_idx == 0)
+ 				warp_dbg(WARP_DBG_OFF, "%s(): deinit bm rx ring start w/ token:%d\n",
+@@ -1181,7 +1214,7 @@
+ 		dmad = (struct warp_bm_rxdmad *)cb[pkt_idx].alloc_va;
+ 		/* register packet information once switch DMAD bwtween host/warp */
+ 		if (wed_acquire_rx_token(wed, &cb[pkt_idx], &tkn_rx_id) == 0) {
+-			WRITE_ONCE(dmad->token, (tkn_rx_id << RX_TOKEN_ID_SHIFT));
++			WRITE_ONCE(dmad->token, cpu_to_le32(tkn_rx_id << RX_TOKEN_ID_SHIFT));
+ #ifdef WARP_DVT
+ 			if (pkt_idx == 0)
+ 				warp_dbg(WARP_DBG_OFF, "%s(): init bm rx ring[%d][%d] start w/ token:%d\n",
+@@ -1267,6 +1300,7 @@
+ 	ring->head = NULL;
+ 
+ 	if (wed_rx_bm_token_init(wed, idx, res, res->ring_len) < 0) {
++		wed_rx_bm_token_deinit(wed, ring, res->ring_len);
+ 		ret = -1;
+ 		goto err_free_cell;
+ 	}
+@@ -1277,10 +1311,14 @@
+ 	if (dma_mapping_error(&wed->pdev->dev, desc->alloc_pa)) {
+ 		warp_dbg(WARP_DBG_ERR, "%s(): FATAL, DMA map ERROR, %p\n", __func__, desc->alloc_va);
+ 		wed_rx_bm_token_deinit(wed, ring, res->ring_len);
++		desc->alloc_pa = 0;
+ 		ret = -1;
+ 		goto err_free_cell;
+ 	}
+ 
++	for (i = 0; i < res->ring_len; i++)
++		ring->cell[i].alloc_pa = desc->alloc_pa + (i * ring->cell[i].alloc_size);
++
+ 	ret = 0;
+ 	goto err;
+ 
+@@ -1961,6 +1999,7 @@
+ 			warp_dbg(WARP_DBG_ERR, "%s(): init rx bm token faild\n", __func__);
+ 			goto err;
+ 		}
++		dma_wmb();
+ 
+ #if defined(WED_DYNAMIC_RXBM_SUPPORT)
+ 		if (IS_WED_HW_CAP(wed, WED_HW_CAP_DYN_RXBM)) {
+@@ -2002,13 +2041,12 @@
+ 					warp_dbg(WARP_DBG_ERR, "%s(): init rx extra bm rx ring faild\n", __func__);
+ 					goto err;
+ 				}
++				rx_ctrl->budget_tail_idx++;
+ #ifdef WARP_DVT
+ 				warp_dbg(WARP_DBG_OFF, "%s(): pre-allocate budget w/ extra ring[%d]!\n",
+ 						 __func__, budget_idx);
+ #endif	/* WARP_DVT */
+ 			}
+-
+-			rx_ctrl->budget_tail_idx += prealloc_rings;
+ #ifdef EXTEND_POLLING
+ 			spin_lock_init(&rx_ctrl->recy_lock);
+ 			timer_setup(&res->extend_monitor, rxbm_free_cache_handler, 0);
+--- a/warp_bus.c	2026-11-26 22:04:55.142050643 +0800
++++ b/warp_bus.c	2026-11-27 03:15:52.880135089 +0800
+@@ -117,6 +117,9 @@
+ {
+ 	u32 size = 0;
+ 
++	if (!bus->warp_num)
++		return -ENODEV;
++
+ 	/* allocate memory according to warp number */
+ 	size = sizeof(u32) * bus->warp_num;
+ 	if (warp_os_alloc_mem((unsigned char **)&bus->pcie_base, size, GFP_ATOMIC) || !bus->pcie_base)
+--- a/warp.h	2026-11-26 22:04:55.141570240 +0800
++++ b/warp.h	2026-11-27 03:15:52.880033978 +0800
+@@ -30,6 +30,15 @@
+ #ifdef CONFIG_WARP_CCIF_SUPPORT
+ #include "mcu/warp_ccif.h"
+ #endif
++#include <linux/mutex.h>
++
++enum warp_ring_state {
++	WARP_RING_DOWN = 0,
++	WARP_RING_STARTING,
++	WARP_RING_READY,
++	WARP_RING_STOPPING,
++	WARP_RING_FAILED,
++};
+ 
+ struct warp_cfg {
+ 	char atc_en; /*address translate control enable*/
+@@ -48,6 +57,8 @@
+ 	struct wifi_entry wifi;
+ 	struct platform_driver pdriver;
+ 	char drv_name[MAX_NAME_SIZE];
++	struct mutex state_lock;
++	enum warp_ring_state ring_state;
+ 	spinlock_t ring_lock;
+ 	bool irq_gated;
+ 	struct wdma_entry wdma;
+--- a/warp_main.c	2026-11-26 22:04:55.142191623 +0800
++++ b/warp_main.c	2026-11-27 03:15:52.882738091 +0800
+@@ -156,7 +156,8 @@
+ 	struct warp_ctrl *warp_ctrl = warp_ctrl_get();
+ 
+ 	spin_lock(&warp_ctrl->warp_lock);
+-	warp_ctrl->warp_ref--;
++	if (warp_ctrl->warp_ref > 0)
++		warp_ctrl->warp_ref--;
+ 	spin_unlock(&warp_ctrl->warp_lock);
+ }
+ 
+@@ -437,6 +438,8 @@
+ 	/*wo interface initial*/
+ #ifdef WED_RX_D_SUPPORT
+ 	ret = woif_init(warp, bus);
++#else
++	ret = 0;
+ #endif
+ 
+ 	if (ret < 0) {
+@@ -449,10 +452,14 @@
+ 			warp_wo_pc_lr_cr_dump(warp->idx);
+ 		}
+ 		warp_dbg(WARP_DBG_ERR, "%s()======WO PC LR dump======\n", __func__);
++		goto err_woif;
+ 	}
+ 	warp_dbg(WARP_DBG_INF, "%s(): platform device probe is done\n", __func__);
+ 	return 0;
+ 
++err_woif:
++	wdma_entry_proc_exit(warp, wdma);
++	wdma_exit(pdev, wdma);
+ err_wdma:
+ #ifdef WED_RX_D_SUPPORT
+ 	rxbm_proc_exit(warp, wed);
+@@ -541,6 +548,8 @@
+ 	warp->idx = idx;
+ 	warp->pdev = NULL;
+ 	warp->slot_id = wed_get_slot_map(idx);
++	mutex_init(&warp->state_lock);
++	warp->ring_state = WARP_RING_DOWN;
+ 	spin_lock_init(&warp->ring_lock);
+ 	warp->irq_gated = true;
+ 	memset(&warp->wifi, 0, sizeof(struct wifi_entry));
+@@ -744,6 +753,7 @@
+ 		sw_conf->rxbm.max_group = num;
+ 	}
+ 
++	of_node_put(node);
+ 	return 0;
+ }
+ 
+@@ -918,10 +928,15 @@
+ 
+ 		if (entry->woif.wo_ctrl.cur_state != WO_STATE_UNDEFINED) {
+ 			warp_whole_chip_wo_reset();
+-			warp_wo_set_apsrc_idle(entry->idx);
+ 			break;
+ 		}
+ 	}
++	for (i = 0; i < warp_ctrl->warp_num; i++) {
++		struct warp_entry *entry = &warp_ctrl->entry[i];
++
++		if (entry->woif.wo_ctrl.cur_state != WO_STATE_UNDEFINED)
++			warp_wo_set_apsrc_idle(entry->idx);
++	}
+ }
+ 
+ /*
+@@ -1093,8 +1108,18 @@
+ 	if (!warp)
+ 		return;
+ 
++	mutex_lock(&warp->state_lock);
++	warp->ring_state = WARP_RING_STOPPING;
++	mutex_unlock(&warp->state_lock);
++
+ 	platform_driver_unregister(&warp->pdriver);
++
++	mutex_lock(&warp->state_lock);
++	warp->ring_state = WARP_RING_DOWN;
++	mutex_unlock(&warp->state_lock);
++
+ 	warp_entry_release(warp);
++	warp_decrease_ref();
+ 	warp_entry_proc_exit(warp_ctrl, warp);
+ 	warp_dbg(WARP_DBG_OFF, "%s(): warp entry clear done!!\n", __func__);
+ }
+@@ -1113,7 +1138,15 @@
+ 	struct warp_bus *bus = warp_bus_get();
+ 
+ 	if (check_and_update_warp(&warp, &wed, &wdma, &wifi, priv_data) == false)
+-		goto end;
++		return 0;
++
++	mutex_lock(&warp->state_lock);
++	if (warp->ring_state == WARP_RING_READY ||
++	    warp->ring_state == WARP_RING_STARTING) {
++		mutex_unlock(&warp->state_lock);
++		return 0;
++	}
++	warp->ring_state = WARP_RING_STARTING;
+ 
+ #ifdef WED_INTER_AGENT_SUPPORT
+ 	warp_dbg(WARP_DBG_INF, "%s(): wed:%p, wdma:%p, wifi:%p\n", __func__, wed, wdma,
+@@ -1169,7 +1202,8 @@
+ 	warp_eint_init_hw(wed);
+ 	warp_eint_ctrl_hw(wed, true);
+ #endif
+-end:
++	warp->ring_state = WARP_RING_READY;
++	mutex_unlock(&warp->state_lock);
+ 	return 0;
+ 
+ #if defined(WED_RX_D_SUPPORT) && defined(CONFIG_WED_HW_RRO_SUPPORT)
+@@ -1187,8 +1221,9 @@
+ #endif
+ 	wed_rx_bm_exit(wed);
+ err_rxbm:
+-	warp_decrease_ref();
+ #endif
++	warp->ring_state = WARP_RING_FAILED;
++	mutex_unlock(&warp->state_lock);
+ 	return -1;
+ }
+ EXPORT_SYMBOL(warp_ring_init);
+@@ -1207,14 +1242,21 @@
+ 	struct wdma_entry *wdma;
+ 
+ 	if (check_and_update_warp(&warp, &wed, &wdma, &wifi, priv_data) == false)
+-		goto end;
++		return;
++
++	mutex_lock(&warp->state_lock);
++	if (warp->ring_state == WARP_RING_DOWN ||
++	    warp->ring_state == WARP_RING_STOPPING) {
++		mutex_unlock(&warp->state_lock);
++		return;
++	}
++	warp->ring_state = WARP_RING_STOPPING;
+ 
+ 	if (warp->cfg.atc_en) {
+ 		wifi_chip_atc_set(wifi, false);
+ 		warp_atc_set_hw(wifi, bus, warp->idx, false);
+ 	}
+ 
+-	warp_decrease_ref();
+ 	/*flush all hw path*/
+ 	wifi_tx_tuple_reset(wifi);
+ 	{
+@@ -1242,9 +1284,9 @@
+ 		unregist_ul_dybm_task(wed);
+ #endif	/* WED_DYNAMIC_RXBM_SUPPORT */
+ 	wed_rx_bm_exit(wed);
++	warp->ring_state = WARP_RING_DOWN;
++	mutex_unlock(&warp->state_lock);
+ #endif	/* WED_INTER_AGENT_SUPPORT */
+-end:
+-	return;
+ }
+ EXPORT_SYMBOL(warp_ring_exit);
+ 
+@@ -1384,8 +1426,9 @@
+ 	struct wed_entry *wed;
+ 
+ 	if (check_and_update_warp(&warp, &wed, &wdma, &wifi, priv_data) == false)
+-		goto end;
++		return;
+ 
++	mutex_lock(&warp->state_lock);
+ 	warp_dbg(WARP_DBG_INF, "%s(): status=%d\n", __func__, ser_status);
+ 
+ 	switch (ser_status) {
+@@ -1412,12 +1455,18 @@
+ 	case WIFI_ERR_RECOV_STOP_IDLE_DONE: {
+ 		unsigned long flags;
+ 
++		if (warp->cfg.atc_en) {
++			wifi_chip_atc_set(wifi, true);
++			warp_atc_set_hw(wifi, bus, warp->idx, true);
++		}
++
+ 		spin_lock_irqsave(&warp->ring_lock, flags);
+ 		WRITE_ONCE(warp->irq_gated, false);
+ 		spin_unlock_irqrestore(&warp->ring_lock, flags);
+ 
+ 		warp_int_ctrl_hw(wed, wifi, wdma, ALL_INT_AGENT,
+ 				true, bus->pcie_ints_offset, warp->idx);
++		warp_eint_ctrl_hw(wed, true);
+ 	}
+ 	break;
+ 
+@@ -1433,6 +1482,10 @@
+ 		if (wed->irq)
+ 			synchronize_irq(wed->irq);
+ 
++#ifdef WED_DYNAMIC_TXBM_SUPPORT
++		if (IS_WED_HW_CAP(wed, WED_HW_CAP_DYN_TXBM))
++			del_timer_sync(&wed->res_ctrl.tx_ctrl.res.bm2high_monitor);
++#endif
+ 		/*flush all hw path and reset HW before ring/BM teardown*/
+ 		wifi_tx_tuple_reset(wifi);
+ 		rst_ret = warp_reset_hw(wed, WARP_RESET_IDX_ONLY);
+@@ -1452,6 +1505,7 @@
+ 			unregist_ul_dybm_task(wed);
+ #endif
+ 		wed_rx_bm_exit(wed);
++		warp->ring_state = WARP_RING_DOWN;
+ #endif
+ 	}
+ 	break;
+@@ -1461,8 +1515,7 @@
+ 		warp_dbg(WARP_DBG_INF, "%s(): status=%d, do nothing\n", __func__, ser_status);
+ 		break;
+ 	}
+-end:
+-	return;
++	mutex_unlock(&warp->state_lock);
+ }
+ EXPORT_SYMBOL(warp_ser_handler);
+ 
+@@ -1476,6 +1529,7 @@
+ 	struct warp_entry *warp;
+ 	struct warp_ctrl *warp_ctrl = warp_ctrl_get();
+ 	struct wifi_entry *wifi;
++	struct warp_bus *bus = warp_bus_get();
+ 	struct wed_entry *wed;
+ 	struct wdma_entry *wdma;
+ 	struct platform_device *pdev;
+@@ -1488,11 +1542,27 @@
+ 		goto err;
+ 	}
+ 
++	mutex_lock(&warp->state_lock);
++	warp->ring_state = WARP_RING_STOPPING;
+ 	wifi = &warp->wifi;
+ 	wed = &warp->wed;
+ 	wdma = &warp->wdma;
+ 	pdev = warp->pdev;
+ 
++	{
++		unsigned long flags;
++
++		spin_lock_irqsave(&warp->ring_lock, flags);
++		WRITE_ONCE(warp->irq_gated, true);
++		spin_unlock_irqrestore(&warp->ring_lock, flags);
++	}
++	warp_eint_ctrl_hw(wed, false);
++	warp_int_ctrl_hw(wed, wifi, wdma, ALL_INT_AGENT,
++			  false, bus->pcie_ints_offset, warp->idx);
++	if (wed->irq)
++		synchronize_irq(wed->irq);
++	warp_bus_reset_hw(wed, bus, warp->idx);
++
+         /*** do warp_remove()'s concept, start ***/
+ 
+ 	/*remove wifi related setting*/
+@@ -1531,6 +1601,9 @@
+ //      memset(&warp->pdriver, 0, sizeof(warp->pdriver));
+ 
+ 	/*** do warp_entrl_release()'s concept, end ***/
++	warp->ring_state = WARP_RING_DOWN;
++	mutex_unlock(&warp->state_lock);
++	warp_decrease_ref();
+ 	warp_entry_proc_exit(warp_ctrl, warp);
+ 
+ 	warp_dbg(WARP_DBG_ERR, "%s(), end\n", __func__);
+@@ -1639,6 +1712,8 @@
+ 	/*wo interface initial*/
+ #ifdef WED_RX_D_SUPPORT
+ 	ret = woif_init(warp, bus);
++#else
++	ret = 0;
+ #endif
+ 
+ 	if (ret < 0) {
+@@ -1651,10 +1726,14 @@
+ 			warp_wo_pc_lr_cr_dump(warp->idx);
+ 		}
+ 		warp_dbg(WARP_DBG_ERR, "%s()======WO PC LR dump======\n", __func__);
++		goto err_woif;
+ 	}
+ 
+ 	return 0;
+ 
++err_woif:
++	wdma_entry_proc_exit(warp, wdma);
++	wdma_exit(pdev, wdma);
+ err_wdma:
+ #ifdef WED_RX_D_SUPPORT
+ 	rxbm_proc_exit(warp, wed);
+@@ -1683,8 +1762,9 @@
+ 		warp_dbg(WARP_DBG_ERR,
+ 			"%s(): can't acquire a new warp entry since full! priv_data: %p\n", __func__,
+ 				wifi->hw.priv);
+-		goto err;
++		goto err_null;
+ 	}
++	mutex_lock(&warp->state_lock);
+ 	/*assign wifi ops*/
+ 	wifi->ops = ops;
+ 	warp->wifi = *wifi;
+@@ -1694,17 +1774,22 @@
+ 
+ 	if (!warp->pdriver.driver.name) {
+ 		warp_dbg(WARP_DBG_ERR, "%s(), no warp in pdriver\n", __func__);
+-		goto err;
++		goto err_ref;
+ 	}
+ 
+ 	ret = warp_gen4m_resume_sub(warp);
+ 	if (ret < 0)
+-		goto err;
++		goto err_ref;
+ 
++	mutex_unlock(&warp->state_lock);
+ 	return 0;
+-err:
++err_ref:
++	warp_decrease_ref();
++	warp_entry_proc_exit(warp_ctrl, warp);
++	mutex_unlock(&warp->state_lock);
++err_null:
+ 	warp_dbg(WARP_DBG_ERR, "%s(): error happens.\n",__func__);
+-        return -1;
++	return -1;
+ 
+ }
+ EXPORT_SYMBOL(warp_gen4m_resume_handler);
+--- a/warp_wifi.c	2026-11-26 22:04:55.143007467 +0800
++++ b/warp_wifi.c	2026-11-26 22:40:56.052165168 +0800
+@@ -121,6 +121,8 @@
+ 		 idx, info->ppe_entry, info->csrn);
+ 
+ 	skb = (struct sk_buff *)info->pkt;
++	if (!skb || !skb->head)
++		return;
+ 
+ 	if (IS_SPACE_AVAILABLE_HEAD(skb)) {
+ 		if (idx == 2)
+@@ -146,55 +148,43 @@
+ 	memset(info, 0, sizeof(*info));
+ 	wifi->ops->txinfo_wrapper(tx_info, info);
+ 
+-	if (ra_sw_nat_hook_tx) {
+-		struct sk_buff *skb = (struct sk_buff *)info->pkt;
+-		if (!info->pkt) {
+-			warp_dbg(WARP_DBG_ERR, "%s():info->pkt is NULL!!!!\n", __func__);
+-			return -EFAULT;
+-		}
+-		if (!skb->head) {
+-			warp_dbg(WARP_DBG_ERR, "%s():skb->head is NULL!!!!\n", __func__);
+-			return -EFAULT;
+-		}
+-		if (IS_SPACE_AVAILABLE_HEAD(skb) &&
+-		    (FOE_AI(skb) == HIT_UNBIND_RATE_REACH)) {
+-			/*WDMA idx*/
+-			FOE_WDMA_ID(skb) = idx;
+-			/*Ring idx*/
+-			FOE_RX_ID(skb) = info->ringidx;
+-			/*wtable Idx*/
+-			FOE_WC_ID(skb) = info->wcid;
+-			/*Bssidx*/
+-			FOE_BSS_ID(skb) = info->bssidx;
+-		}
+-		if (IS_SPACE_AVAILABLE_TAIL(skb) &&
+-		    (FOE_AI_TAIL(skb) == HIT_UNBIND_RATE_REACH)) {
+-			/*WDMA idx*/
+-			FOE_WDMA_ID_TAIL(skb) = idx;
+-			/*Ring idx*/
+-			FOE_RX_ID_TAIL(skb) = info->ringidx;
+-			/*wtable Idx*/
+-			FOE_WC_ID_TAIL(skb) = info->wcid;
+-			/*Bssidx*/
+-			FOE_BSS_ID_TAIL(skb) = info->bssidx;
+-		}
+-		/*use port for specify which hw_nat architecture*/
+-		if (ra_sw_nat_hook_tx) {
+-			if (WARP_DBG_INF <= warp_log_get() &&
+-			    IS_SPACE_AVAILABLE_HEAD(skb) &&
++	{
++		int (*hook_tx)(struct sk_buff *, int) = READ_ONCE(ra_sw_nat_hook_tx);
++
++		if (hook_tx) {
++			struct sk_buff *skb = (struct sk_buff *)info->pkt;
++
++			if (!info->pkt) {
++				warp_dbg(WARP_DBG_ERR, "%s():info->pkt is NULL!!!!\n", __func__);
++				return -EFAULT;
++			}
++			if (!skb->head) {
++				warp_dbg(WARP_DBG_ERR, "%s():skb->head is NULL!!!!\n", __func__);
++				return -EFAULT;
++			}
++			if (IS_SPACE_AVAILABLE_HEAD(skb) &&
++			    FOE_TAG_PROTECT(skb) == TAG_PROTECT &&
+ 			    (FOE_AI(skb) == HIT_UNBIND_RATE_REACH)) {
++				/*WDMA idx*/
++				FOE_WDMA_ID(skb) = idx;
++				/*Ring idx*/
++				FOE_RX_ID(skb) = info->ringidx;
++				/*wtable Idx*/
++				FOE_WC_ID(skb) = info->wcid;
++				/*Bssidx*/
++				FOE_BSS_ID(skb) = info->bssidx;
+ 				warp_dbg(WARP_DBG_INF, "%s(): WDMAID: %d,RingID: %d, Wcid: %d, Bssid: %d\n",
+-					__func__,
++					 __func__,
+ 					 FOE_WDMA_ID(skb), FOE_RX_ID(skb), FOE_WC_ID(skb), FOE_BSS_ID(skb));
+ 			}
+-			if (ra_sw_nat_hook_tx(skb, wdma_rx_port) != 1) {
++			/*use port for specify which hw_nat architecture*/
++			if (hook_tx(skb, wdma_rx_port) != 1)
+ 				wifi->ops->txinfo_set_drop(tx_info);
+-			}
+-		}
+ #ifdef CONFIG_WARP_DBG_SUPPORT
+-		if (WARP_DBG_INF <= warp_log_get())
+-			wifi_dump_skb(idx, info, skb);
++			if (WARP_DBG_INF <= warp_log_get())
++				wifi_dump_skb(idx, info, skb);
+ #endif /*CONFIG_WARP_DBG_SUPPORT*/
++		}
+ 	}
+ 	return 0;
+ }
+@@ -230,7 +220,8 @@
+ wifi_tx_ring_info_dump(struct wifi_entry *wifi, unsigned char ring_id,
+ 		       unsigned int idx)
+ {
+-	wifi->ops->tx_ring_info_dump(wifi, ring_id, idx);
++	if (wifi && wifi->ops && wifi->ops->tx_ring_info_dump && wifi->hw.priv)
++		wifi->ops->tx_ring_info_dump(wifi->hw.priv, ring_id, idx);
+ }
+ 
+ /*
+@@ -248,7 +239,8 @@
+ void
+ wifi_chip_reset(struct wifi_entry *wifi)
+ {
+-	wifi->ops->do_wifi_reset(wifi->hw.priv);
++	if (wifi && wifi->ops && wifi->ops->do_wifi_reset && wifi->hw.priv)
++		wifi->ops->do_wifi_reset(wifi->hw.priv);
+ }
+ 
+ /*
+--- a/wdma.c	2026-11-26 22:04:55.143105838 +0800
++++ b/wdma.c	2026-11-26 22:40:56.051871637 +0800
+@@ -519,6 +519,8 @@
+ 		break;
+ 
+ 	case WDMA_PROC_RX_CELL: {
++		struct wdma_rx_ring_ctrl *rx_ring_ctrl = &wdma->res_ctrl.rx_ctrl.rx_ring_ctrl;
++
+ 		str = strsep(&arg, " ");
+ 		if (str == NULL)
+ 			break;
+@@ -532,6 +534,12 @@
+ 		if (str == NULL)
+ 			break;
+ 		i =  warp_str_tol(str, &end, 16);
++		if (!rx_ring_ctrl->ring || idx >= rx_ring_ctrl->ring_num ||
++		    i >= rx_ring_ctrl->ring_len) {
++			warp_dbg(WARP_DBG_ERR, "%s(): invalid ring=%u cell=%u\n",
++				 __func__, idx, i);
++			break;
++		}
+ 		dump_rx_ring_raw(wdma, idx, i);
+ 	}
+ 	break;
+--- a/wed.c	2026-11-26 22:04:55.144694471 +0800
++++ b/wed.c	2026-11-27 03:15:52.879882168 +0800
+@@ -570,10 +570,21 @@
+ 				       cb->pkt_size,
+ 				       cb->pkt_va,
+ 				       cb->pkt_pa);
+-	if (tkid == (u32)~0U || (wifi->hw.hw_rx_token_num && tkid >= wifi->hw.hw_rx_token_num)) {
+-		warp_dbg(WARP_DBG_ERR, "%s(): invalid rx token id %u (max=%u)\n",
+-			 __func__, tkid, wifi->hw.hw_rx_token_num);
+-		return -ENOSPC;
++	{
++		u32 max_tkid = wifi->hw.hw_rx_token_num +
++			wifi->hw.rx_ring_num * wifi->hw.rx_data_ring_size;
++
++		if (tkid == (u32)~0U) {
++			warp_dbg(WARP_DBG_ERR, "%s(): token_rx_dmad_init failed (hw_rx=%u)\n",
++				 __func__, wifi->hw.hw_rx_token_num);
++			return -ENOSPC;
++		}
++		if (max_tkid && tkid >= max_tkid) {
++			warp_dbg(WARP_DBG_ERR, "%s(): invalid rx token id %u (max=%u)\n",
++				 __func__, tkid, max_tkid);
++			cb->rx_token_owned = true;
++			return -ENOSPC;
++		}
+ 	}
+ 
+ 	*token_id = tkid;
+@@ -586,27 +597,26 @@
+ 	struct wed_entry *wed,
+ 	u32 token_id)
+ {
+-	int ret = -1;
++	int ret = -EINVAL;
+ 	struct warp_entry *warp = NULL;
+ 	struct wifi_entry *wifi = NULL;
+ 	struct wifi_ops *ops = NULL;
+ 
+-	if (wed) {
+-		warp = (struct warp_entry *)wed->warp;
+-#if 0
+-		if (warp) {
+-			wifi = &warp->wifi;
+-			ops = wifi->ops;
+-
+-			if (ops && ops->token_rx_dmad_deinit)
+-				ret = ops->token_rx_dmad_deinit(wifi->hw.priv,
+-												token_id);
+-		}
+-#endif
+-		ret = 0;
++	if (!wed)
++		return -EINVAL;
++
++	warp = (struct warp_entry *)wed->warp;
++	if (warp) {
++		wifi = &warp->wifi;
++		ops = wifi->ops;
++		(void)ops;
++		/*
++		 * mt_wifi releases all RX tokens in HIF_EXIT; keep rx_token_owned=true
++		 * so wed_rx_bm_dma_cb_exit does not double-free mt_wifi-owned buffers.
++		 */
++		ret = -EOPNOTSUPP;
+ 	}
+ 
+-err:
+ 	return ret;
+ }
+ #endif	/* WED_RX_D_SUPPORT */
+@@ -685,7 +695,7 @@
+ 		WRITE_ONCE(txdma->ctrl, cpu_to_le32(ctrl));
+ 		WRITE_ONCE(txdma->sdp0, cpu_to_le32(info->fdesc_pa));
+ 		WRITE_ONCE(txdma->sdp1, cpu_to_le32(info->pkt_pa));
+-		wifi->ops->fbuf_init((unsigned char *)info->fdesc_va, txdma->sdp1, 0);
++		wifi->ops->fbuf_init((unsigned char *)info->fdesc_va, (u32)info->pkt_pa, 0);
+ 
+ 		ret = 0;
+ 	}
+@@ -793,8 +803,10 @@
+ {
+ 	wed_ser_exit(wed);
+ #ifdef WED_DYNAMIC_TXBM_SUPPORT
+-	if (IS_WED_HW_CAP(wed, WED_HW_CAP_DYN_TXBM))
++	if (IS_WED_HW_CAP(wed, WED_HW_CAP_DYN_TXBM)) {
++		del_timer_sync(&wed->res_ctrl.tx_ctrl.res.bm2high_monitor);
+ 		unregist_dl_dybm_task(wed);
++	}
+ #endif	/* WED_DYNAMIC_TXBM_SUPPORT */
+ #ifdef WED_TX_SUPPORT
+ 	wed_ring_exit(wed);
+@@ -823,12 +835,18 @@
+ 	u32 num = 0;
+ 
+ 	node = of_find_compatible_node(NULL, NULL, WED_DEV_NODE);
++	if (!node) {
++		warp_dbg(WARP_DBG_ERR, "%s(): get WED DTS node fail!!\n", __func__);
++		return 0;
++	}
+ 
+ 	if (of_property_read_u32_index(node, "wed_num", 0, &num)) {
++		of_node_put(node);
+ 		warp_dbg(WARP_DBG_ERR, "%s(): get WED number from DTS fail!!\n", __func__);
+ 		return 0;
+ 	}
+ 
++	of_node_put(node);
+ 	return num;
+ }
+ 
+@@ -842,12 +860,17 @@
+ 	u32 num = 0;
+ 
+ 	node = of_find_compatible_node(NULL, NULL, WED_DEV_NODE);
+-
+-	if (of_property_read_u32_index(node, "pci_slot_map", idx, &num)) {
+-		warp_dbg(WARP_DBG_OFF, "%s(): get wed slot from DTS fail!!\n", __func__);
+-		warp_dbg(WARP_DBG_OFF, "%s(): assign default value: (0->1), (1->2)!!\n",
+-			 __func__);
++	if (!node) {
++		warp_dbg(WARP_DBG_OFF, "%s(): get wed DTS node fail!!\n", __func__);
+ 		num = (idx == 0) ? 1 : 2;
++	} else {
++		if (of_property_read_u32_index(node, "pci_slot_map", idx, &num)) {
++			warp_dbg(WARP_DBG_OFF, "%s(): get wed slot from DTS fail!!\n", __func__);
++			warp_dbg(WARP_DBG_OFF, "%s(): assign default value: (0->1), (1->2)!!\n",
++				 __func__);
++			num = (idx == 0) ? 1 : 2;
++		}
++		of_node_put(node);
+ 	}
+ 	warp_dbg(WARP_DBG_OFF,
+ 		 "%s(): assign slot_id:%d for entry: %d!\n", __func__, num, idx);
+@@ -943,6 +966,8 @@
+ 		break;
+ 
+ 	case WED_PROC_TX_RING_CELL: {
++		struct wed_tx_ring_ctrl *ring_ctrl = &tx_ctrl->ring_ctrl;
++
+ 		str = strsep(&arg, " ");
+ 		if (str == NULL)
+ 			break;
+@@ -956,6 +981,12 @@
+ 		if (str == NULL)
+ 			break;
+ 		i =  warp_str_tol(str, &end, 16);
++		if (!ring_ctrl->ring || idx >= ring_ctrl->ring_num ||
++		    i >= ring_ctrl->ring_len) {
++			warp_dbg(WARP_DBG_ERR, "%s(): invalid ring=%u cell=%u\n",
++				 __func__, idx, i);
++			break;
++		}
+ 		dump_tx_ring_raw(wed, idx, i);
+ 	}
+ 	break;
+@@ -1030,6 +1061,7 @@
+ 			u32 idx = 0;
+ 
+ 			warp_dbg(WARP_DBG_OFF, "Dynamic TXBM is enablded!");
++			spin_lock_bh(&buf_res->bm_lock);
+ 			warp_dbg(WARP_DBG_OFF, "\tOccupied:%d Budget:%d Total:%d\n",
+ 						wed->res_ctrl.tx_ctrl.res.bm_vld_grp, wed->res_ctrl.tx_ctrl.res.budget_grp,
+ 						wed->res_ctrl.tx_ctrl.res.pkt_num/wed->res_ctrl.tx_ctrl.res.bm_grp_sz);
+@@ -1055,6 +1087,7 @@
+ 				warp_dbg(WARP_DBG_OFF, "\t\tGroup[%d] skb start:%u\n", idx, grp_info->skb_id_start);
+ 				idx++;
+ 			}
++			spin_unlock_bh(&buf_res->bm_lock);
+ 			warp_dbg(WARP_DBG_OFF, "\tRefill groups:%d, Release groups:%d\n",
+ 						wed->res_ctrl.tx_ctrl.res.dybm_stat.budget_refill,
+ 						wed->res_ctrl.tx_ctrl.res.dybm_stat.budget_release);
+@@ -1143,88 +1176,102 @@
+ 	struct warp_dma_cb *cb;
+ 
+ 	dump_string(seq, "===== WED RXBM info =====\n");
+-	dump_string(seq, "wed_rx_bm_res Va: %p\n", &rxbm_res);
++	dump_string(seq, "wed_rx_bm_res Va: %p\n", rxbm_res);
+ 	dump_string(seq, "ring_num: %d\n", rxbm_res->ring_num);
+ 	dump_string(seq, "ring_len: %d\n", rxbm_res->ring_len);
+ 	dump_string(seq, "pkt_num: %d\n", rxbm_res->pkt_num);
+ 	dump_string(seq, "rxd_len: %d\n", rxbm_res->rxd_len);
+ 
++	if (!rxbm_res->desc || !rxbm_res->ring || !rxbm_res->ring->cell) {
++		dump_string(seq, "WED RXBM not initialized\n");
++		return;
++	}
++
+ 	dump_string(seq, "Desc AllocPA\t: %pad\n", &rxbm_res->desc->alloc_pa);
+-	dump_string(seq, "Desc AllocVa\t: 0x%p\n", &rxbm_res->desc->alloc_va);
++	dump_string(seq, "Desc AllocVa\t: 0x%p\n", rxbm_res->desc->alloc_va);
+ 	dump_string(seq, "Desc Size\t: %lu\n", rxbm_res->desc->alloc_size);
+-	dump_string(seq, "Ring VA\t: AllocVa\t: 0x%p\n", &rxbm_res->ring->cell);
++	dump_string(seq, "Ring VA\t: AllocVa\t: 0x%p\n", rxbm_res->ring->cell);
+ 
+ 	if (idx >= 0 && idx < rxbm_res->ring_len) {
+ 		cb = &rxbm_res->ring->cell[idx];
+ 		dump_string(seq, "===== WED RXBM PKT [%d] info =====\n", idx);
+ 		dump_string(seq, "[%d] CB AllocPA\t: %pad\n", idx, &cb->alloc_pa);
+-		dump_string(seq, "[%d] CB AllocVA\t: 0x%p\n", idx, &cb->alloc_va);
++		dump_string(seq, "[%d] CB AllocVA\t: 0x%p\n", idx, cb->alloc_va);
+ 		dump_string(seq, "[%d] CB Size\t:  %lu\n", idx, cb->alloc_size);
+ 		dump_string(seq, "[%d] PKT pkt_size\t:  %d\n", idx, cb->pkt_size);
+ 		dump_string(seq, "[%d] PKT AllocPA\t: %pad\n", idx, &cb->pkt_pa);
+-		dump_string(seq, "[%d] PKT AllocVA\t: 0x%p\n", idx, &cb->pkt_va);
+-		rxd = (struct warp_bm_rxdmad *) &cb->alloc_va;
+-		dump_string(seq, "[%d] RXDMAD sdp0\t: 0x%08X\n", idx, rxd->sdp0);
+-		dump_string(seq, "[%d] RXDMAD token\t: 0x%08X\n", idx, rxd->token);
+-
+-		addr = (u8 *) rxbm_res->ring->cell[idx].alloc_va;
+-		size = rxbm_res->ring->cell[idx].alloc_size;
+-
+-		dump_string(seq, "===== WED RXBM PKT [%d] RAW: SIZE = %d =====\n", idx, size);
+-		for (x = 0; x < size; x++) {
+-			if (x % 32 == 0) {
+-				memset(linebuf, 0, sizeof(linebuf));
+-				len = scnprintf(linebuf, sizeof(linebuf), "\n0x%04x : ", x);
+-			}
+-			len += scnprintf(linebuf + len, sizeof(linebuf) - len, "%02x ", ((unsigned char)addr[x]));
+-			if ((x+1) % 32 == 0) { //print a line
+-				dump_string(seq, "%s\n", linebuf);
++		dump_string(seq, "[%d] PKT AllocVA\t: 0x%p\n", idx, cb->pkt_va);
++		rxd = (struct warp_bm_rxdmad *)cb->alloc_va;
++		if (rxd) {
++			dump_string(seq, "[%d] RXDMAD sdp0\t: 0x%08X\n", idx, le32_to_cpu(rxd->sdp0));
++			dump_string(seq, "[%d] RXDMAD token\t: 0x%08X\n", idx, le32_to_cpu(rxd->token));
++		}
++
++		addr = (u8 *)cb->alloc_va;
++		size = cb->alloc_size;
++		if (addr && size) {
++			dump_string(seq, "===== WED RXBM PKT [%d] RAW: SIZE = %d =====\n", idx, size);
++			for (x = 0; x < size; x++) {
++				if (x % 32 == 0) {
++					memset(linebuf, 0, sizeof(linebuf));
++					len = scnprintf(linebuf, sizeof(linebuf), "\n0x%04x : ", x);
++				}
++				len += scnprintf(linebuf + len, sizeof(linebuf) - len, "%02x ", ((unsigned char)addr[x]));
++				if ((x+1) % 32 == 0)
++					dump_string(seq, "%s\n", linebuf);
+ 			}
++			if (size % 32 != 0) dump_string(seq, "%s\n", linebuf);
++			dump_string(seq, "===== WED RXBM PKT [%d] RAW END =====\n", idx);
+ 		}
+-		if (size % 32 != 0) dump_string(seq, "%s\n", linebuf);
+-		dump_string(seq, "===== WED RXBM PKT [%d] RAW END =====\n", idx);
+ 	} else
+ 		dump_string(seq, "===== %d is invalid due to depth is %d =====\n", idx, rxbm_res->ring_len);
+ 
+-	if (rx_ctrl->budget_head_idx > 0) {
++	if (rx_ctrl->budget_head_idx > 0 && rx_ctrl->extra.ring && rx_ctrl->extra.ring_len) {
+ 		u32 ext_idx = 0, pkt_idx = 0, dump_lmt = 0;
+ 		struct wed_rx_bm_res *ext_rxbm_res = &rx_ctrl->extra;
+ 		struct warp_rx_ring *ext_ring = &rx_ctrl->extra.ring[0];
+ 
+-		for (ext_idx = 0 ; ext_idx < rx_ctrl->budget_head_idx ; ext_idx++) {
+-			if (idx >= ext_rxbm_res->ring_len)
+-				dump_lmt = ext_rxbm_res->ring_len-1;
+-			else
++		for (ext_idx = 0 ; ext_idx < rx_ctrl->budget_head_idx && ext_idx < ext_rxbm_res->ring_num ; ext_idx++) {
++			if (!ext_ring[ext_idx].cell)
++				continue;
++			if (idx < 0 || idx >= ext_rxbm_res->ring_len) {
++				pkt_idx = 0;
++				dump_lmt = ext_rxbm_res->ring_len - 1;
++			} else {
+ 				pkt_idx = idx;
++				dump_lmt = idx;
++			}
+ 
+ 			dump_string(seq, "===== WED RXBM EXT[%d] PKT [%d] info =====\n", ext_idx, idx);
+ 			for ( ; pkt_idx <= dump_lmt ; pkt_idx++) {
+ 				cb = &ext_ring[ext_idx].cell[pkt_idx];
+ 				dump_string(seq, "[%d] CB AllocPA\t: %pad\n", pkt_idx, &cb->alloc_pa);
+-				dump_string(seq, "[%d] CB AllocVA\t: 0x%p\n", pkt_idx, &cb->alloc_va);
++				dump_string(seq, "[%d] CB AllocVA\t: 0x%p\n", pkt_idx, cb->alloc_va);
+ 				dump_string(seq, "[%d] CB Size\t:  %lu\n", pkt_idx, cb->alloc_size);
+ 				dump_string(seq, "[%d] PKT pkt_size\t:  %d\n", pkt_idx, cb->pkt_size);
+ 				dump_string(seq, "[%d] PKT AllocPA\t: %pad\n", pkt_idx, &cb->pkt_pa);
+-				dump_string(seq, "[%d] PKT AllocVA\t: 0x%p\n", pkt_idx, &cb->pkt_va);
+-				rxd = (struct warp_bm_rxdmad *) &cb->alloc_va;
+-				dump_string(seq, "[%d] RXDMAD sdp0\t: 0x%08X\n", pkt_idx, rxd->sdp0);
+-				dump_string(seq, "[%d] RXDMAD token\t: 0x%08X\n", pkt_idx, rxd->token);
+-
+-				addr = (u8 *) ext_rxbm_res->ring->cell[pkt_idx].alloc_va;
+-				size = ext_rxbm_res->ring->cell[pkt_idx].alloc_size;
+-
+-				dump_string(seq, "===== WED RXBM EXT PKT [%d] RAW: SIZE = %d =====\n", pkt_idx, size);
+-				for (x = 0; x < size; x++) {
+-					if (x % 32 == 0) {
+-						memset(linebuf, 0, sizeof(linebuf));
+-						len = scnprintf(linebuf, sizeof(linebuf), "\n0x%04x : ", x);
+-					}
+-					len += scnprintf(linebuf + len, sizeof(linebuf) - len, "%02x ", ((unsigned char)addr[x]));
+-					if ((x+1) % 32 == 0) { //print a line
+-						dump_string(seq, "%s\n", linebuf);
++				dump_string(seq, "[%d] PKT AllocVA\t: 0x%p\n", pkt_idx, cb->pkt_va);
++				rxd = (struct warp_bm_rxdmad *)cb->alloc_va;
++				if (rxd) {
++					dump_string(seq, "[%d] RXDMAD sdp0\t: 0x%08X\n", pkt_idx, le32_to_cpu(rxd->sdp0));
++					dump_string(seq, "[%d] RXDMAD token\t: 0x%08X\n", pkt_idx, le32_to_cpu(rxd->token));
++				}
++
++				addr = (u8 *)cb->alloc_va;
++				size = cb->alloc_size;
++				if (addr && size) {
++					dump_string(seq, "===== WED RXBM EXT PKT [%d] RAW: SIZE = %d =====\n", pkt_idx, size);
++					for (x = 0; x < size; x++) {
++						if (x % 32 == 0) {
++							memset(linebuf, 0, sizeof(linebuf));
++							len = scnprintf(linebuf, sizeof(linebuf), "\n0x%04x : ", x);
++						}
++						len += scnprintf(linebuf + len, sizeof(linebuf) - len, "%02x ", ((unsigned char)addr[x]));
++						if ((x+1) % 32 == 0)
++							dump_string(seq, "%s\n", linebuf);
+ 					}
++					if (size % 32 != 0) dump_string(seq, "%s\n", linebuf);
+ 				}
+-				if (size % 32 != 0) dump_string(seq, "%s\n", linebuf);
+ 			}
+ 			dump_string(seq, "===== WED RXBM EXT PKT [%d] RAW END =====\n", ext_idx);
+ 		}
+--- a/wed.h	2022-12-09 10:21:37.000000000 +0800
++++ b/wed.h	2026-11-26 22:40:56.050968473 +0800
+@@ -145,6 +145,7 @@
+ 	u32 recycle_grp_idx;
+ 
+ 	struct page_frag_cache tx_page;
++	spinlock_t bm_lock;
+ 	/* TX_BM_HTH delay interrupt by timer */
+ 	struct timer_list bm2high_monitor;
+ };
