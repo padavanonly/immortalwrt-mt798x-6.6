@@ -1,0 +1,339 @@
+Subject: [PATCH] quectel_QMI_WWAN: switch UL agg flush to tasklet, validate QMAPv5 UL CSUM (opt-in), fix USB speed check and RX tuning
+
+--- a/qmi_wwan_q.c
++++ b/qmi_wwan_q.c
+@@ -33,6 +33,8 @@
+ #include <linux/usb/cdc.h>
+ #include <linux/usb/usbnet.h>
+ #include <linux/usb/cdc-wdm.h>
++#include <linux/tcp.h>
++#include <linux/udp.h>
+ 
+ #ifndef ETH_P_MAP
+ #define ETH_P_MAP 0xDA1A
+@@ -142,6 +144,9 @@
+ 
+ //#define QMI_NETDEV_ONE_CARD_MODE
+ static uint __read_mostly one_card_mode = 0;
++static bool __read_mostly qmap_ul_csum = false;
++module_param(qmap_ul_csum, bool, 0644);
++MODULE_PARM_DESC(qmap_ul_csum, "Enable QMAPv5 UL checksum offload in initial netdev features (default 0)");
+ 
+ #if defined(QUECTEL_WWAN_QMAP)
+ #define QUECTEL_UL_DATA_AGG 1
+@@ -220,7 +225,8 @@
+ 	bool agg_is_fraglist;
+ 	struct timespec64 agg_time;
+ 	struct hrtimer agg_hrtimer;
+-	struct work_struct agg_wq;
++	struct tasklet_struct agg_tasklet;
++	atomic_t agg_stop;
+ 	
+ #ifdef QUECTEL_BRIDGE_MODE
+ 	uint bridge_mode;
+@@ -777,11 +783,74 @@
+ 	return skb;
+ }
+ 
++static bool qmap_v5_prepare_ul_csum(struct sk_buff *skb, bool *ul_csum)
++{
++	int csum_start;
++	bool valid = false;
++
++	*ul_csum = false;
++	if (skb->ip_summed != CHECKSUM_PARTIAL)
++		return true;
++
++	csum_start = skb_checksum_start_offset(skb);
++	if (csum_start < 0 || skb_csum_is_sctp(skb))
++		goto sw_fallback;
++
++	if (skb->protocol == htons(ETH_P_IP) &&
++	    skb_headlen(skb) >= sizeof(struct iphdr)) {
++		const struct iphdr *iph = (const struct iphdr *)skb->data;
++
++		if (iph->version == 4 && iph->ihl >= 5 && !ip_is_fragment(iph) &&
++		    csum_start == (int)(iph->ihl * 4)) {
++			if (iph->protocol == IPPROTO_TCP &&
++			    skb->csum_offset == offsetof(struct tcphdr, check) &&
++			    skb->len >= (unsigned int)csum_start + sizeof(struct tcphdr))
++				valid = true;
++			else if (iph->protocol == IPPROTO_UDP &&
++				 skb->csum_offset == offsetof(struct udphdr, check) &&
++				 skb->len >= (unsigned int)csum_start + sizeof(struct udphdr))
++				valid = true;
++		}
++	} else if (skb->protocol == htons(ETH_P_IPV6) &&
++		   skb_headlen(skb) >= sizeof(struct ipv6hdr)) {
++		const struct ipv6hdr *ip6h = (const struct ipv6hdr *)skb->data;
++
++		if (ip6h->version == 6 &&
++		    csum_start == (int)sizeof(struct ipv6hdr)) {
++			if (ip6h->nexthdr == IPPROTO_TCP &&
++			    skb->csum_offset == offsetof(struct tcphdr, check) &&
++			    skb->len >= (unsigned int)csum_start + sizeof(struct tcphdr))
++				valid = true;
++			else if (ip6h->nexthdr == IPPROTO_UDP &&
++				 skb->csum_offset == offsetof(struct udphdr, check) &&
++				 skb->len >= (unsigned int)csum_start + sizeof(struct udphdr))
++				valid = true;
++		}
++	}
++
++sw_fallback:
++	if (!valid) {
++		if (skb_checksum_help(skb))
++			return false;
++		return true;
++	}
++
++	skb->ip_summed = CHECKSUM_NONE;
++	*ul_csum = true;
++	return true;
++}
++
+ static struct sk_buff * add_qhdr_v5(struct sk_buff *skb, u8 mux_id, bool can_sg_pad) {
+ 	struct rmnet_map_header *map_header;
+ 	struct rmnet_map_v5_csum_header *ul_header;
+ 	u32 hdr_sz = sizeof(struct rmnet_map_header) + sizeof(struct rmnet_map_v5_csum_header);
+ 	u32 padding, map_datalen;
++	bool ul_csum = false;
++
++	if (!qmap_v5_prepare_ul_csum(skb, &ul_csum)) {
++		dev_kfree_skb_any(skb);
++		return NULL;
++	}
+ 
+ 	map_datalen = skb->len;
+ 	padding = (4 - (map_datalen & 3)) & 3;
+@@ -805,13 +874,7 @@
+ 	ul_header = (struct rmnet_map_v5_csum_header *)(map_header + 1);
+ 	memset(ul_header, 0, sizeof(*ul_header));
+ 	ul_header->header_type = RMNET_MAP_HEADER_TYPE_CSUM_OFFLOAD;
+-	if (skb->ip_summed == CHECKSUM_PARTIAL) {
+-#if 0 //TODO
+-		skb->ip_summed = CHECKSUM_NONE;
+-		/* Ask for checksum offloading */
+-		ul_header->csum_valid_required = 1;
+-#endif
+-	}
++	ul_header->csum_valid_required = ul_csum ? 1 : 0;
+ 
+ 	return skb;
+ }
+@@ -1045,15 +1108,17 @@
+ 	priv->agg_is_fraglist = false;
+ }
+ 
+-static void rmnet_usb_tx_agg_work(struct work_struct *work)
+-{
+-	struct qmap_priv *priv =
+-			container_of(work, struct qmap_priv, agg_wq);
++static void rmnet_usb_tx_agg_tasklet(struct tasklet_struct *t)
++{
++	struct qmap_priv *priv = from_tasklet(priv, t, agg_tasklet);
+ 	struct sk_buff *skb = NULL;
+ 	unsigned long flags;
+ 
++	if (atomic_read(&priv->agg_stop))
++		return;
++
+ 	spin_lock_irqsave(&priv->agg_lock, flags);
+-	if (likely(priv->agg_skb)) {
++	if (!atomic_read(&priv->agg_stop) && likely(priv->agg_skb)) {
+ 		skb = priv->agg_skb;
+ 		qmap_agg_reset(priv);
+ 		skb->protocol = htons(ETH_P_MAP);
+@@ -1061,7 +1126,7 @@
+ 		ktime_get_ts64(&priv->agg_time);
+ 	}
+ 	spin_unlock_irqrestore(&priv->agg_lock, flags);
+-	
++
+ 	if (skb) {
+ 		int err;
+ #if 0
+@@ -1080,11 +1145,12 @@
+ 	struct qmap_priv *priv =
+ 			container_of(timer, struct qmap_priv, agg_hrtimer);
+ 
+-	schedule_work(&priv->agg_wq);
++	if (!atomic_read(&priv->agg_stop))
++		tasklet_schedule(&priv->agg_tasklet);
+ 	return HRTIMER_NORESTART;
+ }
+ 
+-static long agg_time_limit __read_mostly = 1000000L; //reduce this time, can get better TPUT performance, but will increase USB interrupts
++static long agg_time_limit __read_mostly = 300000L; //reduce this time, can get better TPUT performance, but will increase USB interrupts
+ module_param(agg_time_limit, long, S_IRUGO | S_IWUSR);
+ MODULE_PARM_DESC(agg_time_limit, "Maximum time packets sit in the agg buf");
+ 
+@@ -1107,6 +1173,8 @@
+ 		((priv->real_dev->features & (NETIF_F_SG | NETIF_F_FRAGLIST)) ==
+ 		 (NETIF_F_SG | NETIF_F_FRAGLIST));
+ 	bool need_timer = false;
++	bool xmit_flush;
++	long lim = clamp_t(long, READ_ONCE(agg_time_limit), 50000L, 10000000L);
+ 
+ #if LINUX_VERSION_CODE < KERNEL_VERSION(5,1,0) //6b16f9ee89b8d5709f24bc3ac89ae8b5452c0d7c
+ #if LINUX_VERSION_CODE > KERNEL_VERSION(3,16,0)
+@@ -1115,6 +1183,7 @@
+ #else
+ 	xmit_more = netdev_xmit_more();
+ #endif
++	xmit_flush = (!xmit_more && READ_ONCE(priv->dev->txq.qlen) == 0);
+ 
+ 	rmnet_vnd_update_tx_stats(pNet, 1, skb->len);
+ 
+@@ -1133,6 +1202,11 @@
+ 
+ new_packet:
+ 	spin_lock_irqsave(&priv->agg_lock, flags);
++	if (unlikely(atomic_read(&priv->agg_stop))) {
++		spin_unlock_irqrestore(&priv->agg_lock, flags);
++		dev_kfree_skb_any(skb);
++		return NET_XMIT_SUCCESS;
++	}
+ 	agg_skb = NULL;
+ 	ready2send = 0;
+ 	ktime_get_ts64(&now);
+@@ -1147,7 +1221,7 @@
+ 			    !skb_has_frag_list(skb) && !skb_is_gso(skb) &&
+ 			    !skb_vlan_tag_present(skb) && skb_sgs > 0 &&
+ 			    priv->agg_sg_count + skb_sgs <= QMAP_TX_AGG_MAX_SGS) {
+-				if (diff.tv_sec > 0 || diff.tv_nsec > agg_time_limit) {
++				if (xmit_flush || diff.tv_sec > 0 || diff.tv_nsec > lim) {
+ 					ready2send = 1;
+ 				} else if (priv->agg_count + 1 >= ctx->ul_data_aggregation_max_datagrams) {
+ 					ready2send = 1;
+@@ -1183,7 +1257,7 @@
+ 				skb_put(priv->agg_skb, skb->len);
+ 				priv->agg_count++;
+ 
+-				if (diff.tv_sec > 0 || diff.tv_nsec > agg_time_limit) {
++				if (xmit_flush || diff.tv_sec > 0 || diff.tv_nsec > lim) {
+ 					ready2send = 1;
+ 				} else if (priv->agg_count == ctx->ul_data_aggregation_max_datagrams) {
+ 					ready2send = 1;
+@@ -1212,7 +1286,7 @@
+ 			qmap_agg_reset(priv);
+ 		}
+ 	} else if (skb) {
+-		if (diff.tv_sec > 0 || diff.tv_nsec > agg_bypass_time) {
++		if (xmit_flush || diff.tv_sec > 0 || diff.tv_nsec > agg_bypass_time) {
+ 			ready2send = 1;
+ 		} else if (xmit_more == 0 &&
+ 			   pskb_may_pull(skb, sizeof(struct rmnet_map_header))) {
+@@ -1243,6 +1317,7 @@
+ 				priv->agg_count = 1;
+ 				priv->agg_sg_count = skb_sgs;
+ 				priv->agg_is_fraglist = true;
++				priv->agg_time = now;
+ 				skb = NULL;
+ 			} else {
+ 				priv->agg_skb = alloc_skb(ctx->ul_data_aggregation_max_size, GFP_ATOMIC);
+@@ -1254,6 +1329,7 @@
+ 						priv->agg_sg_count = 0;
+ 						priv->agg_is_fraglist = false;
+ 						priv->agg_count++;
++						priv->agg_time = now;
+ 						dev_kfree_skb_any(skb);
+ 						skb = NULL;
+ 					} else {
+@@ -1300,9 +1376,9 @@
+ 		goto new_packet;
+ 	}
+ 
+-	if (need_timer) {
+-		if (!hrtimer_is_queued(&priv->agg_hrtimer))
+-			hrtimer_start(&priv->agg_hrtimer, ns_to_ktime(NSEC_PER_MSEC * 2), HRTIMER_MODE_REL);
++	if (need_timer && !atomic_read(&priv->agg_stop)) {
++		if (!hrtimer_active(&priv->agg_hrtimer))
++			hrtimer_start(&priv->agg_hrtimer, ns_to_ktime(lim), HRTIMER_MODE_REL);
+ 	}
+ 
+ 	return NET_XMIT_SUCCESS;
+@@ -1494,9 +1570,10 @@
+ 	}
+ 
+ 	qmap_agg_reset(priv);
++	atomic_set(&priv->agg_stop, 0);
+ 	hrtimer_init(&priv->agg_hrtimer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+ 	priv->agg_hrtimer.function = rmnet_usb_tx_agg_timer_cb;
+-	INIT_WORK(&priv->agg_wq, rmnet_usb_tx_agg_work);
++	tasklet_setup(&priv->agg_tasklet, rmnet_usb_tx_agg_tasklet);
+ 	ktime_get_ts64(&priv->agg_time);
+ 	spin_lock_init(&priv->agg_lock);
+ 	priv->use_qca_nss = 0;
+@@ -1512,8 +1589,10 @@
+ 	qmap_net->hw_features |= (real_dev->hw_features & NETIF_F_SG);
+ 	qmap_net->features |= (real_dev->features & NETIF_F_SG);
+ 	if (pDev->qmap_version == 9) {
+-		qmap_net->hw_features |= NETIF_F_RXCSUM;
++		qmap_net->hw_features |= NETIF_F_RXCSUM | NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM;
+ 		qmap_net->features |= NETIF_F_RXCSUM;
++		if (READ_ONCE(qmap_ul_csum))
++			qmap_net->features |= NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM;
+ 	}
+ 
+ 	err = register_netdev(qmap_net);
+@@ -1563,10 +1642,11 @@
+ 		pr_info("qmap_unregister_device(%s)\n", qmap_net->name);
+ 		pDev->mpQmapNetDev[offset_id] = NULL;
+ 		netif_carrier_off( qmap_net );
+-		netif_stop_queue( qmap_net );
+-		
++		atomic_set(&priv->agg_stop, 1);
++		netif_tx_disable(qmap_net);
++
+ 		hrtimer_cancel(&priv->agg_hrtimer);
+-		cancel_work_sync(&priv->agg_wq);
++		tasklet_kill(&priv->agg_tasklet);
+ 		spin_lock_irqsave(&priv->agg_lock, flags);
+ 		agg_skb = priv->agg_skb;
+ 		qmap_agg_reset(priv);
+@@ -1864,10 +1944,10 @@
+ 	return NULL;
+ }
+ 
+-static uint __read_mostly rx_frag_thresh = 2048;
++static uint __read_mostly rx_frag_thresh = 512;
+ module_param(rx_frag_thresh, uint, 0644);
+ MODULE_PARM_DESC(rx_frag_thresh,
+-		 "Minimum packet length for QMAP RX page-frag header split (default 2048; min 144)");
++		 "Minimum packet length for QMAP RX page-frag header split (default 512; min 144)");
+ 
+ static struct sk_buff *qmap_build_rx_skb(struct net_device *net,
+ 					 struct sk_buff *skb_in,
+@@ -2013,7 +2093,8 @@
+ 
+ 		if (ul_header &&
+ 		    ul_header->header_type == RMNET_MAP_HEADER_TYPE_CSUM_OFFLOAD &&
+-		    !ul_header->next_hdr && ul_header->csum_valid_required) {
++		    !ul_header->next_hdr && ul_header->csum_valid_required &&
++		    (qmap_net->features & NETIF_F_RXCSUM)) {
+ 			qmap_skb->ip_summed = CHECKSUM_UNNECESSARY;
+ 		}
+ 
+@@ -2378,7 +2459,7 @@
+ 			int idProduct = le16_to_cpu(dev->udev->descriptor.idProduct);
+ 			int lte_a = (idProduct == 0x0306 || idProduct == 0x030B || idProduct == 0x0512 || idProduct == 0x0620 || idProduct == 0x0800 || idProduct == 0x0801);
+ 
+-			if (qmap_size > 4096 || dev->udev->speed >= USB_SPEED_SUPER) { //if meet this requirements, must be LTE-A or 5G
++			if (qmap_size > 4 || dev->udev->speed >= USB_SPEED_SUPER) { //if meet this requirements, must be LTE-A or 5G
+ 				lte_a = 1;
+ 			}
+ 			
+@@ -2409,6 +2490,12 @@
+ 					one_card_mode = 1;
+ 				pQmapDev->rmnet_info.mux_id[0] = QUECTEL_QMAP_MUX_ID;
+ #endif	
++				if (pQmapDev->qmap_version == 9 &&
++				    (!pQmapDev->use_rmnet_usb || one_card_mode)) {
++					dev->net->hw_features |= NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM;
++					if (READ_ONCE(qmap_ul_csum))
++						dev->net->features |= NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM;
++				}
+ 				pQmapDev->rmnet_info.size = sizeof(RMNET_INFO);
+ 				pQmapDev->rmnet_info.rx_urb_size = pQmapDev->qmap_size;
+ 				pQmapDev->rmnet_info.ep_type = 2; //DATA_EP_TYPE_HSUSB

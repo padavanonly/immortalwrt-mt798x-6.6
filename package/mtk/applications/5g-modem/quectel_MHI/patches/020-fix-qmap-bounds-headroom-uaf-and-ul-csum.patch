@@ -1,0 +1,348 @@
+Subject: [PATCH] quectel_MHI: fix QMAP RX bounds/UAF/headroom, tailroom padding, and opt-in QMAPv5 UL/DL CSUM
+
+--- a/devices/mhi_netdev_quectel.c
++++ b/devices/mhi_netdev_quectel.c
+@@ -29,6 +29,8 @@
+ #include <net/ip.h>
+ #include <net/ipv6.h>
+ #include <net/tcp.h>
++#include <linux/tcp.h>
++#include <linux/udp.h>
+ #include <linux/usb/cdc.h>
+ 
+ //#define CONFIG_IPQ5018_RATE_CONTROL //Only used with spf11.5 for IPQ5018
+@@ -205,6 +207,9 @@
+ 
+ static uint __read_mostly qmap_mode = 1;
+ module_param(qmap_mode, uint, S_IRUGO);
++static bool __read_mostly qmap_ul_csum = false;
++module_param(qmap_ul_csum, bool, 0644);
++MODULE_PARM_DESC(qmap_ul_csum, "Enable QMAPv5 UL checksum offload in initial netdev features (default 0)");
+ 
+ static uint __read_mostly poll_weight = NAPI_POLL_WEIGHT;
+ module_param(poll_weight, uint, S_IRUGO);
+@@ -675,21 +680,91 @@
+ 	return skb;
+ }
+ 
++static bool qmap_v5_prepare_ul_csum(struct sk_buff *skb, bool *ul_csum)
++{
++	int csum_start;
++	bool valid = false;
++
++	*ul_csum = false;
++	if (skb->ip_summed != CHECKSUM_PARTIAL)
++		return true;
++
++	csum_start = skb_checksum_start_offset(skb);
++	if (csum_start < 0 || skb_csum_is_sctp(skb))
++		goto sw_fallback;
++
++	if (skb->protocol == htons(ETH_P_IP) &&
++	    skb_headlen(skb) >= sizeof(struct iphdr)) {
++		const struct iphdr *iph = (const struct iphdr *)skb->data;
++
++		if (iph->version == 4 && iph->ihl >= 5 && !ip_is_fragment(iph) &&
++		    csum_start == (int)(iph->ihl * 4)) {
++			if (iph->protocol == IPPROTO_TCP &&
++			    skb->csum_offset == offsetof(struct tcphdr, check) &&
++			    skb->len >= (unsigned int)csum_start + sizeof(struct tcphdr))
++				valid = true;
++			else if (iph->protocol == IPPROTO_UDP &&
++				 skb->csum_offset == offsetof(struct udphdr, check) &&
++				 skb->len >= (unsigned int)csum_start + sizeof(struct udphdr))
++				valid = true;
++		}
++	} else if (skb->protocol == htons(ETH_P_IPV6) &&
++		   skb_headlen(skb) >= sizeof(struct ipv6hdr)) {
++		const struct ipv6hdr *ip6h = (const struct ipv6hdr *)skb->data;
++
++		if (ip6h->version == 6 &&
++		    csum_start == (int)sizeof(struct ipv6hdr)) {
++			if (ip6h->nexthdr == IPPROTO_TCP &&
++			    skb->csum_offset == offsetof(struct tcphdr, check) &&
++			    skb->len >= (unsigned int)csum_start + sizeof(struct tcphdr))
++				valid = true;
++			else if (ip6h->nexthdr == IPPROTO_UDP &&
++				 skb->csum_offset == offsetof(struct udphdr, check) &&
++				 skb->len >= (unsigned int)csum_start + sizeof(struct udphdr))
++				valid = true;
++		}
++	}
++
++sw_fallback:
++	if (!valid) {
++		if (skb_checksum_help(skb))
++			return false;
++		return true;
++	}
++
++	skb->ip_summed = CHECKSUM_NONE;
++	*ul_csum = true;
++	return true;
++}
++
++static int mhi_qmap_pad_skb(struct sk_buff *skb, unsigned int pad)
++{
++	if (!pad)
++		return 0;
++
++	if (!skb_is_nonlinear(skb) && !skb_cloned(skb) &&
++	    skb_tailroom(skb) >= pad) {
++		memset(__skb_put(skb, pad), 0, pad);
++		return 0;
++	}
++
++	return __skb_put_padto(skb, skb->len + pad, false);
++}
++
+ static struct sk_buff * add_qhdr(struct sk_buff *skb, u8 mux_id) {
+ 	struct qmap_hdr *qhdr;
+-	int pad = 0;
+-
+-	pad = skb->len%4;
+-	if (pad) {
+-		pad = 4 - pad;
+-		if (skb_tailroom(skb) < pad) {
+-			printk("skb_tailroom small!\n");
+-			pad = 0;
+-		}
+-		if (pad)
+-			__skb_put(skb, pad);
+-	}
+-					
++	int pad = (4 - (skb->len & 3)) & 3;
++
++	if (mhi_qmap_pad_skb(skb, pad)) {
++		dev_kfree_skb_any(skb);
++		return NULL;
++	}
++
++	if (skb_cow_head(skb, sizeof(struct qmap_hdr))) {
++		dev_kfree_skb_any(skb);
++		return NULL;
++	}
++
+ 	qhdr = (struct qmap_hdr *)skb_push(skb, sizeof(struct qmap_hdr));
+ 	qhdr->cd_rsvd_pad = pad;
+ 	qhdr->mux_id = mux_id;
+@@ -701,21 +776,28 @@
+ static struct sk_buff * add_qhdr_v5(struct sk_buff *skb, u8 mux_id) {
+ 	struct rmnet_map_header *map_header;
+ 	struct rmnet_map_v5_csum_header *ul_header;
++	u32 hdr_sz = sizeof(struct rmnet_map_header) + sizeof(struct rmnet_map_v5_csum_header);
+ 	u32 padding, map_datalen;
++	bool ul_csum = false;
++
++	if (!qmap_v5_prepare_ul_csum(skb, &ul_csum)) {
++		dev_kfree_skb_any(skb);
++		return NULL;
++	}
+ 
+ 	map_datalen = skb->len;
+-	padding = map_datalen%4;
+-	if (padding) {
+-		padding = 4 - padding;
+-		if (skb_tailroom(skb) < padding) {
+-			printk("skb_tailroom small!\n");
+-			padding = 0;
+-		}
+-		if (padding)
+-			__skb_put(skb, padding);
+-	}
+-					
+-	map_header = (struct rmnet_map_header *)skb_push(skb, (sizeof(struct rmnet_map_header) + sizeof(struct rmnet_map_v5_csum_header)));
++	padding = (4 - (map_datalen & 3)) & 3;
++	if (mhi_qmap_pad_skb(skb, padding)) {
++		dev_kfree_skb_any(skb);
++		return NULL;
++	}
++
++	if (skb_cow_head(skb, hdr_sz)) {
++		dev_kfree_skb_any(skb);
++		return NULL;
++	}
++
++	map_header = (struct rmnet_map_header *)skb_push(skb, hdr_sz);
+ 	map_header->cd_bit = 0;
+ 	map_header->next_hdr = 1;
+ 	map_header->pad_len = padding;
+@@ -725,13 +807,7 @@
+ 	ul_header = (struct rmnet_map_v5_csum_header *)(map_header + 1);
+ 	memset(ul_header, 0, sizeof(*ul_header));
+ 	ul_header->header_type = RMNET_MAP_HEADER_TYPE_CSUM_OFFLOAD;
+-	if (skb->ip_summed == CHECKSUM_PARTIAL) {
+-#if 0 //TODO
+-		skb->ip_summed = CHECKSUM_NONE;
+-		/* Ask for checksum offloading */
+-		ul_header->csum_valid_required = 1;
+-#endif
+-	}
++	ul_header->csum_valid_required = ul_csum ? 1 : 0;
+ 
+ 	return skb;
+ }
+@@ -1087,13 +1163,17 @@
+ 	}
+ 	else {
+ 		if (priv->qmap_version == 5) {
+-			add_qhdr(skb, priv->mux_id);
++			skb = add_qhdr(skb, priv->mux_id);
+ 		}
+ 		else if (priv->qmap_version == 9) {
+-			add_qhdr_v5(skb, priv->mux_id);
++			skb = add_qhdr_v5(skb, priv->mux_id);
+ 		}
+ 		else {
+ 			dev_kfree_skb_any (skb);
++			return NETDEV_TX_OK;
++		}
++		if (!skb) {
++			pNet->stats.tx_dropped++;
+ 			return NETDEV_TX_OK;
+ 		}
+ 	}
+@@ -1392,47 +1472,42 @@
+ 		int mux_id;
+ 		int skip_nss = 0;
+ 
++		if (skb_in->len < hdr_size)
++			goto error_pkt;
++
+ 		if (map_header->next_hdr) {
++			if (skb_in->len < hdr_size + sizeof(struct rmnet_map_v5_csum_header))
++				goto error_pkt;
+ 			ul_header = (struct rmnet_map_v5_csum_header *)(map_header + 1);
+ 			hdr_size += sizeof(struct rmnet_map_v5_csum_header);
+ 		}
+-			
+-		skb_len = pkt_len - (map_header->pad_len&0x3F);
+-#if 0 //just for debug dl_minimum_padding BUG
+-		if ((skb_in->data[hdr_size] & 0xf0) == 0x45) {
+-			struct iphdr *ip4h = (struct iphdr *)(&skb_in->data[hdr_size]);
+-			if (ntohs(ip4h->tot_len) != skb_len) {
+-				netdev_info(ndev, "tot_len=%d skb_len=%d\n", ntohs(ip4h->tot_len), skb_len);
+-			}
+-		}
+-#endif
+-		skb_len -= dl_minimum_padding;
++
++		if (pkt_len < 0 || skb_in->len < (size_t)pkt_len + hdr_size) {
++			netdev_info(ndev, "drop qmap unknow pkt, len=%d, pkt_len=%d\n", skb_in->len, pkt_len);
++			goto error_pkt;
++		}
++
++		if (map_header->cd_bit) {
++			rmnet_data_map_command(pQmapDev, map_header);
++			goto skip_pkt;
++		}
++
++		skb_len = pkt_len - (map_header->pad_len & 0x3F) - dl_minimum_padding;
+ 
+ 		mux_id = map_header->mux_id - QUECTEL_QMAP_MUX_ID;
+-		if (mux_id >= pQmapDev->qmap_mode) {
++		if (mux_id < 0 || mux_id >= pQmapDev->qmap_mode) {
+ 			netdev_info(ndev, "drop qmap unknow mux_id %x\n", map_header->mux_id);
+ 			goto error_pkt;
+ 		}
+-		mux_id = abs(mux_id);
+ 		qmap_net = pQmapDev->mpQmapNetDev[mux_id];
+ 		if (qmap_net == NULL) {
+ 			netdev_info(ndev, "drop qmap unknow mux_id %x\n", map_header->mux_id);
+ 			goto skip_pkt;
+ 		}
+ 
+-		if (skb_len > qmap_net->mtu) {
++		if (skb_len <= 0 || skb_len > qmap_net->mtu) {
+ 			netdev_info(ndev, "drop skb_len=%x larger than qmap mtu=%d\n", skb_len, qmap_net->mtu);
+ 			goto error_pkt;
+-		}
+-
+-		if (skb_in->len < (pkt_len + hdr_size)) {
+-			netdev_info(ndev, "drop qmap unknow pkt, len=%d, pkt_len=%d\n", skb_in->len, pkt_len);
+-			goto error_pkt;
+-		}
+-
+-		if (map_header->cd_bit) {
+-			rmnet_data_map_command(pQmapDev, map_header);
+-			goto skip_pkt;
+ 		}
+ 
+ 		switch (skb_in->data[hdr_size] & 0xf0) {
+@@ -1486,11 +1561,10 @@
+ 		if(skip_nss)
+ 			qmap_skb->cb[0] = 1;
+ 
+-		if (ul_header && ul_header->header_type == RMNET_MAP_HEADER_TYPE_CSUM_OFFLOAD
+-			&& ul_header->csum_valid_required) {
+-#if 0 //TODO
++		if (ul_header && ul_header->header_type == RMNET_MAP_HEADER_TYPE_CSUM_OFFLOAD &&
++		    !ul_header->next_hdr && ul_header->csum_valid_required &&
++		    (qmap_net->features & NETIF_F_RXCSUM)) {
+ 			qmap_skb->ip_summed = CHECKSUM_UNNECESSARY;
+-#endif
+ 		}
+ 
+ 		if (qmap_skb->dev->type == ARPHRD_ETHER) {
+@@ -1643,6 +1717,14 @@
+ 	if (pQmapDev->net_type == MHI_NET_MBIM) {
+ 		qmap_net->needed_headroom = sizeof(struct mhi_mbim_hdr);
+ 	}
++	qmap_net->needed_headroom = max_t(unsigned int, qmap_net->needed_headroom, 16U);
++	qmap_net->needed_tailroom = max_t(unsigned int, qmap_net->needed_tailroom, 4U);
++	if (pQmapDev->net_type == MHI_NET_RMNET && pQmapDev->qmap_version == 9) {
++		qmap_net->hw_features |= NETIF_F_RXCSUM | NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM;
++		qmap_net->features |= NETIF_F_RXCSUM;
++		if (READ_ONCE(qmap_ul_csum))
++			qmap_net->features |= NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM;
++	}
+ 	
+ 	err = register_netdev(qmap_net);
+ 	pr_info("%s(%s)=%d\n", __func__, qmap_net->name, err);
+@@ -1674,7 +1756,7 @@
+ 
+ out_free_newdev:
+ 	free_netdev(qmap_net);
+-	return qmap_net;
++	return NULL;
+ }
+ 
+ static void  rmnet_vnd_unregister_device(struct net_device *qmap_net) {
+@@ -2117,13 +2199,17 @@
+ 	}
+ 	else if (mhi_netdev->net_type == MHI_NET_RMNET) {
+ 		if (mhi_netdev->qmap_version == 5) {
+-			add_qhdr(skb, QUECTEL_QMAP_MUX_ID);
++			skb = add_qhdr(skb, QUECTEL_QMAP_MUX_ID);
+ 		}
+ 		else if (mhi_netdev->qmap_version == 9) {
+-			add_qhdr_v5(skb, QUECTEL_QMAP_MUX_ID);
++			skb = add_qhdr_v5(skb, QUECTEL_QMAP_MUX_ID);
+ 		}
+ 		else {
+ 			dev_kfree_skb_any (skb);
++			return NETDEV_TX_OK;
++		}
++		if (!skb) {
++			dev->stats.tx_dropped++;
+ 			return NETDEV_TX_OK;
+ 		}
+ 	}
+@@ -2417,6 +2503,17 @@
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(4,10,0)
+ 		mhi_netdev->ndev->max_mtu = mhi_netdev->max_mtu; //first net card
+ #endif
++		mhi_netdev->ndev->needed_headroom = max_t(unsigned int, mhi_netdev->ndev->needed_headroom, 16U);
++		mhi_netdev->ndev->needed_tailroom = max_t(unsigned int, mhi_netdev->ndev->needed_tailroom, 4U);
++		if (mhi_netdev->net_type == MHI_NET_RMNET && mhi_netdev->qmap_version == 9) {
++			mhi_netdev->ndev->hw_features |= NETIF_F_RXCSUM;
++			mhi_netdev->ndev->features |= NETIF_F_RXCSUM;
++#ifdef MHI_NETDEV_ONE_CARD_MODE
++			mhi_netdev->ndev->hw_features |= NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM;
++			if (READ_ONCE(qmap_ul_csum))
++				mhi_netdev->ndev->features |= NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM;
++#endif
++		}
+ 
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0))
+ 		netif_napi_add_weight(mhi_netdev->ndev, &mhi_netdev->napi, mhi_netdev_poll, poll_weight);
