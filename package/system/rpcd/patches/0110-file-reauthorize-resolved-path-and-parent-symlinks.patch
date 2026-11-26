@@ -1,38 +1,18 @@
-From 25ca51acb9ce43c438252bd1cb5cf7f12f5e7f0c Mon Sep 17 00:00:00 2001
-From: Jo-Philipp Wich <jo@mein.io>
-Date: Sun, 19 Jul 2026 14:57:18 +0200
-Subject: file: re-authorize ACL against resolved path to close symlink bypass
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] rpcd: file: re-authorize ACL against resolved path and parent
+ symlinks
 
-The file plugin matched ACL grants against the textual, canonicalized
-path but then let open()/stat()/opendir() follow symlinks unchecked.
-A symlink placed inside an ACL-covered directory therefore let a grant
-on the link authorize read/write/list/stat access to whatever file it
-pointed to, including files entirely outside the granted scope.
-
-Re-resolve the path with realpath() and re-run the ACL check against
-the resolved target whenever it differs from the canonicalized string,
-for every operation that dereferences the final component (read,
-write, md5, list, stat). lstat and remove are left untouched since
-they either need to see the link itself or already handle it safely
-via unlink()'s no-follow semantics. Newly created files (file.write)
-and dangling symlinks pointing outside the granted scope are handled
-via the containing directory.
-
-Also mask file.write's mode parameter to 0777 and drop the local
-umask(0) override, and authorize recursive file.remove per-entry
-instead of only at the top-level path.
-
-Fixes GHSA-q5gr-86pq-vvwr.
-
-Signed-off-by: Jo-Philipp Wich <jo@mein.io>
-(cherry picked from commit e37ed9d814699098eb7e26c8b33c054840782dfb)
+Resolve realpath on file operations and validate symlink parent traversal against ACL permissions.
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
 ---
- file.c | 156 ++++++++++++++++++++++++++++++++++++++++++++++++++++-----
- 1 file changed, 144 insertions(+), 12 deletions(-)
+ file.c | 209 +++++++++++++++++++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 196 insertions(+), 13 deletions(-)
 
+diff --git a/file.c b/file.c
+index d690b66..ac12c5a 100644
 --- a/file.c
 +++ b/file.c
-@@ -77,6 +77,7 @@ struct rpc_file_exec_context {
+@@ -79,6 +79,7 @@ struct rpc_file_exec_context {
  
  static struct blob_buf buf;
  static char *canonpath;
@@ -40,7 +20,7 @@ Signed-off-by: Jo-Philipp Wich <jo@mein.io>
  static char cmdstr[RPC_CMDLINE_MAX_SIZE];
  
  enum {
-@@ -246,10 +247,122 @@ next:
+@@ -248,10 +249,175 @@ next:
  	return canonpath;
  }
  
@@ -155,50 +135,106 @@ Signed-off-by: Jo-Philipp Wich <jo@mein.io>
 +	return true;
 +}
 +
++/* Resolve ancestors while leaving the final component for lstat()/unlink(). */
++static bool
++rpc_check_parent_access(const struct blob_attr *sid, const char *perm, char **path)
++{
++	char parent[PATH_MAX], resolved[PATH_MAX];
++	const char *base = strrchr(*path, '/');
++	char *candidate;
++	size_t len;
++
++	if (strcmp(*path, "/") == 0)
++		return true;
++
++	if (base == NULL)
++	{
++		strcpy(parent, ".");
++		base = *path;
++	}
++	else
++	{
++		len = base == *path ? 1 : (size_t)(base - *path);
++		if (len >= sizeof(parent))
++		{
++			errno = ENAMETOOLONG;
++			return false;
++		}
++		memcpy(parent, *path, len);
++		parent[len] = '\0';
++		base++;
++	}
++
++	if (realpath(parent, resolved) == NULL)
++		return false;
++
++	if (asprintf(&candidate, "%s%s%s", resolved,
++	             strcmp(resolved, "/") ? "/" : "", base) < 0)
++	{
++		errno = ENOMEM;
++		return false;
++	}
++
++	if (!rpc_file_access(sid, candidate, perm))
++	{
++		free(candidate);
++		errno = EACCES;
++		return false;
++	}
++
++	free(resolvedpath);
++	resolvedpath = candidate;
++	*path = resolvedpath;
++	return true;
++}
++
  static struct blob_attr **
  __rpc_check_path(const struct blobmsg_policy *policy, size_t policy_len,
                   int policy_path_idx, int policy_sid_idx, const char *perm,
--                 struct blob_attr *msg, char **path, struct stat *s)
+-                 struct blob_attr *msg, char **path, struct stat *s, bool use_lstat)
 +                 struct blob_attr *msg, char **path, struct stat *s,
-+                 bool resolve_symlinks)
++                 bool use_lstat, bool resolve_symlinks)
  {
  	static struct blob_attr *tb[__RPC_F_RW_MAX]; /* largest _MAX constant */
  
-@@ -275,18 +388,32 @@ __rpc_check_path(const struct blobmsg_po
+@@ -277,6 +443,10 @@ __rpc_check_path(const struct blobmsg_policy *policy, size_t policy_len,
  		return NULL;
  	}
  
-+	if (resolve_symlinks && !rpc_check_symlink_access(tb[policy_sid_idx], perm, path))
++	if (!(resolve_symlinks ? rpc_check_symlink_access(tb[policy_sid_idx], perm, path)
++	                      : rpc_check_parent_access(tb[policy_sid_idx], perm, path)))
 +		return NULL;
 +
- 	if (s != NULL && stat(*path, s) != 0)
+ 	if (s != NULL && (use_lstat ? lstat(*path, s) : stat(*path, s)) != 0)
  		return NULL;
  
- 	return tb;
- }
- 
-+// symlinks are resolved and the ACL re-checked against the resolved target
- #define rpc_check_path(msg, policy_selector, perm, path, s) \
- 	__rpc_check_path(rpc_file_ ## policy_selector ## _policy, \
+@@ -289,7 +459,7 @@ __rpc_check_path(const struct blobmsg_policy *policy, size_t policy_len,
  		ARRAY_SIZE(rpc_file_ ## policy_selector ## _policy), \
  		RPC_F_ ## policy_selector ## _PATH, \
  		RPC_F_ ## policy_selector ## _SESSION, \
--		perm, msg, path, s)
-+		perm, msg, path, s, true)
+-		perm, msg, path, s, false)
++		perm, msg, path, s, false, true)
+ 
+ // use_lstat control
+ #define rpc_check_path_with_lstat(msg, policy_selector, perm, path, s, use_lstat) \
+@@ -297,7 +467,15 @@ __rpc_check_path(const struct blobmsg_policy *policy, size_t policy_len,
+ 		ARRAY_SIZE(rpc_file_ ## policy_selector ## _policy), \
+ 		RPC_F_ ## policy_selector ## _PATH, \
+ 		RPC_F_ ## policy_selector ## _SESSION, \
+-		perm, msg, path, s, use_lstat)
++		perm, msg, path, s, use_lstat, !use_lstat)
 +
-+// symlinks are left unresolved since the caller either wants to inspect the
-+// link itself or already handles it safely via unlink()'s no-follow
-+// semantics (remove)
++// Leave symlinks unresolved when inspecting the link itself or removing it.
 +#define rpc_check_path_no_resolve(msg, policy_selector, perm, path, s) \
 +	__rpc_check_path(rpc_file_ ## policy_selector ## _policy, \
 +		ARRAY_SIZE(rpc_file_ ## policy_selector ## _policy), \
 +		RPC_F_ ## policy_selector ## _PATH, \
 +		RPC_F_ ## policy_selector ## _SESSION, \
-+		perm, msg, path, s, false)
++		perm, msg, path, s, false, false)
  
  static int
  rpc_file_read(struct ubus_context *ctx, struct ubus_object *obj,
-@@ -376,7 +503,7 @@ rpc_file_write(struct ubus_context *ctx,
+@@ -387,7 +565,7 @@ rpc_file_write(struct ubus_context *ctx, struct ubus_object *obj,
  {
  	struct blob_attr **tb;
  	int append = O_TRUNC;
@@ -207,7 +243,7 @@ Signed-off-by: Jo-Philipp Wich <jo@mein.io>
  	int fd, rv = 0;
  	char *path = NULL;
  	void *data = NULL;
-@@ -397,11 +524,9 @@ rpc_file_write(struct ubus_context *ctx,
+@@ -408,11 +586,9 @@ rpc_file_write(struct ubus_context *ctx, struct ubus_object *obj,
  		append = O_APPEND;
  
  	if (tb[RPC_F_RW_MODE])
@@ -220,7 +256,7 @@ Signed-off-by: Jo-Philipp Wich <jo@mein.io>
  	if (fd < 0)
  		return rpc_errno_status();
  
-@@ -562,10 +687,10 @@ rpc_file_stat(struct ubus_context *ctx,
+@@ -654,10 +830,10 @@ rpc_file_lstat(struct ubus_context *ctx, struct ubus_object *obj,
  }
  
  static int
@@ -233,7 +269,7 @@ Signed-off-by: Jo-Philipp Wich <jo@mein.io>
  {
  	DIR *fd;
  	int err = 0;
-@@ -583,10 +708,14 @@ rpc_file_remove_recursive(const char *pa
+@@ -675,10 +851,14 @@ rpc_file_remove_recursive(const char *path)
  
  		if (asprintf(&entrypath, "%s/%s", path, e->d_name) >= 0)
  		{
@@ -250,7 +286,7 @@ Signed-off-by: Jo-Philipp Wich <jo@mein.io>
  				else if (unlink(entrypath))
  					err = rpc_errno_status();
  			}
-@@ -612,17 +741,20 @@ rpc_file_remove(struct ubus_context *ctx
+@@ -704,17 +884,20 @@ rpc_file_remove(struct ubus_context *ctx, struct ubus_object *obj,
                  struct ubus_request_data *req, const char *method,
                  struct blob_attr *msg)
  {
