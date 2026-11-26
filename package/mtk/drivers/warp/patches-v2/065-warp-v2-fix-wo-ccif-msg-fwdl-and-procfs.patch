@@ -1,0 +1,1566 @@
+--- a/mcu/warp_ccif.c	2026-11-26 22:04:55.144548110 +0800
++++ b/mcu/warp_ccif.c	2026-11-27 03:15:52.915066946 +0800
+@@ -83,6 +83,13 @@
+ 
+ 	ccif->base_addr = (unsigned long)of_iomap(node, idx);
+ 	ccif->irq = irq_of_parse_and_map(node, idx);
++	of_node_put(node);
++
++	if (!ccif->base_addr || !ccif->irq) {
++		warp_dbg(WARP_DBG_ERR, "%s(): map ccif resource fail (addr=%lx, irq=%u)\n",
++			 __func__, ccif->base_addr, ccif->irq);
++		goto err;
++	}
+ 
+ 	warp_dbg(WARP_DBG_INF, "%s(): ccif: %p, addr: %lx, irq:%d!\n",
+ 		__func__, ccif, ccif->base_addr, ccif->irq);
+@@ -90,19 +97,22 @@
+ 	/*initial virtual ring*/
+ 	warp_ccif_tx_ring_get_hw(ccif, bus_to_tx_ring(bus));
+ 	warp_ccif_rx_ring_get_hw(ccif, bus_to_rx_ring(bus));
+-	/*assign interrupt*/
++	warp_ccif_isr_ctrl(ccif, false);
++	/*assign interrupt (woif_bus_init enables ISR after HW ring init)*/
+ 	if (request_irq(ccif->irq, (irq_handler_t)isr,
+ 		trig_flag, "ccif_wo_isr", bus)) {
+ 		warp_dbg(WARP_DBG_ERR, "%s(): register irq: %d for ccif fail!\n",
+ 			 __func__, ccif->irq);
++		goto err;
+ 	}
+ 
+-	warp_dbg(WARP_DBG_INF, "%s(): enable isr!\n", __func__);
+-	warp_ccif_isr_ctrl(ccif, true);
+-
+ 	return 0;
+ err:
+ 	if (ccif) {
++		if (ccif->irq)
++			irq_dispose_mapping(ccif->irq);
++		if (ccif->base_addr)
++			iounmap((void __iomem *)ccif->base_addr);
+ 		warp_os_free_mem(ccif);
+ 		bus->hw = NULL;
+ 	}
+@@ -147,8 +157,10 @@
+ 
+ 	if (ccif) {
+ 		warp_ccif_isr_ctrl(ccif, false);
+-		disable_irq(ccif->irq);
+-		free_irq(ccif->irq, bus);
++		if (ccif->irq) {
++			free_irq(ccif->irq, bus);
++			irq_dispose_mapping(ccif->irq);
++		}
+ 		if (ccif->base_addr)
+ 			iounmap((void __iomem *)ccif->base_addr);
+ 		warp_os_free_mem(ccif);
+--- a/mcu/warp_evt.c	2022-12-09 10:21:35.000000000 +0800
++++ b/mcu/warp_evt.c	2026-11-27 03:15:52.916687204 +0800
+@@ -34,8 +34,9 @@
+ 	EVT_MSG_HANDLER func, void *user_data)
+ {
+ 	struct warp_evt_hdlr_node *node = NULL;
++	unsigned long flags;
+ 
+-	spin_lock(&hdlr_q->q_lock);
++	spin_lock_irqsave(&hdlr_q->q_lock, flags);
+ 
+ 	node = hdlr_q->head;
+ 
+@@ -45,7 +46,7 @@
+ 		node = node->next;
+ 	}
+ 
+-	spin_unlock(&hdlr_q->q_lock);
++	spin_unlock_irqrestore(&hdlr_q->q_lock, flags);
+ 
+ 	return node;
+ }
+@@ -74,8 +75,9 @@
+ 	struct warp_evt_hdlr_queue *hdlr_q, struct warp_evt_hdlr_node *node)
+ {
+ 	struct warp_evt_hdlr_node *last;
++	unsigned long flags;
+ 
+-	spin_lock(&hdlr_q->q_lock);
++	spin_lock_irqsave(&hdlr_q->q_lock, flags);
+ 
+ 	if (hdlr_q->head == NULL) {
+ 		hdlr_q->head = node;
+@@ -93,7 +95,7 @@
+ 	warp_dbg(WARP_DBG_INF, "%s(), evt_id:%d, size:%d\n",
+ 		__func__, node->evt_id, hdlr_q->size);
+ 
+-	spin_unlock(&hdlr_q->q_lock);
++	spin_unlock_irqrestore(&hdlr_q->q_lock, flags);
+ }
+ 
+ 
+@@ -101,13 +103,14 @@
+ 	struct warp_evt_hdlr_queue *hdlr_q, struct warp_evt_hdlr_node *node)
+ {
+ 	struct warp_evt_hdlr_node *cur_node, *prev_node = NULL;
++	unsigned long flags;
+ 
+ 	if (hdlr_q == NULL || node == NULL)
+ 		return;
+ 
+ 	warp_dbg(WARP_DBG_INF, "%s(), evt_id:%d\n", __func__, node->evt_id);
+ 
+-	spin_lock(&hdlr_q->q_lock);
++	spin_lock_irqsave(&hdlr_q->q_lock, flags);
+ 
+ 	cur_node = hdlr_q->head;
+ 
+@@ -117,7 +120,7 @@
+ 	}
+ 
+ 	if (cur_node == NULL) {
+-		spin_unlock(&hdlr_q->q_lock);
++		spin_unlock_irqrestore(&hdlr_q->q_lock, flags);
+ 		return;
+ 	} else if (cur_node == hdlr_q->head) {
+ 		hdlr_q->head = cur_node->next;
+@@ -126,7 +129,7 @@
+ 	}
+ 
+ 	hdlr_q->size--;
+-	spin_unlock(&hdlr_q->q_lock);
++	spin_unlock_irqrestore(&hdlr_q->q_lock, flags);
+ 
+ 	warp_os_free_mem(cur_node);
+ }
+@@ -141,7 +144,10 @@
+ 	warp_dbg(WARP_DBG_INF, "%s(), evt_id:%d, uni_id:%d, evt_msg_len: %d, queue_size:%d\n",
+ 		__func__, evt_id, uni_id, evt_msg_len, hdlr_queue->size);
+ 
+-	if (spin_trylock(&hdlr_queue->q_lock)) {
++	{
++		unsigned long flags;
++
++		spin_lock_irqsave(&hdlr_queue->q_lock, flags);
+ 		search_cnt = hdlr_queue->size;
+ 
+ 		node = hdlr_queue->head;
+@@ -164,9 +170,7 @@
+ 			}
+ 		}
+ 
+-		spin_unlock(&hdlr_queue->q_lock);
+-	} else {
+-		warp_dbg(WARP_DBG_OFF, "%s(%d), suspicious locked! dismissed!\n", __func__, __LINE__);
++		spin_unlock_irqrestore(&hdlr_queue->q_lock, flags);
+ 	}
+ }
+ 
+@@ -174,13 +178,18 @@
+ 	u8 wed_idx, unsigned char *msg, u32 msg_len) {
+ 
+ 	struct warp_cmd_header *hdr = (struct warp_cmd_header *)msg;
++	struct warp_evt_hdlr_queue *hdlr_queue;
++	unsigned char *evt_msg;
++	int evt_msg_len;
+ 
+-	int evt_msg_len = msg_len - sizeof(struct warp_cmd_header);
+-	unsigned char *evt_msg = (evt_msg_len > 0) ?
++	if (!msg || msg_len < sizeof(struct warp_cmd_header)) {
++		warp_dbg(WARP_DBG_ERR, "%s(): invalid msg_len=%u\n", __func__, msg_len);
++		return;
++	}
++	evt_msg_len = msg_len - sizeof(struct warp_cmd_header);
++	evt_msg = (evt_msg_len > 0) ?
+ 		msg + sizeof(struct warp_cmd_header) : NULL;
+ 
+-	struct warp_evt_hdlr_queue *hdlr_queue;
+-
+ 	hdlr_queue = get_warp_evt_hdlr_queue(MODULE_ID_WO, wed_idx);
+ 	if (hdlr_queue == NULL) {
+ 		warp_dbg(WARP_DBG_OFF, "%s(): warp evt hdlr_queue is NULL!\n", __func__);
+--- a/mcu/warp_fwdl.c	2022-12-09 10:21:35.000000000 +0800
++++ b/mcu/warp_fwdl.c	2026-11-27 03:15:52.918183160 +0800
+@@ -73,13 +73,20 @@
+ 		return -1;
+ 
+ 	rc = of_address_to_resource(node, dts_idx, &res);
+-	if (rc)
++	if (rc) {
++		of_node_put(node);
+ 		return -1;
++	}
+ 
+ 	region->base_addr = ioremap(res.start, resource_size(&res));
++	if (!region->base_addr) {
++		of_node_put(node);
++		return -ENOMEM;
++	}
+ 	region->base_addr_pa = res.start;
+ 	region->size = resource_size(&res);
+ 	of_property_read_u32_index(node, "shared", 0, &region->shared);
++	of_node_put(node);
+ 
+ 	warp_dbg(WARP_DBG_OFF,
+ 		"%s(): wed_idx = %d, base_addr = 0x%p, size = 0x%x, "
+@@ -170,7 +177,7 @@
+ 
+ 	if (warp->wed.sub_ver > 0 && warp->wed.ver >= 2) {
+ 		memcpy(bin_name, &chip_name[2], strlen(WARP_CHIP_SET)-2);
+-		if(!snprintf(&bin_name[(strlen(WARP_CHIP_SET)-2)], sizeof(bin_name)-strlen(WARP_CHIP_SET)-2, "_WOCPU%d_RAM_CODE_release.bin", warp->idx))
++		if(!snprintf(&bin_name[(strlen(WARP_CHIP_SET)-2)], sizeof(bin_name)-(strlen(WARP_CHIP_SET)-2), "_WOCPU%d_RAM_CODE_release.bin", warp->idx))
+ 			goto err_out;
+ 	} else {
+ 		memcpy(bin_name, chip_name, strlen(WARP_CHIP_SET));
+@@ -212,17 +219,45 @@
+ 	return ret;
+ }
+ 
++static u8 shared_dl_flag[MAX_REGION_SIZE];
++
++static void warp_fwdl_unmap_regions(struct warp_fwdl_ctrl *ctrl)
++{
++	u32 r;
++
++	for (r = 0; r < MAX_REGION_SIZE; r++) {
++		if (ctrl->region[r].base_addr) {
++			iounmap(ctrl->region[r].base_addr);
++			ctrl->region[r].base_addr = NULL;
++		}
++	}
++}
++
++static void warp_fwdl_release_fw(struct warp_fwdl_ctrl *ctrl)
++{
++	if (ctrl->fw_entry) {
++		release_firmware(ctrl->fw_entry);
++		ctrl->fw_entry = NULL;
++	}
++	ctrl->bin_ptr = NULL;
++	ctrl->bin_size = 0;
++}
++
+ static int warp_fwdl_mcu_mode(struct warp_fwdl_ctrl *ctrl, struct wed_entry *wed, u8 wed_idx)
+ {
+ 	u8 *img_ptr = NULL, fw_info_str[50] = {0};
+ 	u8 *img_ptr_tail = NULL;
+ 	struct fw_info_t *fw_info = &ctrl->fw_info;
+ 	u32 num_of_region = 0, i, offset = 0;
+-	static u8 shared_dl_flag[MAX_REGION_SIZE] = {0};
+ 
+ 	warp_dbg(WARP_DBG_OFF, "%s(): mcu mode, need fwdl\n", __func__);
+ 
+ 	if (warp_fw_init(wed->warp) == 0) {
++		if (!ctrl->bin_ptr || ctrl->bin_size < FW_V3_COMMON_TAILER_SIZE) {
++			warp_dbg(WARP_DBG_ERR, "[%s]Invalid firmware size=%u\n", __func__, ctrl->bin_size);
++			warp_fwdl_release_fw(ctrl);
++			return -1;
++		}
+ 		img_ptr_tail = ctrl->bin_ptr + ctrl->bin_size;
+ 
+ 		img_ptr = img_ptr_tail - FW_V3_COMMON_TAILER_SIZE;
+@@ -238,6 +273,13 @@
+ 		img_get_32bit(&fw_info->crc, &img_ptr, 1);
+ 
+ 		num_of_region = fw_info->num_of_region;
++		if (!num_of_region ||
++		    (size_t)num_of_region * FW_V3_REGION_TAILER_SIZE + FW_V3_COMMON_TAILER_SIZE > ctrl->bin_size) {
++			warp_dbg(WARP_DBG_ERR, "[%s]Invalid region count=%u for bin_size=%u\n",
++				 __func__, num_of_region, ctrl->bin_size);
++			warp_fwdl_release_fw(ctrl);
++			return -1;
++		}
+ 
+ 		warp_dbg(WARP_DBG_OFF, "########## WO Firmware ##########\n");
+ 		warp_dbg(WARP_DBG_OFF, "Chip ID: 0x%04x\n", fw_info->chip_id);
+@@ -282,6 +324,12 @@
+ 
+ 			img_get_8bit(&dl_feature_set, &img_ptr, 1);
+ 
++			if (offset > ctrl->bin_size || dl_len > ctrl->bin_size - offset) {
++				warp_dbg(WARP_DBG_ERR, "\tFirmware image truncated at region %u\n", i);
++				warp_fwdl_release_fw(ctrl);
++				return -1;
++			}
++
+ 			for (j = 0; j < MAX_REGION_SIZE; j++) {
+ 				region = &ctrl->region[j];
+ 
+@@ -289,18 +337,18 @@
+ 					break;
+ 				} else if (dl_addr == region->base_addr_pa) {
+ 					//To sanitize dl_len
+-					if (dl_len < region->size) {
++					if (dl_len <= region->size) {
+ 						if (!region->shared) {
+-							memcpy(region->base_addr, ctrl->bin_ptr + offset, dl_len);
++							memcpy_toio(region->base_addr, ctrl->bin_ptr + offset, dl_len);
+ 						} else {
+-							if (!shared_dl_flag[i]) {
+-								memcpy(region->base_addr, ctrl->bin_ptr + offset, dl_len);
+-								shared_dl_flag[i] = true;
++							if (!shared_dl_flag[j]) {
++								memcpy_toio(region->base_addr, ctrl->bin_ptr + offset, dl_len);
++								shared_dl_flag[j] = true;
+ 							}
+-
+ 						}
+ 					} else {
+ 						warp_dbg(WARP_DBG_OFF, "\tDownload size for this range is out-of-bounds\n");
++						warp_fwdl_release_fw(ctrl);
+ 						return -1;
+ 					}
+ 				}
+@@ -319,13 +367,12 @@
+ 		warp_fwdl_write_start_address(ctrl, ctrl->region[0].base_addr_pa, wed_idx);
+ 		warp_fwdl_reset(ctrl, 1, wed_idx);
+ 
+-#ifndef CONFIG_WARP_WO_EMBEDDED_LOAD
+-		release_firmware(ctrl->fw_entry);
+-#endif	/* CONFIG_WARP_WO_EMBEDDED_LOAD */
+-	} else
++		warp_fwdl_release_fw(ctrl);
++		return 0;
++	} else {
+ 		warp_dbg(WARP_DBG_ERR, "[%s]Prepare firmware failed!\n", __func__);
+-
+-	return 0;
++		return -1;
++	}
+ }
+ 
+ static int warp_fwdl_host_mode(struct warp_fwdl_ctrl *ctrl, struct wed_entry *wed, u8 wed_idx)
+@@ -343,7 +390,11 @@
+ 	warp_dbg(WARP_DBG_OFF, "%s(): waiting for wocpu\n", __func__);
+ 	do {
+ 		warp_dummy_cr_get(wed, WED_DUMMY_CR_FWDL, &v);
+-	} while (v != 0 && !time_after(jiffies, timeout));
++		if (v == 0)
++			break;
++		cond_resched();
++		usleep_range(500, 1000);
++	} while (!time_after(jiffies, timeout));
+ 
+ 	if (v != 0) {
+ 		warp_dbg(WARP_DBG_OFF, "\033[0;32;31m%s(): WO FW DL failed!\033[m\n", __func__);
+@@ -353,20 +404,7 @@
+ 	}
+ 
+ 	/*unmap */
+-	if (ctrl->region[0].base_addr) {
+-		iounmap(ctrl->region[0].base_addr);
+-		ctrl->region[0].base_addr = NULL;
+-	}
+-
+-	if (ctrl->region[1].base_addr) {
+-		iounmap(ctrl->region[1].base_addr);
+-		ctrl->region[1].base_addr = NULL;
+-	}
+-
+-	if (ctrl->region[2].base_addr) {
+-		iounmap(ctrl->region[2].base_addr);
+-		ctrl->region[2].base_addr = NULL;
+-	}
++	warp_fwdl_unmap_regions(ctrl);
+ 	return ret;
+ }
+ 
+@@ -387,7 +425,10 @@
+ }
+ 
+ static int warp_fwdl_ctrl_deinit_mcu_mode(struct warp_fwdl_ctrl *ctrl) {
+-
++	warp_fwdl_release_fw(ctrl);
++	warp_fwdl_unmap_regions(ctrl);
++	if (ctrl->boot_setting.base_addr)
++		iounmap(ctrl->boot_setting.base_addr);
+ 	memset(ctrl, 0, sizeof(struct warp_fwdl_ctrl));
+ 	return 0;
+ }
+@@ -411,10 +452,12 @@
+ }
+ 
+ static int warp_fwdl_clear_mcu_mode(struct warp_fwdl_ctrl *ctrl) {
+-	if (ctrl->boot_setting.base_addr) {
++	warp_fwdl_release_fw(ctrl);
++	warp_fwdl_unmap_regions(ctrl);
++	if (ctrl->boot_setting.base_addr)
+ 		iounmap(ctrl->boot_setting.base_addr);
+-	}
+ 	ctrl->boot_setting.base_addr = NULL;
++	memset(shared_dl_flag, 0, sizeof(shared_dl_flag));
+ 	return 0;
+ }
+ 
+@@ -479,20 +522,23 @@
+ 	ret = fwdl_ops->write_wed_idx(ctrl, &warp->wed, warp->idx);
+ 	if (ret != 0) {
+ 		warp_dbg(WARP_DBG_ERR, "%s(): write wed_idx fail\n", __func__);
+-		goto end;
++		goto err_clear;
+ 	}
+ 
+ 	ret = fwdl_ops->do_fwdl(ctrl, &warp->wed, warp->idx);
+ 	if (ret != 0) {
+ 		warp_dbg(WARP_DBG_ERR, "%s(): fwdl fail\n", __func__);
+-		goto end;
++		goto err_clear;
+ 	}
+ 
+ 	ret = fwdl_ops->fwdl_ready_check(ctrl, &warp->wed);
+ 	if (ret != 0) {
+ 		warp_dbg(WARP_DBG_ERR, "%s(): fwdl_ready_check fail\n", __func__);
+-		goto end;
++		goto err_clear;
+ 	}
++	return 0;
++err_clear:
++	fwdl_ops->fwdl_clear(ctrl);
+ end:
+ 	return ret;
+ }
+--- a/mcu/warp_msg.c	2022-12-09 10:21:35.000000000 +0800
++++ b/mcu/warp_msg.c	2026-11-27 03:15:52.917369786 +0800
+@@ -57,12 +57,23 @@
+ 
+ static int warp_msg_queue_deinit(struct msg_queue *msg_q)
+ {
+-	spin_lock(&msg_q->msg_lock);
++	struct msg_element *cur, *next;
++	unsigned long flags;
++
++	spin_lock_irqsave(&msg_q->msg_lock, flags);
++	cur = msg_q->head;
+ 	msg_q->head = NULL;
+ 	msg_q->tail = NULL;
+ 	msg_q->size = 0;
+ 	msg_q->state = MSG_Q_UNKNOWN;
+-	spin_unlock(&msg_q->msg_lock);
++	spin_unlock_irqrestore(&msg_q->msg_lock, flags);
++
++	while (cur) {
++		next = cur->next;
++		warp_os_free_mem(cur->msg);
++		warp_os_free_mem(cur);
++		cur = next;
++	}
+ 
+ 	return 0;
+ }
+@@ -161,7 +172,8 @@
+ 
+ 	warp_dbg(WARP_DBG_LOU, "%s(),wait,%s,%ld,%d\n", __func__,  thread_name[id], (long)ctrl->kthread_task->pid, ctrl->thread_running);
+ 
+-	wait_event_interruptible(ctrl->kthread_q, ctrl->thread_running ||
++	wait_event_interruptible(ctrl->kthread_q,
++				 READ_ONCE(ctrl->msg_q.size) > 0 ||
+ 				 kthread_should_stop());
+ 
+ 	warp_dbg(WARP_DBG_OFF, "%s(),go,%s,%ld,%d\n", __func__,  thread_name[id], (long)ctrl->kthread_task->pid, ctrl->thread_running);
+@@ -240,7 +252,7 @@
+ 
+ 	ctrl = get_warp_msg_ctrl(to_id, wed_idx);
+ 
+-	if (ctrl == NULL) {
++	if (ctrl == NULL || ctrl->kthread_task == NULL) {
+ 		warp_dbg(WARP_DBG_INF, "%s(): ctrl is null, to_id:%d, wed_idx:%d\n", __func__, to_id, wed_idx);
+ 		return -1;
+ 	}
+@@ -264,13 +276,8 @@
+ 
+ 	warp_dbg(WARP_DBG_LOU, "%s(),enq,%s,%d\n", __func__, thread_name[to_id], msg_q->size);
+ 
+-	if (ctrl->thread_running == 0) {
+-		ctrl->thread_running = 1;
+-		warp_dbg(WARP_DBG_LOU, "%s(),wake\n", __func__);
+-		wake_up(&ctrl->kthread_q);
+-	} else {
+-		warp_dbg(WARP_DBG_INF, "%s(),awake\n", __func__);
+-	}
++	warp_dbg(WARP_DBG_LOU, "%s(),wake\n", __func__);
++	wake_up(&ctrl->kthread_q);
+ 
+ 	return 0;
+ }
+@@ -480,19 +487,23 @@
+ 	u16 header_len = sizeof(struct warp_cmd_header);
+ 	u16 sendmsg_len = header_len + msg_cmd->msg_len;
+ 	int result;
++	u8 *sendmsg_buf;
++	struct warp_cmd_header *cmd_header;
+ 
+-	u8 sendmsg_buf[WARP_MSG_MAX_BUFFER_LEN];
+-	struct warp_cmd_header *cmd_header = (struct warp_cmd_header *)sendmsg_buf;
+-
+-	warp_dbg(WARP_DBG_INF, "%s(), uni_id:%d, msg_len:%d, header_len:%d, sendmsg_buf:%d\n",
+-		__func__, uni_id, msg_cmd->msg_len, header_len, (u32)sizeof(sendmsg_buf));
++	warp_dbg(WARP_DBG_INF, "%s(), uni_id:%d, msg_len:%d, header_len:%d, max:%d\n",
++		__func__, uni_id, msg_cmd->msg_len, header_len, WARP_MSG_MAX_BUFFER_LEN);
+ 
+ 	if (sendmsg_len > WARP_MSG_MAX_BUFFER_LEN) {
+-		warp_dbg(WARP_DBG_ERR, "%s(), invaid length, msg_len:%d, header_len:%d, sendmsg_buf:%d\n",
+-			__func__, msg_cmd->msg_len, header_len, (u32)sizeof(sendmsg_buf));
++		warp_dbg(WARP_DBG_ERR, "%s(), invaid length, msg_len:%d, header_len:%d, max:%d\n",
++			__func__, msg_cmd->msg_len, header_len, WARP_MSG_MAX_BUFFER_LEN);
+ 		return WARP_INVALID_LENGTH_STATUS;
+ 	}
+ 
++	sendmsg_buf = kmalloc(sendmsg_len, GFP_ATOMIC);
++	if (!sendmsg_buf)
++		return WARP_FAIL_STATUS;
++	cmd_header = (struct warp_cmd_header *)sendmsg_buf;
++
+ 	/* header */
+ 	memset(cmd_header, 0, header_len);
+ 	cmd_header->cmd_id = msg_cmd->param.cmd_id;
+@@ -537,6 +548,7 @@
+ 			result = WARP_INVALID_PARA_STATUS;
+ 			break;
+ 	}
++	kfree(sendmsg_buf);
+ 	return result;
+ }
+ 
+@@ -583,14 +595,20 @@
+ 
+ 
+ void warp_msg_handle_rsp(u8 wed_idx, u8 from_id, unsigned char *msg, u32 msg_len) {
+-
+-
+ 	struct warp_msg_wait_queue *wait_queue;
+ 	struct warp_msg_wait_node *node;
+-	struct warp_cmd_header *hdr = (struct warp_cmd_header *)msg;
++	struct warp_cmd_header *hdr;
++	int rsp_msg_len;
++	unsigned char *rsp_msg;
+ 
+-	int rsp_msg_len = msg_len - sizeof(struct warp_cmd_header);
+-	unsigned char *rsp_msg = (rsp_msg_len > 0) ?
++	if (!msg || msg_len < sizeof(struct warp_cmd_header)) {
++		warp_dbg(WARP_DBG_ERR, "%s(): invalid msg_len=%u\n", __func__, msg_len);
++		return;
++	}
++
++	hdr = (struct warp_cmd_header *)msg;
++	rsp_msg_len = msg_len - sizeof(struct warp_cmd_header);
++	rsp_msg = (rsp_msg_len > 0) ?
+ 		msg + sizeof(struct warp_cmd_header) : NULL;
+ 
+ 	wait_queue = get_warp_msg_wait_queue(from_id, wed_idx);
+@@ -640,9 +658,8 @@
+ 		complete(&node->recv_done);
+ 
+ 	} else {
+-
+-		// de-queue entity
+-		warp_msg_get_wait_node_by_uni_id(wait_queue, node->uni_id);
++		/* node was already dequeued by warp_msg_get_wait_node_by_uni_id() above */
++		warp_msg_wait_node_deinit(node);
+ 	}
+ 
+ }
+@@ -674,21 +691,31 @@
+ 
+ 	warp_dbg(WARP_DBG_INF, "%s(), wed_idx: %d\n", __func__, wed_idx);
+ 
+-	for (to_id = 0; to_id < MAX_MODULE_ID; to_id ++){
+-		wait_queue = get_warp_msg_wait_queue(to_id, wed_idx);
++	for (to_id = 0; to_id < MAX_MODULE_ID; to_id++) {
++		struct warp_msg_wait_node *head, *node, *next;
+ 
++		wait_queue = get_warp_msg_wait_queue(to_id, wed_idx);
+ 		if (!wait_queue)
+ 			continue;
+ 
+-		// Remove each entity
+-		while (wait_queue->size > 0) {
+-			warp_msg_wait_node_deq(wait_queue, wait_queue->head);
+-		}
+-
++		spin_lock_bh(&wait_queue->wait_lock);
++		head = wait_queue->head;
+ 		wait_queue->head = NULL;
+ 		wait_queue->size = 0;
+ 		wait_queue->current_uni_id = 0;
+ 		wait_queue->state = MSG_Q_UNKNOWN;
++		spin_unlock_bh(&wait_queue->wait_lock);
++
++		for (node = head; node != NULL; node = next) {
++			next = node->next;
++			node->next = NULL;
++			if (check_if_warp_msg_need_wait(node->wait_type)) {
++				node->rsp_status = -ENODEV;
++				complete(&node->recv_done);
++			} else {
++				warp_msg_wait_node_deinit(node);
++			}
++		}
+ 	}
+ }
+ 
+@@ -712,6 +739,13 @@
+ 	init_waitqueue_head(&ctrl->kthread_q);
+ 	ctrl->cmd_event_process = cmd_event_process;
+ 	ctrl->kthread_task = kthread_run(warp_msg_process, (void *)ctrl, thread_name[id]);
++	if (IS_ERR(ctrl->kthread_task)) {
++		warp_dbg(WARP_DBG_ERR, "%s(): kthread_run %s failed (%ld)\n",
++			 __func__, thread_name[id], PTR_ERR(ctrl->kthread_task));
++		ctrl->kthread_task = NULL;
++		warp_msg_queue_deinit(&ctrl->msg_q);
++		return -1;
++	}
+ 
+ 	warp_dbg(WARP_DBG_OFF, "%s():%s,pid,%ld,id,%d,wed_idx,%d\n", __func__,thread_name[id], (long)ctrl->kthread_task->pid, id,
+ 		wed_idx);
+@@ -729,7 +763,10 @@
+ 	if (ctrl == NULL)
+ 		return -1;
+ 
+-	kthread_stop(ctrl->kthread_task);
++	if (ctrl->kthread_task) {
++		kthread_stop(ctrl->kthread_task);
++		ctrl->kthread_task = NULL;
++	}
+ 
+ 	warp_msg_queue_deinit(&ctrl->msg_q);
+ 
+@@ -817,23 +854,28 @@
+ 		warp_dbg(WARP_DBG_OFF, "%s(): cmd_id:%d send failed!\n",
+ 				 __func__, msg_cmd->param.cmd_id);
+ 
+-		if (uni_id)
+-			warp_msg_get_wait_node_by_uni_id(wait_queue, uni_id);
+-
++		if (uni_id && warp_msg_get_wait_node_by_uni_id(wait_queue, uni_id) == NULL) {
++			/* Response handler already dequeued node */
++			if (check_if_warp_msg_need_wait(msg_cmd->param.wait_type))
++				wait_for_completion(&node->recv_done);
++			else
++				node = NULL;
++		}
+ 		warp_msg_wait_node_deinit(node);
+-
+ 		goto end;
+ 	}
+ 
+ 	if (uni_id) {
+-		// wait and get response.
+-		ret = warp_msg_wait_rsp(msg_cmd, node);
+-
+-		if (ret < 0) {//cmd timeout
+-			warp_msg_get_wait_node_by_uni_id(wait_queue, uni_id);
++		if (check_if_warp_msg_need_wait(msg_cmd->param.wait_type)) {
++			ret = warp_msg_wait_rsp(msg_cmd, node);
++			if (ret < 0 &&
++			    warp_msg_get_wait_node_by_uni_id(wait_queue, uni_id) == NULL) {
++				/* Softirq already dequeued node and may run rsp_hdlr/complete() */
++				wait_for_completion(&node->recv_done);
++			}
++			warp_msg_wait_node_deinit(node);
+ 		}
+-
+-		warp_msg_wait_node_deinit(node);
++		/* Async (need_wait == false && rsp_hdlr != NULL): freed by handle_rsp/deinit */
+ 	}
+ 
+ end:
+--- a/mcu/warp_wo.c	2022-12-09 10:21:35.000000000 +0800
++++ b/mcu/warp_wo.c	2026-11-27 03:15:52.916366962 +0800
+@@ -72,6 +72,9 @@
+ };
+ 
+ 
++static void tx_ring_exit(struct woif_bus *bus, struct wo_ring_ctrl *tx_ctrl);
++static void rx_ring_exit(struct woif_bus *bus, struct wo_ring_ctrl *rx_ctrl);
++
+ static int tx_dma_cb_init(
+ 	struct woif_bus *bus,
+ 	struct warp_dma_buf *desc,
+@@ -99,6 +102,10 @@
+ 
+ 	if (unlikely(dma_mapping_error(&pdev->dev, dma_cb->pkt_pa))){
+ 		warp_dbg(WARP_DBG_ERR, "%s(): dma map for bus fail!\n", __func__);
++		page_frag_free(dma_cb->pkt);
++		dma_cb->pkt = NULL;
++		dma_cb->pkt_va = NULL;
++		dma_cb->pkt_pa = 0;
+ 		goto err;
+ 	}
+ 
+@@ -157,7 +164,10 @@
+ 	}
+ 
+ 	for (i = 0 ; i < ring_len; i++) {
+-		tx_dma_cb_init(bus, desc, i, &tx_ring->cell[i]);
++		if (tx_dma_cb_init(bus, desc, i, &tx_ring->cell[i]) < 0) {
++			tx_ring_exit(bus, tx_ctrl);
++			return -1;
++		}
+ 	}
+ 	return 0;
+ }
+@@ -210,6 +220,10 @@
+ 
+ 	if (unlikely(dma_mapping_error(&pdev->dev, dma_cb->pkt_pa))){
+ 		warp_dbg(WARP_DBG_ERR, "%s(): dma map for bus fail!\n", __func__);
++		page_frag_free(dma_cb->pkt);
++		dma_cb->pkt = NULL;
++		dma_cb->pkt_va = NULL;
++		dma_cb->pkt_pa = 0;
+ 		goto err;
+ 	}
+ #else
+@@ -248,7 +262,7 @@
+ 			dma_unmap_single(&bus->pdev->dev, dma_cb->pkt_pa, dma_cb->pkt_size, DMA_FROM_DEVICE);
+ 			page_frag_free(dma_cb->pkt);
+ #else
+-			dma_free_coherent(&bus->pdev->dev, dma_cb->alloc_size, dma_cb->pkt_va, dma_cb->pkt_pa);
++			dma_free_coherent(&bus->pdev->dev, dma_cb->pkt_size, dma_cb->pkt_va, dma_cb->pkt_pa);
+ #endif
+ 		}
+ 
+@@ -281,7 +295,10 @@
+ 	}
+ 
+ 	for (i = 0 ; i < ring_len; i++) {
+-		rx_dma_cb_init(bus, desc, i, &rx_ring->cell[i]);
++		if (rx_dma_cb_init(bus, desc, i, &rx_ring->cell[i]) < 0) {
++			rx_ring_exit(bus, rx_ctrl);
++			return -1;
++		}
+ 	}
+ 	return 0;
+ }
+@@ -302,10 +319,15 @@
+ }
+ 
+ 
+-static void bus_ring_init(struct woif_bus *bus)
++static int bus_ring_init(struct woif_bus *bus)
+ {
+-	tx_ring_init(bus, &bus->tx_ring);
+-	rx_ring_init(bus, &bus->rx_ring);
++	if (tx_ring_init(bus, &bus->tx_ring) < 0)
++		return -1;
++	if (rx_ring_init(bus, &bus->rx_ring) < 0) {
++		tx_ring_exit(bus, &bus->tx_ring);
++		return -1;
++	}
++	return 0;
+ }
+ 
+ 
+@@ -331,7 +353,7 @@
+ #if (KERNEL_VERSION(4, 10, 0) <= LINUX_VERSION_CODE)
+ 		__page_frag_cache_drain(page, bus->woif_rx_page.pagecnt_bias);
+ #else
+-		atomic_sub(bus->virt_to_page.pagecnt_bias - 1, &page->_count);
++		atomic_sub(bus->woif_rx_page.pagecnt_bias - 1, &page->_count);
+ 		__free_pages(page, compound_order(page));
+ #endif
+ 		memset(&bus->woif_rx_page, 0, sizeof(bus->woif_rx_page));
+@@ -360,16 +382,20 @@
+ 
+ 	if (!bus->hw) {
+ 		warp_dbg(WARP_DBG_INF, "%s(): hw unregister do nothing!\n", __func__);
+-		goto end;
++		return;
+ 	}
+ 
+-	if(bus->check_excpetion(bus) == true) {
++	if (bus->check_excpetion(bus) == true) {
+ 		warp_dbg(WARP_DBG_ERR, "%s(): Error: wo excpetion\n", __func__);
+ 
+-		dma_unmap_single(&bus->pdev->dev, woif->wo_exp_ctrl.phys,
+-			woif->wo_exp_ctrl.log_size, DMA_FROM_DEVICE);
+-		if (woif->wo_exp_ctrl.log != NULL) {
+-			warp_dbg(WARP_DBG_ERR, "%s(): wo dump\n%s\n", __func__, (u8*) woif->wo_exp_ctrl.log);
++		if (woif->wo_exp_ctrl.phys)
++			dma_sync_single_for_cpu(&bus->pdev->dev, woif->wo_exp_ctrl.phys,
++						woif->wo_exp_ctrl.log_size, DMA_FROM_DEVICE);
++		if (woif->wo_exp_ctrl.log != NULL && woif->wo_exp_ctrl.log_size > 0) {
++			u8 *logbuf = (u8 *)woif->wo_exp_ctrl.log;
++
++			logbuf[woif->wo_exp_ctrl.log_size - 1] = '\0';
++			warp_dbg(WARP_DBG_ERR, "%s(): wo dump\n%s\n", __func__, logbuf);
+ 		}
+ #if defined(CONFIG_MTK_AEE_FEATURE)
+ 		aee_kernel_exception("wed_wo", "wed_wo exception happen\nDetail in SYS_WO_DUMP file\nCRDISPATCH_KEY:WED/WOCPU\n");
+@@ -392,31 +418,35 @@
+ 
+ 	warp_woif_bus_get_rx_res(bus, &didx, &cidx);
+ 
+-	while(didx != cidx) {
++	while (didx != cidx) {
+ 		cidx = (cidx + 1) % rx_ctrl->ring_len;
+ 		dma_cb = &rx_ring->cell[cidx];
+ 		rxd = (struct bus_dmad *) dma_cb->alloc_va;
+ 
+ 		/* check cidx ddone is set or not,if ddone is 1 update cidx, if 0 reschedule. */
+-		if ((rxd->ctrl & WED_CTL_DMA_DONE) != 0) {
+-			ctrl = rxd->ctrl;
+-
+-			/*unmap dma for coherence*/
+-			dma_unmap_single(&bus->pdev->dev, dma_cb->pkt_pa, dma_cb->pkt_size, DMA_FROM_DEVICE);
++		ctrl = le32_to_cpu(READ_ONCE(rxd->ctrl));
++		if ((ctrl & WED_CTL_DMA_DONE) != 0) {
++			dma_sync_single_for_cpu(&bus->pdev->dev, dma_cb->pkt_pa,
++						dma_cb->pkt_size, DMA_FROM_DEVICE);
+ 			msg = (u8 *) rx_ring->cell[cidx].pkt_va;
+ 			msg_len = (ctrl & WED_CTL_SD_LEN0) >> WED_CTL_SD_LEN0_SHIFT;
+-			warp_cmd_process_wo_ring(woif->idx, msg, msg_len);
++			if (msg && msg_len > 0 && msg_len <= dma_cb->pkt_size)
++				warp_cmd_process_wo_ring(woif->idx, msg, msg_len);
++			else
++				warp_dbg(WARP_DBG_ERR, "%s(): invalid msg_len=%u (max=%lu)\n",
++					 __func__, msg_len, dma_cb->pkt_size);
+ 
++			dma_sync_single_for_device(&bus->pdev->dev, dma_cb->pkt_pa,
++						   dma_cb->pkt_size, DMA_FROM_DEVICE);
+ 			/*clear ddone and description*/
+ 			WRITE_ONCE(rxd->ctrl, 0);
++			dma_wmb();
+ 
+ 			/* set cidx to wo/ccif*/
+ 			warp_woif_bus_set_rx_res(bus, cidx);
+ 			/* update dma_idx */
+ 			warp_woif_bus_get_rx_res(bus, &didx, &cidx);
+ 
+-			bus->post_rx(bus);
+-
+ 			rx_ctrl->dbg_ddone_check = 0;
+ 		} else if ((rxd->ctrl & WED_CTL_DMA_DONE) == 0) {
+ 			warp_dbg(WARP_DBG_INF, "%s(): ddone is not done! rxd->ctrl:0x%x\n",
+@@ -480,6 +510,8 @@
+ 	spin_unlock(&rx_ctrl->lock);
+ 	if (reschedule)
+ 		tasklet_hi_schedule(&bus->rx_task);
++	else if (bus->post_rx)
++		bus->post_rx(bus);
+ }
+ 
+ /*
+@@ -498,17 +530,27 @@
+ 	return IRQ_HANDLED;
+ }
+ 
+-static void woif_bus_init(struct woif_entry *woif,
++static int woif_bus_init(struct woif_entry *woif,
+ 	struct platform_device *pdev, unsigned long trig_flag)
+ {
+ 	struct woif_bus *bus = &woif->bus;
+ 
+ 	ccif_bus_register(bus);
+ 	bus->pdev = pdev;
+-	bus->init(&woif->bus, woif->idx, (void *) woif_bus_isr, trig_flag);
+-	bus_ring_init(bus);
+-	warp_woif_bus_init_hw(bus);
+ 	tasklet_init(&bus->rx_task, bus_rx_task, (unsigned long)woif);
++	if (bus_ring_init(bus) < 0) {
++		tasklet_kill(&bus->rx_task);
++		return -1;
++	}
++	if (bus->init(&woif->bus, woif->idx, (void *) woif_bus_isr, trig_flag) < 0) {
++		bus_ring_exit(bus);
++		tasklet_kill(&bus->rx_task);
++		return -1;
++	}
++	warp_woif_bus_init_hw(bus);
++	if (bus->post_rx)
++		bus->post_rx(bus);
++	return 0;
+ }
+ 
+ static void woif_bus_exit(struct woif_entry *woif)
+@@ -525,28 +567,42 @@
+ int woif_bus_tx(u8 idx, u8 *msg, u32 msg_len)
+ {
+ 	struct warp_entry *warp = warp_entry_get_by_idx(idx);
+-	struct woif_bus *bus = &warp->woif.bus;
+-	struct wo_ring_ctrl *tx_ctrl = &bus->tx_ring;
+-	struct warp_bus_ring *tx_ring  = &tx_ctrl->ring;
++	struct woif_bus *bus;
++	struct wo_ring_ctrl *tx_ctrl;
++	struct warp_bus_ring *tx_ring;
+ 	struct warp_dma_cb *dma_cb;
+ 	struct bus_dmad *txd;
+ 	u32 ctrl = 0;
++	unsigned long flags;
+ 	int res_idx;
+ 	int ret = 0;
+ 
+-	spin_lock(&tx_ctrl->lock);
++	if (!warp || !msg)
++		return -EINVAL;
++
++	bus = &warp->woif.bus;
++	tx_ctrl = &bus->tx_ring;
++	tx_ring = &tx_ctrl->ring;
++	if (!bus->hw || !bus->kickout || msg_len > tx_ctrl->pkt_len)
++		return -EINVAL;
++
++	spin_lock_irqsave(&tx_ctrl->lock, flags);
+ 	res_idx = warp_woif_bus_get_tx_res(bus);
+-	if (res_idx < 0) {
++	if (res_idx < 0 || res_idx >= WED_BUS_RING_SIZE) {
+ 		warp_dbg(WARP_DBG_INF, "%s(): no hw resouce for tx!\n", __func__);
+ 		ret = -1;
+ 		goto err;
+ 	}
+ 
+ 	dma_cb = &tx_ring->cell[res_idx];
++	if (!dma_cb->alloc_va || !dma_cb->pkt_va || msg_len > dma_cb->pkt_size) {
++		ret = -EINVAL;
++		goto err;
++	}
+ 	txd = (struct bus_dmad *)dma_cb->alloc_va;
+ 
+-	if (txd->ctrl & WED_CTL_DMA_DONE) {
+-		warp_dbg(WARP_DBG_INF, "%s(): ddone is set error, should be zero! ctrl: %x\n", __func__, txd->ctrl);
++	if (le32_to_cpu(txd->ctrl) & WED_CTL_DMA_DONE) {
++		warp_dbg(WARP_DBG_INF, "%s(): ddone is set error, should be zero! ctrl: %x\n", __func__, le32_to_cpu(txd->ctrl));
+ 	}
+ 	/* payload,
+ 	 * Enable DMA access for cpu only at first, then do memcpy and enable
+@@ -566,7 +622,7 @@
+ 	bus->kickout(bus);
+ 	warp_dbg(WARP_DBG_INF, "%s(): kick msg: idx is %d!\n", __func__, res_idx);
+ err:
+-	spin_unlock(&tx_ctrl->lock);
++	spin_unlock_irqrestore(&tx_ctrl->lock, flags);
+ 	return ret;
+ }
+ 
+@@ -575,7 +631,9 @@
+ 
+ void wo_log_handle(char *msg, u16 msg_len, void *user_data)
+ {
+-	warp_dbg(WARP_DBG_OFF, " [WO LOG]: %s(): %s\n", __func__, msg);
++	if (!msg || !msg_len)
++		return;
++	warp_dbg(WARP_DBG_OFF, " [WO LOG]: %s(): %.*s\n", __func__, (int)msg_len, msg);
+ }
+ 
+ void wo_profiling_statistic(struct profiling_statistic_t *record, u32 value, u8 lvl_bound)
+@@ -643,15 +701,18 @@
+ {
+ 	struct warp_entry *warp = (struct warp_entry *)user_data;
+ 	struct wo_cmd_rxcnt_t *r_cnt = NULL;
+-	u32 count = 0;
+-	u8 report_idx = 0;
++	u32 count = 0, max_cnt = 0;
++	u32 report_idx = 0;
+ 
+-	if (msg == NULL) {
+-		warp_dbg(WARP_DBG_ERR, "%s(): msg is NULL\n", __func__);
++	if (msg == NULL || !warp || msg_len < sizeof(u32)) {
++		warp_dbg(WARP_DBG_ERR, "%s(): invalid rxcnt msg\n", __func__);
+ 		return;
+ 	}
+ 
+ 	count = *(u32 *)msg;
++	max_cnt = (msg_len - sizeof(u32)) / sizeof(struct wo_cmd_rxcnt_t);
++	if (count > max_cnt)
++		count = max_cnt;
+ 	r_cnt = (struct wo_cmd_rxcnt_t *)((u32 *)msg+1);
+ 	warp_dbg(WARP_DBG_LOU, "%s(): report count:%d\n", __func__, count);
+ 
+@@ -689,6 +750,9 @@
+ 		exp_ctrl->log_size, DMA_FROM_DEVICE);
+ 	if (unlikely(dma_mapping_error(&bus->pdev->dev, exp_ctrl->phys))) {
+ 		warp_dbg(WARP_DBG_OFF, "%s(): dma map error\n", __func__);
++		warp_os_free_mem(exp_ctrl->log);
++		exp_ctrl->log = NULL;
++		exp_ctrl->phys = 0;
+ 		return;
+ 	}
+ 
+@@ -715,6 +779,7 @@
+ 	if (exp_ctrl->phys) {
+ 		dma_unmap_single(&bus->pdev->dev, exp_ctrl->phys,
+ 			exp_ctrl->log_size, DMA_FROM_DEVICE);
++		exp_ctrl->phys = 0;
+ 	}
+ 	if(exp_ctrl->log) {
+ 		warp_os_free_mem(exp_ctrl->log);
+@@ -732,12 +797,16 @@
+ 	woif->idx = warp->idx;
+ #ifdef CONFIG_WED_HW_RRO_SUPPORT
+ 	/*initial AP side wo bus for communication before fwdl*/
+-	woif_bus_init(woif, warp->pdev, bus->trig_flag);
++	if (woif_bus_init(woif, warp->pdev, bus->trig_flag) < 0) {
++		ctrl->status = WO_FWDL_FAIL;
++		return -1;
++	}
+ 	/* wo fwdl */
+ 	ret = warp_fwdl(warp);
+ 
+ 	if (ret < 0) {
+ 		ctrl->status = WO_FWDL_FAIL;
++		woif_bus_exit(woif);
+ 		return -1;
+ 	} else if (ret == WARP_ALREADY_DONE_STATUS) {
+ 		/* enable wo */
+--- a/mcu/warp_woctrl.c	2022-12-09 10:21:35.000000000 +0800
++++ b/mcu/warp_woctrl.c	2026-11-27 03:15:52.918797423 +0800
+@@ -96,7 +96,7 @@
+ }
+ 
+ 
+-static void warp_woctrl_send_msg_and_wait_cr(struct warp_entry *warp, u8 state)
++static int warp_woctrl_send_msg_and_wait_cr(struct warp_entry *warp, u8 state)
+ {
+ 	struct wed_entry *wed = &warp->wed;
+ 	struct warp_msg_cmd cmd = {0};
+@@ -125,16 +125,25 @@
+ 		warp_dbg(WARP_DBG_OFF, "%s(): wait for wocpu\n", __func__);
+ 		do {
+ 			warp_dummy_cr_get(wed, WED_DUMMY_CR_WO_STATUS, &value);
++			if (value == done_value)
++				break;
+ 
+ 			if (!print_once) {
+ 				warp_dbg(WARP_DBG_OFF, "[tmp]%s(): wait for wocpu, value:%d, value_done:%d\n", __func__, value, done_value);
+ 				print_once = true;
+ 			}
+-		} while (value != done_value && !time_after(jiffies, timeout));
++			usleep_range(500, 1000);
++		} while (!time_after(jiffies, timeout));
+ 
++		if (value != done_value) {
++			warp_dbg(WARP_DBG_ERR, "%s(): wait for wocpu timeout, value:%d, expected:%d\n",
++				__func__, value, done_value);
++			return -ETIMEDOUT;
++		}
+ 		warp_dbg(WARP_DBG_OFF, "%s(): wocpu is ready, done_value:%d\n",
+ 			__func__, done_value);
+ 	}
++	return WARP_OK_STATUS;
+ 
+ #if 0
+ 	if (state == WO_STATE_HALTED) {
+@@ -152,7 +161,7 @@
+ #endif
+ }
+ 
+-static void warp_woctrl_kickout(struct warp_entry *warp, u8 state)
++static int warp_woctrl_kickout(struct warp_entry *warp, u8 state)
+ {
+ 	struct wed_entry *wed = &warp->wed;
+ 	struct woif_bus *bus = &warp->woif.bus;
+@@ -180,6 +189,8 @@
+ 		warp_dbg(WARP_DBG_OFF, "%s(): wait for wocpu\n", __func__);
+ 		do {
+ 			warp_dummy_cr_get(wed, WED_DUMMY_CR_WO_STATUS, &value);
++			if (value == done_value)
++				break;
+ 
+ 			if (!print_once) {
+ 				warp_dbg(WARP_DBG_OFF,
+@@ -187,17 +198,25 @@
+ 					__func__, value, done_value);
+ 				print_once = true;
+ 			}
+-		} while (value != done_value && !time_after(jiffies, timeout));
++			usleep_range(500, 1000);
++		} while (!time_after(jiffies, timeout));
+ 
++		if (value != done_value) {
++			warp_dbg(WARP_DBG_ERR, "%s(): wocpu kickout timeout, value:%d, expected:%d\n",
++				__func__, value, done_value);
++			return -ETIMEDOUT;
++		}
+ 		warp_dbg(WARP_DBG_OFF, "%s(): wocpu is ready, done_value:%d\n",
+ 			__func__, done_value);
+ 	}
++	return WARP_OK_STATUS;
+ }
+ 
+-static void warp_woctrl_send_msg_and_wait_rsp(struct warp_entry *warp, u8 state)
++static int warp_woctrl_send_msg_and_wait_rsp(struct warp_entry *warp, u8 state)
+ {
+ 	struct warp_msg_cmd cmd = {0};
+ 	u8 wo_state = state;
++	int ret;
+ 
+ 	warp_dbg(WARP_DBG_OFF, "%s(), idx: %d, state:%s\n",
+ 		__func__, warp->idx, warp_woctrl_state_to_string(state));
+@@ -210,17 +229,18 @@
+ 	cmd.msg = &wo_state;
+ 	cmd.msg_len = sizeof(u8);
+ 
+-	warp_msg_send_cmd(warp->idx, &cmd);
++	ret = warp_msg_send_cmd(warp->idx, &cmd);
+ 
+-	warp_dbg(WARP_DBG_OFF, "%s(): got wocpu msg response\n", __func__);
++	warp_dbg(WARP_DBG_OFF, "%s(): got wocpu msg response (%d)\n", __func__, ret);
++	return ret;
+ }
+ 
+-static void warp_woctrl_wakeup_wo(struct warp_entry *warp, u8 state)
++static int warp_woctrl_wakeup_wo(struct warp_entry *warp, u8 state)
+ {
+ #if (WED_HWRRO_MODE == WED_HWRRO_MODE_WOCPU)
+-	warp_woctrl_kickout(warp, state);
++	return warp_woctrl_kickout(warp, state);
+ #else /* (WED_HWRRO_MODE == WED_HWRRO_MODE_WOCPU) */
+-	warp_woctrl_send_msg_and_wait_rsp(warp, state);
++	return warp_woctrl_send_msg_and_wait_rsp(warp, state);
+ #endif /* (WED_HWRRO_MODE == WED_HWRRO_MODE_WOCPU) */
+ }
+ 
+@@ -228,7 +248,12 @@
+ {
+ 	int ret;
+ 	struct device_node *node = of_find_compatible_node(NULL, NULL, WOCPU_DLM_DEV_NODE);
+-	struct reset_control *rst_warp = of_reset_control_get(node, "wocpu_rst");
++	struct reset_control *rst_warp;
++
++	if (!node)
++		return WARP_FAIL_STATUS;
++	rst_warp = of_reset_control_get(node, "wocpu_rst");
++	of_node_put(node);
+ 
+ 	if (IS_ERR(rst_warp)) {
+ 		warp_dbg(WARP_DBG_OFF, "%s(): can't get reset control, rst_warp=%ld\n",
+@@ -268,18 +293,21 @@
+ 	struct warp_wo_ctrl *wo_ctrl = &warp->woif.wo_ctrl;
+ 
+ 	if (wo_ctrl->cur_state == WO_STATE_ENABLE || wo_ctrl->cur_state == WO_STATE_WF_RESET)
+-		/* enable -> disable */
+-		warp_woctrl_send_msg_and_wait_cr(warp, WO_STATE_DISABLE);
++		return warp_woctrl_send_msg_and_wait_cr(warp, WO_STATE_DISABLE);
+ 	else if (wo_ctrl->cur_state == WO_STATE_GATING) {
+ 		if (wo_ctrl->prev_state == WO_STATE_DISABLE)
+-			warp_woctrl_wakeup_wo(warp, WO_STATE_DISABLE);
++			return warp_woctrl_wakeup_wo(warp, WO_STATE_DISABLE);
+ 		else if (wo_ctrl->prev_state == WO_STATE_ENABLE) {
++			int ret;
++
+ 			warp_dbg(WARP_DBG_OFF,
+ 				"%s(), warning! it will leave gating\n", __func__);
+ 
+ 			/* gating -> enable -> disable */
+-			warp_woctrl_send_msg_and_wait_rsp(warp, WO_STATE_ENABLE);
+-			warp_woctrl_send_msg_and_wait_cr(warp, WO_STATE_DISABLE);
++			ret = warp_woctrl_send_msg_and_wait_rsp(warp, WO_STATE_ENABLE);
++			if (ret != WARP_OK_STATUS)
++				return ret;
++			return warp_woctrl_send_msg_and_wait_cr(warp, WO_STATE_DISABLE);
+ 		}
+ 	} else {
+ 		warp_dbg(WARP_DBG_OFF, "%s(), wrong state:%s\n", __func__,
+@@ -295,22 +323,20 @@
+ 	struct warp_wo_ctrl *wo_ctrl = &warp->woif.wo_ctrl;
+ 
+ 	if (wo_ctrl->cur_state == WO_STATE_DISABLE)
+-		warp_woctrl_wakeup_wo(warp, WO_STATE_ENABLE);
++		return warp_woctrl_wakeup_wo(warp, WO_STATE_ENABLE);
+ 	else if (wo_ctrl->cur_state == WO_STATE_GATING) {
+ 		if (wo_ctrl->prev_state == WO_STATE_ENABLE)
+-			warp_woctrl_send_msg_and_wait_rsp(warp, WO_STATE_ENABLE);
++			return warp_woctrl_send_msg_and_wait_rsp(warp, WO_STATE_ENABLE);
+ 		else
+ 			/* gating -> enable */
+-			warp_woctrl_wakeup_wo(warp, WO_STATE_ENABLE);
++			return warp_woctrl_wakeup_wo(warp, WO_STATE_ENABLE);
+ 	} else if (wo_ctrl->cur_state == WO_STATE_SER_RESET)
+-		warp_woctrl_send_msg_and_wait_rsp(warp, WO_STATE_ENABLE);
++		return warp_woctrl_send_msg_and_wait_rsp(warp, WO_STATE_ENABLE);
+ 	else {
+ 		warp_dbg(WARP_DBG_OFF, "%s(), wrong state:%s\n", __func__,
+ 			warp_woctrl_state_to_string(wo_ctrl->cur_state));
+ 		return WARP_FAIL_STATUS;
+ 	}
+-
+-	return WARP_OK_STATUS;
+ }
+ 
+ static int warp_woctrl_enter_halt_state(struct warp_entry *warp)
+@@ -319,26 +345,25 @@
+ 	int ret = WARP_OK_STATUS;
+ 
+ 	if (wo_ctrl->cur_state == WO_STATE_DISABLE)
+-		warp_woctrl_wakeup_wo(warp, WO_STATE_HALT);
++		ret = warp_woctrl_wakeup_wo(warp, WO_STATE_HALT);
+ 	else if (wo_ctrl->cur_state == WO_STATE_ENABLE)
+-		warp_woctrl_send_msg_and_wait_cr(warp, WO_STATE_HALT);
++		ret = warp_woctrl_send_msg_and_wait_cr(warp, WO_STATE_HALT);
+ 	else if (wo_ctrl->cur_state == WO_STATE_GATING) {
+ 		if (wo_ctrl->prev_state == WO_STATE_ENABLE) {
+ 			/* gating -> enable -> halt */
+-			warp_woctrl_send_msg_and_wait_rsp(warp, WO_STATE_ENABLE);
+-			warp_woctrl_send_msg_and_wait_cr(warp, WO_STATE_HALT);
++			ret = warp_woctrl_send_msg_and_wait_rsp(warp, WO_STATE_ENABLE);
++			if (ret != WARP_OK_STATUS)
++				return ret;
++			ret = warp_woctrl_send_msg_and_wait_cr(warp, WO_STATE_HALT);
+ 		} else
+ 			/* gating -> halt */
+-			warp_woctrl_wakeup_wo(warp, WO_STATE_HALT);
++			ret = warp_woctrl_wakeup_wo(warp, WO_STATE_HALT);
+ 	} else {
+ 		warp_dbg(WARP_DBG_OFF, "%s(), wrong state:%s\n", __func__,
+ 			warp_woctrl_state_to_string(wo_ctrl->cur_state));
+ 		return WARP_FAIL_STATUS;
+ 	}
+ 
+-/*kernel reset
+-	ret = warp_woctrl_reset_wocpu(warp);
+-*/
+ 	return ret;
+ }
+ 
+@@ -347,16 +372,14 @@
+ 	struct warp_wo_ctrl *wo_ctrl = &warp->woif.wo_ctrl;
+ 
+ 	if (wo_ctrl->cur_state == WO_STATE_ENABLE)
+-		warp_woctrl_send_msg_and_wait_cr(warp, WO_STATE_GATING);
++		return warp_woctrl_send_msg_and_wait_cr(warp, WO_STATE_GATING);
+ 	else if (wo_ctrl->cur_state == WO_STATE_DISABLE)
+-		warp_woctrl_wakeup_wo(warp, WO_STATE_GATING);
++		return warp_woctrl_wakeup_wo(warp, WO_STATE_GATING);
+ 	else {
+ 		warp_dbg(WARP_DBG_OFF, "%s(), wrong state:%s\n", __func__,
+ 			warp_woctrl_state_to_string(wo_ctrl->cur_state));
+ 		return WARP_FAIL_STATUS;
+ 	}
+-
+-	return WARP_OK_STATUS;
+ }
+ 
+ static int warp_woctrl_enter_ser_reset_state(struct warp_entry *warp)
+@@ -364,14 +387,12 @@
+ 	struct warp_wo_ctrl *wo_ctrl = &warp->woif.wo_ctrl;
+ 
+ 	if (wo_ctrl->cur_state == WO_STATE_ENABLE)
+-		warp_woctrl_send_msg_and_wait_rsp(warp, WO_STATE_SER_RESET);
++		return warp_woctrl_send_msg_and_wait_rsp(warp, WO_STATE_SER_RESET);
+ 	else {
+ 		warp_dbg(WARP_DBG_OFF, "%s(), wrong state:%s\n", __func__,
+ 			warp_woctrl_state_to_string(wo_ctrl->cur_state));
+ 		return WARP_FAIL_STATUS;
+ 	}
+-
+-	return WARP_OK_STATUS;
+ }
+ 
+ static bool warp_woctrl_sanity_check(struct warp_entry *warp, u8 state)
+--- a/warp_proc.c	2026-11-26 22:04:55.142496065 +0800
++++ b/warp_proc.c	2026-11-27 03:15:52.920524142 +0800
+@@ -61,37 +61,7 @@
+ 
+ static struct proc_global proc_settings;
+ 
+-/**
+- * strtok - Split a string into tokens
+- * @s: The string to be searched
+- * @ct: The characters to search for
+- * * WARNING: strtok is deprecated, use strsep instead. However strsep is not compatible with old architecture.
+- */
+-char *__strtok;
+-char *strtok(char *s, const char *ct)
+-{
+-	char *sbegin, *send;
+-
+-	sbegin = (s) ? s : __strtok;
+-
+-	if (!sbegin)
+-		return NULL;
+-
+-	sbegin += strspn(sbegin, ct);
+-
+-	if (*sbegin == '\0') {
+-		__strtok = NULL;
+-		return NULL;
+-	}
+-
+-	send = strpbrk(sbegin, ct);
+-
+-	if (send && *send != '\0')
+-		*send++ = '\0';
+-
+-	__strtok = send;
+-	return sbegin;
+-}
++/* Thread-safe parsing uses strsep(); global __strtok removed. */
+ 
+ /*
+ *
+@@ -578,6 +548,10 @@
+ 		warp_dbg(WARP_DBG_OFF, "EN:%d\n", tracer->trace_en);
+ 		warp_dbg(WARP_DBG_OFF, "ADDR:%x\n", tracer->trace_addr);
+ 		warp_dbg(WARP_DBG_OFF, "MASK:%x\n", tracer->trace_mask);
++		if (!tracer->base_addr) {
++			warp_dbg(WARP_DBG_ERR, "%s(): cpu tracer base_addr is NULL\n", __func__);
++			goto end;
++		}
+ 		warp_trace_set_hw(tracer);
+ 	}
+ 
+@@ -719,18 +693,18 @@
+ 					}
+ 					break;
+ 				case WARP_RX_WDMA_RING_DEP:
+-					if (tmp > 0xffff) {
+-						warp_dbg(WARP_DBG_ERR, "Exceed maximum, correct to %d\n", 0xffff);
+-						tmp = 0xffff;
++					if (tmp > 4096) {
++						warp_dbg(WARP_DBG_ERR, "Exceed maximum, correct to %d\n", 4096);
++						tmp = 4096;
+ 					}
+ 					warp_dbg(WARP_DBG_OFF, "WDMA RX ring depth change from %d to %d\n",
+ 							 sw_conf->rx_wdma_ring_depth, tmp);
+ 					sw_conf->rx_wdma_ring_depth = tmp;
+ 					break;
+ 				case WARP_TX_WDMA_RING_DEP:
+-					if (tmp > 0xffff) {
+-						warp_dbg(WARP_DBG_ERR, "Exceed maximum, correct to %d\n", 0xffff);
+-						tmp = 0xffff;
++					if (tmp > 4096) {
++						warp_dbg(WARP_DBG_ERR, "Exceed maximum, correct to %d\n", 4096);
++						tmp = 4096;
+ 					}
+ 					warp_dbg(WARP_DBG_OFF, "WDMA TX ring depth change from %d to %d\n",
+ 							 sw_conf->tx_wdma_ring_depth, tmp);
+@@ -984,10 +958,10 @@
+ 		return 0;
+ 	}
+ 
+-	size = strlen(wo_dump->log);
++	size = wo_dump->log_size > 0 ? strnlen(wo_dump->log, wo_dump->log_size) : 0;
+ 	if (size > 0) {
+ 		seq_printf(seq, "=== wo log dump size= %d ====\n", size);
+-		seq_printf(seq, "%s", (u8*) wo_dump->log);
++		seq_printf(seq, "%.*s", size, (u8*) wo_dump->log);
+ 		seq_printf(seq, "\n=== log end===\n");
+ 	}
+ 	return 0;
+@@ -1013,9 +987,13 @@
+ 	u8 fw_info_str[50] = {0}, i = 0;
+ 	u32 heartbeat = 0;
+ 	struct warp_entry *warp = (struct warp_entry *)seq->private;
+-	struct woif_entry *woif = &warp->woif;
++	struct woif_entry *woif = warp ? &warp->woif : NULL;
++
++	if (!woif)
++		return 0;
+ 
+-	warp_fwdl_get_wo_heartbeat(&woif->fwdl_ctrl, &heartbeat, warp->idx);
++	if (woif->fwdl_ctrl.boot_setting.base_addr)
++		warp_fwdl_get_wo_heartbeat(&woif->fwdl_ctrl, &heartbeat, warp->idx);
+ 
+ 	seq_printf(seq, "########## WO Firmware ##########\n");
+ 	seq_printf(seq, "Chip ID: 0x%04x\n", woif->fwdl_ctrl.fw_info.chip_id);
+@@ -1093,9 +1071,17 @@
+ 				buffer[len1 - 1] = '\0';
+ 			warp_dbg(WARP_DBG_INF, "(%s) buffer = %s\n", __func__, buffer);
+ 
+-			for (sub_str = strtok(buffer, " "); sub_str && input_idx < 11; sub_str = strtok(NULL, " "), input_idx++, input_total++) {
+-				input[input_idx] = sub_str;
+-				warp_dbg(WARP_DBG_INF, "(%s) arg[%d] = %s(%d)\n", __func__, input_idx, input[input_idx], (u32)strlen(input[input_idx]));
++			{
++				char *p = buffer;
++
++				while ((sub_str = strsep(&p, " ")) != NULL && input_idx < 11) {
++					if (*sub_str == '\0')
++						continue;
++					input[input_idx] = sub_str;
++					warp_dbg(WARP_DBG_INF, "(%s) arg[%d] = %s(%d)\n", __func__, input_idx, input[input_idx], (u32)strlen(input[input_idx]));
++					input_idx++;
++					input_total++;
++				}
+ 			}
+ 
+ 			warp_dbg(WARP_DBG_INF, "(%s) argc=%d\n", __func__, input_total);
+@@ -1103,27 +1089,27 @@
+ 
+ 			if (input_total == 1 && type) {
+ 				cmd.msg_len = 0;
+-				if (strncmp(type, "bainfo", strlen(type)) == 0) {
++				if (strcmp(type, "bainfo") == 0) {
+ 					cmd.param.cmd_id = WO_CMD_BA_INFO_DUMP;
+-				} else if (strncmp(type, "bactrl", strlen(type)) == 0) {
++				} else if (strcmp(type, "bactrl") == 0) {
+ 					cmd.param.cmd_id = WO_CMD_BA_CTRL_DUMP;
+-				} else if (strncmp(type, "fbcmdq", strlen(type)) == 0) {
++				} else if (strcmp(type, "fbcmdq") == 0) {
+ 					cmd.param.cmd_id = WO_CMD_FBCMD_Q_DUMP;
+-				} else if (strncmp(type, "logflush", strlen(type)) == 0) {
++				} else if (strcmp(type, "logflush") == 0) {
+ 					cmd.param.cmd_id = WO_CMD_LOG_FLUSH;
+-				} else if (strncmp(type, "cpustat.dump", strlen(type)) == 0) {
++				} else if (strcmp(type, "cpustat.dump") == 0) {
+ 					cmd.param.cmd_id = WO_CMD_CPU_STATS_DUMP;
+-				} else if (strncmp(type, "state", strlen(type)) == 0) {
++				} else if (strcmp(type, "state") == 0) {
+ 					cmd.param.cmd_id = WO_CMD_WED_RX_STAT;
+-				} else if (strncmp(type, "ccif_ring", strlen(type)) == 0) {
++				} else if (strcmp(type, "ccif_ring") == 0) {
+ 					cmd.param.cmd_id = WO_CMD_CCIF_RING_DUMP;
+-				} else if (strncmp(type, "prof_hit_dump", strlen(type)) == 0) {
++				} else if (strcmp(type, "prof_hit_dump") == 0) {
+ 					wo_profiling_report();
+ 					ret = 0;
+ 					goto error;
+-				} else if (strncmp(type, "rxcnt_info", strlen(type)) == 0) {
++				} else if (strcmp(type, "rxcnt_info") == 0) {
+ 					cmd.param.cmd_id = WO_CMD_RXCNT_INFO;
+-				} else if (strncmp(type, "pclrdump", strlen(type)) == 0) {
++				} else if (strcmp(type, "pclrdump") == 0) {
+ 					warp_wo_pc_lr_cr_dump(warp->idx);
+ 					ret = 0;
+ 					goto error;
+@@ -1148,19 +1134,19 @@
+ 						query->query_arg1 = arg_val;
+ 				}
+ 
+-				if (strncmp(type, "devinfo", strlen(type)) == 0) {
++				if (strcmp(type, "devinfo") == 0) {
+ 					cmd.param.cmd_id = WO_CMD_DEV_INFO_DUMP;
+-				} else if (strncmp(type, "bssinfo", strlen(type)) == 0) {
++				} else if (strcmp(type, "bssinfo") == 0) {
+ 					cmd.param.cmd_id = WO_CMD_BSS_INFO_DUMP;
+-				} else if (strncmp(type, "starec", strlen(type)) == 0) {
++				} else if (strcmp(type, "starec") == 0) {
+ 					cmd.param.cmd_id = WO_CMD_STA_REC_DUMP;
+-				} else if (strncmp(type, "starec_ba", strlen(type)) == 0) {
++				} else if (strcmp(type, "starec_ba") == 0) {
+ 					cmd.param.cmd_id = WO_CMD_STA_BA_DUMP;
+-				} else if (strncmp(type, "logctrl", strlen(type)) == 0) {
++				} else if (strcmp(type, "logctrl") == 0) {
+ 					cmd.param.cmd_id = WO_CMD_FW_LOG_CTRL;
+-				} else if (strncmp(type, "cpustat.en", strlen(type)) == 0) {
++				} else if (strcmp(type, "cpustat.en") == 0) {
+ 					cmd.param.cmd_id = WO_CMD_CPU_STATS_ENABLE;
+-				} else if (strncmp(type, "prof_conf", strlen(type)) == 0) {
++				} else if (strcmp(type, "prof_conf") == 0) {
+ 					if (strstr(input[1], ",")) {
+ 						//TBD
+ 						warp_dbg(WARP_DBG_OFF, "parameter = %s\n", input[1]);
+@@ -1168,8 +1154,10 @@
+ 					} else {
+ 						cmd.param.cmd_id = WO_CMD_PROF_CTRL;
+ 					}
+-				} else if (strncmp(type, "rxcnt_ctrl", strlen(type)) == 0) {
++				} else if (strcmp(type, "rxcnt_ctrl") == 0) {
+ 					cmd.param.cmd_id = WO_CMD_RXCNT_CTRL;
++				} else if (strcmp(type, "rxcnt_info") == 0) {
++					cmd.param.cmd_id = WO_CMD_RXCNT_INFO;
+ 				} else {
+ 					warp_dbg(WARP_DBG_OFF, "(%s) unknown comand string(%s)!\n", __func__, type);
+ 					goto error;
+@@ -1344,7 +1332,7 @@
+ 	parent_proc =(struct proc_dir_entry *) warp->proc;
+ 
+ 
+-	proc = proc_create_data(PROC_WOEE_DIR, 400, parent_proc, &proc_woee_fops, warp);
++	proc = proc_create_data(PROC_WOEE_DIR, 0400, parent_proc, &proc_woee_fops, warp);
+ 
+ 	if (!proc) {
+ 		warp_dbg(WARP_DBG_OFF, "create %s failed!!!\n", PROC_WOEE_DIR);
+@@ -1396,7 +1384,7 @@
+ 
+ 	parent_proc =(struct proc_dir_entry *) warp->proc;
+ 
+-	proc = proc_create_data(PROC_WO_DIR, 400, parent_proc, &proc_wo_fops,warp);
++	proc = proc_create_data(PROC_WO_DIR, 0600, parent_proc, &proc_wo_fops,warp);
+ 
+ 	if (!proc) {
+ 		warp_dbg(WARP_DBG_OFF, "create %s failed!!!\n", PROC_WO_DIR);
+@@ -1439,7 +1427,7 @@
+ 	struct proc_dir_entry *root = (struct proc_dir_entry *)warp->proc;
+ 	struct proc_dir_entry *proc;
+ 
+-	proc = proc_create_data(PROC_RXBM_DIR, 400, root, &proc_rxbm_fops, wed);
++	proc = proc_create_data(PROC_RXBM_DIR, 0600, root, &proc_rxbm_fops, wed);
+ 
+ 	if (!proc) {
+ 		warp_dbg(WARP_DBG_ERR, "create %s failed!\n", PROC_RXBM_DIR);
+@@ -1482,7 +1470,7 @@
+ 	struct proc_dir_entry *root = (struct proc_dir_entry *)warp->proc;
+ 	struct proc_dir_entry *proc;
+ 
+-	proc = proc_create_data(PROC_WDMA_DIR, 400, root, &proc_wdma_fops, wdma);
++	proc = proc_create_data(PROC_WDMA_DIR, 0600, root, &proc_wdma_fops, wdma);
+ 
+ 	if (!proc) {
+ 		warp_dbg(WARP_DBG_ERR, "create %s failed!\n", PROC_WDMA_DIR);
+@@ -1522,7 +1510,7 @@
+ 	struct proc_dir_entry *root = (struct proc_dir_entry *)warp->proc;
+ 	struct proc_dir_entry *proc;
+ 
+-	proc = proc_create_data(PROC_WED_DIR, 400, root, &proc_wed_fops, wed);
++	proc = proc_create_data(PROC_WED_DIR, 0600, root, &proc_wed_fops, wed);
+ 
+ 	if (!proc) {
+ 		warp_dbg(WARP_DBG_ERR, "create %s failed!\n", PROC_WED_DIR);
+@@ -1582,7 +1570,7 @@
+ 	if (warp->proc == NULL)
+ 		return -1;
+ 
+-	proc = proc_create_data(PROC_STAT_DIR, 400, warp->proc, &proc_warp_stat_fops,
++	proc = proc_create_data(PROC_STAT_DIR, 0600, warp->proc, &proc_warp_stat_fops,
+ 				warp);
+ 
+ 	if (!proc) {
+@@ -1591,7 +1579,7 @@
+ 	}
+ 
+ 	warp->proc_stat = (void *)proc;
+-	proc = proc_create_data(PROC_CR_DIR, 400, warp->proc, &proc_warp_cr_fops, warp);
++	proc = proc_create_data(PROC_CR_DIR, 0600, warp->proc, &proc_warp_cr_fops, warp);
+ 
+ 	if (!proc) {
+ 		warp_dbg(WARP_DBG_ERR, "create %s failed!!!\n", PROC_CR_DIR);
+@@ -1599,7 +1587,7 @@
+ 	}
+ 
+ 	warp->proc_cr = (void *)proc;
+-	proc = proc_create_data(PROC_CFG_DIR, 400, warp->proc, &proc_warp_cfg_fops, warp);
++	proc = proc_create_data(PROC_CFG_DIR, 0400, warp->proc, &proc_warp_cfg_fops, warp);
+ 
+ 	if (!proc) {
+ 		warp_dbg(WARP_DBG_ERR, "create %s failed!!!\n", PROC_CFG_DIR);
+@@ -1607,7 +1595,7 @@
+ 	}
+ 
+ 	warp->proc_cfg = (void *)proc;
+-	proc = proc_create_data(PROC_TX_DIR, 400, warp->proc, &proc_warp_tx_fops, warp);
++	proc = proc_create_data(PROC_TX_DIR, 0400, warp->proc, &proc_warp_tx_fops, warp);
+ 
+ 	if (!proc) {
+ 		warp_dbg(WARP_DBG_ERR, "create %s failed!!!\n", PROC_TX_DIR);
+@@ -1615,7 +1603,7 @@
+ 	}
+ 
+ 	warp->proc_tx = (void *)proc;
+-	proc = proc_create_data(PROC_RX_DIR, 400, warp->proc, &proc_warp_rx_fops, warp);
++	proc = proc_create_data(PROC_RX_DIR, 0400, warp->proc, &proc_warp_rx_fops, warp);
+ 
+ 	if (!proc) {
+ 		warp_dbg(WARP_DBG_ERR, "create %s failed!!!\n", PROC_RX_DIR);
+@@ -1623,7 +1611,7 @@
+ 	}
+ 
+ 	warp->proc_rx = (void *)proc;
+-	proc = proc_create_data(PROC_CTRL_DIR, 400, warp->proc, &proc_ctrl_fops, warp);
++	proc = proc_create_data(PROC_CTRL_DIR, 0600, warp->proc, &proc_ctrl_fops, warp);
+ 
+ 	if (!proc) {
+ 		warp_dbg(WARP_DBG_ERR, "create %s failed!!!\n", PROC_CTRL_DIR);
+@@ -1713,7 +1701,7 @@
+ 	}
+ 
+ 	warp_ctrl->proc = (void *)proc;
+-	proc = proc_create_data(PROC_TRACE_DIR, 400, warp_ctrl->proc,
++	proc = proc_create_data(PROC_TRACE_DIR, 0600, warp_ctrl->proc,
+ 				&proc_warp_trace_fops, warp_ctrl);
+ 
+ 	if (!proc)
+@@ -1721,7 +1709,7 @@
+ 
+ 	warp_ctrl->proc_trace = proc;
+ 
+-	proc = proc_create_data(PROC_CONF_DIR, 400, warp_ctrl->proc,
++	proc = proc_create_data(PROC_CONF_DIR, 0600, warp_ctrl->proc,
+ 				&proc_warp_conf_fops, warp_ctrl);
+ 
+ 	if (!proc)
