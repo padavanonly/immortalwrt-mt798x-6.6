@@ -1,5 +1,11 @@
 #!/bin/sh
 
+case "${ACTION:-}" in
+	remove|ifdown)
+		exit 0
+		;;
+esac
+
 NPROCS="$(grep -c "^processor.*:" /proc/cpuinfo)"
 [ "$NPROCS" -gt 1 ] || exit 0
 
@@ -13,7 +19,25 @@ if [ "$PS_MODE" = "0" ]; then
 	EXT_RPS="0"
 	EXT_FLOW="0"
 elif [ "$PS_MODE" = "2" ]; then
-	EXT_RPS="$(printf '%x' $(((1 << NPROCS) - 1)))"
+	FULL_MASK=$(((1 << NPROCS) - 1))
+	CAND="$FULL_MASK"
+	if [ "$NPROCS" -ge 4 ]; then
+		XHCI_IRQ="$(awk '/xhci/{sub(":","",$1); print $1; exit}' /proc/interrupts 2>/dev/null)"
+		if [ -n "$XHCI_IRQ" ] && [ -r "/proc/irq/${XHCI_IRQ}/smp_affinity_list" ]; then
+			XHCI_CPU="$(cat "/proc/irq/${XHCI_IRQ}/smp_affinity_list" 2>/dev/null)"
+			case "$XHCI_CPU" in
+				[0-9]|[0-9][0-9])
+					if [ "$XHCI_CPU" -lt "$NPROCS" ]; then
+						TMP_MASK=$((FULL_MASK & ~(1 << XHCI_CPU)))
+						if [ $((TMP_MASK & (TMP_MASK - 1))) -ne 0 ]; then
+							CAND="$TMP_MASK"
+						fi
+					fi
+					;;
+			esac
+		fi
+	fi
+	EXT_RPS="$(printf '%x' "$CAND")"
 elif [ "$NPROCS" -ge 4 ]; then
 	EXT_RPS="c"
 elif [ "$NPROCS" -gt 2 ]; then
@@ -25,17 +49,21 @@ fi
 sysctl -qw net.core.rps_sock_flow_entries=32768 >/dev/null 2>&1 || true
 
 for IFACE in /sys/class/net/*; do
+	[ -e "$IFACE" ] || continue
 	INTERFACE=$(basename "$IFACE")
 	IFNAME_PREFIX="${INTERFACE%%[0-9]*}"
 
 	case "$INTERFACE" in
-		eth0|eth1|hnat|lo|br-*)
+		eth0|eth1|hnat|lo|br-*|lan*|wan*)
 			continue
 			;;
 	esac
 
+	DRV_LINK="$(readlink -f "/sys/class/net/${INTERFACE}/device/driver" 2>/dev/null)"
+	[ "${DRV_LINK##*/}" = "mtk_soc_eth" ] && continue
+
 	case "$IFNAME_PREFIX" in
-		usb|wwan|rmnet|rmnet_*|qmimux|eth)
+		usb|wwan|rmnet|rmnet_*|qmimux|mhi_hwip|mhi_*|eth)
 			for q in "/sys/class/net/${INTERFACE}/queues"/rx-*; do
 				[ -d "$q" ] || continue
 				[ -w "${q}/rps_cpus" ] && echo "$EXT_RPS" > "${q}/rps_cpus" 2>/dev/null || true
