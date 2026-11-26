@@ -1,0 +1,828 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] Airpi-gpio-fan: refactor to descriptor GPIO, DT/hwmon, and race-free hrtimer PWM
+
+Replace the hardcoded legacy GPIO 540 sysfs-only driver with a Linux 6.6
+descriptor-based platform driver supporting Devicetree bindings, board
+safety guarding, zero-idle-IRQ hrtimer state machine, hwmon pwm1 output,
+period_ns control, and 0644 /sys/kernel/duty_cycle compatibility.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/Airpi-gpio-fan.c	2026-11-27 07:23:52.645274146 +0800
++++ b/Airpi-gpio-fan.c	2026-11-27 07:25:14.016902883 +0800
+@@ -1,89 +1,731 @@
+-#include <linux/module.h>
+-#include <linux/kernel.h>
+-#include <linux/gpio.h>
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Airpi GPIO software PWM fan driver
++ *
++ * Copyright (C) 2025 Manper
++ * Refactored for OpenWrt / Linux 6.6 descriptor GPIO, DT/hwmon, and race-free hrtimer PWM.
++ */
++
++#define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
++
++#include <linux/device.h>
++#include <linux/err.h>
++#include <linux/gpio/consumer.h>
++#include <linux/gpio/driver.h>
++#include <linux/gpio/machine.h>
+ #include <linux/hrtimer.h>
++#include <linux/hwmon.h>
++#include <linux/kernel.h>
++#include <linux/kobject.h>
+ #include <linux/ktime.h>
+-//BY Manper 20250619
+-#define GPIO_FAN 540
+-#define MAX_DUTY_CYCLE 255
+-#define PWM_PERIOD_NS 66667 // 1ms period
+-
+-static int duty_cycle = 0; // Duty cycle value from 0 to 255
+-static struct hrtimer pwm_timer;
+-static ktime_t ktime_period;
+-
+-static enum hrtimer_restart pwm_timer_callback(struct hrtimer *timer) {
+-    static bool fan_on = false;
+-    int on_time_ns = (duty_cycle * PWM_PERIOD_NS) / MAX_DUTY_CYCLE;
+-    ktime_t ktime_on = ktime_set(0, on_time_ns);
+-    ktime_t ktime_off = ktime_set(0, PWM_PERIOD_NS - on_time_ns);
+-
+-    if (fan_on) {
+-        gpio_set_value(GPIO_FAN, 0);
+-        hrtimer_forward_now(timer, ktime_off);
+-    } else {
+-        gpio_set_value(GPIO_FAN, 1);
+-        hrtimer_forward_now(timer, ktime_on);
+-    }
+-
+-    fan_on = !fan_on;
+-    return HRTIMER_RESTART;
+-}
+-
+-static ssize_t set_duty_cycle(struct kobject *kobj, struct kobj_attribute *attr,
+-                              const char *buf, size_t count) {
+-    int ret, new_duty_cycle;
+-    ret = kstrtoint(buf, 10, &new_duty_cycle);
+-    if (ret < 0 || new_duty_cycle < 0 || new_duty_cycle > MAX_DUTY_CYCLE)
+-        return -EINVAL;
+-
+-    duty_cycle = new_duty_cycle;
+-    return count;
+-}
+-
+-static struct kobj_attribute duty_cycle_attr = __ATTR(duty_cycle, 0220, NULL, set_duty_cycle);
+-
+-static int __init gpio_pwm_fan_init(void) {
+-    int ret;
+-
+-    // Request the GPIO
+-    ret = gpio_request(GPIO_FAN, "gpio_pwm_fan");
+-    if (ret) {
+-        printk(KERN_ERR "Failed to request GPIO %d\n", GPIO_FAN);
+-        return ret;
+-    }
+-
+-    // Set GPIO direction
+-    gpio_direction_output(GPIO_FAN, 0);
+-
+-    // Initialize high-resolution timer
+-    ktime_period = ktime_set(0, PWM_PERIOD_NS);
+-
+-    hrtimer_init(&pwm_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+-    pwm_timer.function = pwm_timer_callback;
+-    hrtimer_start(&pwm_timer, ktime_period, HRTIMER_MODE_REL);
+-
+-    // Create sysfs entry
+-    ret = sysfs_create_file(kernel_kobj, &duty_cycle_attr.attr);
+-    if (ret) {
+-        hrtimer_cancel(&pwm_timer);
+-        gpio_free(GPIO_FAN);
+-        return ret;
+-    }
+-
+-    printk(KERN_INFO "GPIO PWM Fan module loaded\n");
+-    return 0;
+-}
+-
+-static void __exit gpio_pwm_fan_exit(void) {
+-    hrtimer_cancel(&pwm_timer);
+-    sysfs_remove_file(kernel_kobj, &duty_cycle_attr.attr);
+-    gpio_free(GPIO_FAN);
+-    printk(KERN_INFO "GPIO PWM Fan module unloaded\n");
++#include <linux/math64.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/overflow.h>
++#include <linux/platform_device.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/string.h>
++#include <linux/sysfs.h>
++
++#define DRIVER_NAME			"airpi-gpio-fan"
++#define AIRPI_DEFAULT_GPIO_PIN		28U
++#define AIRPI_MAX_DUTY			255U
++#define AIRPI_DEFAULT_PERIOD_NS		66667U
++#define AIRPI_MIN_PERIOD_NS		40000U
++#define AIRPI_MAX_PERIOD_NS		10000000U
++#define AIRPI_MIN_PULSE_NS		2000U
++#define AIRPI_CHIP_LABEL_LEN		128U
++
++static unsigned int gpio_pin = AIRPI_DEFAULT_GPIO_PIN;
++module_param(gpio_pin, uint, 0444);
++MODULE_PARM_DESC(gpio_pin, "GPIO controller pin offset for fallback mode (default: 28)");
++
++static char *gpio_chip = "";
++module_param(gpio_chip, charp, 0444);
++MODULE_PARM_DESC(gpio_chip, "GPIO chip label or parent device name override for fallback mode");
++
++static unsigned int period_ns = AIRPI_DEFAULT_PERIOD_NS;
++module_param(period_ns, uint, 0444);
++MODULE_PARM_DESC(period_ns, "Software PWM period in nanoseconds [40000..10000000] (default: 66667)");
++
++static bool active_low;
++module_param(active_low, bool, 0444);
++MODULE_PARM_DESC(active_low, "Invert fan GPIO polarity in fallback mode (default: false)");
++
++static unsigned int default_duty;
++module_param(default_duty, uint, 0444);
++MODULE_PARM_DESC(default_duty, "Initial duty cycle [0..255] (default: 0)");
++
++static bool force;
++module_param(force, bool, 0444);
++MODULE_PARM_DESC(force, "Allow fallback GPIO binding on non-Airpi boards (default: false)");
++
++struct airpi_fan {
++	struct device *dev;
++	struct gpio_desc *gpiod;
++	struct device *hwmon_dev;
++	struct hrtimer timer;
++	spinlock_t lock;
++	struct mutex state_lock;
++	u32 period_ns;
++	ktime_t on_time;
++	ktime_t off_time;
++	u8 duty;
++	bool pwm_running;
++	bool output_high;
++	bool legacy_sysfs_created;
++	bool removed;
++};
++
++static DEFINE_MUTEX(legacy_lock);
++static struct airpi_fan *legacy_fan;
++
++static struct platform_device *fallback_pdev;
++static struct gpiod_lookup_table *fallback_lookup;
++static char fallback_chip_label[AIRPI_CHIP_LABEL_LEN];
++static int fallback_probe_err;
++
++static enum hrtimer_restart airpi_fan_timer_cb(struct hrtimer *timer)
++{
++	struct airpi_fan *fan = container_of(timer, struct airpi_fan, timer);
++	unsigned long flags;
++	ktime_t next;
++	bool next_level;
++
++	spin_lock_irqsave(&fan->lock, flags);
++	if (!fan->pwm_running) {
++		spin_unlock_irqrestore(&fan->lock, flags);
++		return HRTIMER_NORESTART;
++	}
++
++	next_level = !fan->output_high;
++	fan->output_high = next_level;
++	gpiod_set_value(fan->gpiod, next_level ? 1 : 0);
++	next = next_level ? fan->on_time : fan->off_time;
++	spin_unlock_irqrestore(&fan->lock, flags);
++
++	hrtimer_forward_now(timer, next);
++	return HRTIMER_RESTART;
++}
++
++/* Caller must hold fan->state_lock */
++static void airpi_fan_apply_locked(struct airpi_fan *fan, u8 new_duty)
++{
++	unsigned long flags;
++	ktime_t start_time = 0;
++	bool start_pwm = false;
++	u64 on_ns;
++	u64 off_ns;
++
++	if (new_duty == 0 || new_duty == AIRPI_MAX_DUTY) {
++		spin_lock_irqsave(&fan->lock, flags);
++		fan->duty = new_duty;
++		fan->pwm_running = false;
++		spin_unlock_irqrestore(&fan->lock, flags);
++
++		hrtimer_cancel(&fan->timer);
++
++		spin_lock_irqsave(&fan->lock, flags);
++		fan->output_high = (new_duty == AIRPI_MAX_DUTY);
++		gpiod_set_value(fan->gpiod, fan->output_high ? 1 : 0);
++		spin_unlock_irqrestore(&fan->lock, flags);
++		return;
++	}
++
++	on_ns = div_u64((u64)fan->period_ns * new_duty, AIRPI_MAX_DUTY);
++	if (on_ns < AIRPI_MIN_PULSE_NS)
++		on_ns = AIRPI_MIN_PULSE_NS;
++	if (on_ns > fan->period_ns - AIRPI_MIN_PULSE_NS)
++		on_ns = fan->period_ns - AIRPI_MIN_PULSE_NS;
++	off_ns = fan->period_ns - on_ns;
++
++	spin_lock_irqsave(&fan->lock, flags);
++	fan->duty = new_duty;
++	fan->on_time = ns_to_ktime(on_ns);
++	fan->off_time = ns_to_ktime(off_ns);
++	if (!fan->pwm_running) {
++		fan->pwm_running = true;
++		fan->output_high = true;
++		gpiod_set_value(fan->gpiod, 1);
++		start_time = fan->on_time;
++		start_pwm = true;
++	}
++	spin_unlock_irqrestore(&fan->lock, flags);
++
++	if (start_pwm)
++		hrtimer_start(&fan->timer, start_time, HRTIMER_MODE_REL);
++}
++
++static ssize_t duty_cycle_show(struct kobject *kobj, struct kobj_attribute *attr,
++			       char *buf)
++{
++	struct airpi_fan *fan;
++	u8 duty;
++
++	(void)kobj;
++	(void)attr;
++
++	mutex_lock(&legacy_lock);
++	fan = legacy_fan;
++	if (!fan) {
++		mutex_unlock(&legacy_lock);
++		return -ENODEV;
++	}
++	mutex_lock(&fan->state_lock);
++	duty = fan->duty;
++	mutex_unlock(&fan->state_lock);
++	mutex_unlock(&legacy_lock);
++
++	return sysfs_emit(buf, "%u\n", duty);
++}
++
++static ssize_t duty_cycle_store(struct kobject *kobj,
++				struct kobj_attribute *attr,
++				const char *buf, size_t count)
++{
++	struct airpi_fan *fan;
++	u8 val;
++	int ret;
++
++	(void)kobj;
++	(void)attr;
++
++	ret = kstrtou8(buf, 10, &val);
++	if (ret < 0)
++		return ret;
++
++	mutex_lock(&legacy_lock);
++	fan = legacy_fan;
++	if (!fan) {
++		mutex_unlock(&legacy_lock);
++		return -ENODEV;
++	}
++	mutex_lock(&fan->state_lock);
++	if (fan->removed) {
++		mutex_unlock(&fan->state_lock);
++		mutex_unlock(&legacy_lock);
++		return -ENODEV;
++	}
++	airpi_fan_apply_locked(fan, val);
++	mutex_unlock(&fan->state_lock);
++	mutex_unlock(&legacy_lock);
++
++	return count;
+ }
+ 
+-module_init(gpio_pwm_fan_init);
+-module_exit(gpio_pwm_fan_exit);
++static struct kobj_attribute duty_cycle_attr =
++	__ATTR(duty_cycle, 0644, duty_cycle_show, duty_cycle_store);
++
++static ssize_t period_ns_show(struct device *dev, struct device_attribute *attr,
++			      char *buf)
++{
++	struct airpi_fan *fan = dev_get_drvdata(dev);
++	u32 cur_period;
++
++	(void)attr;
++
++	if (!fan)
++		return -ENODEV;
++
++	mutex_lock(&fan->state_lock);
++	cur_period = fan->period_ns;
++	mutex_unlock(&fan->state_lock);
++
++	return sysfs_emit(buf, "%u\n", cur_period);
++}
++
++static ssize_t period_ns_store(struct device *dev,
++			       struct device_attribute *attr,
++			       const char *buf, size_t count)
++{
++	struct airpi_fan *fan = dev_get_drvdata(dev);
++	u32 new_period;
++	int ret;
++
++	(void)attr;
++
++	if (!fan)
++		return -ENODEV;
++
++	ret = kstrtou32(buf, 10, &new_period);
++	if (ret < 0)
++		return ret;
++	if (new_period < AIRPI_MIN_PERIOD_NS || new_period > AIRPI_MAX_PERIOD_NS)
++		return -EINVAL;
++
++	mutex_lock(&fan->state_lock);
++	if (fan->removed) {
++		mutex_unlock(&fan->state_lock);
++		return -ENODEV;
++	}
++	fan->period_ns = new_period;
++	airpi_fan_apply_locked(fan, fan->duty);
++	mutex_unlock(&fan->state_lock);
++
++	return count;
++}
++
++static DEVICE_ATTR_RW(period_ns);
++
++static struct attribute *airpi_fan_attrs[] = {
++	&dev_attr_period_ns.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(airpi_fan);
++
++#if IS_ENABLED(CONFIG_HWMON)
++static umode_t airpi_hwmon_is_visible(const void *drvdata,
++				      enum hwmon_sensor_types type,
++				      u32 attr, int channel)
++{
++	(void)drvdata;
++	(void)channel;
++
++	if (type == hwmon_pwm && attr == hwmon_pwm_input)
++		return 0644;
++	return 0;
++}
++
++static int airpi_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
++			    u32 attr, int channel, long *val)
++{
++	struct airpi_fan *fan = dev_get_drvdata(dev);
++
++	(void)channel;
++
++	if (!fan || type != hwmon_pwm || attr != hwmon_pwm_input)
++		return -EOPNOTSUPP;
++
++	mutex_lock(&fan->state_lock);
++	*val = fan->duty;
++	mutex_unlock(&fan->state_lock);
++
++	return 0;
++}
++
++static int airpi_hwmon_write(struct device *dev, enum hwmon_sensor_types type,
++			     u32 attr, int channel, long val)
++{
++	struct airpi_fan *fan = dev_get_drvdata(dev);
++
++	(void)channel;
++
++	if (!fan || type != hwmon_pwm || attr != hwmon_pwm_input)
++		return -EOPNOTSUPP;
++	if (val < 0 || val > AIRPI_MAX_DUTY)
++		return -EINVAL;
++
++	mutex_lock(&fan->state_lock);
++	if (fan->removed) {
++		mutex_unlock(&fan->state_lock);
++		return -ENODEV;
++	}
++	airpi_fan_apply_locked(fan, (u8)val);
++	mutex_unlock(&fan->state_lock);
++
++	return 0;
++}
++
++static const struct hwmon_ops airpi_hwmon_ops = {
++	.is_visible = airpi_hwmon_is_visible,
++	.read = airpi_hwmon_read,
++	.write = airpi_hwmon_write,
++};
++
++static const struct hwmon_channel_info *const airpi_hwmon_info[] = {
++	HWMON_CHANNEL_INFO(pwm, HWMON_PWM_INPUT),
++	NULL,
++};
++
++static const struct hwmon_chip_info airpi_fan_chip_info = {
++	.ops = &airpi_hwmon_ops,
++	.info = airpi_hwmon_info,
++};
++#endif
++
++static int airpi_fan_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct airpi_fan *fan;
++	u32 cfg_period = period_ns;
++	u32 cfg_duty = default_duty;
++	bool claim_legacy = false;
++	int ret;
++
++	if (dev->of_node) {
++		u32 tmp;
++
++		if (!of_property_read_u32(dev->of_node, "pwm-period-ns", &tmp))
++			cfg_period = tmp;
++		if (!of_property_read_u32(dev->of_node, "default-duty", &tmp))
++			cfg_duty = tmp;
++	}
++
++	if (cfg_period < AIRPI_MIN_PERIOD_NS ||
++	    cfg_period > AIRPI_MAX_PERIOD_NS ||
++	    cfg_duty > AIRPI_MAX_DUTY) {
++		ret = -EINVAL;
++		goto err_out;
++	}
++
++	fan = devm_kzalloc(dev, sizeof(*fan), GFP_KERNEL);
++	if (!fan) {
++		ret = -ENOMEM;
++		goto err_out;
++	}
++
++	fan->dev = dev;
++	fan->period_ns = cfg_period;
++	spin_lock_init(&fan->lock);
++	mutex_init(&fan->state_lock);
++	hrtimer_init(&fan->timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
++	fan->timer.function = airpi_fan_timer_cb;
++
++	fan->gpiod = devm_gpiod_get_optional(dev, "fan", GPIOD_OUT_LOW);
++	if (IS_ERR(fan->gpiod)) {
++		ret = PTR_ERR(fan->gpiod);
++		goto err_out;
++	}
++	if (!fan->gpiod) {
++		fan->gpiod = devm_gpiod_get(dev, NULL, GPIOD_OUT_LOW);
++		if (IS_ERR(fan->gpiod)) {
++			ret = PTR_ERR(fan->gpiod);
++			goto err_out;
++		}
++	}
++
++	if (gpiod_cansleep(fan->gpiod)) {
++		dev_err(dev, "sleeping GPIO controller unsupported for hrtimer PWM\n");
++		ret = -EOPNOTSUPP;
++		goto err_out;
++	}
++
++	mutex_lock(&fan->state_lock);
++	airpi_fan_apply_locked(fan, (u8)cfg_duty);
++	mutex_unlock(&fan->state_lock);
++
++	platform_set_drvdata(pdev, fan);
++
++#if IS_ENABLED(CONFIG_HWMON)
++	fan->hwmon_dev = hwmon_device_register_with_info(dev, "airpi_gpio_fan",
++							 fan, &airpi_fan_chip_info,
++							 NULL);
++	if (IS_ERR(fan->hwmon_dev)) {
++		ret = PTR_ERR(fan->hwmon_dev);
++		fan->hwmon_dev = NULL;
++		goto err_stop_fan;
++	}
++#endif
++
++	mutex_lock(&legacy_lock);
++	if (!legacy_fan) {
++		legacy_fan = fan;
++		claim_legacy = true;
++	}
++	mutex_unlock(&legacy_lock);
++
++	if (claim_legacy) {
++		ret = sysfs_create_file(kernel_kobj, &duty_cycle_attr.attr);
++		if (ret) {
++			mutex_lock(&legacy_lock);
++			if (legacy_fan == fan)
++				legacy_fan = NULL;
++			mutex_unlock(&legacy_lock);
++			goto err_unreg_hwmon;
++		}
++		fan->legacy_sysfs_created = true;
++	}
++
++	dev_info(dev, "initialized period_ns=%u default_duty=%u\n",
++		 fan->period_ns, fan->duty);
++	return 0;
++
++err_unreg_hwmon:
++	if (fan->hwmon_dev) {
++		hwmon_device_unregister(fan->hwmon_dev);
++		fan->hwmon_dev = NULL;
++	}
++err_stop_fan:
++	platform_set_drvdata(pdev, NULL);
++	mutex_lock(&fan->state_lock);
++	fan->removed = true;
++	airpi_fan_apply_locked(fan, 0);
++	mutex_unlock(&fan->state_lock);
++err_out:
++	if (!dev->of_node)
++		fallback_probe_err = ret;
++	return ret;
++}
++
++static void airpi_fan_remove(struct platform_device *pdev)
++{
++	struct airpi_fan *fan = platform_get_drvdata(pdev);
++	bool remove_legacy;
++
++	if (!fan)
++		return;
++
++	remove_legacy = fan->legacy_sysfs_created;
++	if (remove_legacy) {
++		mutex_lock(&legacy_lock);
++		if (legacy_fan == fan)
++			legacy_fan = NULL;
++		mutex_unlock(&legacy_lock);
++		sysfs_remove_file(kernel_kobj, &duty_cycle_attr.attr);
++		fan->legacy_sysfs_created = false;
++	}
++
++	if (fan->hwmon_dev) {
++		hwmon_device_unregister(fan->hwmon_dev);
++		fan->hwmon_dev = NULL;
++	}
++
++	mutex_lock(&fan->state_lock);
++	fan->removed = true;
++	airpi_fan_apply_locked(fan, 0);
++	mutex_unlock(&fan->state_lock);
++}
++
++static void airpi_fan_shutdown(struct platform_device *pdev)
++{
++	struct airpi_fan *fan = platform_get_drvdata(pdev);
++
++	if (!fan)
++		return;
++
++	mutex_lock(&fan->state_lock);
++	fan->removed = true;
++	airpi_fan_apply_locked(fan, 0);
++	mutex_unlock(&fan->state_lock);
++}
++
++static const struct of_device_id airpi_fan_of_match[] = {
++	{ .compatible = "airpi,gpio-pwm-fan" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, airpi_fan_of_match);
++MODULE_ALIAS("of:N*T*Cairpi,gpio-pwm-fan*");
++
++static struct platform_driver airpi_fan_driver = {
++	.probe = airpi_fan_probe,
++	.remove_new = airpi_fan_remove,
++	.shutdown = airpi_fan_shutdown,
++	.driver = {
++		.name = DRIVER_NAME,
++		.of_match_table = airpi_fan_of_match,
++		.dev_groups = airpi_fan_groups,
++	},
++};
++
++struct airpi_chip_match {
++	const char *chip_name;
++	struct device_node *of_node;
++	unsigned int pin;
++	char label[AIRPI_CHIP_LABEL_LEN];
++	int err;
++};
++
++static int airpi_match_gpio_chip(struct gpio_chip *gc, void *data)
++{
++	struct airpi_chip_match *m = data;
++
++	if (m->chip_name && m->chip_name[0]) {
++		bool match_label = gc->label && !strcmp(gc->label, m->chip_name);
++		bool match_parent = gc->parent &&
++				    !strcmp(dev_name(gc->parent), m->chip_name);
++
++		if (!match_label && !match_parent)
++			return 0;
++	} else if (m->of_node) {
++		struct fwnode_handle *fw = of_fwnode_handle(m->of_node);
++		bool match_fw = fw && gc->fwnode == fw;
++		bool match_parent = gc->parent &&
++				    gc->parent->of_node == m->of_node;
++
++		if (!match_fw && !match_parent)
++			return 0;
++	} else {
++		return 0;
++	}
++
++	if (!gc->label || !gc->label[0]) {
++		m->err = -EINVAL;
++		return 1;
++	}
++	if (m->pin >= gc->ngpio) {
++		pr_err("gpio_pin=%u out of range [0..%u) on chip %s\n",
++		       m->pin, gc->ngpio, gc->label);
++		m->err = -EINVAL;
++		return 1;
++	}
++
++	strscpy(m->label, gc->label, sizeof(m->label));
++	m->err = 0;
++	return 1;
++}
++
++static bool airpi_has_available_dt_node(void)
++{
++	struct device_node *np;
++	bool found = false;
++
++	for_each_compatible_node(np, NULL, "airpi,gpio-pwm-fan") {
++		if (of_device_is_available(np)) {
++			found = true;
++			of_node_put(np);
++			break;
++		}
++	}
++
++	return found;
++}
++
++static int airpi_resolve_gpio_chip_label(char *label_out, size_t label_sz)
++{
++	static const char *const mt798x_pinctrl_compats[] = {
++		"mediatek,mt7981-pinctrl",
++		"mediatek,mt7986-pinctrl",
++		"mediatek,mt7987-pinctrl",
++		"mediatek,mt7988-pinctrl",
++		NULL,
++	};
++	struct airpi_chip_match m;
++	struct gpio_device *gdev;
++	int i;
++
++	memset(&m, 0, sizeof(m));
++	m.pin = gpio_pin;
++
++	if (gpio_chip && gpio_chip[0]) {
++		m.chip_name = gpio_chip;
++		gdev = gpio_device_find(&m, airpi_match_gpio_chip);
++		if (!gdev)
++			return -ENODEV;
++		gpio_device_put(gdev);
++		if (m.err)
++			return m.err;
++		strscpy(label_out, m.label, label_sz);
++		return 0;
++	}
++
++	for (i = 0; mt798x_pinctrl_compats[i]; i++) {
++		struct device_node *np;
++
++		if (i > 0 && !force)
++			break;
++
++		np = of_find_compatible_node(NULL, NULL,
++					     mt798x_pinctrl_compats[i]);
++		if (!np)
++			continue;
++
++		m.of_node = np;
++		gdev = gpio_device_find(&m, airpi_match_gpio_chip);
++		of_node_put(np);
++		if (!gdev)
++			continue;
++		gpio_device_put(gdev);
++		if (m.err)
++			return m.err;
++		strscpy(label_out, m.label, label_sz);
++		return 0;
++	}
++
++	return -ENODEV;
++}
++
++static int __init airpi_fan_init(void)
++{
++	bool is_airpi;
++	int err;
++
++	if (period_ns < AIRPI_MIN_PERIOD_NS ||
++	    period_ns > AIRPI_MAX_PERIOD_NS ||
++	    default_duty > AIRPI_MAX_DUTY)
++		return -EINVAL;
++
++	err = platform_driver_register(&airpi_fan_driver);
++	if (err)
++		return err;
++
++	if (airpi_has_available_dt_node())
++		return 0;
++
++	is_airpi = of_machine_is_compatible("Airpi,emmc-16g") ||
++		   of_machine_is_compatible("airpi,ap3000m");
++	if (!is_airpi && !force && (!gpio_chip || !gpio_chip[0])) {
++		pr_info("no airpi,gpio-pwm-fan DT node and non-Airpi board; skipping\n");
++		err = -ENODEV;
++		goto err_unreg_drv;
++	}
++
++	err = airpi_resolve_gpio_chip_label(fallback_chip_label,
++					    sizeof(fallback_chip_label));
++	if (err)
++		goto err_unreg_drv;
++
++	fallback_lookup = kzalloc(struct_size(fallback_lookup, table, 2),
++				  GFP_KERNEL);
++	if (!fallback_lookup) {
++		err = -ENOMEM;
++		goto err_unreg_drv;
++	}
++
++	fallback_lookup->dev_id = DRIVER_NAME;
++	fallback_lookup->table[0] =
++		GPIO_LOOKUP(fallback_chip_label, gpio_pin, "fan",
++			    active_low ? GPIO_ACTIVE_LOW : GPIO_ACTIVE_HIGH);
++
++	gpiod_add_lookup_table(fallback_lookup);
++	fallback_probe_err = 0;
++
++	fallback_pdev = platform_device_register_simple(DRIVER_NAME,
++							PLATFORM_DEVID_NONE,
++							NULL, 0);
++	if (IS_ERR(fallback_pdev)) {
++		err = PTR_ERR(fallback_pdev);
++		fallback_pdev = NULL;
++		goto err_rm_lookup;
++	}
++
++	if (!platform_get_drvdata(fallback_pdev)) {
++		err = fallback_probe_err ? fallback_probe_err : -ENODEV;
++		goto err_unreg_pdev;
++	}
++
++	return 0;
++
++err_unreg_pdev:
++	platform_device_unregister(fallback_pdev);
++	fallback_pdev = NULL;
++err_rm_lookup:
++	gpiod_remove_lookup_table(fallback_lookup);
++	kfree(fallback_lookup);
++	fallback_lookup = NULL;
++err_unreg_drv:
++	platform_driver_unregister(&airpi_fan_driver);
++	return err;
++}
++
++static void __exit airpi_fan_exit(void)
++{
++	if (fallback_pdev) {
++		platform_device_unregister(fallback_pdev);
++		fallback_pdev = NULL;
++	}
++	if (fallback_lookup) {
++		gpiod_remove_lookup_table(fallback_lookup);
++		kfree(fallback_lookup);
++		fallback_lookup = NULL;
++	}
++	platform_driver_unregister(&airpi_fan_driver);
++}
++
++module_init(airpi_fan_init);
++module_exit(airpi_fan_exit);
++
+ MODULE_LICENSE("GPL");
+-MODULE_AUTHOR("Your Name");
+-MODULE_DESCRIPTION("GPIO PWM Fan Control");
++MODULE_AUTHOR("Manper; refactored for OpenWrt/Linux 6.6");
++MODULE_DESCRIPTION("Airpi GPIO software PWM fan driver");
