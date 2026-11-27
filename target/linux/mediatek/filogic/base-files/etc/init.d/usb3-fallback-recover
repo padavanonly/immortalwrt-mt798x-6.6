@@ -149,6 +149,7 @@ _usb3_mark_done() {
 usb3_fallback_recover_run() {
 	local drv_dir="${USB3_RECOVER_SYSFS_ROOT}/bus/platform/drivers/xhci-mtk"
 	local ctrl_dir ctrl u3_hubs fallback_dev dev_name vid pid ver spd try
+	local rc=0 bind_ok bind_try
 
 	[ -f "$USB3_RECOVER_STATE_FILE" ] && return 0
 	if [ ! -d "$drv_dir" ]; then
@@ -189,12 +190,32 @@ usb3_fallback_recover_run() {
 		ver="$(_usb3_trim "$fallback_dev/version")"
 		spd="$(_usb3_trim "$fallback_dev/speed")"
 
-		_usb3_mark_done
 		logger -t usb3-recover "Detected SuperSpeed-capable device ${dev_name} (${vid:-????}:${pid:-????}, version=${ver}, speed=${spd}) on USB2; resetting controller ${ctrl}"
 
-		printf '%s' "$ctrl" > "$drv_dir/unbind" 2>/dev/null || continue
+		if ! printf '%s' "$ctrl" > "$drv_dir/unbind" 2>/dev/null; then
+			logger -t usb3-recover "Failed to unbind controller ${ctrl}"
+			rc=1
+			continue
+		fi
 		[ "$USB3_RECOVER_SLEEP_SEC" -gt 0 ] 2>/dev/null && sleep "$USB3_RECOVER_SLEEP_SEC"
-		printf '%s' "$ctrl" > "$drv_dir/bind" 2>/dev/null || continue
+
+		bind_ok=0
+		bind_try=0
+		while [ "$bind_try" -lt 3 ]; do
+			if printf '%s' "$ctrl" > "$drv_dir/bind" 2>/dev/null; then
+				bind_ok=1
+				break
+			fi
+			bind_try=$((bind_try + 1))
+			if [ "$bind_try" -lt 3 ] && [ "$USB3_RECOVER_SLEEP_SEC" -gt 0 ] 2>/dev/null; then
+				sleep "$USB3_RECOVER_SLEEP_SEC"
+			fi
+		done
+		if [ "$bind_ok" -ne 1 ]; then
+			logger -t usb3-recover "Failed to bind controller ${ctrl} after 3 attempts"
+			rc=1
+			continue
+		fi
 
 		try=0
 		while [ "$try" -lt 3 ]; do
@@ -210,8 +231,10 @@ usb3_fallback_recover_run() {
 		fi
 	done
 
-	_usb3_mark_done
-	return 0
+	if [ "$rc" -eq 0 ]; then
+		_usb3_mark_done
+	fi
+	return "$rc"
 }
 
 boot() {
