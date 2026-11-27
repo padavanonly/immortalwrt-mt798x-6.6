@@ -3,6 +3,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -124,11 +125,235 @@ elif len(args) >= 2 and args[0] == 'show':
 elif len(args) == 0:
     sys.exit(1)
 """
-        ip_sh = f"""#!/bin/sh
-printf '%s\\n' "$*" >> {str(self.logs / 'ip.log')!r}
-case "$*" in
-  *"route show default"*) cat {str(self.logs / 'routes.txt')!r} ;;
-esac
+        ip_sh = f"""#!/usr/bin/env python3
+import json, pathlib, shutil, sys
+
+args = sys.argv[1:]
+logs = pathlib.Path({str(self.logs)!r})
+sys_net = pathlib.Path({str(self.sys_net)!r})
+state_path = logs / "tc_state.json"
+
+with (logs / "ip.log").open("a") as f:
+    f.write(" ".join(args) + "\\n")
+with (logs / "tc_ip.log").open("a") as f:
+    f.write("ip " + " ".join(args) + "\\n")
+
+fail_once = logs / "tc_fail_once"
+if fail_once.exists():
+    pat = fail_once.read_text().strip()
+    if pat and pat in ("ip " + " ".join(args)):
+        fail_once.unlink()
+        sys.exit(1)
+
+def load_state():
+    if state_path.exists():
+        return json.loads(state_path.read_text())
+    return {{"devs": {{}}}}
+
+def save_state(st):
+    state_path.write_text(json.dumps(st, indent=2))
+
+cmd = " ".join(args)
+if "route show default" in cmd:
+    sys.stdout.write((logs / "routes.txt").read_text())
+elif len(args) >= 2 and args[0] == "link" and args[1] == "add":
+    dev = None
+    if "name" in args:
+        idx = args.index("name")
+        if idx + 1 < len(args):
+            dev = args[idx + 1]
+    elif len(args) >= 3:
+        dev = args[2]
+    if not dev:
+        sys.exit(1)
+    if (sys_net / dev).exists():
+        sys.stderr.write("RTNETLINK answers: File exists\\n")
+        sys.exit(2)
+    (sys_net / dev).mkdir(parents=True, exist_ok=True)
+    st = load_state()
+    st["devs"].setdefault(dev, {{"root": None, "ingress": False, "filters": [], "next_h": 1}})
+    save_state(st)
+elif len(args) >= 4 and args[0] == "link" and args[1] == "set" and args[2] == "dev":
+    dev = args[3]
+    if not (sys_net / dev).exists():
+        sys.stderr.write(f'Cannot find device "{{dev}}"\\n')
+        sys.exit(1)
+elif len(args) >= 4 and args[0] == "link" and args[1] == "del" and args[2] == "dev":
+    dev = args[3]
+    if not (sys_net / dev).exists():
+        sys.stderr.write(f'Cannot find device "{{dev}}"\\n')
+        sys.exit(1)
+    shutil.rmtree(sys_net / dev, ignore_errors=True)
+    st = load_state()
+    st["devs"].pop(dev, None)
+    save_state(st)
+"""
+        tc_sh = f"""#!/usr/bin/env python3
+import json, pathlib, sys
+
+args = sys.argv[1:]
+logs = pathlib.Path({str(self.logs)!r})
+sys_net = pathlib.Path({str(self.sys_net)!r})
+state_path = logs / "tc_state.json"
+
+with (logs / "tc.log").open("a") as f:
+    f.write(" ".join(args) + "\\n")
+with (logs / "tc_ip.log").open("a") as f:
+    f.write("tc " + " ".join(args) + "\\n")
+
+def load_state():
+    if state_path.exists():
+        return json.loads(state_path.read_text())
+    return {{"devs": {{}}}}
+
+def save_state(st):
+    state_path.write_text(json.dumps(st, indent=2))
+
+def dev_of(toks):
+    if "dev" in toks:
+        idx = toks.index("dev")
+        if idx + 1 < len(toks):
+            return toks[idx + 1]
+    return ""
+
+is_show = len(args) >= 2 and args[1] == "show"
+fail_once = logs / "tc_fail_once"
+if not is_show and fail_once.exists():
+    pat = fail_once.read_text().strip()
+    if pat and pat in ("tc " + " ".join(args)):
+        fail_once.unlink()
+        sys.exit(1)
+
+st = load_state()
+dev = dev_of(args)
+if not dev or not (sys_net / dev).exists():
+    sys.stderr.write(f'Cannot find device "{{dev}}"\\n')
+    sys.exit(1)
+
+d = st["devs"].setdefault(dev, {{"root": None, "ingress": False, "filters": [], "next_h": 1}})
+obj = args[0] if args else ""
+act = args[1] if len(args) > 1 else ""
+
+if obj == "qdisc" and act == "show":
+    if d.get("root"):
+        r = d["root"]
+        print(f"qdisc {{r['kind']}} 8001: root refcnt 2 {{r.get('args', '')}}".strip())
+    else:
+        print("qdisc fq_codel 0: root refcnt 2 limit 10240p flows 1024")
+    if d.get("ingress"):
+        print("qdisc ingress ffff: parent ffff:fff1 ----------------")
+elif obj == "qdisc" and act == "add":
+    if "ingress" in args:
+        if d.get("ingress"):
+            sys.stderr.write("RTNETLINK answers: File exists\\n")
+            sys.exit(2)
+        d["ingress"] = True
+        save_state(st)
+elif obj == "qdisc" and act == "replace":
+    if "root" in args:
+        ridx = args.index("root")
+        kind = args[ridx + 1]
+        rest = " ".join(args[ridx + 2:])
+        d["root"] = {{"kind": kind, "args": rest}}
+        save_state(st)
+elif obj == "qdisc" and act == "del":
+    if "root" in args:
+        if not d.get("root"):
+            sys.stderr.write("RTNETLINK answers: No such file or directory\\n")
+            sys.exit(2)
+        d["root"] = None
+        save_state(st)
+    elif "ingress" in args:
+        if not d.get("ingress"):
+            sys.stderr.write("RTNETLINK answers: Invalid argument\\n")
+            sys.exit(2)
+        d["ingress"] = False
+        d["filters"] = []
+        save_state(st)
+elif obj == "filter" and act == "show":
+    if not d.get("ingress"):
+        sys.exit(0)
+    for flt in d.get("filters", []):
+        print(f"filter protocol {{flt['proto']}} pref {{flt['pref']}} {{flt['kind']}} chain 0")
+        id_kw = "fh" if flt["kind"] == "u32" else "handle"
+        print(f"filter protocol {{flt['proto']}} pref {{flt['pref']}} {{flt['kind']}} chain 0 {{id_kw}} {{flt['handle']}}")
+        if flt.get("action"):
+            print(f"\\taction order 1: {{flt['action']}}")
+elif obj == "filter" and act == "add":
+    if not d.get("ingress"):
+        sys.stderr.write("RTNETLINK answers: Invalid argument\\n")
+        sys.exit(2)
+    proto = "all"
+    pref = "49152"
+    handle = None
+    kind = "matchall"
+    i = args.index("parent") + 2 if "parent" in args else 4
+    while i < len(args):
+        tok = args[i]
+        if tok in ("protocol", "proto") and i + 1 < len(args):
+            proto = args[i + 1]; i += 2
+        elif tok in ("pref", "prio") and i + 1 < len(args):
+            pref = args[i + 1]; i += 2
+        elif tok == "handle" and i + 1 < len(args):
+            handle = args[i + 1]; i += 2
+        elif tok == "action":
+            break
+        else:
+            kind = tok
+            i += 1
+            break
+    if "handle" in args[i:] and handle is None:
+        hidx = args.index("handle", i)
+        if hidx + 1 < len(args):
+            handle = args[hidx + 1]
+    if handle is None:
+        nh = int(d.get("next_h", 1))
+        handle = f"0x{{nh:x}}"
+        d["next_h"] = nh + 1
+    action_str = ""
+    if "mirred" in args and "dev" in args[args.index("mirred"):]:
+        m_idx = args.index("mirred")
+        d_idx = args.index("dev", m_idx)
+        target = args[d_idx + 1]
+        action_str = f"mirred (Egress Redirect to device {{target}}) stolen"
+    d["filters"].append({{"proto": proto, "pref": pref, "kind": kind, "handle": handle, "action": action_str}})
+    save_state(st)
+elif obj == "filter" and act == "del":
+    if not d.get("ingress"):
+        sys.exit(2)
+    proto = None; pref = None; handle = None; kind = None
+    i = args.index("parent") + 2 if "parent" in args else 4
+    while i < len(args):
+        tok = args[i]
+        if tok in ("protocol", "proto") and i + 1 < len(args):
+            proto = args[i + 1]; i += 2
+        elif tok in ("pref", "prio") and i + 1 < len(args):
+            pref = args[i + 1]; i += 2
+        elif tok == "handle" and i + 1 < len(args):
+            handle = args[i + 1]; i += 2
+        else:
+            kind = tok; i += 1
+    old = d.get("filters", [])
+    kept = []
+    removed = False
+    for flt in old:
+        match = (
+            (proto is None or flt["proto"] == proto)
+            and (pref is None or flt["pref"] == pref)
+            and (handle is None or flt["handle"] == handle)
+            and (kind is None or flt["kind"] == kind)
+        )
+        if match and not removed:
+            removed = True
+        elif match and handle is None:
+            removed = True
+        else:
+            kept.append(flt)
+    if not removed:
+        sys.stderr.write("RTNETLINK answers: No such file or directory\\n")
+        sys.exit(2)
+    d["filters"] = kept
+    save_state(st)
 """
         rec_sh = lambda name: f"""#!/bin/sh
 printf '%s\\n' "$*" >> {str(self.logs / (name + '.log'))!r}
@@ -208,7 +433,7 @@ pathlib.Path(opts['out-slots']).write_text(('\\n'.join(slots) + '\\n') if slots 
         scripts = {
             "uci": uci_sh,
             "ip": ip_sh,
-            "tc": rec_sh("tc"),
+            "tc": tc_sh,
             "nft": nft_sh,
             "sysctl": rec_sh("sysctl"),
             "modprobe": rec_sh("modprobe"),
@@ -762,6 +987,213 @@ class MtkQosTests(unittest.TestCase):
             self.assertFalse((env.logs / "nft.log").exists())
             self.assertEqual((env.hnat_dir / "qos_toggle").read_text().strip(), "SENTINEL_UNTOUCHED")
             self.assertEqual((env.qdma_dir / "qdma_sch2").read_text().strip(), "SENTINEL_SCH2")
+
+    def _seed_tc_state(self, env: FakeSysEnv, devs: dict) -> None:
+        state_path = env.logs / "tc_state.json"
+        st = json.loads(state_path.read_text()) if state_path.exists() else {"devs": {}}
+        for dev, d in devs.items():
+            st["devs"][dev] = d
+        state_path.write_text(json.dumps(st, indent=2))
+
+    def _read_tc_state(self, env: FakeSysEnv) -> dict:
+        return json.loads((env.logs / "tc_state.json").read_text())
+
+    def test_cake_wan_switch_and_switchback_preserves_third_party_and_orders_ifb(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = FakeSysEnv(Path(td))
+            (env.hnat_dir / "hook_toggle").write_text("disabled\n")
+            env.routes = (
+                "default via 192.168.1.1 dev eth1 metric 10\n"
+                "default via 10.18.64.110 dev wwan0_1 metric 20\n"
+            )
+            # Pre-install third-party ingress filters on both WANs
+            self._seed_tc_state(env, {
+                "eth1": {
+                    "root": None,
+                    "ingress": True,
+                    "filters": [
+                        {"proto": "ip", "pref": "10", "kind": "u32", "handle": "800::800",
+                         "action": "mirred (Egress Redirect to device ifb0) stolen"}
+                    ],
+                    "next_h": 1,
+                },
+                "wwan0_1": {
+                    "root": None,
+                    "ingress": True,
+                    "filters": [
+                        {"proto": "all", "pref": "50", "kind": "matchall", "handle": "0x2",
+                         "action": "mirred (Egress Redirect to device ifb0) stolen"}
+                    ],
+                    "next_h": 3,
+                },
+            })
+
+            # 1. Start on primary eth1: IFB root cake must precede eth1 filter add; third-party u32 stays
+            r1 = env.run("start")
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            ops1 = (env.logs / "tc_ip.log").read_text().splitlines()
+            ifb_cake_idx = next(i for i, l in enumerate(ops1) if "tc qdisc replace dev ifb4mtkqos root cake" in l)
+            eth1_flt_idx = next(i for i, l in enumerate(ops1) if "tc filter add dev eth1" in l and "pref 49100 handle 0x4d54" in l)
+            self.assertLess(ifb_cake_idx, eth1_flt_idx)
+            st1 = self._read_tc_state(env)
+            self.assertEqual(st1["devs"]["eth1"]["root"]["kind"], "cake")
+            self.assertEqual([f["handle"] for f in st1["devs"]["eth1"]["filters"]], ["800::800", "0x4d54"])
+
+            # 2. Switch primary WAN eth1 -> wwan0_1: old eth1 redirect removed BEFORE ip link del ifb4mtkqos
+            (env.logs / "tc_ip.log").unlink(missing_ok=True)
+            env.routes = (
+                "default via 10.18.64.110 dev wwan0_1 metric 5\n"
+                "default via 192.168.1.1 dev eth1 metric 20\n"
+            )
+            r2 = env.run("sync")
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            ops2 = (env.logs / "tc_ip.log").read_text().splitlines()
+            del_flt_idx = next(i for i, l in enumerate(ops2) if "tc filter del dev eth1" in l and "pref 49100 handle 0x4d54" in l)
+            del_ifb_idx = next(i for i, l in enumerate(ops2) if "ip link del dev ifb4mtkqos" in l)
+            add_ifb_idx = next(i for i, l in enumerate(ops2) if "tc qdisc replace dev ifb4mtkqos root cake" in l)
+            add_wwan_flt_idx = next(i for i, l in enumerate(ops2) if "tc filter add dev wwan0_1" in l and "pref 49100 handle 0x4d54" in l)
+            self.assertLess(del_flt_idx, del_ifb_idx)
+            self.assertLess(del_ifb_idx, add_ifb_idx)
+            self.assertLess(add_ifb_idx, add_wwan_flt_idx)
+
+            st2 = self._read_tc_state(env)
+            self.assertIsNone(st2["devs"]["eth1"]["root"])
+            self.assertTrue(st2["devs"]["eth1"]["ingress"])
+            self.assertEqual([f["handle"] for f in st2["devs"]["eth1"]["filters"]], ["800::800"])
+            self.assertEqual(st2["devs"]["wwan0_1"]["root"]["kind"], "cake")
+            self.assertEqual([f["handle"] for f in st2["devs"]["wwan0_1"]["filters"]], ["0x2", "0x4d54"])
+            self.assertEqual(json.loads(env.run("json").stdout)["wan_dev"], "wwan0_1")
+
+            # 3. Switch back wwan0_1 -> eth1: wwan0_1 redirect removed BEFORE ip link del ifb4mtkqos
+            (env.logs / "tc_ip.log").unlink(missing_ok=True)
+            env.routes = (
+                "default via 192.168.1.1 dev eth1 metric 5\n"
+                "default via 10.18.64.110 dev wwan0_1 metric 20\n"
+            )
+            r3 = env.run("sync")
+            self.assertEqual(r3.returncode, 0, r3.stderr)
+            ops3 = (env.logs / "tc_ip.log").read_text().splitlines()
+            del_wwan_idx = next(i for i, l in enumerate(ops3) if "tc filter del dev wwan0_1" in l and "handle 0x4d54" in l)
+            del_ifb_idx3 = next(i for i, l in enumerate(ops3) if "ip link del dev ifb4mtkqos" in l)
+            self.assertLess(del_wwan_idx, del_ifb_idx3)
+            st3 = self._read_tc_state(env)
+            self.assertIsNone(st3["devs"]["wwan0_1"]["root"])
+            self.assertEqual([f["handle"] for f in st3["devs"]["wwan0_1"]["filters"]], ["0x2"])
+            self.assertEqual([f["handle"] for f in st3["devs"]["eth1"]["filters"]], ["800::800", "0x4d54"])
+
+            # 4. Switch back to 4-coprocessor hardware QoS: eth1 redirect removed BEFORE IFB delete
+            (env.logs / "tc_ip.log").unlink(missing_ok=True)
+            (env.hnat_dir / "hook_toggle").write_text("enabled\n")
+            r4 = env.run("sync")
+            self.assertEqual(r4.returncode, 0, r4.stderr)
+            ops4 = (env.logs / "tc_ip.log").read_text().splitlines()
+            del_eth_idx4 = next(i for i, l in enumerate(ops4) if "tc filter del dev eth1" in l and "handle 0x4d54" in l)
+            del_ifb_idx4 = next(i for i, l in enumerate(ops4) if "ip link del dev ifb4mtkqos" in l)
+            self.assertLess(del_eth_idx4, del_ifb_idx4)
+            st4 = self._read_tc_state(env)
+            self.assertEqual([f["handle"] for f in st4["devs"]["eth1"]["filters"]], ["800::800"])
+            self.assertFalse((env.sys_net / "ifb4mtkqos").exists())
+
+    def test_cake_legacy_upgrade_recognition_and_conflict_reporting(self):
+        # Case A: Upgrade from legacy rule without pref/handle (auto pref 49152 handle 0x1 -> ifb4mtkqos)
+        with tempfile.TemporaryDirectory() as td:
+            env = FakeSysEnv(Path(td))
+            (env.hnat_dir / "hook_toggle").write_text("disabled\n")
+            (env.sys_net / "ifb4mtkqos").mkdir(exist_ok=True)
+            self._seed_tc_state(env, {
+                "ifb4mtkqos": {"root": {"kind": "cake", "args": "bandwidth 100000kbit"}, "ingress": False, "filters": [], "next_h": 1},
+                "eth1": {
+                    "root": {"kind": "cake", "args": "bandwidth 20000kbit"},
+                    "ingress": True,
+                    "filters": [
+                        {"proto": "all", "pref": "49152", "kind": "matchall", "handle": "0x1",
+                         "action": "mirred (Egress Redirect to device ifb4mtkqos) stolen"},
+                        {"proto": "ip", "pref": "10", "kind": "u32", "handle": "800::800",
+                         "action": "mirred (Egress Redirect to device ifb0) stolen"},
+                    ],
+                    "next_h": 2,
+                },
+            })
+            r = env.run("start")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            ops = (env.logs / "tc_ip.log").read_text().splitlines()
+            del_leg_idx = next(i for i, l in enumerate(ops) if "tc filter del dev eth1" in l and "pref 49152 handle 0x1" in l)
+            del_ifb_idx = next(i for i, l in enumerate(ops) if "ip link del dev ifb4mtkqos" in l)
+            self.assertLess(del_leg_idx, del_ifb_idx)
+            st = self._read_tc_state(env)
+            self.assertEqual([f["handle"] for f in st["devs"]["eth1"]["filters"]], ["800::800", "0x4d54"])
+
+        # Case B: Ambiguous filter on reserved pref 49100 -> report conflict, keep rules and IFB
+        with tempfile.TemporaryDirectory() as td:
+            env = FakeSysEnv(Path(td))
+            (env.hnat_dir / "hook_toggle").write_text("disabled\n")
+            (env.sys_net / "ifb4mtkqos").mkdir(exist_ok=True)
+            self._seed_tc_state(env, {
+                "ifb4mtkqos": {"root": {"kind": "cake", "args": ""}, "ingress": False, "filters": [], "next_h": 1},
+                "eth1": {
+                    "root": None,
+                    "ingress": True,
+                    "filters": [
+                        {"proto": "ip", "pref": "49100", "kind": "flower", "handle": "0x1",
+                         "action": "mirred (Egress Redirect to device ifb9) stolen"}
+                    ],
+                    "next_h": 2,
+                },
+            })
+            r = env.run("start")
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("conflict: ambiguous ingress filter on eth1", r.stderr)
+            self.assertTrue((env.sys_net / "ifb4mtkqos").exists())
+            st = self._read_tc_state(env)
+            self.assertEqual(len(st["devs"]["eth1"]["filters"]), 1)
+
+        # Case C: Untracked new WAN has third-party root htb qdisc -> report conflict, preserve htb
+        with tempfile.TemporaryDirectory() as td:
+            env = FakeSysEnv(Path(td))
+            (env.hnat_dir / "hook_toggle").write_text("disabled\n")
+            env.routes = "default via 10.18.64.110 dev wwan0_1 metric 5\n"
+            self._seed_tc_state(env, {
+                "wwan0_1": {
+                    "root": {"kind": "htb", "args": "r2q 10"},
+                    "ingress": False,
+                    "filters": [],
+                    "next_h": 1,
+                },
+            })
+            r = env.run("start")
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("conflict: existing root qdisc 'htb' on wwan0_1", r.stderr)
+            st = self._read_tc_state(env)
+            self.assertEqual(st["devs"]["wwan0_1"]["root"]["kind"], "htb")
+
+    def test_cake_mid_install_failure_recovers_on_retry(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = FakeSysEnv(Path(td))
+            (env.hnat_dir / "hook_toggle").write_text("disabled\n")
+            env.routes = "default via 192.168.1.1 dev eth1 metric 10\n"
+            self.assertEqual(env.run("start").returncode, 0)
+
+            # Switch to wwan0_1, fail once right when installing wwan0_1 ingress redirect (after IFB setup)
+            env.routes = "default via 10.18.64.110 dev wwan0_1 metric 5\n"
+            (env.logs / "tc_fail_once").write_text("tc filter add dev wwan0_1\n")
+            r_fail = env.run("sync")
+            self.assertNotEqual(r_fail.returncode, 0)
+            self.assertEqual((env.run_dir / "last_apply").read_text().strip(), "failed")
+            self.assertEqual((env.run_dir / "pending_apply").read_text().strip(), "full")
+            self.assertIn("wwan0_1", (env.run_dir / "cake_pending").read_text())
+            self.assertTrue((env.sys_net / "ifb4mtkqos").exists())
+
+            # Retry with identical inputs -> cleans partial wwan0_1/IFB and converges cleanly
+            r_ok = env.run("sync")
+            self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+            self.assertEqual((env.run_dir / "last_apply").read_text().strip(), "success")
+            self.assertFalse((env.run_dir / "pending_apply").exists())
+            self.assertFalse((env.run_dir / "cake_pending").exists())
+            st = self._read_tc_state(env)
+            self.assertEqual(st["devs"]["wwan0_1"]["root"]["kind"], "cake")
+            self.assertEqual([f["handle"] for f in st["devs"]["wwan0_1"]["filters"]], ["0x4d54"])
+            self.assertEqual(st["devs"]["ifb4mtkqos"]["root"]["kind"], "cake")
+            self.assertEqual(json.loads(env.run("json").stdout)["wan_dev"], "wwan0_1")
 
 
 if __name__ == "__main__":

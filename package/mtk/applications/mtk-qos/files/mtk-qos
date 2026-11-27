@@ -25,7 +25,10 @@ RUN_DIR="${MTK_QOS_RUN_DIR:-/var/run/mtk_qos}"
 STATE_FILE="${MTK_QOS_STATE_FILE:-$RUN_DIR/state}"
 LAST_APPLY_FILE="${MTK_QOS_LAST_APPLY_FILE:-$RUN_DIR/last_apply}"
 PENDING_APPLY_FILE="${MTK_QOS_PENDING_APPLY_FILE:-$RUN_DIR/pending_apply}"
+CAKE_PENDING_FILE="${MTK_QOS_CAKE_PENDING_FILE:-$RUN_DIR/cake_pending}"
 IFB_DEV="${MTK_QOS_IFB_DEV:-ifb4mtkqos}"
+CAKE_FILTER_PREF="${MTK_QOS_CAKE_FILTER_PREF:-49100}"
+CAKE_FILTER_HANDLE="${MTK_QOS_CAKE_FILTER_HANDLE:-0x4d54}"
 
 log_msg() {
 	logger -t mtk-qos "$*" 2>/dev/null || true
@@ -349,24 +352,213 @@ program_pce_cls() {
 	fi
 }
 
-tc_cleanup_dev() {
+tc_dev_has_ingress_qdisc() {
+	local dev="$1"
+	[ -n "$dev" ] || return 1
+	command -v "$TC_BIN" >/dev/null 2>&1 || return 1
+	[ -d "$SYS_NET/$dev" ] || return 1
+	"$TC_BIN" qdisc show dev "$dev" 2>/dev/null | grep -q '^qdisc ingress '
+}
+
+tc_dev_root_qdisc_kind() {
 	local dev="$1"
 	[ -n "$dev" ] || return 0
 	command -v "$TC_BIN" >/dev/null 2>&1 || return 0
 	[ -d "$SYS_NET/$dev" ] || return 0
-	"$TC_BIN" qdisc del dev "$dev" root 2>/dev/null || true
-	"$TC_BIN" qdisc del dev "$dev" ingress 2>/dev/null || true
+	"$TC_BIN" qdisc show dev "$dev" 2>/dev/null | \
+		awk '$1 == "qdisc" && ($0 ~ / root( |$)/) { print $2; exit }'
+}
+
+tc_inspect_ingress_filters() {
+	local dev="$1"
+	[ -n "$dev" ] || return 0
+	command -v "$TC_BIN" >/dev/null 2>&1 || return 0
+	[ -d "$SYS_NET/$dev" ] || return 0
+	"$TC_BIN" filter show dev "$dev" parent ffff: 2>/dev/null | awk \
+		-v target_ifb="$IFB_DEV" \
+		-v target_pref="$CAKE_FILTER_PREF" \
+		-v target_handle="$CAKE_FILTER_HANDLE" '
+		BEGIN {
+			in_f = 0; proto = ""; pref = ""; kind = ""; handle = "";
+			redir = ""; has_id = 0; ht_div = 0; has_act = 0;
+		}
+		function flush_filter(   cls) {
+			if (!in_f || ht_div || (!has_id && !has_act))
+				return;
+			if (kind == "matchall" && proto == "all" && redir == target_ifb) {
+				if (pref == target_pref && handle == target_handle)
+					cls = "OWN";
+				else if (pref != target_pref && handle != target_handle)
+					cls = "OWN";
+				else
+					cls = "CONFLICT";
+			} else if (pref == target_pref ||
+				   (handle != "" && handle == target_handle) ||
+				   redir == target_ifb) {
+				cls = "CONFLICT";
+			} else {
+				cls = "OTHER";
+			}
+			printf "%s %s %s\n", cls, (pref != "" ? pref : "0"), (handle != "" ? handle : "-");
+		}
+		/^filter[ \t]/ {
+			flush_filter();
+			in_f = 1; proto = ""; pref = ""; kind = ""; handle = "";
+			redir = ""; has_id = 0; ht_div = 0; has_act = 0;
+			for (i = 1; i <= NF; i++) {
+				if ($i == "protocol" && i < NF) proto = $(i + 1);
+				else if ($i == "pref" && i + 2 <= NF) { pref = $(i + 1); kind = $(i + 2); }
+				else if (($i == "handle" || $i == "fh") && i < NF) { handle = $(i + 1); has_id = 1; }
+			}
+			if ($0 ~ /ht divisor/) ht_div = 1;
+			next;
+		}
+		{
+			if (!in_f) next;
+			if ($0 ~ /action[ \t]+order/ || $0 ~ /mirred/ || $0 ~ /police/ || $0 ~ /gact/)
+				has_act = 1;
+			if ($0 ~ /mirred/) {
+				for (i = 1; i <= NF; i++) {
+					if (($i == "device" || $i == "dev") && i < NF) {
+						redir = $(i + 1);
+						gsub(/[),]/, "", redir);
+					}
+				}
+			}
+		}
+		END {
+			flush_filter();
+		}'
+}
+
+tc_dev_has_ingress_conflict() {
+	local dev="$1" cls pref handle found=0
+	while IFS=' ' read -r cls pref handle; do
+		[ "$cls" = "CONFLICT" ] || continue
+		found=1
+		log_err "conflict: ambiguous ingress filter on $dev (pref=$pref handle=$handle); preserving existing rules"
+	done <<EOF
+$(tc_inspect_ingress_filters "$dev")
+EOF
+	[ "$found" -eq 1 ]
+}
+
+tc_cleanup_dev_owned() {
+	local dev="$1" allow_root_cleanup="${2:-0}"
+	local cls pref handle has_conflict=0 has_other=0 own_deleted=0
+	local rem_cls rem_pref rem_handle still_has_other=0 still_has_own=0
+	local root_kind
+
+	[ -n "$dev" ] || return 0
+	command -v "$TC_BIN" >/dev/null 2>&1 || return 0
+	[ -d "$SYS_NET/$dev" ] || return 0
+
+	while IFS=' ' read -r cls pref handle; do
+		[ -n "$cls" ] || continue
+		case "$cls" in
+			CONFLICT)
+				has_conflict=1
+				log_err "conflict: ambiguous ingress filter on $dev (pref=$pref handle=$handle); preserving existing rules"
+				;;
+			OTHER)
+				has_other=1
+				;;
+		esac
+	done <<EOF
+$(tc_inspect_ingress_filters "$dev")
+EOF
+
+	[ "$has_conflict" -eq 0 ] || return 2
+
+	while IFS=' ' read -r cls pref handle; do
+		[ "$cls" = "OWN" ] || continue
+		if [ -n "$handle" ] && [ "$handle" != "-" ]; then
+			"$TC_BIN" filter del dev "$dev" parent ffff: protocol all pref "$pref" handle "$handle" matchall 2>/dev/null
+		else
+			"$TC_BIN" filter del dev "$dev" parent ffff: protocol all pref "$pref" matchall 2>/dev/null
+		fi || {
+			log_err "failed removing owned ingress redirect filter on $dev (pref=$pref handle=$handle)"
+			return 1
+		}
+		own_deleted=1
+	done <<EOF
+$(tc_inspect_ingress_filters "$dev")
+EOF
+
+	if tc_dev_has_ingress_qdisc "$dev"; then
+		while IFS=' ' read -r rem_cls rem_pref rem_handle; do
+			[ -n "$rem_cls" ] || continue
+			case "$rem_cls" in
+				OWN|CONFLICT) still_has_own=1 ;;
+				*) still_has_other=1 ;;
+			esac
+		done <<EOF
+$(tc_inspect_ingress_filters "$dev")
+EOF
+		if [ "$still_has_own" -eq 0 ] && [ "$still_has_other" -eq 0 ] && [ "$has_other" -eq 0 ]; then
+			if [ "$own_deleted" -eq 1 ] || [ "$allow_root_cleanup" -eq 1 ]; then
+				"$TC_BIN" qdisc del dev "$dev" ingress 2>/dev/null || {
+					log_err "failed removing empty ingress qdisc on $dev"
+					return 1
+				}
+			fi
+		fi
+	fi
+
+	if [ "$allow_root_cleanup" -eq 1 ] || [ "$own_deleted" -eq 1 ]; then
+		root_kind="$(tc_dev_root_qdisc_kind "$dev")"
+		if [ "$root_kind" = "cake" ]; then
+			"$TC_BIN" qdisc del dev "$dev" root 2>/dev/null || {
+				log_err "failed removing owned root cake qdisc on $dev"
+				return 1
+			}
+		fi
+	fi
+	return 0
 }
 
 tc_cleanup_all() {
-	local devs="$1" d
-	for d in $devs "$IFB_DEV"; do
-		tc_cleanup_dev "$d"
+	local tracked_devs="$1" extra_devs="${2:-}" d all_clean=1 rc
+	local ordered_tracked="" ordered_extra=""
+
+	for d in $tracked_devs; do
+		ordered_tracked="$(append_unique_dev_any "$ordered_tracked" "$d")"
 	done
+	for d in $ordered_tracked; do
+		[ "$d" = "$IFB_DEV" ] && continue
+		tc_cleanup_dev_owned "$d" 1
+		rc=$?
+		[ "$rc" -eq 0 ] || all_clean=0
+	done
+
+	for d in $extra_devs; do
+		ordered_extra="$(append_unique_dev_any "$ordered_extra" "$d")"
+	done
+	for d in $ordered_extra; do
+		[ "$d" = "$IFB_DEV" ] && continue
+		case " $ordered_tracked " in
+			*" $d "*) continue ;;
+		esac
+		tc_cleanup_dev_owned "$d" 0
+		rc=$?
+		[ "$rc" -eq 0 ] || all_clean=0
+	done
+
+	if [ "$all_clean" -ne 1 ]; then
+		return 1
+	fi
+
+	if command -v "$TC_BIN" >/dev/null 2>&1 && [ -d "$SYS_NET/$IFB_DEV" ]; then
+		"$TC_BIN" qdisc del dev "$IFB_DEV" root 2>/dev/null || true
+	fi
 	if command -v "$IP_BIN" >/dev/null 2>&1 && [ -d "$SYS_NET/$IFB_DEV" ]; then
 		"$IP_BIN" link set dev "$IFB_DEV" down 2>/dev/null || true
-		"$IP_BIN" link del dev "$IFB_DEV" 2>/dev/null || true
+		"$IP_BIN" link del dev "$IFB_DEV" 2>/dev/null || {
+			log_err "failed deleting IFB device $IFB_DEV"
+			return 1
+		}
 	fi
+	return 0
 }
 
 read_state_var() {
@@ -422,6 +614,26 @@ publish_nft_caches() {
 	mkdir -p "$RUN_DIR" 2>/dev/null || return 1
 	mv -f "$tmp_nft" "$RUN_DIR/mtk_qos.nft" && \
 		mv -f "$tmp_slots" "$RUN_DIR/eqos_slots.tsv"
+}
+
+read_cake_pending_devs() {
+	[ -r "$CAKE_PENDING_FILE" ] || return 0
+	tr '\n' ' ' < "$CAKE_PENDING_FILE" 2>/dev/null
+}
+
+record_cake_pending_dev() {
+	local dev="$1" cur="" updated="" d
+	[ -n "$dev" ] || return 0
+	mkdir -p "$RUN_DIR" 2>/dev/null || return 1
+	cur="$(read_cake_pending_devs)"
+	for d in $cur "$dev"; do
+		updated="$(append_unique_dev_any "$updated" "$d")"
+	done
+	printf '%s\n' "$updated" > "$CAKE_PENDING_FILE"
+}
+
+clear_cake_pending() {
+	rm -f "$CAKE_PENDING_FILE"
 }
 
 eqos_rates_sig_from_file() {
@@ -768,38 +980,80 @@ render_and_apply_nft() {
 }
 
 apply_cake_fallback() {
-	local wan_dev="$1" dl_eff="$2" ul_eff="$3" ack_arg="no-ack-filter"
+	local wan_dev="$1" dl_eff="$2" ul_eff="$3" prev_cake_devs="${4:-}" ack_arg="no-ack-filter"
+	local pending_cake tracked_old wan_is_tracked=0 d root_kind
 	[ "$CFG_CAKE_ACK" = "1" ] && ack_arg="ack-filter"
 
 	"$MODPROBE_BIN" sch_cake 2>/dev/null || true
 	"$MODPROBE_BIN" ifb 2>/dev/null || true
-	tc_cleanup_all "$wan_dev"
 
-	if [ "$ul_eff" -gt 0 ]; then
-		[ -d "$SYS_NET/$wan_dev" ] || { log_err "WAN interface $wan_dev is unavailable for CAKE upload shaping"; return 1; }
-		"$TC_BIN" qdisc replace dev "$wan_dev" root cake \
-			bandwidth "${ul_eff}kbit" "$CFG_CAKE_DS" nat wash split-gso "$ack_arg" || return 1
+	pending_cake="$(read_cake_pending_devs)"
+	tracked_old=""
+	for d in $prev_cake_devs $pending_cake; do
+		tracked_old="$(append_unique_dev_any "$tracked_old" "$d")"
+		[ "$d" = "$wan_dev" ] && wan_is_tracked=1
+	done
+
+	tc_cleanup_all "$tracked_old" "$wan_dev" || return 1
+
+	if [ "$ul_eff" -gt 0 ] || [ "$dl_eff" -gt 0 ]; then
+		[ -d "$SYS_NET/$wan_dev" ] || { log_err "WAN interface $wan_dev is unavailable for CAKE shaping"; return 1; }
 	fi
 
 	if [ "$dl_eff" -gt 0 ]; then
-		[ -d "$SYS_NET/$wan_dev" ] || { log_err "WAN interface $wan_dev is unavailable for CAKE download shaping"; return 1; }
 		command -v "$IP_BIN" >/dev/null 2>&1 || { log_err "ip is required for CAKE download shaping"; return 1; }
-		"$IP_BIN" link add name "$IFB_DEV" type ifb 2>/dev/null || true
+		tc_dev_has_ingress_conflict "$wan_dev" && return 1
+	fi
+
+	if [ "$ul_eff" -gt 0 ]; then
+		root_kind="$(tc_dev_root_qdisc_kind "$wan_dev")"
+		case "$root_kind" in
+			""|noqueue|pfifo_fast|fq_codel|mq|mqprio) ;;
+			cake)
+				if [ "$wan_is_tracked" -ne 1 ]; then
+					log_err "conflict: existing root qdisc '$root_kind' on $wan_dev; preserving existing rules"
+					return 1
+				fi
+				;;
+			*)
+				log_err "conflict: existing root qdisc '$root_kind' on $wan_dev; preserving existing rules"
+				return 1
+				;;
+		esac
+	fi
+
+	if [ "$ul_eff" -gt 0 ] || [ "$dl_eff" -gt 0 ]; then
+		record_cake_pending_dev "$wan_dev" || return 1
+	fi
+
+	if [ "$dl_eff" -gt 0 ]; then
+		if [ ! -d "$SYS_NET/$IFB_DEV" ]; then
+			"$IP_BIN" link add name "$IFB_DEV" type ifb || return 1
+		fi
 		"$IP_BIN" link set dev "$IFB_DEV" up || return 1
-		"$TC_BIN" qdisc add dev "$wan_dev" handle ffff: ingress || return 1
-		"$TC_BIN" filter add dev "$wan_dev" parent ffff: protocol all matchall \
-			action mirred egress redirect dev "$IFB_DEV" || return 1
 		"$TC_BIN" qdisc replace dev "$IFB_DEV" root cake \
 			bandwidth "${dl_eff}kbit" "$CFG_CAKE_DS" ingress nat wash || return 1
+		if ! tc_dev_has_ingress_qdisc "$wan_dev"; then
+			"$TC_BIN" qdisc add dev "$wan_dev" handle ffff: ingress || return 1
+		fi
+		"$TC_BIN" filter add dev "$wan_dev" parent ffff: protocol all \
+			pref "$CAKE_FILTER_PREF" handle "$CAKE_FILTER_HANDLE" matchall \
+			action mirred egress redirect dev "$IFB_DEV" || return 1
+	fi
+
+	if [ "$ul_eff" -gt 0 ]; then
+		"$TC_BIN" qdisc replace dev "$wan_dev" root cake \
+			bandwidth "${ul_eff}kbit" "$CFG_CAKE_DS" nat wash split-gso "$ack_arg" || return 1
 	fi
 }
 
 do_stop() {
-	local prev_devs cur_devs prev_cake restore_bind
+	local prev_devs cur_devs prev_cake pending_cake restore_bind tc_rc=0
 	detect_soc_caps
 	load_config
 	prev_devs="$(read_state_var wan_devs)"
 	prev_cake="$(read_state_var cake_dev)"
+	pending_cake="$(read_cake_pending_devs)"
 	cur_devs="$(detect_wan_devs "$CFG_IFACE")"
 
 	if command -v "$NFT_BIN" >/dev/null 2>&1; then
@@ -819,14 +1073,15 @@ do_stop() {
 		reset_all_qdma
 	fi
 
-	tc_cleanup_all "$prev_devs $cur_devs $prev_cake"
+	tc_cleanup_all "$prev_cake $pending_cake" "$prev_devs $cur_devs" || tc_rc=$?
 	rm -f "$STATE_FILE" "$PENDING_APPLY_FILE" "$RUN_DIR/mtk_qos.nft" "$RUN_DIR/eqos_slots.tsv" \
 		"$RUN_DIR/mtk_qos.nft.tmp" "$RUN_DIR/eqos_slots.tsv.tmp"
+	[ "$tc_rc" -eq 0 ] && clear_cake_pending
 	return 0
 }
 
 do_start_impl() {
-	local wan_devs lan_devs wan_csv lan_csv wan_kind primary_wan prev_devs
+	local wan_devs lan_devs wan_csv lan_csv wan_kind primary_wan prev_devs prev_cake pending_cake
 	local hook_on dl_eff ul_eff sch2_rate sch3_rate qos_cmd="0" eqos_rates hw_sig
 	local tmp_nft="$RUN_DIR/mtk_qos.nft.tmp" tmp_slots="$RUN_DIR/eqos_slots.tsv.tmp"
 
@@ -848,6 +1103,8 @@ do_start_impl() {
 	}
 
 	prev_devs="$(read_state_var wan_devs)"
+	prev_cake="$(read_state_var cake_dev)"
+	pending_cake="$(read_cake_pending_devs)"
 	wan_devs="$(detect_wan_devs "$CFG_IFACE")"
 	lan_devs="$(detect_lan_devs)"
 	wan_csv="$(csv_from_words $wan_devs)"
@@ -877,7 +1134,11 @@ do_start_impl() {
 	}
 
 	if [ "$hook_on" = "1" ]; then
-		tc_cleanup_all "$prev_devs $wan_devs"
+		tc_cleanup_all "$prev_cake $pending_cake" "$prev_devs $wan_devs" || {
+			rm -f "$tmp_nft" "$tmp_slots"
+			log_err "failed cleaning CAKE state before hardware QoS apply"
+			return 1
+		}
 
 		MTK_QOS_HAS_UL_EQOS=0
 		MTK_QOS_HAS_DL_EQOS=0
@@ -932,6 +1193,7 @@ do_start_impl() {
 			return 1
 		}
 		save_state "1" "coprocessor_4x" "$wan_kind" "$wan_devs" "$CFG_DL" "$CFG_UL" "$CFG_SCH" "" "$hw_sig"
+		clear_cake_pending
 		log_msg "applied mode=coprocessor_4x kind=$wan_kind devs='$wan_devs' dl=${dl_eff}k ul=${ul_eff}k sch=$CFG_SCH qos='$qos_cmd' dpi=$CFG_DPI pce=$CFG_PCE"
 	else
 		reset_all_qdma
@@ -939,7 +1201,7 @@ do_start_impl() {
 		debugfs_write "$HNAT_DIR/sqm_toggle" "0"
 		debugfs_write "$HNAT_DIR/qos_ack_prio" "1"
 		debugfs_write "$HNAT_DIR/qos_toggle" "0"
-		apply_cake_fallback "$primary_wan" "$dl_eff" "$ul_eff" || {
+		apply_cake_fallback "$primary_wan" "$dl_eff" "$ul_eff" "$prev_cake" || {
 			rm -f "$tmp_nft" "$tmp_slots"
 			log_err "failed applying CAKE fallback on $primary_wan"
 			return 1
@@ -952,6 +1214,7 @@ do_start_impl() {
 			return 1
 		}
 		save_state "1" "cake_fallback" "$wan_kind" "$wan_devs" "$CFG_DL" "$CFG_UL" "$CFG_SCH" "$primary_wan" "$hw_sig"
+		clear_cake_pending
 		log_msg "applied mode=cake_fallback dev=$primary_wan dl=${dl_eff}k ul=${ul_eff}k"
 	fi
 	return 0
