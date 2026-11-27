@@ -23,7 +23,7 @@ let opts = {
 	wan_devs: 'eth1,wwan0_1',
 	lan_devs: 'br-lan,eth0',
 	with_connlimit: fs.access('/sys/module/nft_connlimit') ? 1 : 0,
-	mtu_fix: 1,
+	mtu_fix: 0,
 };
 
 for (let i = 0; i < length(ARGV); i++) {
@@ -189,8 +189,11 @@ if (global_enabled && eqos_enabled) {
 
 let wan_expr = fmt_ifset(wan_devs);
 let lan_expr = fmt_ifset(lan_devs);
+let has_mac_dl = length(filter(slots, r => r.dl_kbps > 0 && r.mac != '')) > 0;
 
 let lines = [
+	'table bridge mtk_qos',
+	'delete table bridge mtk_qos',
 	'table inet mtk_qos',
 	'delete table inet mtk_qos',
 	'table inet mtk_qos {',
@@ -199,8 +202,8 @@ let lines = [
 ];
 
 if (opts.mtu_fix == 1) {
-	push(lines, `\t\toifname ${wan_expr} tcp flags syn / syn,rst tcp option maxseg size set rt mtu comment "mtk-qos mss clamp ul"`);
-	push(lines, `\t\tiifname ${wan_expr} tcp flags syn / syn,rst tcp option maxseg size set rt mtu comment "mtk-qos mss clamp dl"`);
+	push(lines, `\t\toifname ${wan_expr} tcp flags syn / syn,fin,rst tcp option maxseg size set rt mtu comment "mtk-qos mss clamp ul"`);
+	push(lines, `\t\tiifname ${wan_expr} tcp flags syn / syn,fin,rst tcp option maxseg size set rt mtu comment "mtk-qos mss clamp dl"`);
 }
 
 for (let rule in slots) {
@@ -208,7 +211,9 @@ for (let rule in slots) {
 	let dl_mark = 32 + rule.slot;
 
 	if (rule.max_conn > 0 && opts.with_connlimit == 1) {
-		if (is_ipv4(rule.ip)) {
+		if (rule.mac != '') {
+			push(lines, `\t\tiifname ${lan_expr} oifname ${wan_expr} ether saddr ${rule.mac} ct state new ct count over ${rule.max_conn} counter drop comment "mtk-qos connlimit mac slot ${rule.slot}"`);
+		} else if (is_ipv4(rule.ip)) {
 			push(lines, `\t\toifname ${wan_expr} ip saddr ${rule.ip} ct state new ct count over ${rule.max_conn} counter drop comment "mtk-qos connlimit slot ${rule.slot}"`);
 		} else if (is_ipv6(rule.ip)) {
 			push(lines, `\t\toifname ${wan_expr} ip6 saddr ${rule.ip} ct state new ct count over ${rule.max_conn} counter drop comment "mtk-qos connlimit6 slot ${rule.slot}"`);
@@ -232,8 +237,27 @@ for (let rule in slots) {
 	}
 }
 
+if (has_mac_dl)
+	push(lines, `\t\tiifname ${wan_expr} oifname ${lan_expr} meta nfproto ipv6 meta mark 0 meta mark set 0x8000 comment "mtk-qos eqos dl6 tag"`);
+
 push(lines, '\t}');
 push(lines, '}');
+
+if (has_mac_dl) {
+	push(lines, 'table bridge mtk_qos {');
+	push(lines, '\tchain output {');
+	push(lines, '\t\ttype filter hook output priority 200; policy accept;');
+	push(lines, '\t\tmeta mark != 0x8000 return');
+	for (let rule in slots) {
+		if (rule.dl_kbps > 0 && rule.mac != '') {
+			let dl_mark = 32 + rule.slot;
+			push(lines, `\t\tether type ip6 ether daddr ${rule.mac} meta mark set ${dl_mark} return comment "mtk-qos eqos dl6 mac slot ${rule.slot}"`);
+		}
+	}
+	push(lines, '\t\tmeta mark 0x8000 meta mark set 0 comment "mtk-qos eqos dl6 clear"');
+	push(lines, '\t}');
+	push(lines, '}');
+}
 
 ensure_parent_dir(opts.out_nft);
 let nf = fs.open(opts.out_nft, 'w');
