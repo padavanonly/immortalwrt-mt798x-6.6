@@ -1,0 +1,179 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk_eth_soc: gate RXHASH/RXCSUM features and harden RSS ethtool ops
+
+- Advertise NETIF_F_RXHASH in MTK_HW_FEATURES and gate skb_set_hash() and
+  CHECKSUM_UNNECESSARY on netdev->features plus valid PPE hash CPU reasons.
+- Guard get_rxfh_key_size(), get_rxfh_indir_size(), get_rxfh(), and set_rxfh()
+  with MTK_RSS capability checks, MTK_RESETTING check, indirection bounds validation,
+  and RSS pause/resume around register updates; check MTK_RSS before LRO for GRXRINGS.
+
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -55,6 +55,7 @@
+ 				 NETIF_MSG_TX_ERR)
+ #define MTK_HW_FEATURES		(NETIF_F_IP_CSUM | \
+ 				 NETIF_F_RXCSUM | \
++				 NETIF_F_RXHASH | \
+ 				 NETIF_F_HW_VLAN_CTAG_TX | \
+ 				 NETIF_F_SG | NETIF_F_ALL_TSO | \
+ 				 NETIF_F_IPV6_CSUM |\
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -2748,6 +2748,12 @@
+ 	return act;
+ }
+ 
++static inline bool mtk_ppe_reason_has_valid_hash(u32 reason)
++{
++	return reason >= MTK_PPE_CPU_REASON_HIT_UNBIND &&
++	       reason <= MTK_PPE_CPU_REASON_EXCEED_MTU;
++}
++
+ static int mtk_poll_rx(struct napi_struct *napi, int budget,
+ 		       struct mtk_eth *eth)
+ {
+@@ -2950,22 +2956,25 @@
+ 		if (mtk_is_netsys_v3_or_greater(eth)) {
+ 			reason = FIELD_GET(MTK_RXD5_PPE_CPU_REASON, trxd.rxd5);
+ 			hash = trxd.rxd5 & MTK_RXD5_FOE_ENTRY;
+-			if (hash != MTK_RXD5_FOE_ENTRY &&
+-			    reason != MTK_PPE_CPU_REASON_UN_HIT)
++			if ((netdev->features & NETIF_F_RXHASH) &&
++			    hash != MTK_RXD5_FOE_ENTRY &&
++			    mtk_ppe_reason_has_valid_hash(reason))
+ 				skb_set_hash(skb, jhash_1word(hash, 0),
+ 					     PKT_HASH_TYPE_L4);
+ 			rxdcsum = &trxd.rxd3;
+ 		} else {
+ 			reason = FIELD_GET(MTK_RXD4_PPE_CPU_REASON, trxd.rxd4);
+ 			hash = trxd.rxd4 & MTK_RXD4_FOE_ENTRY;
+-			if (hash != MTK_RXD4_FOE_ENTRY &&
+-			    reason != MTK_PPE_CPU_REASON_UN_HIT)
++			if ((netdev->features & NETIF_F_RXHASH) &&
++			    hash != MTK_RXD4_FOE_ENTRY &&
++			    mtk_ppe_reason_has_valid_hash(reason))
+ 				skb_set_hash(skb, jhash_1word(hash, 0),
+ 					     PKT_HASH_TYPE_L4);
+ 			rxdcsum = &trxd.rxd4;
+ 		}
+ 		
+-		if (*rxdcsum & eth->soc->rx.dma_l4_valid)
++		if ((netdev->features & NETIF_F_RXCSUM) &&
++		    (*rxdcsum & eth->soc->rx.dma_l4_valid))
+ 			skb->ip_summed = CHECKSUM_UNNECESSARY;
+ 		else
+ 			skb_checksum_none_assert(skb);
+@@ -7570,12 +7579,13 @@
+ 
+ 	switch (cmd->cmd) {
+ 	case ETHTOOL_GRXRINGS:
+-		if (dev->hw_features & NETIF_F_LRO) {
+-			cmd->data = MTK_HW_LRO_RING_NUM;
+-			ret = 0;
+-		} else if (MTK_HAS_CAPS(eth->soc->caps, MTK_RSS)) {
++		if (MTK_HAS_CAPS(eth->soc->caps, MTK_RSS) &&
++		    !(dev->features & NETIF_F_LRO)) {
+ 			cmd->data = MTK_RX_RSS_NUM;
+ 			ret = 0;
++		} else if (dev->hw_features & NETIF_F_LRO) {
++			cmd->data = MTK_HW_LRO_RING_NUM;
++			ret = 0;
+ 		}
+ 		break;
+ 	case ETHTOOL_GRXCLSRLCNT:
+@@ -7638,11 +7648,23 @@
+ 
+ static u32 mtk_get_rxfh_key_size(struct net_device *dev)
+ {
++	struct mtk_mac *mac = netdev_priv(dev);
++	struct mtk_eth *eth = mac->hw;
++
++	if (!MTK_HAS_CAPS(eth->soc->caps, MTK_RSS))
++		return 0;
++
+ 	return MTK_RSS_HASH_KEYSIZE;
+ }
+ 
+ static u32 mtk_get_rxfh_indir_size(struct net_device *dev)
+ {
++	struct mtk_mac *mac = netdev_priv(dev);
++	struct mtk_eth *eth = mac->hw;
++
++	if (!MTK_HAS_CAPS(eth->soc->caps, MTK_RSS))
++		return 0;
++
+ 	return MTK_RSS_MAX_INDIRECTION_TABLE;
+ }
+ 
+@@ -7654,6 +7676,9 @@
+ 	struct mtk_rss_params *rss_params = &eth->rss_params;
+ 	int i;
+ 
++	if (!MTK_HAS_CAPS(eth->soc->caps, MTK_RSS))
++		return -EOPNOTSUPP;
++
+ 	if (hfunc)
+ 		*hfunc = ETH_RSS_HASH_TOP;	/* Toeplitz */
+ 
+@@ -7677,26 +7702,49 @@
+ 	struct mtk_eth *eth = mac->hw;
+ 	struct mtk_rss_params *rss_params = &eth->rss_params;
+ 	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
++	u32 val;
+ 	int i;
+ 
++	if (!MTK_HAS_CAPS(eth->soc->caps, MTK_RSS))
++		return -EOPNOTSUPP;
++
+ 	if (hfunc != ETH_RSS_HASH_NO_CHANGE &&
+ 	    hfunc != ETH_RSS_HASH_TOP)
+ 		return -EOPNOTSUPP;
+ 
+-	if (key) {
+-		memcpy(rss_params->hash_key, key,
+-		       sizeof(rss_params->hash_key));
+-		for (i = 0; i < MTK_RSS_HASH_KEYSIZE / sizeof(u32); i++)
+-			mtk_w32(eth, rss_params->hash_key[i],
+-				MTK_RSS_HASH_KEY_DW(i));
+-	}
++	if (test_bit(MTK_RESETTING, &eth->state))
++		return -EBUSY;
+ 
+ 	if (indir) {
+-		for (i = 0; i < MTK_RSS_MAX_INDIRECTION_TABLE; i++)
+-			rss_params->indirection_table[i] = indir[i];
+-		for (i = 0; i < MTK_RSS_MAX_INDIRECTION_TABLE / 16; i++)
+-			mtk_w32(eth, mtk_rss_indr_table(rss_params, i),
+-				MTK_RSS_INDR_TABLE_DW(i));
++		for (i = 0; i < MTK_RSS_MAX_INDIRECTION_TABLE; i++) {
++			if (indir[i] >= MTK_RX_RSS_NUM)
++				return -EINVAL;
++		}
++	}
++
++	if (key || indir) {
++		val = mtk_r32(eth, reg_map->pdma.rss_glo_cfg);
++		val |= MTK_RSS_CFG_REQ;
++		mtk_w32(eth, val, reg_map->pdma.rss_glo_cfg);
++
++		if (key) {
++			memcpy(rss_params->hash_key, key,
++			       sizeof(rss_params->hash_key));
++			for (i = 0; i < MTK_RSS_HASH_KEYSIZE / sizeof(u32); i++)
++				mtk_w32(eth, rss_params->hash_key[i],
++					MTK_RSS_HASH_KEY_DW(i));
++		}
++
++		if (indir) {
++			for (i = 0; i < MTK_RSS_MAX_INDIRECTION_TABLE; i++)
++				rss_params->indirection_table[i] = indir[i];
++			for (i = 0; i < MTK_RSS_MAX_INDIRECTION_TABLE / 16; i++)
++				mtk_w32(eth, mtk_rss_indr_table(rss_params, i),
++					MTK_RSS_INDR_TABLE_DW(i));
++		}
++
++		val &= ~MTK_RSS_CFG_REQ;
++		mtk_w32(eth, val, reg_map->pdma.rss_glo_cfg);
+ 	}
+ 
+ 	return 0;
