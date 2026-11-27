@@ -1,0 +1,176 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: netfilter: flowtable VLAN mask, QinQ, skb_cow_head, and async switchdev flush
+
+- Mask 12-bit VLAN VID in nf_flow_tuple_encap() and handle ETH_P_8021AD (QinQ)
+  across nf_flow_table_inet.c and nf_flow_table_ip.c.
+- Guard nf_flow_queue_xmit() with skb_cow_head(..., LL_RESERVED_SPACE(outdev)).
+- Defer switchdev FDB roam flushes via a bounded deduplicated workqueue ring.
+
+--- a/net/netfilter/nf_flow_table_inet.c
++++ b/net/netfilter/nf_flow_table_inet.c
+@@ -21,7 +21,7 @@ nf_flow_offload_inet_hook(void *priv, st
+ 	(void)veth;
+ 	proto = skb->protocol;
+ 	for (i = 0; i < NF_FLOW_TABLE_ENCAP_MAX; i++) {
+-		if (proto == htons(ETH_P_8021Q)) {
++		if (eth_type_vlan(proto)) {
+ 			struct vlan_hdr *vhdr;
+ 
+ 			if (!pskb_may_pull(skb, offset + VLAN_HLEN))
+--- a/net/netfilter/nf_flow_table_ip.c
++++ b/net/netfilter/nf_flow_table_ip.c
+@@ -174,17 +174,17 @@ static void nf_flow_tuple_encap(struct s
+ 	int i = 0;
+ 
+ 	if (skb_vlan_tag_present(skb)) {
+-		tuple->encap[i].id = skb_vlan_tag_get(skb);
++		tuple->encap[i].id = skb_vlan_tag_get_id(skb);
+ 		tuple->encap[i].proto = skb->vlan_proto;
+ 		i++;
+ 	}
+ 
+ 	while (i < NF_FLOW_TABLE_ENCAP_MAX) {
+-		if (proto == htons(ETH_P_8021Q)) {
++		if (eth_type_vlan(proto)) {
+ 			struct vlan_hdr *vhdr;
+ 
+ 			vhdr = (struct vlan_hdr *)(skb->data + offset);
+-			tuple->encap[i].id = ntohs(vhdr->h_vlan_TCI);
++			tuple->encap[i].id = ntohs(vhdr->h_vlan_TCI) & VLAN_VID_MASK;
+ 			tuple->encap[i].proto = proto;
+ 			proto = vhdr->h_vlan_encapsulated_proto;
+ 			offset += VLAN_HLEN;
+@@ -319,7 +319,7 @@ static bool nf_flow_skb_encap_protocol(s
+ 	int i;
+ 
+ 	for (i = 0; i < NF_FLOW_TABLE_ENCAP_MAX; i++) {
+-		if (cur_proto == htons(ETH_P_8021Q)) {
++		if (eth_type_vlan(cur_proto)) {
+ 			struct vlan_hdr *vhdr;
+ 
+ 			if (!pskb_may_pull(skb, cur_off + VLAN_HLEN))
+@@ -366,6 +366,7 @@ static void nf_flow_encap_pop(struct sk_
+ 		}
+ 		switch (skb->protocol) {
+ 		case htons(ETH_P_8021Q):
++		case htons(ETH_P_8021AD):
+ 			vlan_hdr = (struct vlan_hdr *)skb->data;
+ 			__skb_pull(skb, VLAN_HLEN);
+ 			vlan_set_encap_proto(skb, vlan_hdr);
+@@ -390,6 +391,9 @@ static unsigned int nf_flow_queue_xmit(s
+ 	if (!outdev)
+ 		return NF_DROP;
+ 
++	if (skb_cow_head(skb, LL_RESERVED_SPACE(outdev)))
++		return NF_DROP;
++
+ 	skb->dev = outdev;
+ 	dev_hard_header(skb, skb->dev, type, tuplehash->tuple.out.h_dest,
+ 			tuplehash->tuple.out.h_source, skb->len);
+--- a/net/netfilter/nf_flow_table_core.c
++++ b/net/netfilter/nf_flow_table_core.c
+@@ -10,6 +10,7 @@
+ #include <linux/proc_fs.h>
+ #include <linux/seq_file.h>
+ #include <linux/u64_stats_sync.h>
++#include <linux/workqueue.h>
+ #include <net/ip.h>
+ #include <net/ip6_route.h>
+ #include <net/neighbour.h>
+@@ -1136,25 +1137,83 @@ void nf_flow_multitier_roam_flush(const
+ }
+ EXPORT_SYMBOL_GPL(nf_flow_multitier_roam_flush);
+ 
++#define MTK_ROAM_FLUSH_RING_SIZE 64
++
++struct mtk_roam_flush_item {
++	u8 mac[ETH_ALEN];
++	u16 vid;
++};
++
++static struct mtk_roam_flush_item mtk_roam_flush_ring[MTK_ROAM_FLUSH_RING_SIZE];
++static unsigned int mtk_roam_flush_head;
++static unsigned int mtk_roam_flush_count;
++static DEFINE_SPINLOCK(mtk_roam_flush_lock);
++
++static void mtk_roam_flush_worker(struct work_struct *work)
++{
++	for (;;) {
++		struct mtk_roam_flush_item item;
++		unsigned long flags;
++
++		spin_lock_irqsave(&mtk_roam_flush_lock, flags);
++		if (!mtk_roam_flush_count) {
++			spin_unlock_irqrestore(&mtk_roam_flush_lock, flags);
++			break;
++		}
++		item = mtk_roam_flush_ring[mtk_roam_flush_head];
++		mtk_roam_flush_head = (mtk_roam_flush_head + 1) % MTK_ROAM_FLUSH_RING_SIZE;
++		mtk_roam_flush_count--;
++		spin_unlock_irqrestore(&mtk_roam_flush_lock, flags);
++
++		nf_flow_multitier_roam_flush(item.mac, NULL, item.vid);
++	}
++}
++
++static DECLARE_WORK(mtk_roam_flush_work, mtk_roam_flush_worker);
++
+ static int nf_flow_table_switchdev_event(struct notifier_block *this,
+ 					 unsigned long event, void *ptr)
+ {
+ 	const struct switchdev_notifier_fdb_info *fdb_info;
++	unsigned long flags;
++	bool queued = false;
++	bool dup = false;
++	unsigned int i;
+ 
+ 	if (event != SWITCHDEV_FDB_ADD_TO_DEVICE &&
+ 	    event != SWITCHDEV_FDB_ADD_TO_BRIDGE)
+ 		return NOTIFY_DONE;
+ 
+ 	fdb_info = ptr;
+-	if (!fdb_info || !fdb_info->addr)
++	if (!fdb_info || !fdb_info->addr || fdb_info->is_local)
+ 		return NOTIFY_DONE;
+ 
+-	if (fdb_info->is_local)
++	if (is_zero_ether_addr(fdb_info->addr) ||
++	    is_multicast_ether_addr(fdb_info->addr))
+ 		return NOTIFY_DONE;
+ 
+-	nf_flow_multitier_roam_flush(fdb_info->addr,
+-				     switchdev_notifier_info_to_dev(&fdb_info->info),
+-				     fdb_info->vid);
++	spin_lock_irqsave(&mtk_roam_flush_lock, flags);
++	for (i = 0; i < mtk_roam_flush_count; i++) {
++		const struct mtk_roam_flush_item *cur =
++			&mtk_roam_flush_ring[(mtk_roam_flush_head + i) % MTK_ROAM_FLUSH_RING_SIZE];
++		if (cur->vid == fdb_info->vid &&
++		    ether_addr_equal(cur->mac, fdb_info->addr)) {
++			dup = true;
++			break;
++		}
++	}
++	if (!dup && mtk_roam_flush_count < MTK_ROAM_FLUSH_RING_SIZE) {
++		unsigned int tail = (mtk_roam_flush_head + mtk_roam_flush_count) % MTK_ROAM_FLUSH_RING_SIZE;
++
++		ether_addr_copy(mtk_roam_flush_ring[tail].mac, fdb_info->addr);
++		mtk_roam_flush_ring[tail].vid = fdb_info->vid;
++		mtk_roam_flush_count++;
++		queued = true;
++	}
++	spin_unlock_irqrestore(&mtk_roam_flush_lock, flags);
++
++	if (queued)
++		schedule_work(&mtk_roam_flush_work);
+ 	return NOTIFY_DONE;
+ }
+ 
+@@ -1294,6 +1353,7 @@ static void __exit nf_flow_table_module_
+ {
+ 	mtk_flow_multitier_proc_exit();
+ 	unregister_switchdev_notifier(&flow_offload_switchdev_notifier);
++	cancel_work_sync(&mtk_roam_flush_work);
+ 	unregister_netdevice_notifier(&flow_offload_netdev_notifier);
+ 	rcu_barrier();
+ 	nf_flow_table_offload_exit();
