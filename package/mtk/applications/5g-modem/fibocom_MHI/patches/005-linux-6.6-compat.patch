@@ -1,0 +1,166 @@
+--- a/core/mhi_boot.c	2026-09-22 12:11:20.788001790 +0800
++++ b/core/mhi_boot.c	2026-11-28 07:26:57.359194437 +0800
+@@ -21,6 +21,10 @@
+ #include <linux/of.h>
+ #include <linux/module.h>
+ #include <linux/random.h>
++#include <linux/version.h>
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
++#define prandom_u32() get_random_u32()
++#endif
+ #include <linux/slab.h>
+ #include <linux/sched.h>
+ #include <linux/wait.h>
+--- a/core/mhi.h	2026-09-22 12:11:20.787501995 +0800
++++ b/core/mhi.h	2026-11-28 07:26:57.358409449 +0800
+@@ -327,7 +327,9 @@
+                             (_x) == MHI_CLIENT_IP_HW_0_IN   ||  \
+                             (_x) == MHI_CLIENT_ADPL)
+ 
++#ifndef MIN
+ #define MIN(_x,_y)		   ((_x) < (_y) ? (_x): (_y))
++#endif
+ 
+ struct mhi_chan;
+ struct mhi_event;
+--- a/devices/mhi_netdev.c	2026-09-22 12:11:20.788001790 +0800
++++ b/devices/mhi_netdev.c	2026-11-28 07:26:57.358591038 +0800
+@@ -175,19 +175,7 @@
+     if (val[0] == '1')
+     {
+         if (!is_valid_ether_addr(g_mhi_netdev->ndev->dev_addr))
+-        {      
+-            eth_random_addr(g_mhi_netdev->ndev->dev_addr);
+-            g_mhi_netdev->ndev->addr_assign_type = NET_ADDR_RANDOM;
+-
+-  	    if (!is_valid_ether_addr(g_mhi_netdev->ndev->dev_addr))
+-            {
+-                eth_random_addr(g_mhi_netdev->ndev->dev_addr);
+-            }
+-            else
+-            {
+-                printk("invalid ether addr\n");
+-            }
+-        }
++            eth_hw_addr_random(g_mhi_netdev->ndev);
+ 
+         return 0;
+     }
+@@ -878,8 +866,13 @@
+ 		mhi_netdev_priv->mhi_netdev = mhi_netdev;
+ 		rtnl_unlock();
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
++		netif_napi_add_weight(mhi_netdev->ndev, &mhi_netdev->napi,
++				      mhi_netdev_poll, NAPI_POLL_WEIGHT);
++#else
+ 		netif_napi_add(mhi_netdev->ndev, &mhi_netdev->napi,
+ 			       mhi_netdev_poll, NAPI_POLL_WEIGHT);
++#endif
+ 		ret = register_netdev(mhi_netdev->ndev);
+ 		if (ret) {
+ 			MSG_ERR("Network device registration failed\n");
+--- a/devices/mhi_uci.c	2026-09-22 12:11:20.789499833 +0800
++++ b/devices/mhi_uci.c	2026-11-28 07:26:57.358759807 +0800
+@@ -25,6 +25,7 @@
+ #include <linux/wait.h>
+ #include <linux/uaccess.h>
+ #include <linux/tty.h>
++#include <linux/version.h>
+ #include "../core/mhi.h"
+ 
+ #define DEVICE_NAME "mhi"
+@@ -131,6 +132,41 @@
+ 	return ret;
+ }
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0)
++static int mhi_uci_kterm_to_user(struct termios __user *ubuf,
++				 const struct ktermios *kterm)
++{
++	struct termios uterm;
++
++	memset(&uterm, 0, sizeof(uterm));
++	uterm.c_iflag = kterm->c_iflag;
++	uterm.c_oflag = kterm->c_oflag;
++	uterm.c_cflag = kterm->c_cflag;
++	uterm.c_lflag = kterm->c_lflag;
++	uterm.c_line = kterm->c_line;
++	memcpy(uterm.c_cc, kterm->c_cc,
++	       min_t(size_t, sizeof(uterm.c_cc), sizeof(kterm->c_cc)));
++	return copy_to_user(ubuf, &uterm, sizeof(uterm)) ? -EFAULT : 0;
++}
++
++static int mhi_uci_user_to_kterm(struct ktermios *kterm,
++				 const struct termios __user *ubuf)
++{
++	struct termios uterm;
++
++	if (copy_from_user(&uterm, ubuf, sizeof(uterm)))
++		return -EFAULT;
++	kterm->c_iflag = uterm.c_iflag;
++	kterm->c_oflag = uterm.c_oflag;
++	kterm->c_cflag = uterm.c_cflag;
++	kterm->c_lflag = uterm.c_lflag;
++	kterm->c_line = uterm.c_line;
++	memcpy(kterm->c_cc, uterm.c_cc,
++	       min_t(size_t, sizeof(kterm->c_cc), sizeof(uterm.c_cc)));
++	return 0;
++}
++#endif
++
+ static long mhi_uci_ioctl(struct file *file,
+ 			  unsigned int cmd,
+ 			  unsigned long arg)
+@@ -143,7 +179,9 @@
+ 	if (uci_dev->enabled) {
+ 		switch (cmd) {
+ 		case TCGETS:
+-#ifndef TCGETS2
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0)
++			ret = mhi_uci_kterm_to_user((struct termios __user *)arg, &uci_dev->termios);
++#elif !defined(TCGETS2)
+ 			ret = kernel_termios_to_user_termios((struct termios __user *)arg, &uci_dev->termios);
+ #else
+ 			ret = kernel_termios_to_user_termios_1((struct termios __user *)arg, &uci_dev->termios);
+@@ -152,7 +190,9 @@
+ 
+ 		case TCSETSF:
+ 		case TCSETS:
+-#ifndef TCGETS2
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0)
++			ret = mhi_uci_user_to_kterm(&uci_dev->termios, (struct termios __user *)arg);
++#elif !defined(TCGETS2)
+ 			ret = user_termios_to_kernel_termios(&uci_dev->termios, (struct termios __user *)arg);
+ #else
+ 			ret = user_termios_to_kernel_termios_1(&uci_dev->termios, (struct termios __user *)arg);
+@@ -313,7 +353,7 @@
+ 
+ 		spin_unlock_bh(&uci_chan->lock);
+ 
+- 		if (mhi_get_no_free_descriptors(mhi_dev, DMA_TO_DEVICE) == 0 && (file->f_mode & FMODE_NDELAY))
++ 		if (mhi_get_no_free_descriptors(mhi_dev, DMA_TO_DEVICE) == 0 && (file->f_flags & O_NONBLOCK))
+ 			break;
+ 
+ 		/* wait for free descriptors */
+@@ -400,7 +440,7 @@
+ 
+ 		spin_unlock_bh(&uci_chan->lock);
+ 		
+-		if (file->f_mode & FMODE_NDELAY)
++		if (file->f_flags & O_NONBLOCK)
+ 			return -EAGAIN;
+ 		
+ 		ret = wait_event_interruptible(uci_chan->wq,
+@@ -759,7 +799,11 @@
+ 		return ret;
+ 
+ 	mhi_uci_drv.major = ret;
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
++	mhi_uci_drv.class = class_create(MHI_UCI_DRIVER_NAME);
++#else
+ 	mhi_uci_drv.class = class_create(THIS_MODULE, MHI_UCI_DRIVER_NAME);
++#endif
+ 	if (IS_ERR(mhi_uci_drv.class)) {
+ 		unregister_chrdev(mhi_uci_drv.major, MHI_UCI_DRIVER_NAME);
+ 		return -ENODEV;

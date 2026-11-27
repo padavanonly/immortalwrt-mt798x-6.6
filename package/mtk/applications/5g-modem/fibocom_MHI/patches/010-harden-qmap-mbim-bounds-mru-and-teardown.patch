@@ -1,0 +1,332 @@
+--- a/devices/mhi_netdev.c	2026-11-28 01:22:48.008553582 +0800
++++ b/devices/mhi_netdev.c	2026-11-28 01:22:48.013965615 +0800
+@@ -437,61 +437,65 @@
+ 
+        qmap_hex_dump(__func__, skb->data, skb->len);
+ 
+-	if (skb->len > VLAN_ETH_HLEN && __vlan_get_tag(skb, &tci) == 0) 
+-        {
++	if (skb->len > VLAN_ETH_HLEN && __vlan_get_tag(skb, &tci) == 0) {
+ 		skb_pull(skb, VLAN_ETH_HLEN);
+-	} 
+-       else 
+-       {
++	} else {
++		if (skb->len < ETH_HLEN)
++			return NULL;
+ 		skb_pull(skb, ETH_HLEN);
+ 	}
+ 
+-       skb_len = skb->len;
+-
+-	if (skb_headroom(skb) < sizeof(struct usb_cdc_ncm_nth16)) {
+-		printk("skb_headroom small!\n");
+-		return NULL;
+-	}
++	skb_len = skb->len;
++	{
++		unsigned int need_head = sizeof(struct usb_cdc_ncm_nth16);
++		unsigned int need_tail = sizeof(struct usb_cdc_ncm_ndp16) +
++					 sizeof(struct usb_cdc_ncm_dpe16) * 2;
++		unsigned int add_head = (skb_headroom(skb) < need_head) ?
++					(need_head - skb_headroom(skb)) : 0;
++		unsigned int add_tail = (skb_tailroom(skb) < need_tail) ?
++					(need_tail - skb_tailroom(skb)) : 0;
++		unsigned int ndp_off = need_head + skb_len;
+ 
+-	if (skb_tailroom(skb) < (sizeof(struct usb_cdc_ncm_ndp16) + sizeof(struct usb_cdc_ncm_dpe16) * 2)) {
+-		if (skb_pad(skb, (sizeof(struct usb_cdc_ncm_ndp16) + sizeof(struct usb_cdc_ncm_dpe16) * 2))) {
+-			printk("skb_tailroom small!\n");
++		if (ndp_off + need_tail > U16_MAX)
+ 			return NULL;
+-		}
+-	}
+ 
+-	skb_push(skb, sizeof(struct usb_cdc_ncm_nth16));
+-	skb_put(skb, sizeof(struct usb_cdc_ncm_ndp16) + sizeof(struct usb_cdc_ncm_dpe16) * 2);
++		if (skb_cloned(skb) || add_head || add_tail) {
++			if (pskb_expand_head(skb, add_head, add_tail, GFP_ATOMIC))
++				return NULL;
++		}
++
++		skb_push(skb, need_head);
++		skb_put(skb, need_tail);
++
++		nth16 = (struct usb_cdc_ncm_nth16 *)skb->data;
++		nth16->dwSignature = cpu_to_le32(USB_CDC_NCM_NTH16_SIGN);
++		nth16->wHeaderLength = cpu_to_le16(need_head);
++		nth16->wSequence = cpu_to_le16(mhi_netdev->tx_seq++);
++		nth16->wBlockLength = cpu_to_le16(skb->len);
++		nth16->wNdpIndex = cpu_to_le16(ndp_off);
++
++		sign = cpu_to_le32(USB_CDC_MBIM_NDP16_IPS_SIGN);
++		c = (u8 *)&sign;
++		c[3] = tci;
++
++		ndp16 = (struct usb_cdc_ncm_ndp16 *)(skb->data + ndp_off);
++		ndp16->dwSignature = sign;
++		ndp16->wLength = cpu_to_le16(need_tail);
++		ndp16->wNextNdpIndex = 0;
+ 
+-	nth16 = (struct usb_cdc_ncm_nth16 *)skb->data;
+-	nth16->dwSignature = cpu_to_le32(USB_CDC_NCM_NTH16_SIGN);
+-	nth16->wHeaderLength = cpu_to_le16(sizeof(struct usb_cdc_ncm_nth16));
+-	nth16->wSequence = cpu_to_le16(mhi_netdev->tx_seq++);
+-	nth16->wBlockLength = cpu_to_le16(skb->len);
+-	nth16->wNdpIndex = cpu_to_le16(sizeof(struct usb_cdc_ncm_nth16) + skb_len);
+-
+-	sign = cpu_to_le32(USB_CDC_MBIM_NDP16_IPS_SIGN);
+-	c = (u8 *)&sign;
+-	//tci = 0;
+-	c[3] = tci;
+-
+-	ndp16 = (struct usb_cdc_ncm_ndp16 *)(skb->data + nth16->wNdpIndex);
+-	ndp16->dwSignature = sign;
+-	ndp16->wLength = cpu_to_le16(sizeof(struct usb_cdc_ncm_ndp16) + sizeof(struct usb_cdc_ncm_dpe16) * 2);
+-	ndp16->wNextNdpIndex = 0;
++		ndp16->dpe16[0].wDatagramIndex = cpu_to_le16(need_head);
++		ndp16->dpe16[0].wDatagramLength = cpu_to_le16(skb_len);
+ 
+-	ndp16->dpe16[0].wDatagramIndex = sizeof(struct usb_cdc_ncm_nth16);
+-	ndp16->dpe16[0].wDatagramLength = skb_len;
+-
+-	ndp16->dpe16[1].wDatagramIndex = 0;
+-	ndp16->dpe16[1].wDatagramLength = 0;
++		ndp16->dpe16[1].wDatagramIndex = 0;
++		ndp16->dpe16[1].wDatagramLength = 0;
++	}
+ 
+ 	return skb;
+ }
+ 
+ static int mhi_mbim_rx_fixup(struct mhi_netdev *mhi_netdev, struct sk_buff *skb_in, struct net_device *dev) {
+ 	struct usb_cdc_ncm_nth16 *nth16;
+-	int ndpoffset, len;
++	int ndpoffset, len, ndp_count = 0;
+ 	u16 wSequence;
+ 	struct mhi_netdev *ctx = mhi_netdev;
+ 
+@@ -519,7 +523,7 @@
+ 	}
+ 	ctx->rx_seq = wSequence + 1;
+ 
+-	ndpoffset = nth16->wNdpIndex;
++	ndpoffset = le16_to_cpu(nth16->wNdpIndex);
+ 
+ 	while (ndpoffset > 0) {
+ 		struct usb_cdc_ncm_ndp16 *ndp16 ;
+@@ -528,7 +532,12 @@
+ 		u8 *c;
+ 		u16 tci = 0;
+ 
+-		if (skb_in->len < (ndpoffset + sizeof(struct usb_cdc_ncm_ndp16))) {
++		if (++ndp_count > 64) {
++			MSG_ERR("too many MBIM NDPs <%d>\n", ndp_count);
++			goto error;
++		}
++
++		if (skb_in->len < ((unsigned int)ndpoffset + sizeof(struct usb_cdc_ncm_ndp16))) {
+ 			MSG_ERR("invalid NDP offset  <%u>\n", ndpoffset);
+ 			goto error;
+ 		}
+@@ -542,7 +551,7 @@
+ 
+ 		nframes = ((le16_to_cpu(ndp16->wLength) - sizeof(struct usb_cdc_ncm_ndp16)) / sizeof(struct usb_cdc_ncm_dpe16));
+ 
+-		if (skb_in->len < (sizeof(struct usb_cdc_ncm_ndp16) + nframes * (sizeof(struct usb_cdc_ncm_dpe16)))) {
++		if (skb_in->len < ((unsigned int)ndpoffset + sizeof(struct usb_cdc_ncm_ndp16) + (unsigned int)nframes * (sizeof(struct usb_cdc_ncm_dpe16)))) {
+ 			MSG_ERR("Invalid nframes = %d\n", nframes);
+ 			goto error;
+ 		}
+@@ -583,7 +592,7 @@
+ 			}
+ 
+ 			/* sanity checking */
+-			if (((offset + skb_len) > skb_in->len) || (skb_len > ctx->rx_max)) {
++			if ((skb_len < 1) || ((unsigned int)offset + (unsigned int)skb_len > skb_in->len) || ((unsigned int)skb_len > ctx->rx_max)) {
+ 				MSG_ERR("invalid frame detected (ignored) x=%d, offset=%d, skb_len=%u\n", x, offset, skb_len);
+ 				goto error;
+ 			}
+@@ -605,6 +614,7 @@
+ 				break;
+ 				default:
+ 					MSG_ERR("unknow skb->protocol %02x\n", skb->data[0]);
++					kfree_skb(skb);
+ 					goto error;
+ 			}
+ 			skb_reset_mac_header(skb);
+@@ -630,16 +640,18 @@
+ 	struct qmap_hdr *qhdr;
+        u16 tci = 0;
+ 
+-	if (skb->len > VLAN_ETH_HLEN && __vlan_get_tag(skb, &tci) == 0) 
+-        {
++	if (skb->len > VLAN_ETH_HLEN && __vlan_get_tag(skb, &tci) == 0) {
+ 		skb_pull(skb, VLAN_ETH_HLEN);
+-	} 
+-       else 
+-       {
++	} else {
++		if (skb->len < ETH_HLEN)
++			return NULL;
+ 		skb_pull(skb, ETH_HLEN);
+ 	}
+ 
+-	if (skb_headroom(skb) < sizeof(struct qmap_hdr)) {
++	if (skb->len > U16_MAX)
++		return NULL;
++
++	if (skb_cow_head(skb, sizeof(struct qmap_hdr))) {
+ 		printk("skb_headroom small!\n");
+ 		return NULL;
+ 	}
+@@ -658,52 +670,60 @@
+     {
+         struct qmap_hdr *qhdr = (struct qmap_hdr *)skb_in->data;
+         struct sk_buff *skb = NULL;
+-        int pkt_len = be16_to_cpu(qhdr->pkt_len);
+-        u16 tci = qhdr->mux_id - FIBO_QMAP_MUX_ID;
+-        int skb_len;
++        unsigned int pkt_len = be16_to_cpu(qhdr->pkt_len);
++        unsigned int pad;
++        u16 tci = (qhdr->mux_id >= FIBO_QMAP_MUX_ID) ?
++                  (qhdr->mux_id - FIBO_QMAP_MUX_ID) : 0;
++        unsigned int skb_len;
+         int ret;
+ 
+-        if (skb_in->len < (pkt_len + sizeof(struct qmap_hdr))) 
++        if (pkt_len == 0 || skb_in->len < (pkt_len + sizeof(struct qmap_hdr)))
+         {
+-            MSG_ERR("drop qmap unknow pkt, len=%d, pkt_len=%d\n", skb_in->len, pkt_len);
++            MSG_ERR("drop qmap unknow pkt, len=%u, pkt_len=%u\n", skb_in->len, pkt_len);
+             goto error;
+         }
+ 
+-        if (qhdr->cd_rsvd_pad & 0x80) 
++        if (qhdr->cd_rsvd_pad & 0x80)
+         {
+             MSG_ERR("drop qmap command packet %x\n", qhdr->cd_rsvd_pad);
+             skb_pull(skb_in, pkt_len + sizeof(struct qmap_hdr));
+             continue;
+         }
+ 
+-        skb_len = pkt_len - (qhdr->cd_rsvd_pad&0x3F);
++        pad = qhdr->cd_rsvd_pad & 0x3F;
++        if (pad >= pkt_len)
++        {
++            MSG_ERR("drop qmap invalid pad=%u pkt_len=%u\n", pad, pkt_len);
++            goto error;
++        }
++        skb_len = pkt_len - pad;
+ 
+-        skb = netdev_alloc_skb_ip_align(dev,  skb_len + ETH_HLEN);
++        skb = netdev_alloc_skb_ip_align(dev, skb_len + ETH_HLEN);
+         if (!skb)
+-        {   
++        {
+             MSG_ERR("netdev_alloc_skb_ip_align fail\n");
+             goto error;
+         }
+ 
+-        switch (skb_in->data[sizeof(struct qmap_hdr)] & 0xf0) 
++        switch (skb_in->data[sizeof(struct qmap_hdr)] & 0xf0)
+         {
+             case 0x40:
+             {
+                 skb->protocol = htons(ETH_P_IP);
+                 break;
+             }
+-            
++
+             case 0x60:
+             {
+                 skb->protocol = htons(ETH_P_IPV6);
+                 break;
+             }
+-            
++
+             default:
+             {
+-                MSG_ERR("unknow skb->protocol %02x\n", skb->data[0]);
++                MSG_ERR("unknow skb->protocol %02x\n", skb_in->data[sizeof(struct qmap_hdr)]);
+                 kfree_skb(skb);
+-            goto error;
++                goto error;
+             }
+         }
+ 
+@@ -1036,7 +1056,9 @@
+ 		mhi_qmap_rx_fixup(mhi_netdev, skb, dev);
+ 		dev_kfree_skb_any(skb);
+ 			}
+-	else {
++	else if (skb->len < 1) {
++		dev_kfree_skb_any(skb);
++	} else {
+ 		switch (skb->data[0] & 0xf0) {
+ 				case 0x40:
+ 			skb->protocol = htons(ETH_P_IP);
+@@ -1047,9 +1069,10 @@
+ 			netif_receive_skb(skb);
+ 				break;
+ 				default:
++			dev_kfree_skb_any(skb);
+ 			break;
+ 		}
+-		}
++	}
+ #endif
+ 
+ 	mhi_netdev->rx_queue(mhi_netdev, GFP_ATOMIC);
+@@ -1199,19 +1222,37 @@
+ 
+ 	MSG_LOG("Remove notification received\n");
+ 
++#ifdef CONFIG_DEBUG_FS
++	if (!IS_ERR_OR_NULL(mhi_netdev->dentry)) {
++		debugfs_remove_recursive(mhi_netdev->dentry);
++		mhi_netdev->dentry = NULL;
++	}
++#endif
++
++	if (g_mhi_netdev == mhi_netdev)
++		g_mhi_netdev = NULL;
++
++	if (mhi_netdev->ndev)
++		unregister_netdev(mhi_netdev->ndev);
++
+ 	write_lock_irq(&mhi_netdev->pm_lock);
+ 	mhi_netdev->enabled = false;
+ 	write_unlock_irq(&mhi_netdev->pm_lock);
+ 
+ 	napi_disable(&mhi_netdev->napi);
++	cancel_work_sync(&mhi_netdev->alloc_work);
+ 	netif_napi_del(&mhi_netdev->napi);
++
++	if (mhi_netdev->frag_skb) {
++		dev_kfree_skb_any(mhi_netdev->frag_skb);
++		mhi_netdev->frag_skb = NULL;
++	}
+ 	mhi_netdev_dealloc(mhi_netdev);
+-	unregister_netdev(mhi_netdev->ndev);
+-	free_netdev(mhi_netdev->ndev);
+-	flush_work(&mhi_netdev->alloc_work);
+ 
+-	if (!IS_ERR_OR_NULL(mhi_netdev->dentry))
+-		debugfs_remove_recursive(mhi_netdev->dentry);
++	if (mhi_netdev->ndev) {
++		free_netdev(mhi_netdev->ndev);
++		mhi_netdev->ndev = NULL;
++	}
+ }
+ 
+ static int mhi_netdev_probe(struct mhi_device *mhi_dev,
+@@ -1232,7 +1273,7 @@
+ 
+ 	mhi_netdev->mru = 0x4000;
+ 	if (mhi_dev->dev_id == 0x0304) { //SDX24
+-		mhi_netdev->mru = 0x8000;
++		mhi_netdev->mru = 0x7c00;
+ 	}
+ #ifdef CONFIG_MHI_NETDEV_MBIM
+ 	mhi_netdev->rx_max = 0x8000;
