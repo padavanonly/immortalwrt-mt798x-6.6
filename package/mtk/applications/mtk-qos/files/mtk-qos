@@ -105,7 +105,7 @@ read_hook_toggle() {
 
 is_ignored_wan_if() {
 	case "$1" in
-		''|lo|br-*|zt*|tun*|tap*|wg*|docker*|veth*|ifb*) return 0 ;;
+		''|lo|br-*|zt*|tun*|tap*|wg*|vxlan*|docker*|veth*|ifb*) return 0 ;;
 		*) return 1 ;;
 	esac
 }
@@ -170,7 +170,7 @@ detect_wan_devs() {
 	fi
 
 	if [ -z "$out" ] && command -v "$UBUS_BIN" >/dev/null 2>&1; then
-		for iface in wan wan6 USB USBv6 wan_5g wan6_5g 1_1 2_1 modem modem6; do
+		for iface in wan wan6 USB USBv6 wan_5g wan6_5g wwan_5g wwan6_5g wwan_5g_0 wwan6_5g_0 wwan_5g_1 wwan6_5g_1 1_1 2_1 modem modem6; do
 			status="$("$UBUS_BIN" -t 2 call "network.interface.$iface" status 2>/dev/null)" || continue
 			dev="$(printf '%s\n' "$status" | sed -n 's/.*"l3_device"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
 			[ -n "$dev" ] || dev="$(printf '%s\n' "$status" | sed -n 's/.*"device"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
@@ -632,13 +632,36 @@ program_sqm_queues() {
 	fi
 }
 
+detect_mtu_fix() {
+	local cfg_val idx=0 zname zmtu
+	cfg_val="$(uci_get mtk_qos.global.mtu_fix || true)"
+	case "$cfg_val" in
+		0|1) printf '%s\n' "$cfg_val"; return 0 ;;
+	esac
+	while [ -n "$(uci_get "firewall.@zone[$idx]" || true)" ]; do
+		zname="$(uci_get "firewall.@zone[$idx].name" || true)"
+		case "$zname" in
+			wan*|wwan*|modem*|5g*)
+				zmtu="$(uci_get "firewall.@zone[$idx].mtu_fix" || true)"
+				if [ "$zmtu" = "1" ]; then
+					printf '0\n'
+					return 0
+				fi
+				;;
+		esac
+		idx=$((idx + 1))
+	done
+	printf '1\n'
+}
+
 render_nft_to_paths() {
-	local wan_csv="$1" lan_csv="$2" out_nft="$3" out_slots="$4" connlimit_ok=0
+	local wan_csv="$1" lan_csv="$2" out_nft="$3" out_slots="$4" connlimit_ok=0 mtu_fix_val
 	mkdir -p "$RUN_DIR" 2>/dev/null || true
 
 	if [ -d "$SYS_MOD/nft_connlimit" ] || "$MODPROBE_BIN" nft_connlimit 2>/dev/null; then
 		connlimit_ok=1
 	fi
+	mtu_fix_val="$(detect_mtu_fix)"
 
 	"$UCODE_BIN" "$RENDER_UC" \
 		--uci-dir "$UCI_DIR" \
@@ -649,7 +672,7 @@ render_nft_to_paths() {
 		--wan-devs "$wan_csv" \
 		--lan-devs "$lan_csv" \
 		--with-connlimit "$connlimit_ok" \
-		--mtu-fix 1 || return 1
+		--mtu-fix "$mtu_fix_val" || return 1
 }
 
 render_and_apply_nft() {
@@ -695,6 +718,7 @@ do_stop() {
 
 	if command -v "$NFT_BIN" >/dev/null 2>&1; then
 		"$NFT_BIN" delete table inet mtk_qos 2>/dev/null || true
+		"$NFT_BIN" delete table bridge mtk_qos 2>/dev/null || true
 	fi
 
 	clear_pce_cls
