@@ -299,7 +299,8 @@ struct rtl837x_priv {
 	bool is_n_series;
 	u8 num_ports;
 	u8 cpu_port;
-	u16 bridge_mask;
+	struct net_device *port_bridge_dev[RTL837X_MAX_PORTS];
+	unsigned int port_bridge_num[RTL837X_MAX_PORTS];
 	bool sds_rx_inv[2];
 	bool sds_tx_inv[2];
 	bool phy_mdi_reverse;
