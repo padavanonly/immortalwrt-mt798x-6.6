@@ -150,36 +150,36 @@ enum rtl837x_sds_mode {
 #define RTL837X_MAC_MAX_LEN_MAX			0x3fff
 #define RTL837X_TAG_QINQ_OVERHEAD		8
 
-/* VLAN / SVLAN / MSTP / Port isolation registers */
+/* VLAN / SVLAN / MSTP / Port isolation registers (RTL8373 SDK aligned) */
 #define RTL837X_VLAN_ACCEPT_FRAME_TYPE_REG	0x4e10
 #define RTL837X_VLAN_CTRL_REG			0x4e14
-#define RTL837X_VLAN_CTRL_TABLE_RST		BIT(0)
+#define RTL837X_VLAN_CTRL_TABLE_RST		BIT(3)
 #define RTL837X_VLAN_CTRL_CVLAN_FILTER		BIT(2)
 #define RTL837X_VLAN_PORT_IGR_FLTR_REG		0x4e18
 #define RTL837X_VLAN_PVID_CTRL_REG(p)		(0x4e1c + (((p) >> 1) << 2))
-#define RTL837X_VLAN_L2_LRN_DIS_REG		0x4e30
-#define RTL837X_MSTI_CTRL_REG(fid)		(0x4f00 + ((fid) << 2))
-#define RTL837X_PORT_ISOLATION_REG(p)		(0x5000 + ((p) << 2))
+#define RTL837X_MSTI_CTRL_REG(fid)		(0x5310 + ((fid) << 2))
+#define RTL837X_PORT_ISOLATION_REG(p)		(0x50c0 + ((p) << 2))
 
-/* SVLAN registers used by tag_8021q hardware port tagging */
-#define RTL837X_SVLAN_TRAP_CTRL_REG		0x4c00
-#define RTL837X_VS_CTRL_REG			0x4c04
-#define RTL837X_VS_GLB_CTRL_REG			0x4c08
-#define RTL837X_VS_UPLINK_PORT_REG		0x4c0c
-#define RTL837X_VS_PORT_DFLT_SVID_REG(p)	(0x4c10 + (((p) >> 1) << 2))
+/* SVLAN registers used by tag_8021q hardware port tagging (RTL8373 SDK) */
+#define RTL837X_SVLAN_TRAP_CTRL_REG		0x4ec8
+#define RTL837X_VS_UPLINK_PORT_REG		0x57c0
+#define RTL837X_VS_CTRL_REG			0x57c4
+#define RTL837X_VS_PORT_DFLT_SVID_REG(p)	(0x57cc + (((p) >> 1) << 2))
+#define RTL837X_VS_GLB_CTRL_REG			0x6044
 
-/* L2 LUT & hardware aging registers */
+/* L2 LUT & hardware aging registers (RTL8373 SDK aligned) */
 #define RTL837X_L2_CTRL_REG			0x5350
-#define RTL837X_L2_AGING_TIME_MASK		GENMASK(20, 0)
+#define RTL837X_L2_AGE_CTRL_REG			0x5354
+#define RTL837X_L2_AGE_UNIT_MASK		GENMASK(15, 0)
 #define RTL837X_LUT_PORT_LEARN_LIMIT_REG(p)	(0x5384 + ((p) << 2))
 #define RTL837X_LEARN_LIMIT_MAX			2112
 #define RTL837X_L2_FLUSH_CMD_REG		0x53d4
 #define RTL837X_L2_FLUSH_PORT_MASK		GENMASK(9, 0)
 #define RTL837X_L2_FLUSH_ACT			BIT(16)
 #define RTL837X_L2_FLUSH_BUSY			BIT(17)
+#define RTL837X_L2_FLUSH_ALL_REG		0x53d8
 #define RTL837X_L2_FLUSH_CTRL_REG		0x53dc
 #define RTL837X_L2_FLUSH_XID_REG		0x53e0
-#define RTL837X_L2_FLUSH_ALL_REG		0x53e4
 
 /* ITA indirect table access engine */
 #define RTL837X_TABLE_CTRL_REG			0x5cac
@@ -211,15 +211,16 @@ enum rtl837x_ita_table {
 #define RTL837X_MAC_FORCE_MODE_REG(p)		(0x6344 + ((p) << 2))
 #define RTL837X_MAC_FORCE_LINK_MASK		GENMASK(1, 0)
 
-#define RTL837X_SMI_CTRL_REG			0x6400
-#define RTL837X_SMI_PHY_CTRL_0_REG		0x6408
-#define RTL837X_SMI_PHY_CTRL_1_REG		0x640c
-#define RTL837X_SMI_PHY_CTRL_2_REG		0x6410
-#define RTL837X_SMI_PHY_CTRL_3_REG		0x6414
-#define RTL837X_SMI_PHY_TRIGGER			BIT(0)
-#define RTL837X_SMI_PHY_WRITE			BIT(1)
-#define RTL837X_SMI_PHY_C45			BIT(2)
-#define RTL837X_SMI_PHY_FAIL			BIT(25)
+#define RTL837X_SMI_PHY_CTRL_0_REG		0x6438
+#define RTL837X_SMI_PHY_CTRL_1_REG		0x643c
+#define RTL837X_SMI_PHY_CTRL_2_REG		0x6440
+#define RTL837X_SMI_PHY_CTRL_3_REG		0x6444
+#define RTL837X_SMI_CTRL_REG			0x6454
+#define RTL837X_SMI_MDC_EN_MASK			GENMASK(14, 12)
+#define RTL837X_SMI_PHY_CMD			BIT(0)
+#define RTL837X_SMI_PHY_C45			BIT(1)
+#define RTL837X_SMI_PHY_WRITE			BIT(2)
+#define RTL837X_SMI_PHY_FAIL_MASK		GENMASK(26, 24)
 
 #define RTL837X_REG_LED_MODE			0x6520
 #define RTL837X_REG_LED1_0_SET0			0x6548
@@ -298,6 +299,9 @@ struct rtl837x_priv {
 	bool phy_mdi_reverse;
 	bool phy_tx_pol_swap;
 	bool dsa_8021q_vid[VLAN_N_VID];
+	u16 port_user_pvid[RTL837X_MAX_PORTS];
+	u16 port_tag_pvid[RTL837X_MAX_PORTS];
+	bool port_vlan_filtering[RTL837X_MAX_PORTS];
 	netdev_features_t csum_backup;
 	bool csum_overridden;
 	struct delayed_work stats_work;
