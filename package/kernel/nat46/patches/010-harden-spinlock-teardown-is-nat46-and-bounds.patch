@@ -1,0 +1,458 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 18:45:00 +0800
+Subject: [PATCH] nat46: harden spinlock context, teardown order, is_nat46, and skb bounds
+
+Upstream-Source: nat46 4c5beee236841724219598fabb1edc93d4f08ce5 (pinned in dl/)
+Fixes:
+- Replace sleeping mutex_lock(&ref_lock) in atomic .ndo_start_xmit context
+  with spin_lock_bh(&ref_lock), reading dev priv atomically inside lock via
+  nat46_swap_instance() (eliminates scheduling-while-atomic and swap UAF).
+- Reorder nat46_netdev_destroy() to unregister_netdev() before clearing
+  priv->nat46, preventing concurrent xmit NULL-deref / UAF.
+- Verify dev->netdev_ops == &nat46_netdev_ops in is_nat46() before reading
+  netdev_priv(dev)->sig (prevents foreign netdev slab OOB read on lo/dummy).
+- Fix sizeof(nat46_netdev_priv_t), NULL alloc checks, register_netdev error
+  leak, and move GFP_KERNEL allocation out of dev_base_lock read_lock.
+- Linearize and bounds-check L3/L4/fragment headers, pskb_expand_head() error
+  returns, and replace negative skb_put(-tailTruncSize) with pskb_trim().
+
+diff -Naur -p a/nat46/modules/nat46-core.c b/nat46/modules/nat46-core.c
+--- a/nat46/modules/nat46-core.c	2022-09-19 21:02:45.000000000 +0800
++++ b/nat46/modules/nat46-core.c	2026-11-27 18:45:53.314551167 +0800
+@@ -1581,7 +1581,7 @@ int pairs_xlate_v6_to_v4_outer(nat46_ins
+ 
+ 
+ int nat46_ipv6_input(struct sk_buff *old_skb) {
+-  struct ipv6hdr *ip6h = ipv6_hdr(old_skb);
++  struct ipv6hdr *ip6h = NULL;
+   nat46_instance_t *nat46 = get_nat46_instance(old_skb);
+   uint16_t proto;
+   uint16_t frag_off;
+@@ -1594,9 +1594,19 @@ int nat46_ipv6_input(struct sk_buff *old
+   int truncSize = 0;
+   int tailTruncSize = 0;
+   int v6packet_l3size = sizeof(*ip6h);
+-  int l3_infrag_payload_len = ntohs(ip6h->payload_len);
++  int l3_infrag_payload_len = 0;
+   int check_for_l4 = 0;
+ 
++  if (!nat46) {
++    return 0;
++  }
++
++  if (skb_linearize(old_skb) || old_skb->len < sizeof(*ip6h)) {
++    goto done;
++  }
++  ip6h = ipv6_hdr(old_skb);
++  l3_infrag_payload_len = ntohs(ip6h->payload_len);
++
+   nat46debug(4, "nat46_ipv6_input packet");
+ 
+   if(ip6_input_not_interested(nat46, ip6h, old_skb)) {
+@@ -1607,7 +1617,13 @@ int nat46_ipv6_input(struct sk_buff *old
+                 ip6h->nexthdr, old_skb->len, ip6h->nexthdr == NEXTHDR_FRAGMENT);
+   proto = ip6h->nexthdr;
+   if (proto == NEXTHDR_FRAGMENT) {
+-    struct frag_hdr *fh = (struct frag_hdr*)(ip6h + 1);
++    struct frag_hdr *fh;
++
++    if (old_skb->len < (unsigned int)v6packet_l3size + sizeof(struct frag_hdr) ||
++        l3_infrag_payload_len < (int)sizeof(struct frag_hdr)) {
++      goto done;
++    }
++    fh = (struct frag_hdr*)(ip6h + 1);
+     v6packet_l3size += sizeof(struct frag_hdr);
+     l3_infrag_payload_len -= sizeof(struct frag_hdr);
+     nat46debug(2, "Fragment ID: %08X", fh->identification);
+@@ -1641,6 +1657,9 @@ int nat46_ipv6_input(struct sk_buff *old
+         if (err) {
+           goto done;
+         }
++        if (skb_linearize(old_skb) || old_skb->len < sizeof(*ip6h)) {
++          goto done;
++        }
+         ip6h = ipv6_hdr(old_skb);
+         v6packet_l3size = sizeof(*ip6h);
+         l3_infrag_payload_len = ntohs(ip6h->payload_len);
+@@ -1662,15 +1681,26 @@ int nat46_ipv6_input(struct sk_buff *old
+     switch(proto) {
+       /* CHECKSUMS UPDATE */
+       case NEXTHDR_TCP: {
+-        struct tcphdr *th = add_offset(ip6h, v6packet_l3size);
+-        u16 sum1 = csum_ipv6_unmagic(nat46, &ip6h->saddr, &ip6h->daddr, l3_infrag_payload_len, NEXTHDR_TCP, th->check);
+-        u16 sum2 = csum_tcpudp_remagic(v4saddr, v4daddr, l3_infrag_payload_len, NEXTHDR_TCP, sum1);
++        struct tcphdr *th;
++        u16 sum1, sum2;
++        if (old_skb->len < (unsigned int)v6packet_l3size + sizeof(struct tcphdr) ||
++            l3_infrag_payload_len < (int)sizeof(struct tcphdr)) {
++          goto done;
++        }
++        th = add_offset(ip6h, v6packet_l3size);
++        sum1 = csum_ipv6_unmagic(nat46, &ip6h->saddr, &ip6h->daddr, l3_infrag_payload_len, NEXTHDR_TCP, th->check);
++        sum2 = csum_tcpudp_remagic(v4saddr, v4daddr, l3_infrag_payload_len, NEXTHDR_TCP, sum1);
+         th->check = sum2;
+         break;
+         }
+       case NEXTHDR_UDP: {
+-        struct udphdr *udp = add_offset(ip6h, v6packet_l3size);
++        struct udphdr *udp;
+         u16 sum1, sum2;
++        if (old_skb->len < (unsigned int)v6packet_l3size + sizeof(struct udphdr) ||
++            l3_infrag_payload_len < (int)sizeof(struct udphdr)) {
++          goto done;
++        }
++        udp = add_offset(ip6h, v6packet_l3size);
+         if ((udp->check == 0) && zero_csum_pass) {
+           /* zero checksum and the config to pass it is set - do nothing with it */
+           break;
+@@ -1681,8 +1711,14 @@ int nat46_ipv6_input(struct sk_buff *old
+         break;
+         }
+       case NEXTHDR_ICMP: {
+-        struct icmp6hdr *icmp6h = add_offset(ip6h, v6packet_l3size);
+-        u16 sum1 = csum_ipv6_unmagic(nat46, &ip6h->saddr, &ip6h->daddr, l3_infrag_payload_len, NEXTHDR_ICMP, icmp6h->icmp6_cksum);
++        struct icmp6hdr *icmp6h;
++        u16 sum1;
++        if (old_skb->len < (unsigned int)v6packet_l3size + sizeof(struct icmp6hdr) ||
++            l3_infrag_payload_len < (int)sizeof(struct icmp6hdr)) {
++          goto done;
++        }
++        icmp6h = add_offset(ip6h, v6packet_l3size);
++        sum1 = csum_ipv6_unmagic(nat46, &ip6h->saddr, &ip6h->daddr, l3_infrag_payload_len, NEXTHDR_ICMP, icmp6h->icmp6_cksum);
+         icmp6h->icmp6_cksum = sum1;
+         nat46debug_dump(nat46, 10, icmp6h, l3_infrag_payload_len);
+         nat46_fixup_icmp6(nat46, ip6h, icmp6h, old_skb, &tailTruncSize);
+@@ -1715,8 +1751,17 @@ int nat46_ipv6_input(struct sk_buff *old
+ 
+   /* modify packet: actual IPv6->IPv4 transformation */
+   truncSize = v6packet_l3size - sizeof(struct iphdr); /* chop first 20 bytes */
++  if (truncSize < 0 || tailTruncSize < 0 ||
++      (unsigned int)truncSize + (unsigned int)tailTruncSize + sizeof(struct iphdr) > new_skb->len ||
++      tailTruncSize > l3_infrag_payload_len) {
++    dev_kfree_skb_any(new_skb);
++    goto done;
++  }
+   skb_pull(new_skb, truncSize);
+-  skb_put(new_skb, -tailTruncSize);
++  if (tailTruncSize > 0 && pskb_trim(new_skb, new_skb->len - tailTruncSize)) {
++    dev_kfree_skb_any(new_skb);
++    goto done;
++  }
+   l3_infrag_payload_len -= tailTruncSize;
+   skb_reset_network_header(new_skb);
+   skb_set_transport_header(new_skb,IPV4HDRSIZE); /* transport (TCP/UDP/ICMP/...) header starts after 20 bytes */
+@@ -1854,16 +1899,30 @@ int nat46_ipv4_input(struct sk_buff *old
+   int add_frag_header = 0;
+ 
+   struct ipv6hdr * hdr6;
+-  struct iphdr * hdr4 = ip_hdr(old_skb);
++  struct iphdr * hdr4 = NULL;
+ 
+   char v6saddr[16], v6daddr[16];
+ 
++  if (!nat46) {
++    return 0;
++  }
++
+   memset(v6saddr, 1, 16);
+   memset(v6daddr, 2, 16);
+ 
++  if (skb_linearize(old_skb) || old_skb->len < sizeof(*hdr4)) {
++    goto done;
++  }
++  hdr4 = ip_hdr(old_skb);
++
+   if (ip4_input_not_interested(nat46, hdr4, old_skb)) {
+     goto done;
+   }
++  if (hdr4->version != 4 || hdr4->ihl < 5 ||
++      old_skb->len < (unsigned int)(hdr4->ihl << 2) ||
++      ntohs(hdr4->tot_len) < (unsigned int)(hdr4->ihl << 2)) {
++    goto done;
++  }
+   nat46debug(1, "nat46_ipv4_input packet");
+   nat46debug(5, "nat46_ipv4_input protocol: %d, len: %d, flags: %02x", hdr4->protocol, old_skb->len, IPCB(old_skb)->flags);
+   if(0 == (ntohs(hdr4->frag_off) & 0x3FFF) ) {
+@@ -1877,7 +1936,15 @@ int nat46_ipv4_input(struct sk_buff *old
+     if (err) {
+       goto done;
+     }
++    if (skb_linearize(old_skb) || old_skb->len < sizeof(*hdr4)) {
++      goto done;
++    }
+     hdr4 = ip_hdr(old_skb);
++    if (hdr4->version != 4 || hdr4->ihl < 5 ||
++        old_skb->len < (unsigned int)(hdr4->ihl << 2) ||
++        ntohs(hdr4->tot_len) < (unsigned int)(hdr4->ihl << 2)) {
++      goto done;
++    }
+     check_for_l4 = 1;
+   } else {
+     add_frag_header = 1;
+@@ -1889,20 +1956,33 @@ int nat46_ipv4_input(struct sk_buff *old
+   if (check_for_l4) {
+     switch(hdr4->protocol) {
+       case IPPROTO_TCP: {
+-	struct tcphdr *th = tcp_hdr(old_skb);
++	struct tcphdr *th;
++	if ((unsigned int)(hdr4->ihl << 2) + sizeof(struct tcphdr) > old_skb->len ||
++	    (unsigned char *)hdr4 + (hdr4->ihl << 2) + sizeof(struct tcphdr) > skb_tail_pointer(old_skb)) {
++	  goto done;
++	}
++	th = (struct tcphdr *)((unsigned char *)hdr4 + (hdr4->ihl << 2));
+ 	sport = th->source;
+ 	dport = th->dest;
+ 	having_l4 = 1;
+ 	break;
+ 	}
+       case IPPROTO_UDP: {
+-	struct udphdr *udp = udp_hdr(old_skb);
++	struct udphdr *udp;
++	if ((unsigned int)(hdr4->ihl << 2) + sizeof(struct udphdr) > old_skb->len ||
++	    (unsigned char *)hdr4 + (hdr4->ihl << 2) + sizeof(struct udphdr) > skb_tail_pointer(old_skb)) {
++	  goto done;
++	}
++	udp = (struct udphdr *)((unsigned char *)hdr4 + (hdr4->ihl << 2));
+ 	sport = udp->source;
+ 	dport = udp->dest;
+ 	having_l4 = 1;
+ 	break;
+ 	}
+       case IPPROTO_ICMP:
++	if ((unsigned int)(hdr4->ihl << 2) + sizeof(struct icmphdr) > old_skb->len) {
++	  goto done;
++	}
+ 	sport = dport = nat46_fixup_icmp(nat46, hdr4, old_skb);
+ 	having_l4 = 1;
+ 	break;
+@@ -1939,10 +2019,25 @@ int nat46_ipv4_input(struct sk_buff *old
+   nf_reset_ct(new_skb);
+ #endif
+ 
+-  /* expand header (add 20 extra bytes at the beginning of sk_buff) */
+-  pskb_expand_head(new_skb, IPV6HDRSIZE - (hdr4->ihl << 2) + (add_frag_header?8:0), 0, GFP_ATOMIC);
+-
+-  skb_push(new_skb, IPV6HDRSIZE - (hdr4->ihl << 2) + (add_frag_header?8:0)); /* push boundary by extra 20 bytes */
++  /* expand header (add extra bytes at the beginning of sk_buff) */
++  {
++    int push_len = IPV6HDRSIZE - (hdr4->ihl << 2) + (add_frag_header?8:0);
++
++    if (push_len > 0) {
++      if (pskb_expand_head(new_skb, push_len, 0, GFP_ATOMIC)) {
++        nat46debug(0, "[nat46] Could not expand v4->v6 headroom");
++        dev_kfree_skb_any(new_skb);
++        goto done;
++      }
++      skb_push(new_skb, push_len); /* push boundary by extra bytes */
++    } else if (push_len < 0) {
++      if ((unsigned int)(-push_len) > new_skb->len) {
++        dev_kfree_skb_any(new_skb);
++        goto done;
++      }
++      skb_pull(new_skb, -push_len);
++    }
++  }
+ 
+   skb_reset_network_header(new_skb);
+   skb_set_transport_header(new_skb, IPV6HDRSIZE + (add_frag_header?8:0) ); /* transport (TCP/UDP/ICMP/...) header starts after 40 bytes */
+diff -Naur -p a/nat46/modules/nat46-core.h b/nat46/modules/nat46-core.h
+--- a/nat46/modules/nat46-core.h	2022-09-19 21:02:45.000000000 +0800
++++ b/nat46/modules/nat46-core.h	2026-11-27 18:45:53.298572337 +0800
+@@ -81,5 +81,6 @@ nat46_instance_t *get_nat46_instance(str
+ 
+ nat46_instance_t *alloc_nat46_instance(int npairs, nat46_instance_t *old, int from_ipair, int to_ipair, int remove_ipair);
+ void release_nat46_instance(nat46_instance_t *nat46);
++void nat46_swap_instance(nat46_instance_t **slot, nat46_instance_t *new_nat46);
+ 
+ #endif
+diff -Naur -p a/nat46/modules/nat46-glue.c b/nat46/modules/nat46-glue.c
+--- a/nat46/modules/nat46-glue.c	2022-09-19 21:02:45.000000000 +0800
++++ b/nat46/modules/nat46-glue.c	2026-11-27 18:45:53.298666517 +0800
+@@ -15,10 +15,11 @@
+  */
+ 
+ 
++#include <linux/spinlock.h>
+ #include "nat46-glue.h"
+ #include "nat46-core.h"
+ 
+-static DEFINE_MUTEX(ref_lock);
++static DEFINE_SPINLOCK(ref_lock);
+ int is_valid_nat46(nat46_instance_t *nat46) {
+   return (nat46 && (nat46->sig == NAT46_SIGNATURE));
+ }
+@@ -49,26 +50,60 @@ nat46_instance_t *alloc_nat46_instance(i
+ 
+ 
+ nat46_instance_t *get_nat46_instance(struct sk_buff *sk) {
+-  nat46_instance_t *nat46 = netdev_nat46_instance(sk->dev);
+-  mutex_lock(&ref_lock);
++  nat46_instance_t *nat46;
++
++  if (!sk || !sk->dev)
++    return NULL;
++
++  spin_lock_bh(&ref_lock);
++  nat46 = netdev_nat46_instance(sk->dev);
+   if (is_valid_nat46(nat46)) {
+     nat46->refcount++;
+-    mutex_unlock(&ref_lock);
++    spin_unlock_bh(&ref_lock);
+     return nat46;
+   } else {
+-    printk("[nat46] get_nat46_instance: Could not find a valid NAT46 instance!");
+-    mutex_unlock(&ref_lock);
++    spin_unlock_bh(&ref_lock);
++    printk("[nat46] get_nat46_instance: Could not find a valid NAT46 instance!\n");
+     return NULL;
+   }
+ }
+ 
+ void release_nat46_instance(nat46_instance_t *nat46) {
+-  mutex_lock(&ref_lock);
++  int do_free = 0;
++
++  if (!nat46)
++    return;
++
++  spin_lock_bh(&ref_lock);
+   nat46->refcount--;
+   if(0 == nat46->refcount) {
+     printk("[nat46] release_nat46_instance: freeing nat46 instance with %d pairs\n", nat46->npairs);
+     nat46->sig = FREED_NAT46_SIGNATURE;
++    do_free = 1;
++  }
++  spin_unlock_bh(&ref_lock);
++
++  if (do_free)
+     kfree(nat46);
++}
++
++void nat46_swap_instance(nat46_instance_t **slot, nat46_instance_t *new_nat46) {
++  nat46_instance_t *old_nat46;
++  int do_free = 0;
++
++  spin_lock_bh(&ref_lock);
++  old_nat46 = *slot;
++  *slot = new_nat46;
++  if (old_nat46) {
++    old_nat46->refcount--;
++    if (0 == old_nat46->refcount) {
++      printk("[nat46] release_nat46_instance: freeing nat46 instance with %d pairs\n", old_nat46->npairs);
++      old_nat46->sig = FREED_NAT46_SIGNATURE;
++      do_free = 1;
++    }
+   }
+-  mutex_unlock(&ref_lock);
++  spin_unlock_bh(&ref_lock);
++
++  if (do_free)
++    kfree(old_nat46);
+ }
+diff -Naur -p a/nat46/modules/nat46-netdev.c b/nat46/modules/nat46-netdev.c
+--- a/nat46/modules/nat46-netdev.c	2022-09-19 21:02:45.000000000 +0800
++++ b/nat46/modules/nat46-netdev.c	2026-11-27 18:45:53.298757938 +0800
+@@ -90,10 +90,7 @@ void *netdev_nat46_instance(struct net_d
+ 
+ static void netdev_nat46_set_instance(struct net_device *dev, nat46_instance_t *new_nat46) {
+ 	nat46_netdev_priv_t *priv = netdev_priv(dev);
+-	if(priv->nat46) {
+-		release_nat46_instance(priv->nat46);
+-	}
+-	priv->nat46 = new_nat46;
++	nat46_swap_instance(&priv->nat46, new_nat46);
+ }
+ 
+ static void nat46_netdev_setup(struct net_device *dev)
+@@ -139,15 +136,21 @@ int nat46_netdev_create(char *basename,
+ 	}
+ 
+ #if LINUX_VERSION_CODE <= KERNEL_VERSION(3,17,0)
+-	*dev = alloc_netdev(sizeof(nat46_instance_t), devname, nat46_netdev_setup);
++	*dev = alloc_netdev(sizeof(nat46_netdev_priv_t), devname, nat46_netdev_setup);
+ #else
+-	*dev = alloc_netdev(sizeof(nat46_instance_t), devname, NET_NAME_UNKNOWN, nat46_netdev_setup);
++	*dev = alloc_netdev(sizeof(nat46_netdev_priv_t), devname, NET_NAME_UNKNOWN, nat46_netdev_setup);
+ #endif
+ 	if (!*dev) {
+ 		printk("nat46: Unable to allocate nat46 device '%s'.\n", devname);
+ 		ret = -ENOMEM;
+ 		goto err_alloc_dev;
+ 	}
++	if (!netdev_nat46_instance(*dev)) {
++		printk("nat46: Unable to allocate nat46 instance for '%s'.\n", devname);
++		free_netdev(*dev);
++		ret = -ENOMEM;
++		goto err_alloc_dev;
++	}
+ 
+ 	ret = register_netdev(*dev);
+ 	if(ret) {
+@@ -162,6 +165,7 @@ int nat46_netdev_create(char *basename,
+ 	return 0;
+ 
+ err_register_dev:
++	netdev_nat46_set_instance(*dev, NULL);
+ 	free_netdev(*dev);
+ err_alloc_dev:
+ 	kfree(devname);
+@@ -171,16 +175,19 @@ err:
+ 
+ void nat46_netdev_destroy(struct net_device *dev)
+ {
+-	dev->flags &= ~IFF_UP;
+-	netif_stop_queue(dev);
+-	netdev_nat46_set_instance(dev, NULL);
+ 	unregister_netdev(dev);
++	netdev_nat46_set_instance(dev, NULL);
+ 	free_netdev(dev);
+ 	printk("nat46: Destroying nat46 device.\n");
+ }
+ 
+ static int is_nat46(struct net_device *dev) {
+-	nat46_netdev_priv_t *priv = netdev_priv(dev);
++	nat46_netdev_priv_t *priv;
++
++	if (!dev || dev->netdev_ops != &nat46_netdev_ops)
++		return 0;
++
++	priv = netdev_priv(dev);
+ 	return (priv && (NAT46_DEVICE_SIGNATURE == priv->sig));
+ }
+ 
+@@ -300,15 +307,18 @@ int nat46_remove(char *devname, char *bu
+ 
+ void nat64_show_all_configs(struct seq_file *m) {
+         struct net_device *dev;
++	char *buf = kmalloc(NAT46_CFG_BUFLEN + 1, GFP_KERNEL);
++	if (!buf)
++		return;
++
+ 	read_lock(&dev_base_lock);
+ 	dev = first_net_device(&init_net);
+ 	while (dev) {
+ 		if(is_nat46(dev)) {
+ 			nat46_instance_t *nat46 = netdev_nat46_instance(dev);
+ 			int ipair = -1;
+-			char *buf = kmalloc(NAT46_CFG_BUFLEN + 1, GFP_KERNEL);
+ 			seq_printf(m, "add %s\n", dev->name);
+-			if(buf) {
++			if(nat46) {
+ 				for(ipair = 0; ipair < nat46->npairs; ipair++) {
+ 					nat46_get_ipair_config(nat46, ipair, buf, NAT46_CFG_BUFLEN);
+ 					if(ipair < nat46->npairs-1) {
+@@ -318,13 +328,12 @@ void nat64_show_all_configs(struct seq_f
+ 					}
+ 				}
+ 				seq_printf(m,"\n");
+-				kfree(buf);
+ 			}
+ 		}
+ 		dev = next_net_device(dev);
+ 	}
+ 	read_unlock(&dev_base_lock);
+-
++	kfree(buf);
+ }
+ 
+ void nat46_destroy_all(void) {
