@@ -28,18 +28,21 @@ static struct sk_buff *rtl837x_8021q_tag_rcv(struct sk_buff *skb,
 	int src_port = -1, switch_id = -1, vbid = 0;
 
 	dsa_8021q_rcv(skb, &src_port, &switch_id, &vbid);
-	if (src_port < 0 || switch_id < 0)
-		return NULL;
-
+	if (vbid >= 1) {
+		skb->dev = dsa_tag_8021q_find_port_by_vbid(netdev, vbid);
+	} else {
+		if (src_port < 0 || switch_id < 0)
+			return NULL;
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 7, 0)
-	skb->dev = dsa_master_find_slave(netdev, switch_id, src_port);
+		skb->dev = dsa_master_find_slave(netdev, switch_id, src_port);
 #else
-	skb->dev = dsa_conduit_find_user(netdev, switch_id, src_port);
+		skb->dev = dsa_conduit_find_user(netdev, switch_id, src_port);
 #endif
+	}
 	if (!skb->dev)
 		return NULL;
 
-	if (!vbid && !is_link_local_ether_addr(eth_hdr(skb)->h_dest))
+	if (!is_link_local_ether_addr(eth_hdr(skb)->h_dest))
 		dsa_default_offload_fwd_mark(skb);
 
 	return skb;

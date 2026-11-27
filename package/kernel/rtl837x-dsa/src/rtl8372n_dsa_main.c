@@ -125,6 +125,10 @@ static void rtl8372n_restore_master_csum(struct dsa_switch *ds)
 	priv->csum_overridden = false;
 }
 
+static int rtl8372n_tag_8021q_vlan_add(struct dsa_switch *ds, int port,
+				       u16 vid, u16 flags);
+static int rtl8372n_tag_8021q_vlan_del(struct dsa_switch *ds, int port, u16 vid);
+
 static int rtl8372n_apply_tag_8021q(struct dsa_switch *ds)
 {
 	struct rtl837x_priv *priv = ds->priv;
@@ -230,23 +234,34 @@ static int rtl8372n_change_tag_protocol(struct dsa_switch *ds,
 	return ret;
 }
 
-static void rtl8372n_update_port_isolation(struct rtl837x_priv *priv)
+static int rtl8372n_update_port_isolation(struct rtl837x_priv *priv)
 {
 	u16 cpu_mask = BIT(priv->cpu_port);
-	int p;
+	u16 all_user_mask = (u16)((1U << priv->num_ports) - 1U) & ~cpu_mask;
+	int p, q, ret;
 
 	for (p = 0; p < priv->num_ports; p++) {
-		u16 allow = 0;
+		u16 allow;
 
-		if (p == priv->cpu_port)
-			allow = (u16)((1U << priv->num_ports) - 1U) & ~cpu_mask;
-		else if (priv->bridge_mask & BIT(p))
-			allow = (priv->bridge_mask & ~BIT(p)) | cpu_mask;
-		else
+		if (p == priv->cpu_port) {
+			allow = all_user_mask;
+		} else if (priv->port_bridge_dev[p]) {
 			allow = cpu_mask;
+			for (q = 0; q < priv->num_ports; q++) {
+				if (q != p && q != priv->cpu_port &&
+				    priv->port_bridge_dev[q] == priv->port_bridge_dev[p])
+					allow |= BIT(q);
+			}
+		} else {
+			allow = cpu_mask;
+		}
 
-		regmap_write(priv->map, RTL837X_PORT_ISOLATION_REG(p), allow);
+		ret = regmap_write(priv->map, RTL837X_PORT_ISOLATION_REG(p),
+				   allow);
+		if (ret)
+			return ret;
 	}
+	return 0;
 }
 
 static int rtl8372n_setup(struct dsa_switch *ds)
@@ -315,10 +330,14 @@ static int rtl8372n_setup(struct dsa_switch *ds)
 	}
 
 	regmap_write(priv->map, RTL837X_MAC_PORT_EN_REG, 0x1ff);
-	rtl8372n_update_port_isolation(priv);
+	ret = rtl8372n_update_port_isolation(priv);
+	if (ret)
+		return ret;
 
 	ds->configure_vlan_while_not_filtering = true;
 	ds->untag_bridge_pvid = true;
+	ds->max_num_bridges = 7;
+	ds->fdb_isolation = true;
 
 	ret = rtl8372n_change_tag_protocol(ds, priv->tag_proto);
 	if (ret)
@@ -471,23 +490,83 @@ static int rtl8372n_port_bridge_join(struct dsa_switch *ds, int port,
 				     struct netlink_ext_ack *extack)
 {
 	struct rtl837x_priv *priv = ds->priv;
+	struct net_device *old_bdev;
+	unsigned int old_bnum;
+	int ret;
 
-	(void)bridge;
 	(void)extack;
-	priv->bridge_mask |= BIT(port);
-	*tx_fwd_offload = true;
-	rtl8372n_update_port_isolation(priv);
+	if (port < 0 || port >= priv->num_ports || port == priv->cpu_port)
+		return -EINVAL;
+
+	old_bdev = priv->port_bridge_dev[port];
+	old_bnum = priv->port_bridge_num[port];
+
+	/* Keep Linux bridge per-port TX until bridge-VID offload is verified */
+	*tx_fwd_offload = false;
+	priv->port_bridge_dev[port] = bridge.dev;
+	priv->port_bridge_num[port] = bridge.num;
+
+	if (priv->tag_proto == DSA_TAG_PROTO_RTL837X_8021Q && bridge.num) {
+		u16 bridge_vid = dsa_tag_8021q_bridge_vid(bridge.num);
+
+		ret = rtl8372n_tag_8021q_vlan_add(ds, port, bridge_vid,
+						  BRIDGE_VLAN_INFO_PVID |
+						  BRIDGE_VLAN_INFO_UNTAGGED);
+		if (ret)
+			goto err_rollback_state;
+	}
+
+	ret = rtl8372n_update_port_isolation(priv);
+	if (ret)
+		goto err_rollback_vlan;
+
 	return 0;
+
+err_rollback_vlan:
+	if (priv->tag_proto == DSA_TAG_PROTO_RTL837X_8021Q && bridge.num) {
+		u16 bridge_vid = dsa_tag_8021q_bridge_vid(bridge.num);
+		u16 standalone_vid =
+			dsa_tag_8021q_standalone_vid(dsa_to_port(ds, port));
+
+		rtl8372n_tag_8021q_vlan_del(ds, port, bridge_vid);
+		rtl8372n_tag_8021q_vlan_add(ds, port, standalone_vid,
+					    BRIDGE_VLAN_INFO_PVID |
+					    BRIDGE_VLAN_INFO_UNTAGGED);
+	}
+err_rollback_state:
+	priv->port_bridge_dev[port] = old_bdev;
+	priv->port_bridge_num[port] = old_bnum;
+	return ret;
 }
 
 static void rtl8372n_port_bridge_leave(struct dsa_switch *ds, int port,
 				       struct dsa_bridge bridge)
 {
 	struct rtl837x_priv *priv = ds->priv;
+	unsigned int old_bnum;
 
 	(void)bridge;
-	priv->bridge_mask &= ~BIT(port);
+	if (port < 0 || port >= priv->num_ports)
+		return;
+
+	old_bnum = priv->port_bridge_num[port];
+	priv->port_bridge_dev[port] = NULL;
+	priv->port_bridge_num[port] = 0;
+
 	rtl8372n_update_port_isolation(priv);
+
+	if (priv->tag_proto == DSA_TAG_PROTO_RTL837X_8021Q && old_bnum) {
+		u16 bridge_vid = dsa_tag_8021q_bridge_vid(old_bnum);
+		u16 standalone_vid =
+			dsa_tag_8021q_standalone_vid(dsa_to_port(ds, port));
+
+		rtl8372n_tag_8021q_vlan_del(ds, port, bridge_vid);
+		if (!priv->port_user_pvid[port])
+			rtl8372n_tag_8021q_vlan_add(ds, port, standalone_vid,
+						    BRIDGE_VLAN_INFO_PVID |
+						    BRIDGE_VLAN_INFO_UNTAGGED);
+	}
+
 	rtl837x_lut_flush_port(priv, port);
 }
 
@@ -726,6 +805,19 @@ static int rtl8372n_tag_8021q_vlan_del(struct dsa_switch *ds, int port, u16 vid)
 	return 0;
 }
 
+static u16 rtl8372n_fdb_default_vid(struct dsa_switch *ds, int port)
+{
+	struct rtl837x_priv *priv = ds->priv;
+
+	if (priv->tag_proto != DSA_TAG_PROTO_RTL837X_8021Q)
+		return 0;
+
+	if (priv->port_bridge_num[port])
+		return dsa_tag_8021q_bridge_vid(priv->port_bridge_num[port]);
+
+	return dsa_tag_8021q_standalone_vid(dsa_to_port(ds, port));
+}
+
 static int rtl8372n_port_fdb_add(struct dsa_switch *ds, int port,
 				 const unsigned char *addr, u16 vid,
 				 struct dsa_db db)
@@ -733,8 +825,8 @@ static int rtl8372n_port_fdb_add(struct dsa_switch *ds, int port,
 	struct rtl837x_priv *priv = ds->priv;
 
 	(void)db;
-	if (!vid && priv->tag_proto == DSA_TAG_PROTO_RTL837X_8021Q)
-		vid = dsa_tag_8021q_standalone_vid(dsa_to_port(ds, port));
+	if (!vid)
+		vid = rtl8372n_fdb_default_vid(ds, port);
 	return rtl837x_fdb_modify(priv, port, addr, vid, true);
 }
 
@@ -745,8 +837,8 @@ static int rtl8372n_port_fdb_del(struct dsa_switch *ds, int port,
 	struct rtl837x_priv *priv = ds->priv;
 
 	(void)db;
-	if (!vid && priv->tag_proto == DSA_TAG_PROTO_RTL837X_8021Q)
-		vid = dsa_tag_8021q_standalone_vid(dsa_to_port(ds, port));
+	if (!vid)
+		vid = rtl8372n_fdb_default_vid(ds, port);
 	return rtl837x_fdb_modify(priv, port, addr, vid, false);
 }
 
