@@ -7,7 +7,7 @@ PKG_NAME:=luci-app-modem
 LUCI_TITLE:=LuCI JS support for 5G Modem
 LUCI_PKGARCH:=all
 PKG_VERSION:=1.4.5
-PKG_RELEASE:=4
+PKG_RELEASE:=5
 PKG_LICENSE:=GPLv3
 PKG_LICENSE_FILES:=LICENSE
 PKG_MAINTAINER:=Siriling <siriling@qq.com>
@@ -26,7 +26,7 @@ LUCI_DEPENDS:=+ucode +ucode-mod-fs +ucode-mod-uci +ucode-mod-ubus \
 		+pciutils \
 		+quectel-CM-5G \
 		+sms-tool \
-		+bc +jq +rdisc6 +ndisc6
+		+bc +jq
 DEPENDS+=+ucode +ucode-mod-fs +ucode-mod-uci +ucode-mod-ubus
 
 define Package/luci-app-modem/conffiles
