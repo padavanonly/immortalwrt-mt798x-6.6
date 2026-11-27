@@ -56,6 +56,10 @@ struct host {
 	struct avl_node avl;
 	unsigned char mac[6];
 	uint64_t total[2];
+	uint64_t bytes[2], rate[2];
+	uint64_t history[WINDOW_SAMPLES][2], duration[WINDOW_SAMPLES];
+	unsigned int next_sample;
+	bool warm, ready, missing;
 	uint32_t connections, pending_connections;
 	uint32_t routed_connections, pending_routed_connections;
 	bool available;
@@ -225,12 +229,20 @@ static void clear_flows(void)
 static void reset_sampler(const char *reason)
 {
 	struct client *c;
+	struct host *h;
 	if (ct_fd.fd >= 0) {
 		uloop_fd_delete(&ct_fd);
 		close(ct_fd.fd);
 		ct_fd.fd = -1;
 	}
 	incomplete = true;
+	avl_for_each_element(&hosts, h, avl) {
+		h->warm = h->ready = h->missing = false;
+		h->bytes[0] = h->bytes[1] = 0;
+		memset(h->history, 0, sizeof(h->history));
+		memset(h->duration, 0, sizeof(h->duration));
+		h->next_sample = 0;
+	}
 	avl_for_each_element(&clients, c, avl) {
 		c->warm = c->ready = false;
 		c->bytes[0] = c->bytes[1] = 0;
@@ -423,6 +435,10 @@ static void add_bytes(struct client *c, const unsigned char *owner, uint64_t up,
 	if (count && h) {
 		h->total[0] += up;
 		h->total[1] += down;
+		if (h->warm) {
+			h->bytes[0] += up;
+			h->bytes[1] += down;
+		}
 	}
 	if (c && c->warm && !memcmp(c->mac, owner, 6)) {
 		c->bytes[0] += up;
@@ -517,8 +533,12 @@ static bool process_flow(struct nlmsghdr *nlh)
 		return true;
 	if (!counter_value(attr_find(data, len, CTA_COUNTERS_ORIG), &bytes[0]) ||
 	    !counter_value(attr_find(data, len, CTA_COUNTERS_REPLY), &bytes[1])) {
+		struct host *sh = src ? get_host(src->mac, false) : (f ? get_host(f->owner[0], false) : NULL);
+		struct host *dh = dst ? get_host(dst->mac, false) : (f ? get_host(f->owner[1], false) : NULL);
 		if (src) src->missing = true;
 		if (dst) dst->missing = true;
+		if (sh) sh->missing = true;
+		if (dh) dh->missing = true;
 		incomplete = true;
 		return true;
 	}
@@ -565,28 +585,56 @@ static void update_rate(struct client *c, uint64_t elapsed)
 		c->duration[c->next_sample] = elapsed;
 		c->next_sample = (c->next_sample + 1) % WINDOW_SAMPLES;
 	}
-	uint64_t duration = 0, bytes[2] = {0};
+	uint64_t total_duration = 0, total_bytes[2] = {0};
 	for (int j = 0; j < WINDOW_SAMPLES; j++) {
-		duration += c->duration[j];
-		bytes[0] += c->history[j][0];
-		bytes[1] += c->history[j][1];
+		total_duration += c->duration[j];
+		total_bytes[0] += c->history[j][0];
+		total_bytes[1] += c->history[j][1];
 	}
 	for (int i = 0; i < 2; i++) {
-		c->rate[i] = duration ? (uint64_t)((double)bytes[i] * 1000 / duration) : 0;
+		c->rate[i] = total_duration ? (uint64_t)((double)total_bytes[i] * 1000 / total_duration) : 0;
 		c->bytes[i] = 0;
+	}
+}
+
+/* Keep self-contained identically to update_rate() for host test extraction. */
+static void update_host_rate(struct host *h, uint64_t elapsed)
+{
+	if (!h->ready) {
+		memset(h->history, 0, sizeof(h->history));
+		memset(h->duration, 0, sizeof(h->duration));
+		h->next_sample = 0;
+	} else {
+		memcpy(h->history[h->next_sample], h->bytes, sizeof(h->bytes));
+		h->duration[h->next_sample] = elapsed;
+		h->next_sample = (h->next_sample + 1) % WINDOW_SAMPLES;
+	}
+	uint64_t total_duration = 0, total_bytes[2] = {0};
+	for (int j = 0; j < WINDOW_SAMPLES; j++) {
+		total_duration += h->duration[j];
+		total_bytes[0] += h->history[j][0];
+		total_bytes[1] += h->history[j][1];
+	}
+	for (int i = 0; i < 2; i++) {
+		h->rate[i] = total_duration ? (uint64_t)((double)total_bytes[i] * 1000 / total_duration) : 0;
+		h->bytes[i] = 0;
 	}
 }
 
 static void finish_dump(void)
 {
 	struct host *h;
-	avl_for_each_element(&hosts, h, avl) {
-		h->connections = h->pending_connections;
-		h->routed_connections = h->pending_routed_connections;
-	}
 	uint64_t now = now_ms(), elapsed = now - sampled;
 	struct client *c;
 	struct flow *f, *tmp;
+	avl_for_each_element(&hosts, h, avl) {
+		h->connections = h->pending_connections;
+		h->routed_connections = h->pending_routed_connections;
+		h->ready = h->warm && sampled && elapsed && !h->missing;
+		update_host_rate(h, elapsed);
+		h->warm = true;
+		h->missing = false;
+	}
 	avl_for_each_element(&clients, c, avl) {
 		c->ready = c->warm && sampled && elapsed && !c->missing;
 		update_rate(c, elapsed);
@@ -804,6 +852,23 @@ static int get_rates(struct ubus_context *ctx, struct ubus_object *obj,
 		blobmsg_add_u64(&result, mac, host->total[0] + host->total[1]);
 	}
 	blobmsg_close_table(&result, totals);
+
+	void *host_rates = blobmsg_open_table(&result, "host_rates");
+	avl_for_each_element(&hosts, host, avl) {
+		if (!host->available && !sampled) continue;
+		char mac[18];
+		bool hready = host->ready && sampled && !failure && now - sampled < 3 * SAMPLE_MS;
+		snprintf(mac, sizeof(mac), "%02X:%02X:%02X:%02X:%02X:%02X",
+		         host->mac[0], host->mac[1], host->mac[2], host->mac[3], host->mac[4], host->mac[5]);
+		void *entry = blobmsg_open_table(&result, mac);
+		blobmsg_add_u8(&result, "ready", hready);
+		if (hready) {
+			blobmsg_add_u64(&result, "upload", host->rate[0]);
+			blobmsg_add_u64(&result, "download", host->rate[1]);
+		}
+		blobmsg_close_table(&result, entry);
+	}
+	blobmsg_close_table(&result, host_rates);
 
 	void *traffic = blobmsg_open_table(&result, "traffic");
 	avl_for_each_element(&hosts, host, avl) {

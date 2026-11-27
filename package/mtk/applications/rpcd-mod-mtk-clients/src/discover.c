@@ -14,6 +14,7 @@
 
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <net/if.h>
 #include <netinet/ether.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -40,6 +41,8 @@
 struct discover_context {
 	struct avl_tree avl;
 	int pending;
+	int wan_ifindices[64];
+	size_t n_wan_ifindices;
 };
 
 struct host_hint {
@@ -292,6 +295,8 @@ lease_next(void)
 					e.af = AF_INET;
 					e.mask = 32;
 					ea = ether_aton(e.duid);
+					if (!ea)
+						ea = duid2ea(e.duid);
 					e.duid = NULL;
 					e.iaid = NULL;
 				} else {
@@ -502,37 +507,276 @@ discover_add_host_hint_addr(struct host_hint *hint, int af, int prio, void *addr
 	avl_insert(addrs, &a->avl);
 }
 
+static void
+discover_add_wan_ifindex(struct discover_context *dctx, int ifindex)
+{
+	if (ifindex <= 0)
+		return;
+
+	for (size_t i = 0; i < dctx->n_wan_ifindices; i++) {
+		if (dctx->wan_ifindices[i] == ifindex)
+			return;
+	}
+
+	if (dctx->n_wan_ifindices < ARRAY_SIZE(dctx->wan_ifindices))
+		dctx->wan_ifindices[dctx->n_wan_ifindices++] = ifindex;
+}
+
+static void
+discover_add_wan_ifname(struct discover_context *dctx, const char *ifname)
+{
+	unsigned int idx;
+
+	if (!ifname || !*ifname)
+		return;
+
+	idx = if_nametoindex(ifname);
+	if (idx > 0)
+		discover_add_wan_ifindex(dctx, (int)idx);
+}
+
+static void
+discover_add_wan_ifname_tokens(struct discover_context *dctx, const char *val)
+{
+	char buf[256], *tok, *saveptr = NULL;
+
+	if (!val || !*val)
+		return;
+
+	snprintf(buf, sizeof(buf), "%s", val);
+	for (tok = strtok_r(buf, " \t\r\n", &saveptr); tok; tok = strtok_r(NULL, " \t\r\n", &saveptr))
+		discover_add_wan_ifname(dctx, tok);
+}
+
+static void
+discover_resolve_network_iface(struct uci_context *uci, struct uci_package *net_pkg,
+                               struct discover_context *dctx, const char *iface, int depth)
+{
+	struct uci_section *s;
+	const char *opts[] = { "device", "ifname" };
+	char ppp_dev[IFNAMSIZ];
+
+	if (!iface || !*iface || depth > 1)
+		return;
+
+	discover_add_wan_ifname(dctx, iface);
+	if (snprintf(ppp_dev, sizeof(ppp_dev), "pppoe-%s", iface) < (int)sizeof(ppp_dev))
+		discover_add_wan_ifname(dctx, ppp_dev);
+
+	if (!net_pkg)
+		return;
+
+	s = uci_lookup_section(uci, net_pkg, iface);
+	if (!s)
+		return;
+
+	for (size_t i = 0; i < ARRAY_SIZE(opts); i++) {
+		struct uci_option *o = uci_lookup_option(uci, s, opts[i]);
+		if (!o)
+			continue;
+		if (o->type == UCI_TYPE_STRING) {
+			const char *v = o->v.string;
+			if (v && v[0] == '@' && v[1])
+				discover_resolve_network_iface(uci, net_pkg, dctx, v + 1, depth + 1);
+			else
+				discover_add_wan_ifname_tokens(dctx, v);
+		} else if (o->type == UCI_TYPE_LIST) {
+			struct uci_element *le;
+			uci_foreach_element(&o->v.list, le) {
+				if (le->name && le->name[0] == '@' && le->name[1])
+					discover_resolve_network_iface(uci, net_pkg, dctx, le->name + 1, depth + 1);
+				else
+					discover_add_wan_ifname(dctx, le->name);
+			}
+		}
+	}
+}
+
+static bool
+discover_uci_opt_enabled(struct uci_context *uci, struct uci_section *s, const char *opt)
+{
+	const char *v = uci_lookup_option_string(uci, s, opt);
+
+	return v && (!strcmp(v, "1") || !strcasecmp(v, "true") || !strcasecmp(v, "yes"));
+}
+
+static void
+discover_populate_wan_ifindices(struct discover_context *dctx)
+{
+	FILE *fh;
+	char line[512];
+	struct uci_context *uci;
+	struct uci_package *net_pkg = NULL, *dhcp_pkg = NULL, *fw_pkg = NULL;
+	struct uci_element *e;
+
+	fh = fopen("/proc/net/route", "r");
+	if (fh) {
+		if (fgets(line, sizeof(line), fh)) {
+			while (fgets(line, sizeof(line), fh)) {
+				char ifname[64];
+				unsigned long dest = 1;
+				if (sscanf(line, "%63s %lx", ifname, &dest) == 2 && dest == 0)
+					discover_add_wan_ifname(dctx, ifname);
+			}
+		}
+		fclose(fh);
+	}
+
+	fh = fopen("/proc/net/ipv6_route", "r");
+	if (fh) {
+		while (fgets(line, sizeof(line), fh)) {
+			char dest[40], plen[8], devname[64];
+			if (sscanf(line, "%39s %7s %*s %*s %*s %*s %*s %*s %*s %63s",
+			           dest, plen, devname) == 3 &&
+			    !strcmp(dest, "00000000000000000000000000000000") &&
+			    strtoul(plen, NULL, 16) == 0) {
+				discover_add_wan_ifname(dctx, devname);
+			}
+		}
+		fclose(fh);
+	}
+
+	uci = uci_alloc_context();
+	if (!uci)
+		return;
+
+	uci_load(uci, "network", &net_pkg);
+	if (!uci_load(uci, "dhcp", &dhcp_pkg) && dhcp_pkg) {
+		uci_foreach_element(&dhcp_pkg->sections, e) {
+			struct uci_section *s = uci_to_section(e);
+			const char *iface;
+			if (strcmp(s->type, "dhcp") || !discover_uci_opt_enabled(uci, s, "ignore"))
+				continue;
+			iface = uci_lookup_option_string(uci, s, "interface");
+			if (iface)
+				discover_resolve_network_iface(uci, net_pkg, dctx, iface, 0);
+		}
+	}
+
+	if (!uci_load(uci, "firewall", &fw_pkg) && fw_pkg) {
+		uci_foreach_element(&fw_pkg->sections, e) {
+			struct uci_section *s = uci_to_section(e);
+			struct uci_option *o;
+			if (strcmp(s->type, "zone"))
+				continue;
+			if (!discover_uci_opt_enabled(uci, s, "masq") &&
+			    !discover_uci_opt_enabled(uci, s, "masq6"))
+				continue;
+
+			o = uci_lookup_option(uci, s, "network");
+			if (o) {
+				if (o->type == UCI_TYPE_STRING) {
+					char buf[256], *tok, *sp = NULL;
+					snprintf(buf, sizeof(buf), "%s", o->v.string);
+					for (tok = strtok_r(buf, " \t\r\n", &sp); tok; tok = strtok_r(NULL, " \t\r\n", &sp))
+						discover_resolve_network_iface(uci, net_pkg, dctx, tok, 0);
+				} else if (o->type == UCI_TYPE_LIST) {
+					struct uci_element *le;
+					uci_foreach_element(&o->v.list, le)
+						discover_resolve_network_iface(uci, net_pkg, dctx, le->name, 0);
+				}
+			}
+
+			o = uci_lookup_option(uci, s, "device");
+			if (o) {
+				if (o->type == UCI_TYPE_STRING)
+					discover_add_wan_ifname_tokens(dctx, o->v.string);
+				else if (o->type == UCI_TYPE_LIST) {
+					struct uci_element *le;
+					uci_foreach_element(&o->v.list, le)
+						discover_add_wan_ifname(dctx, le->name);
+				}
+			}
+		}
+	}
+
+	uci_free_context(uci);
+}
+
+static bool
+discover_is_wan_ifindex(const struct discover_context *dctx, int ifindex)
+{
+	for (size_t i = 0; i < dctx->n_wan_ifindices; i++) {
+		if (dctx->wan_ifindices[i] == ifindex)
+			return true;
+	}
+	return false;
+}
+
+static bool
+valid_neigh_addr(int af, const void *dst)
+{
+	if (af == AF_INET) {
+		uint32_t ip, host_ip;
+		memcpy(&ip, dst, sizeof(ip));
+		host_ip = ntohl(ip);
+		if (ip == INADDR_ANY || ip == INADDR_BROADCAST ||
+		    (host_ip >> 24) == 127 || IN_MULTICAST(host_ip))
+			return false;
+		return true;
+	}
+
+	if (af == AF_INET6) {
+		const struct in6_addr *ip6 = dst;
+		if (IN6_IS_ADDR_UNSPECIFIED(ip6) ||
+		    IN6_IS_ADDR_LOOPBACK(ip6) ||
+		    IN6_IS_ADDR_LINKLOCAL(ip6) ||
+		    IN6_IS_ADDR_MULTICAST(ip6))
+			return false;
+		return true;
+	}
+
+	return false;
+}
+
 static int
 nl_cb_dump_neigh(struct nl_msg *msg, void *arg)
 {
 	struct discover_context *dctx = arg;
-	struct ether_addr *mac;
-	void *dst;
+	const struct ether_addr *mac;
+	const void *dst;
 	struct nlmsghdr *hdr = nlmsg_hdr(msg);
-	struct ndmsg *nd = NLMSG_DATA(hdr);
+	const struct ndmsg *nd;
 	struct nlattr *tb[NDA_MAX + 1];
 	struct host_hint *hint;
+	struct ether_addr ea;
 
 	dctx->pending = !!(hdr->nlmsg_flags & NLM_F_MULTI);
 
 	if (hdr->nlmsg_type != RTM_NEWNEIGH ||
-	    (nd->ndm_family != AF_INET && nd->ndm_family != AF_INET6))
+	    !nlmsg_valid_hdr(hdr, (int)sizeof(*nd)))
 		return NL_SKIP;
 
-	if (!(nd->ndm_state & (0xFF & ~NUD_NOARP)))
+	nd = nlmsg_data(hdr);
+	if (nd->ndm_family != AF_INET && nd->ndm_family != AF_INET6)
 		return NL_SKIP;
 
-	nlmsg_parse(hdr, sizeof(*nd), tb, NDA_MAX, NULL);
-	mac = tb[NDA_LLADDR] ? RTA_DATA(tb[NDA_LLADDR]) : NULL;
-	dst = tb[NDA_DST] ? RTA_DATA(tb[NDA_DST]) : NULL;
-	if (!mac || !dst)
+	if (discover_is_wan_ifindex(dctx, nd->ndm_ifindex))
 		return NL_SKIP;
 
-	hint = discover_get_host_hint(dctx, mac);
+	if (!(nd->ndm_state & (NUD_REACHABLE | NUD_STALE | NUD_DELAY | NUD_PROBE | NUD_PERMANENT)))
+		return NL_SKIP;
+
+	if (nlmsg_parse(hdr, sizeof(*nd), tb, NDA_MAX, NULL) < 0)
+		return NL_SKIP;
+
+	if (!tb[NDA_LLADDR] || nla_len(tb[NDA_LLADDR]) < (int)sizeof(*mac) ||
+	    !tb[NDA_DST] || nla_len(tb[NDA_DST]) < (nd->ndm_family == AF_INET ? 4 : 16))
+		return NL_SKIP;
+
+	mac = nla_data(tb[NDA_LLADDR]);
+	dst = nla_data(tb[NDA_DST]);
+	memcpy(&ea, mac, sizeof(ea));
+	if (ea_empty(&ea) || (ea.ether_addr_octet[0] & 1))
+		return NL_SKIP;
+	if (!valid_neigh_addr(nd->ndm_family, dst))
+		return NL_SKIP;
+
+	hint = discover_get_host_hint(dctx, &ea);
 	if (!hint)
 		return NL_SKIP;
 
-	discover_add_host_hint_addr(hint, nd->ndm_family, HOST_HINT_PRIO_NL, dst);
+	discover_add_host_hint_addr(hint, nd->ndm_family, HOST_HINT_PRIO_NL, (void *)dst);
 	return NL_SKIP;
 }
 
@@ -601,6 +845,7 @@ mtk_traffic_discover(void (*add)(int, const void *, const unsigned char *))
 	struct lease_entry *lease;
 
 	avl_init(&dctx.avl, avl_strcmp, false, NULL);
+	discover_populate_wan_ifindices(&dctx);
 	discover_host_hints_nl(&dctx);
 	avl_for_each_element_safe(&dctx.avl, hint, avl, next) {
 		struct ether_addr *mac = ether_aton(hint->avl.key);
