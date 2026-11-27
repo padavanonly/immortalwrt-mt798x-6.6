@@ -93,18 +93,41 @@ static void bmemcpys64(void *av, const void *bv, size_t frombits, size_t nbits)
 {
 	uint64_t buf = 0;
 	const uint8_t *b = bv;
-	size_t frombyte = frombits / 8, tobyte = (frombits + nbits) / 8;
+	if (!nbits || nbits > 64)
+		return;
+	size_t frombyte = frombits / 8, tobyte = (frombits + nbits - 1) / 8;
+	size_t len = tobyte - frombyte + 1;
 
-	memcpy(&buf, &b[frombyte], tobyte - frombyte + 1);
+	if (tobyte >= sizeof(struct in6_addr) || len > sizeof(buf))
+		return;
+
+	memcpy(&buf, &b[frombyte], len);
 	buf = cpu_to_be64(be64_to_cpu(buf) << (frombits % 8));
 
 	bmemcpy(av, &buf, nbits);
 }
 
+static bool parse_u32_opt(const char *value, unsigned long maxval, int *out)
+{
+	char *end = NULL;
+	unsigned long ulval;
+
+	if (!value || !*value || value[0] == '-')
+		return false;
+
+	errno = 0;
+	ulval = strtoul(value, &end, 0);
+	if (errno || !end || *end != '\0' || ulval > maxval)
+		return false;
+
+	*out = (int)ulval;
+	return true;
+}
+
 static void handle_dump(struct ubus_request *req __attribute__((unused)),
 		int type __attribute__((unused)), struct blob_attr *msg)
 {
-	struct blob_attr *tb[DUMP_ATTR_INTERFACE];
+	struct blob_attr *tb[DUMP_ATTR_MAX];
 	blobmsg_parse(dump_attrs, DUMP_ATTR_MAX, tb, blob_data(msg), blob_len(msg));
 
 	if (!tb[DUMP_ATTR_INTERFACE])
@@ -201,11 +224,11 @@ int main(int argc, char *argv[])
 		return 1;
 	}
 
-	uint32_t network_interface;
+	uint32_t network_interface = 0;
 	struct ubus_context *ubus = ubus_connect(NULL);
 	if (ubus) {
-		ubus_lookup_id(ubus, "network.interface", &network_interface);
-		ubus_invoke(ubus, network_interface, "dump", NULL, handle_dump, NULL, 5000);
+		if (ubus_lookup_id(ubus, "network.interface", &network_interface) == 0)
+			ubus_invoke(ubus, network_interface, "dump", NULL, handle_dump, NULL, 5000);
 	}
 
 	int rulecnt = 0;
@@ -231,44 +254,43 @@ int main(int argc, char *argv[])
 
 		for (char *rule = strdup(argv[i]); *rule; ) {
 			char *value;
-			int intval;
 			int idx = getsubopt(&rule, token, &value);
-			errno = 0;
 
 			if (idx == OPT_TYPE) {
 				lw4o6 = (value && !strcmp(value, "lw4o6"));
 			} else if (idx == OPT_FMR) {
 				fmr = true;
-			} else if (idx == OPT_EALEN && (intval = strtoul(value, NULL, 0)) <= 48 && !errno) {
-				ealen = intval;
-			} else if (idx == OPT_PREFIX4LEN && (intval = strtoul(value, NULL, 0)) <= 32 && !errno) {
-				prefix4len = intval;
-			} else if (idx == OPT_PREFIX6LEN && (intval = strtoul(value, NULL, 0)) <= 128 && !errno) {
-				prefix6len = intval;
-			} else if (idx == OPT_IPV4PREFIX && inet_pton(AF_INET, value, &ipv4prefix) == 1) {
+			} else if (idx == OPT_EALEN && parse_u32_opt(value, 48, &ealen)) {
 				// dummy
-			} else if (idx == OPT_IPV6PREFIX && inet_pton(AF_INET6, value, &ipv6prefix) == 1) {
+			} else if (idx == OPT_PREFIX4LEN && parse_u32_opt(value, 32, &prefix4len)) {
 				// dummy
-			} else if (idx == OPT_PD && inet_pton(AF_INET6, value, &pd) == 1) {
+			} else if (idx == OPT_PREFIX6LEN && parse_u32_opt(value, 128, &prefix6len)) {
 				// dummy
-			} else if (idx == OPT_OFFSET && (intval = strtoul(value, NULL, 0)) <= 16 && !errno) {
-				offset = intval;
-			} else if (idx == OPT_PSIDLEN && (intval = strtoul(value, NULL, 0)) <= 16 && !errno) {
-				psidlen = intval;
-			} else if (idx == OPT_PDLEN && (intval = strtoul(value, NULL, 0)) <= 128 && !errno) {
-				pdlen = intval;
-			} else if (idx == OPT_PSID && (intval = strtoul(value, NULL, 0)) <= 65535 && !errno) {
-				psid = intval;
+			} else if (idx == OPT_IPV4PREFIX && value && inet_pton(AF_INET, value, &ipv4prefix) == 1) {
+				// dummy
+			} else if (idx == OPT_IPV6PREFIX && value && inet_pton(AF_INET6, value, &ipv6prefix) == 1) {
+				// dummy
+			} else if (idx == OPT_PD && value && inet_pton(AF_INET6, value, &pd) == 1) {
+				// dummy
+			} else if (idx == OPT_OFFSET && parse_u32_opt(value, 16, &offset)) {
+				// dummy
+			} else if (idx == OPT_PSIDLEN && parse_u32_opt(value, 16, &psidlen)) {
+				// dummy
+			} else if (idx == OPT_PDLEN && parse_u32_opt(value, 128, &pdlen)) {
+				// dummy
+			} else if (idx == OPT_PSID && parse_u32_opt(value, 65535, &psid)) {
+				// dummy
 			} else if (idx == OPT_DMR) {
 				dmr = value;
 			} else if (idx == OPT_BR) {
 				br = value;
 			} else {
+				const char *vstr = value ? value : "(null)";
 				if (idx == -1 || idx >= OPT_MAX)
-					fprintf(stderr, "Skipped invalid option: %s\n", value);
+					fprintf(stderr, "Skipped invalid option: %s\n", vstr);
 				else
 					fprintf(stderr, "Skipped invalid value %s for option %s\n",
-							value, token[idx]);
+							vstr, token[idx]);
 			}
 		}
 
@@ -318,7 +340,8 @@ int main(int argc, char *argv[])
 			psid = -1;
 		}
 
-		if (prefix4len < 0 || prefix6len < 0 || ealen < 0 || psidlen > 16 || ealen < psidlen) {
+		if (prefix4len < 0 || prefix6len < 0 || ealen < 0 || psidlen > 16 || ealen < psidlen ||
+				prefix6len + ealen > 128 || offset + psidlen > 16 || (ealen - psidlen) > 32) {
 			fprintf(stderr, "Skipping invalid or incomplete rule: %s\n", argv[i]);
 			status = 1;
 			continue;
@@ -337,7 +360,7 @@ int main(int argc, char *argv[])
 
 		if (pdlen >= 0 || ealen == psidlen) {
 			bmemcpys64(&ipv4addr, &pd, prefix6len, ealen - psidlen);
-			ipv4addr.s_addr = htonl(ntohl(ipv4addr.s_addr) >> prefix4len);
+			ipv4addr.s_addr = (prefix4len < 32) ? htonl(ntohl(ipv4addr.s_addr) >> prefix4len) : 0;
 			bmemcpy(&ipv4addr, &ipv4prefix, prefix4len);
 
 			if (prefix4len + ealen < 32)
