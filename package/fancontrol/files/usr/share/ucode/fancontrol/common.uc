@@ -18,6 +18,7 @@ const CONFIG_PATH = '/etc/config/fancontrol';
 const PID_PATH = '/var/run/fancontrol.pid';
 const OWNER_PATH = '/var/run/fancontrol.owner.json';
 const READY_PATH = '/var/run/fancontrol.ready';
+const TRIPS_PATH = '/var/run/fancontrol.trips';
 const ERROR_PATH = '/var/run/fancontrol.error';
 const WPS_ACTIVE_PATH = '/tmp/fancontrol.wps_active';
 const LUCIMSG_PATH = '/tmp/fancontrol.lucimsg';
@@ -453,13 +454,12 @@ function discover_fan(cfg_in) {
 		let sl = rindex(p, '/');
 		let dir = (sl > 0) ? substr(p, 0, sl) : null;
 		let rpm_p = (dir && fs.access(dir + '/fan1_input', 'r')) ? (dir + '/fan1_input') : null;
-		let en_p = fs.access(p + '_enable', 'w') ? (p + '_enable') : null;
 		return {
 			ok: true,
 			kind: 'hwmon_pwm',
 			driver_label: 'hwmon-pwmfan (custom)',
 			path: p,
-			enable_path: en_p,
+			enable_path: null,
 			rpm_path: rpm_p,
 			max_val: 255,
 			inverted: resolve_inverted(cfg, dir),
@@ -490,13 +490,12 @@ function discover_fan(cfg_in) {
 			if (!fs.access(node, 'r') || !fs.access(node, 'w'))
 				return { ok: false, error: 'pwmfan pwm1 sysfs node is not read-writable' };
 			let rpm_p = fs.access(dir + '/fan1_input', 'r') ? (dir + '/fan1_input') : null;
-			let en_p = fs.access(node + '_enable', 'w') ? (node + '_enable') : null;
 			return {
 				ok: true,
 				kind: 'hwmon_pwm',
 				driver_label: 'hwmon-pwmfan',
 				path: node,
-				enable_path: en_p,
+				enable_path: null,
 				rpm_path: rpm_p,
 				max_val: 255,
 				inverted: resolve_inverted(cfg, dir),
@@ -661,9 +660,132 @@ function read_fan_rpm(fan) {
 	return int(raw);
 };
 
-function check_thermal_rw() {
-	let p = rpath('/sys/class/thermal/thermal_zone0/mode');
-	return fs.access(p, 'r') && fs.access(p, 'w');
+function find_fan_thermal_trips(fan) {
+	if (!fan || (fan.kind != 'hwmon_pwm' && fan.kind != 'hwmon_gpio'))
+		return [];
+
+	let cdevs = sort(fs.glob(rpath('/sys/class/thermal/thermal_zone*/cdev*/type')) || []);
+	let trips = [];
+	let seen = {};
+
+	for (let tp in cdevs) {
+		if (!fs.access(tp, 'r'))
+			continue;
+		let tname = trim(fs.readfile(tp) || '');
+		if (tname != 'pwm-fan' && tname != 'gpio-fan')
+			continue;
+		let m = match(tp, /\/(thermal_zone[^\/]+)\/(cdev[^\/]+)\/type$/);
+		if (!m)
+			continue;
+		let zone_name = m[1];
+		let cdev_name = m[2];
+		let trip_id = readfile_trim(`/sys/class/thermal/${zone_name}/${cdev_name}_trip_point`);
+		if (trip_id == null || !match(trip_id, /^\d+$/))
+			continue;
+		let trip_path = `/sys/class/thermal/${zone_name}/trip_point_${trip_id}_temp`;
+		if (fs.access(rpath(trip_path)) && !seen[trip_path]) {
+			seen[trip_path] = true;
+			push(trips, trip_path);
+		}
+	}
+
+	return trips;
+};
+
+function read_saved_trips() {
+	let fp = rpath(TRIPS_PATH);
+	if (!fs.access(fp, 'r'))
+		return {};
+	let raw = fs.readfile(fp);
+	if (!raw || trim(raw) == '')
+		return {};
+	try {
+		let obj = json(raw);
+		return (type(obj) == 'object') ? obj : {};
+	}
+	catch (e) {
+		return {};
+	}
+};
+
+function check_thermal_rw(fan) {
+	let temp_p = rpath('/sys/class/thermal/thermal_zone0/temp');
+	if (!fs.access(temp_p, 'r'))
+		return false;
+	for (let tp in find_fan_thermal_trips(fan)) {
+		let rp = rpath(tp);
+		if (!fs.access(rp, 'r') || !fs.access(rp, 'w'))
+			return false;
+	}
+	return true;
+};
+
+function disable_fan_thermal_trips(fan) {
+	let mode_p = '/sys/class/thermal/thermal_zone0/mode';
+	if (fs.access(rpath(mode_p), 'w') && readfile_trim(mode_p) != 'enabled') {
+		if (!write_verified(mode_p, 'enabled\n'))
+			return false;
+	}
+
+	let trips = find_fan_thermal_trips(fan);
+	if (length(trips) == 0)
+		return true;
+
+	let saved = read_saved_trips();
+	let dirty = false;
+	for (let tp in trips) {
+		let cur = readfile_trim(tp);
+		if (cur != null && cur != '-274000' && saved[tp] != cur) {
+			saved[tp] = cur;
+			dirty = true;
+		}
+	}
+	if (dirty || !fs.access(rpath(TRIPS_PATH), 'r')) {
+		if (!write_atomic_verified(TRIPS_PATH, sprintf('%J\n', saved)))
+			return false;
+	}
+
+	for (let tp in trips) {
+		if (readfile_trim(tp) != '-274000') {
+			if (!write_verified(tp, '-274000\n'))
+				return false;
+		}
+	}
+	return true;
+};
+
+function restore_fan_thermal_trips(fan) {
+	let ok = true;
+	let mode_p = '/sys/class/thermal/thermal_zone0/mode';
+	if (fs.access(rpath(mode_p), 'w') && readfile_trim(mode_p) != 'enabled') {
+		if (!write_verified(mode_p, 'enabled\n'))
+			ok = false;
+	}
+
+	let saved = read_saved_trips();
+	for (let tp, orig in saved) {
+		let orig_s = (orig != null) ? trim(`${orig}`) : '';
+		if (!match(orig_s, /^-?\d+$/) || int(orig_s) <= -274000)
+			continue;
+		if (!fs.access(rpath(tp)))
+			continue;
+		if (!fs.access(rpath(tp), 'w') || !write_verified(tp, `${orig_s}\n`))
+			ok = false;
+	}
+
+	if (ok)
+		unlink_safe(TRIPS_PATH);
+	return ok;
+};
+
+function fan_thermal_trips_disabled(fan) {
+	if (readfile_trim('/sys/class/thermal/thermal_zone0/mode') == 'disabled')
+		return false;
+	for (let tp in find_fan_thermal_trips(fan)) {
+		if (readfile_trim(tp) != '-274000')
+			return false;
+	}
+	return true;
 };
 
 function read_cpu_temp_mC() {
@@ -954,6 +1076,7 @@ return {
 	PID_PATH: PID_PATH,
 	OWNER_PATH: OWNER_PATH,
 	READY_PATH: READY_PATH,
+	TRIPS_PATH: TRIPS_PATH,
 	ERROR_PATH: ERROR_PATH,
 	WPS_ACTIVE_PATH: WPS_ACTIVE_PATH,
 	LUCIMSG_PATH: LUCIMSG_PATH,
@@ -988,7 +1111,11 @@ return {
 	read_fan_raw: read_fan_raw,
 	write_fan_raw_exact: write_fan_raw_exact,
 	read_fan_rpm: read_fan_rpm,
+	find_fan_thermal_trips: find_fan_thermal_trips,
 	check_thermal_rw: check_thermal_rw,
+	disable_fan_thermal_trips: disable_fan_thermal_trips,
+	restore_fan_thermal_trips: restore_fan_thermal_trips,
+	fan_thermal_trips_disabled: fan_thermal_trips_disabled,
 	read_cpu_temp_mC: read_cpu_temp_mC,
 	read_modem_temp_mC: read_modem_temp_mC,
 	mC_to_C: mC_to_C,

@@ -100,7 +100,7 @@ function restore_kernel_thermal(full_speed) {
 			if (res.ok)
 				active_fan = res;
 		}
-		if (!fc.write_verified('/sys/class/thermal/thermal_zone0/mode', 'disabled\n'))
+		if (!fc.disable_fan_thermal_trips(active_fan))
 			ok = false;
 		if (active_fan && active_fan.enable_path) {
 			if (!fc.write_verified(active_fan.enable_path, '1\n'))
@@ -108,16 +108,12 @@ function restore_kernel_thermal(full_speed) {
 		}
 		if (!active_fan || !fc.write_fan_logical(active_fan, 255))
 			ok = false;
-		if (!fc.write_verified('/sys/class/thermal/thermal_zone0/mode', 'enabled\n'))
+		if (!fc.restore_fan_thermal_trips(active_fan))
 			ok = false;
 	}
 	else {
-		if (!fc.write_verified('/sys/class/thermal/thermal_zone0/mode', 'enabled\n'))
+		if (!fc.restore_fan_thermal_trips(active_fan))
 			ok = false;
-		if (active_fan && active_fan.enable_path) {
-			if (!fc.write_verified(active_fan.enable_path, '2\n'))
-				ok = false;
-		}
 	}
 
 	if (!ok) {
@@ -185,7 +181,7 @@ let cfg_state = fc.load_config();
 let cfg = cfg_state.cfg;
 
 let fan_res = fc.discover_fan(cfg);
-if (!fan_res.ok || !fc.check_thermal_rw()) {
+if (!fan_res.ok || !fc.check_thermal_rw(fan_res)) {
 	restore_kernel_thermal(false);
 	cleanup_runtime_files(true);
 	exit(1);
@@ -220,7 +216,7 @@ if (!fc.write_fan_logical(active_fan, init_pwm)) {
 	exit(1);
 }
 
-if (!fc.write_verified('/sys/class/thermal/thermal_zone0/mode', 'disabled\n')) {
+if (!fc.disable_fan_thermal_trips(active_fan)) {
 	restore_kernel_thermal(false);
 	cleanup_runtime_files(true);
 	exit(1);
