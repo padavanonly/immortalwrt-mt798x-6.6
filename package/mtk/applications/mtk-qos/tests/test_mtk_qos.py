@@ -364,11 +364,16 @@ printf '%s\\n' "$*" >> {str(self.logs / 'nft.log')!r}
 exit 0
 """
         awk_sh = f"""#!/bin/sh
+kind="other"
 for arg do
   case "$arg" in
-    {str(self.qdma_dir)}/qdma_txq*) printf '%s\\n' "$arg" >> {str(self.queue_reads)!r} ;;
+    {str(self.qdma_dir)}/qdma_txq*)
+      printf '%s\\n' "$arg" >> {str(self.queue_reads)!r}
+      kind="queue"
+      ;;
   esac
 done
+printf '%s\\n' "$kind" >> {str(self.logs / 'awk_calls.log')!r}
 exec /usr/bin/awk "$@"
 """
         ucode_sh = f"""#!/usr/bin/env python3
@@ -642,6 +647,8 @@ class MtkQosTests(unittest.TestCase):
             queue_reads = env.queue_reads.read_text().splitlines()
             self.assertEqual(len(queue_reads), 62)
             self.assertEqual(len(set(queue_reads)), 62)
+            awk_calls = (env.logs / "awk_calls.log").read_text().splitlines()
+            self.assertEqual(awk_calls.count("queue"), 1)
 
     def test_mandatory_hardware_write_failures_are_reported(self):
         for missing in ("qdma_txq2", "hnat_qos_toggle"):
@@ -1194,6 +1201,67 @@ class MtkQosTests(unittest.TestCase):
             self.assertEqual([f["handle"] for f in st["devs"]["wwan0_1"]["filters"]], ["0x4d54"])
             self.assertEqual(st["devs"]["ifb4mtkqos"]["root"]["kind"], "cake")
             self.assertEqual(json.loads(env.run("json").stdout)["wan_dev"], "wwan0_1")
+
+    def test_json_single_awk_aggregates_all_ten_groups_and_handles_missing(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = FakeSysEnv(Path(td))
+            samples = {
+                0: (999, 99),
+                1: (10, 1),
+                15: (20, 2),
+                16: (30, 3),
+                17: (40, 4),
+                29: (50, 5),
+                30: (60, 6),
+                31: (70, 7),
+                32: (888, 88),
+                33: (11, 1),
+                47: (22, 2),
+                48: (33, 3),
+                49: (44, 4),
+                61: (55, 5),
+                62: (66, 6),
+                63: (77, 7),
+            }
+            for q, (pkt, drp) in samples.items():
+                (env.qdma_dir / f"qdma_txq{q}").write_text(
+                    f"scheduler: 0\npacket count: {pkt}\npacket drop: {drp}\n"
+                )
+            (env.qdma_dir / "qdma_txq2").write_text(
+                "scheduler: 0\npacket count: bad\npacket drop: NaN\n"
+            )
+
+            res = env.run("json")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            st = json.loads(res.stdout)
+            self.assertEqual(st["queues"], {
+                "ul_eqos": [30, 3],
+                "ul_rt": [30, 3],
+                "ul_fair": [90, 9],
+                "ul_video": [60, 6],
+                "ul_p2p": [70, 7],
+                "dl_eqos": [33, 3],
+                "dl_rt": [33, 3],
+                "dl_fair": [99, 9],
+                "dl_video": [66, 6],
+                "dl_p2p": [77, 7],
+            })
+            awk_calls = (env.logs / "awk_calls.log").read_text().splitlines()
+            self.assertEqual(awk_calls.count("queue"), 1)
+            self.assertEqual(len(env.queue_reads.read_text().splitlines()), 62)
+
+        with tempfile.TemporaryDirectory() as td:
+            env = FakeSysEnv(Path(td))
+            for q in range(64):
+                (env.qdma_dir / f"qdma_txq{q}").unlink()
+            res = env.run("json")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            st = json.loads(res.stdout)
+            for key in ("ul_eqos", "ul_rt", "ul_fair", "ul_video", "ul_p2p",
+                        "dl_eqos", "dl_rt", "dl_fair", "dl_video", "dl_p2p"):
+                self.assertEqual(st["queues"][key], [0, 0])
+            awk_calls = (env.logs / "awk_calls.log").read_text().splitlines()
+            self.assertEqual(awk_calls.count("queue"), 0)
 
 
 if __name__ == "__main__":

@@ -1326,24 +1326,60 @@ read_sch_summary() {
 	[ -n "$line" ] && printf '%s\n' "$line" || printf '0 WRR 0\n'
 }
 
-sum_queue_range() {
-	local q="$1" end="$2" pkt_sum=0 drop_sum=0 pc pd path stats
-	while [ "$q" -le "$end" ]; do
-		path="$QDMA_DIR/qdma_txq$q"
-		if [ -r "$path" ]; then
-			stats="$(awk -F': ' '
-				/^packet count:/ { pkt = $2 + 0 }
-				/^packet drop:/ { drop = $2 + 0 }
-				END { printf "%.0f %.0f\n", pkt, drop }
-			' "$path" 2>/dev/null)"
-			pc="${stats%% *}"
-			pd="${stats#* }"
-			is_uint "$pc" && pkt_sum=$((pkt_sum + pc))
-			is_uint "$pd" && drop_sum=$((drop_sum + pd))
+sum_all_qdma_queues() {
+	local q=1 path
+	set --
+	while [ "$q" -le 63 ]; do
+		if [ "$q" -ne 32 ]; then
+			path="$QDMA_DIR/qdma_txq$q"
+			[ -r "$path" ] && set -- "$@" "$path"
 		fi
 		q=$((q + 1))
 	done
-	printf '%s %s\n' "$pkt_sum" "$drop_sum"
+	if [ "$#" -eq 0 ]; then
+		printf '0,0 0,0 0,0 0,0 0,0 0,0 0,0 0,0 0,0 0,0\n'
+		return 0
+	fi
+	awk -F': ' '
+		BEGIN {
+			for (i = 1; i <= 10; i++) {
+				pkt[i] = 0
+				drp[i] = 0
+			}
+		}
+		FNR == 1 {
+			fn = FILENAME
+			sub(/^.*qdma_txq/, "", fn)
+			qid = (fn ~ /^[0-9]+$/) ? (fn + 0) : -1
+			grp = 0
+			if (qid >= 1 && qid <= 15) grp = 1
+			else if (qid == 16) grp = 2
+			else if (qid >= 17 && qid <= 29) grp = 3
+			else if (qid == 30) grp = 4
+			else if (qid == 31) grp = 5
+			else if (qid >= 33 && qid <= 47) grp = 6
+			else if (qid == 48) grp = 7
+			else if (qid >= 49 && qid <= 61) grp = 8
+			else if (qid == 62) grp = 9
+			else if (qid == 63) grp = 10
+		}
+		grp > 0 && /^packet count:/ {
+			v = $2
+			gsub(/^[ \t]+|[ \t\r]+$/, "", v)
+			if (v ~ /^[0-9]+$/) pkt[grp] += v + 0
+		}
+		grp > 0 && /^packet drop:/ {
+			v = $2
+			gsub(/^[ \t]+|[ \t\r]+$/, "", v)
+			if (v ~ /^[0-9]+$/) drp[grp] += v + 0
+		}
+		END {
+			out = ""
+			for (i = 1; i <= 10; i++)
+				out = out (i > 1 ? " " : "") sprintf("%.0f,%.0f", pkt[i], drp[i])
+			print out
+		}
+	' "$@" 2>/dev/null
 }
 
 json_escape() {
@@ -1352,7 +1388,7 @@ json_escape() {
 
 do_json() {
 	local wan_devs wan_kind primary_wan st_active st_mode hook_on sqm_raw sqm_en qos_mode
-	local last_apply=unknown ppe_stats
+	local last_apply=unknown ppe_stats q_stats
 	local dpi_raw dpi_on rt_pkts=0 fair_pkts=0 vid_pkts=0 p2p_pkts=0 eqos_flows=0
 	local ppe_bound=null ppe_total=0 pce_supported=0 pce_loaded=0 pce_active=0 wed_present=0 conflict_flag=0
 	local sch2 s2_en s2_alg s2_rate sch3 s3_en s3_alg s3_rate cake_line=""
@@ -1423,20 +1459,21 @@ do_json() {
 	fi
 	{ [ -d "$SYS_MOD/mtk_wed" ] || [ -d "$SYS_MOD/mtk_warp" ] || [ -d "$SYS_NET/ra0" ] || [ -d "$SYS_NET/rai0" ]; } && wed_present=1
 
-	sch2="$(read_sch_summary 2)"; s2_en="$(echo "$sch2" | awk '{print $1}')"; s2_alg="$(echo "$sch2" | awk '{print $2}')"; s2_rate="$(echo "$sch2" | awk '{print $3}')"
-	sch3="$(read_sch_summary 3)"; s3_en="$(echo "$sch3" | awk '{print $1}')"; s3_alg="$(echo "$sch3" | awk '{print $2}')"; s3_rate="$(echo "$sch3" | awk '{print $3}')"
+	sch2="$(read_sch_summary 2)"
+	IFS=' ' read -r s2_en s2_alg s2_rate <<EOF
+$sch2
+EOF
+	sch3="$(read_sch_summary 3)"
+	IFS=' ' read -r s3_en s3_alg s3_rate <<EOF
+$sch3
+EOF
 
-	u_eqos="$(sum_queue_range 1 15)"
-	u_rt="$(sum_queue_range 16 16)"
-	u_fair="$(sum_queue_range 17 29)"
-	u_vid="$(sum_queue_range 30 30)"
-	u_p2p="$(sum_queue_range 31 31)"
-
-	d_eqos="$(sum_queue_range 33 47)"
-	d_rt="$(sum_queue_range 48 48)"
-	d_fair="$(sum_queue_range 49 61)"
-	d_vid="$(sum_queue_range 62 62)"
-	d_p2p="$(sum_queue_range 63 63)"
+	q_stats="$(sum_all_qdma_queues)"
+	IFS=' ' read -r u_eqos u_rt u_fair u_vid u_p2p d_eqos d_rt d_fair d_vid d_p2p <<EOF
+$q_stats
+EOF
+	: "${u_eqos:=0,0}" "${u_rt:=0,0}" "${u_fair:=0,0}" "${u_vid:=0,0}" "${u_p2p:=0,0}"
+	: "${d_eqos:=0,0}" "${d_rt:=0,0}" "${d_fair:=0,0}" "${d_vid:=0,0}" "${d_p2p:=0,0}"
 
 	if command -v "$TC_BIN" >/dev/null 2>&1 && [ -d "$SYS_NET/$primary_wan" ]; then
 		cake_line="$("$TC_BIN" qdisc show dev "$primary_wan" 2>/dev/null | grep 'qdisc cake ' | head -n 1)"
@@ -1461,8 +1498,8 @@ do_json() {
 		"${s2_en:-0}" "$(json_escape "$s2_alg")" "${s2_rate:-0}" \
 		"${s3_en:-0}" "$(json_escape "$s3_alg")" "${s3_rate:-0}" \
 		"$rt_pkts" "$fair_pkts" "$vid_pkts" "$p2p_pkts" "$eqos_flows" \
-		"$(echo "$u_eqos" | tr ' ' ',')" "$(echo "$u_rt" | tr ' ' ',')" "$(echo "$u_fair" | tr ' ' ',')" "$(echo "$u_vid" | tr ' ' ',')" "$(echo "$u_p2p" | tr ' ' ',')" \
-		"$(echo "$d_eqos" | tr ' ' ',')" "$(echo "$d_rt" | tr ' ' ',')" "$(echo "$d_fair" | tr ' ' ',')" "$(echo "$d_vid" | tr ' ' ',')" "$(echo "$d_p2p" | tr ' ' ',')" \
+		"$u_eqos" "$u_rt" "$u_fair" "$u_vid" "$u_p2p" \
+		"$d_eqos" "$d_rt" "$d_fair" "$d_vid" "$d_p2p" \
 		"$slots_json" "$(json_escape "$cake_line")"
 }
 
