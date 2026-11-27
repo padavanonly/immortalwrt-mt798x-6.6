@@ -114,7 +114,7 @@ return view.extend({
 		var oNetwork = sModem.option(form.Value, 'network', _('Mobile Network'));
 		oNetwork.rmempty = true;
 		oNetwork.placeholder = _('Not null');
-		['usb0', 'usb1', 'wwan0', 'wwan0_1', 'eth1', 'eth2', 'mhi_hwip0', 'rmnet_mhi0', 'rmnet_mhi0.1'].forEach(function(net) {
+		['usb0', 'usb1', 'wwan0', 'wwan0_1', 'rmnet_usb0', 'rmnet_usb0_1', 'eth1', 'eth2', 'mhi_hwip0', 'rmnet_mhi0', 'rmnet_mhi0.1'].forEach(function(net) {
 			oNetwork.value(net, net);
 		});
 

@@ -68,6 +68,8 @@ modem_scan()
     set_sys_network_config "$sys_network"
     sys_network="$(find /sys/class/net -name eth*)" #RNDIS
     set_sys_network_config "$sys_network"
+    sys_network="$(find /sys/class/net -name rmnet_usb*)" #RMNET USB
+    set_sys_network_config "$sys_network"
 
     #PCIE
     sys_network="$(find /sys/class/net -name mhi_hwip*)" # (Generic mhi driver)
