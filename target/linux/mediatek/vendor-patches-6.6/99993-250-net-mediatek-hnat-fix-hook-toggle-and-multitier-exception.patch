@@ -1,0 +1,74 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: mediatek: hnat: fix hook_toggle SMA timer race and multitier QoS/exception deferral
+
+1. Guard hnat_sma_build_entry() with READ_ONCE(hook_toggle) so a pending
+   timer never flips PPE SMA back to SMA_FWD_CPU_BUILD_ENTRY after HNAT
+   hooks are disabled or unbound.
+2. Restore SMA_FWD_CPU_BUILD_ENTRY on all PPE instances in hnat_enable_hook()
+   before setting hook_toggle = 1, and in hnat_disable_hook() set
+   WRITE_ONCE(hook_toggle, 0) + del_timer_sync(&hnat_priv->hnat_sma_build_entry_timer)
+   instead of re-arming the 3s SMA enable timer while disabled.
+3. Fix hnat_multitier_defer_sw_admit() returning false on HNAT_EXCEPTION_TAG
+   (0x99) and active QDMA/HQoS marks (qos_toggle && skb->mark 1..63), which
+   allowed nft_flow_offload to admit exception and QoS-marked flows into the
+   Tier-2 SW flowtable.
+
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+@@ -85,6 +85,9 @@ static void hnat_sma_build_entry(struct timer_list *t)
+ {
+ 	int i;
+ 
++	if (!READ_ONCE(hook_toggle) || !hnat_priv)
++		return;
++
+ 	for (i = 0; i < CFG_PPE_NUM; i++)
+ 		cr_set_field(hnat_priv->ppe_base[i] + PPE_TB_CFG,
+ 			     SMA, SMA_FWD_CPU_BUILD_ENTRY);
+@@ -1288,6 +1291,9 @@ int hnat_enable_hook(void)
+ #endif
++	for (ppe_id = 0; ppe_id < CFG_PPE_NUM; ppe_id++)
++		cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_TB_CFG,
++			     SMA, SMA_FWD_CPU_BUILD_ENTRY);
+ 	mtk_eth_hnat_register_rx_fastpath(mtk_hnat_rx_fastpath);
+-	hook_toggle = 1;
++	WRITE_ONCE(hook_toggle, 1);
+ 
+ 	return 0;
+ }
+@@ -1317,8 +1323,8 @@ int hnat_disable_hook(void)
+ 	/* clear HWNAT cache */
+ 	hnat_cache_ebl(1);
+ 
+-	mod_timer(&hnat_priv->hnat_sma_build_entry_timer, jiffies + 3 * HZ);
+-	hook_toggle = 0;
++	WRITE_ONCE(hook_toggle, 0);
++	del_timer_sync(&hnat_priv->hnat_sma_build_entry_timer);
+ 
+ 	return 0;
+ }
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -6283,6 +6283,12 @@ static bool hnat_multitier_defer_sw_admit(const struct sk_buff *skb,
+ 	if (!hook_toggle || !hnat_priv || !READ_ONCE(hnat_priv->fe_base) || !skb)
+ 		return false;
+ 
++	if (skb->mark == HNAT_EXCEPTION_TAG)
++		return true;
++
++	if (qos_toggle && skb->mark >= 1 && skb->mark <= 63)
++		return true;
++
+ 	if (nf_flow_multitier_ppe_over_watermark()) {
+ 		if (!(IS_SPACE_AVAILABLE_HEAD(skb) && is_magic_tag_valid(skb) &&
+ 		      skb_hnat_reason(skb) == HIT_UNBIND_RATE_REACH))
+@@ -6305,9 +6311,6 @@ static bool hnat_multitier_defer_sw_admit(const struct sk_buff *skb,
+ 	    FROM_WED(skb))
+ 		return false;
+ #endif
+-	if (skb->mark == HNAT_EXCEPTION_TAG)
+-		return false;
+-
+ 	if (IS_SPACE_AVAILABLE_HEAD(skb) && is_magic_tag_valid(skb)) {
+ 		u32 ppe_id = skb_hnat_ppe(skb);
+ 		u32 foe_idx = skb_hnat_entry(skb);
