@@ -1,0 +1,158 @@
+#!/bin/sh
+
+case "${ACTION:-}" in
+	remove|ifdown)
+		exit 0
+		;;
+esac
+
+SYS_NET_ROOT="${RPS_SYS_NET_ROOT:-/sys/class/net}"
+PROC_ROOT="${RPS_PROC_ROOT:-/proc}"
+MTK_SMP_INIT="${RPS_MTK_SMP_INIT:-/etc/init.d/mtk_smp}"
+
+norm_hex_mask() {
+	local v
+	v="$(printf '%s' "$1" | tr -d ' \t\r\n,' | tr 'A-Z' 'a-z')"
+	v="${v#0x}"
+	[ -n "$v" ] || return 0
+	while [ "${v#0}" != "$v" ]; do
+		v="${v#0}"
+	done
+	printf '%s\n' "${v:-0}"
+}
+
+norm_uint() {
+	local v
+	v="$(printf '%s' "$1" | tr -d ' \t\r\n')"
+	[ -n "$v" ] || return 0
+	while [ "${v#0}" != "$v" ] && [ -n "${v#0}" ]; do
+		v="${v#0}"
+	done
+	printf '%s\n' "$v"
+}
+
+write_sysfs_if_changed() {
+	local path="$1" target="$2" mode="$3" cur norm_cur norm_tgt
+	[ -w "$path" ] || return 0
+	if [ -r "$path" ] && cur="$(cat "$path" 2>/dev/null)"; then
+		if [ "$mode" = "hex" ]; then
+			norm_cur="$(norm_hex_mask "$cur")"
+			norm_tgt="$(norm_hex_mask "$target")"
+		else
+			norm_cur="$(norm_uint "$cur")"
+			norm_tgt="$(norm_uint "$target")"
+		fi
+		[ -n "$norm_cur" ] && [ "$norm_cur" = "$norm_tgt" ] && return 0
+	fi
+	echo "$target" > "$path" 2>/dev/null || true
+}
+
+if [ "${SUBSYSTEM:-}" = "net" ]; then
+	case "${INTERFACE:-}" in
+		eth0|eth0.*|eth1|eth1.*|hnat|hnat.*|lo|br-*|lan*|wan*|ra*|rax*|rai*|apcli*|wds*|phy*)
+			exit 0
+			;;
+		usb*|wwan*|rmnet*|qmimux*|mhi_hwip*|mhi_*|eth*)
+			DRV_CHK="$(readlink -f "${SYS_NET_ROOT}/${INTERFACE}/device/driver" 2>/dev/null)"
+			[ "${DRV_CHK##*/}" = "mtk_soc_eth" ] && exit 0
+			;;
+		*)
+			exit 0
+			;;
+	esac
+fi
+
+NPROCS="$(grep -c "^processor.*:" "${PROC_ROOT}/cpuinfo")"
+[ "$NPROCS" -gt 1 ] || exit 0
+
+[ -f "$MTK_SMP_INIT" ] && "$MTK_SMP_INIT" restart
+
+PS_MODE="$(uci -q get network.@globals[0].packet_steering 2>/dev/null)"
+[ -n "$PS_MODE" ] || PS_MODE="2"
+EXT_FLOW="4096"
+
+if [ "$PS_MODE" = "0" ]; then
+	EXT_RPS="0"
+	EXT_FLOW="0"
+elif [ "$PS_MODE" = "2" ]; then
+	FULL_MASK=$(((1 << NPROCS) - 1))
+	CAND="$FULL_MASK"
+	if [ "$NPROCS" -ge 4 ]; then
+		XHCI_IRQ="$(awk '/xhci/{sub(":","",$1); print $1; exit}' "${PROC_ROOT}/interrupts" 2>/dev/null)"
+		if [ -n "$XHCI_IRQ" ] && [ -r "${PROC_ROOT}/irq/${XHCI_IRQ}/smp_affinity_list" ]; then
+			XHCI_CPU="$(cat "${PROC_ROOT}/irq/${XHCI_IRQ}/smp_affinity_list" 2>/dev/null)"
+			case "$XHCI_CPU" in
+				[0-9]|[0-9][0-9])
+					if [ "$XHCI_CPU" -lt "$NPROCS" ]; then
+						TMP_MASK=$((FULL_MASK & ~(1 << XHCI_CPU)))
+						if [ $((TMP_MASK & (TMP_MASK - 1))) -ne 0 ]; then
+							CAND="$TMP_MASK"
+						fi
+					fi
+					;;
+			esac
+		fi
+	fi
+	EXT_RPS="$(printf '%x' "$CAND")"
+elif [ "$NPROCS" -ge 4 ]; then
+	EXT_RPS="c"
+elif [ "$NPROCS" -gt 2 ]; then
+	EXT_RPS="6"
+else
+	EXT_RPS="1"
+fi
+
+SOCK_FLOW_PATH="${PROC_ROOT}/sys/net/core/rps_sock_flow_entries"
+CUR_SOCK_FLOW=""
+if [ -r "$SOCK_FLOW_PATH" ]; then
+	CUR_SOCK_FLOW="$(norm_uint "$(cat "$SOCK_FLOW_PATH" 2>/dev/null)")"
+fi
+if [ "$CUR_SOCK_FLOW" != "32768" ]; then
+	sysctl -qw net.core.rps_sock_flow_entries=32768 >/dev/null 2>&1 || true
+fi
+
+for IFACE in "${SYS_NET_ROOT}"/*; do
+	[ -e "$IFACE" ] || continue
+	INTERFACE=$(basename "$IFACE")
+	IFNAME_PREFIX="${INTERFACE%%[0-9]*}"
+
+	case "$INTERFACE" in
+		eth0|eth1|hnat|lo|br-*|lan*|wan*)
+			continue
+			;;
+	esac
+
+	DRV_LINK="$(readlink -f "${SYS_NET_ROOT}/${INTERFACE}/device/driver" 2>/dev/null)"
+	[ "${DRV_LINK##*/}" = "mtk_soc_eth" ] && continue
+
+	case "$IFNAME_PREFIX" in
+		usb|wwan|rmnet|rmnet_*|qmimux|mhi_hwip|mhi_*|eth)
+			IS_QMAP_PARENT=0
+			if [ -r "${SYS_NET_ROOT}/${INTERFACE}/qmap_mode" ]; then
+				if [ -e "${SYS_NET_ROOT}/${INTERFACE}_1" ] || [ -e "${SYS_NET_ROOT}/${INTERFACE}.1" ]; then
+					IS_QMAP_PARENT=1
+				fi
+			fi
+			if [ "$IS_QMAP_PARENT" -eq 0 ]; then
+				for u in "${SYS_NET_ROOT}/${INTERFACE}/upper_qmimux"*; do
+					if [ -e "$u" ]; then
+						IS_QMAP_PARENT=1
+						break
+					fi
+				done
+			fi
+			if [ "$IS_QMAP_PARENT" -eq 1 ]; then
+				TARGET_RPS="0"
+				TARGET_FLOW="0"
+			else
+				TARGET_RPS="$EXT_RPS"
+				TARGET_FLOW="$EXT_FLOW"
+			fi
+			for q in "${SYS_NET_ROOT}/${INTERFACE}/queues"/rx-*; do
+				[ -d "$q" ] || continue
+				write_sysfs_if_changed "${q}/rps_cpus" "$TARGET_RPS" hex
+				write_sysfs_if_changed "${q}/rps_flow_cnt" "$TARGET_FLOW" uint
+			done
+			;;
+	esac
+done
