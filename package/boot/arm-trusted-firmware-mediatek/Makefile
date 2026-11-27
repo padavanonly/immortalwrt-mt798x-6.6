@@ -149,7 +149,7 @@ define Trusted-Firmware-A/mt7981-ram-ddr4
   DDR_TYPE:=ddr4
   RAM_BOOT_UART_DL:=1
   HIDDEN:=
-  DEFAULT:=TARGET_mediatek_filogic || TARGET_mediatek_filogic_mtwifi
+  DEFAULT:=TARGET_mediatek_filogic
 endef
 
 define Trusted-Firmware-A/mt7981-emmc-ddr4
@@ -185,7 +185,7 @@ define Trusted-Firmware-A/mt7981-ram-ddr3
   RAM_BOOT_UART_DL:=1
   DDR3_FREQ:=1866
   HIDDEN:=
-  DEFAULT:=TARGET_mediatek_filogic || TARGET_mediatek_filogic_mtwifi
+  DEFAULT:=TARGET_mediatek_filogic
 endef
 
 define Trusted-Firmware-A/mt7981-nor-ddr4
@@ -264,7 +264,7 @@ define Trusted-Firmware-A/mt7986-ram-ddr4
   DDR_TYPE:=ddr4
   RAM_BOOT_UART_DL:=1
   HIDDEN:=
-  DEFAULT:=TARGET_mediatek_filogic || TARGET_mediatek_filogic_mtwifi
+  DEFAULT:=TARGET_mediatek_filogic
 endef
 
 define Trusted-Firmware-A/mt7981-spim-nand-ubi-ddr4
@@ -344,7 +344,7 @@ define Trusted-Firmware-A/mt7986-ram-ddr3
   DDR_TYPE:=ddr3
   RAM_BOOT_UART_DL:=1
   HIDDEN:=
-  DEFAULT:=TARGET_mediatek_filogic || TARGET_mediatek_filogic_mtwifi
+  DEFAULT:=TARGET_mediatek_filogic
 endef
 
 define Trusted-Firmware-A/mt7986-nor-ddr3
@@ -484,7 +484,7 @@ define Trusted-Firmware-A/mt7988-ram-comb
   DRAM_USE_COMB:=1
   RAM_BOOT_UART_DL:=1
   HIDDEN:=
-  DEFAULT:=TARGET_mediatek_filogic || TARGET_mediatek_filogic_hwifi_a73
+  DEFAULT:=TARGET_mediatek_filogic
 endef
 
 define Trusted-Firmware-A/mt7988-ram-ddr3
@@ -494,7 +494,7 @@ define Trusted-Firmware-A/mt7988-ram-ddr3
   PLAT:=mt7988
   RAM_BOOT_UART_DL:=1
   HIDDEN:=
-  DEFAULT:=TARGET_mediatek_filogic || TARGET_mediatek_filogic_hwifi_a73
+  DEFAULT:=TARGET_mediatek_filogic
   DDR_TYPE:=ddr3
 endef
 
@@ -505,7 +505,7 @@ define Trusted-Firmware-A/mt7988-ram-ddr4
   PLAT:=mt7988
   RAM_BOOT_UART_DL:=1
   HIDDEN:=
-  DEFAULT:=TARGET_mediatek_filogic || TARGET_mediatek_filogic_hwifi_a73
+  DEFAULT:=TARGET_mediatek_filogic
   DDR_TYPE:=ddr4
 endef
 
@@ -670,7 +670,7 @@ TFA_MAKE_FLAGS += \
 	$(if $(RAM_BOOT_UART_DL),bl2,all)
 
 define Package/trusted-firmware-a-ram/install
-	$(INSTALL_DIR) $(STAGING_DIR_IMAGE)
+	$(INSTALL_DIR) $(BIN_DIR)
 	$(INSTALL_DATA) $(PKG_BUILD_DIR)/build/$(PLAT)/release/bl2.bin $(BIN_DIR)/$(BUILD_VARIANT)-bl2.bin
 endef
 Package/trusted-firmware-a-mt7622-ram-1ddr/install = $(Package/trusted-firmware-a-ram/install)
