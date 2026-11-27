@@ -1,0 +1,380 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk_eth_soc: fix TX barriers/doorbell flush, per-NAPI DIM, and PP max_len
+
+- Pair smp_mb__after_atomic() and stop-recheck barriers across TX producer/consumer.
+- Track pending QDMA ctx_ptr doorbell across GSO splits, TX_BUSY, and drop paths.
+- Convert rx_dim/counters to per-NAPI instances pre-initialized in mtk_probe() and
+  program NETSYS v3 RX delay registers strictly for rings 0..3 (0x6ac0/0x6ac4 only).
+- Add dma_rmb() in mtk_rx_get_desc(), count XDP completions in TX NAPI budget,
+  prefetch DRAM tx_buf only, and shrink page_pool max_len to ring->buf_size.
+
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -1231,6 +1231,8 @@ struct mtk_tx_ring {
+ 	dma_addr_t phys_pdma;
+ 	int cpu_idx;
+ 	bool in_sram;
++	u32 pending_ctx_ptr;
++	bool ctx_ptr_pending;
+ };
+ 
+ /* PDMA rx ring mode */
+@@ -1299,6 +1301,11 @@ struct mtk_napi {
+ 	struct napi_struct	napi;
+ 	struct mtk_eth		*eth;
+ 	struct mtk_rx_ring	*rx_ring;
++	u8			ring_no;
++	u32			rx_events;
++	u32			rx_packets;
++	u32			rx_bytes;
++	struct dim		rx_dim;
+ };
+ 
+ /* struct mtk_qdma_params -	This is the structure holding parameters
+@@ -1700,10 +1707,6 @@ struct mtk_soc_data {
+  * @rx_ring_qdma:	Pointer to the memory holding info about the QDMA RX ring
+  * @tx_napi:		The TX NAPI struct
+  * @rx_napi:		The RX NAPI struct
+- * @rx_events:		Net DIM RX event counter
+- * @rx_packets:		Net DIM RX packet counter
+- * @rx_bytes:		Net DIM RX byte counter
+- * @rx_dim:		Net DIM RX context
+  * @tx_events:		Net DIM TX event counter
+  * @tx_packets:		Net DIM TX packet counter
+  * @tx_bytes:		Net DIM TX byte counter
+@@ -1771,10 +1774,6 @@ struct mtk_eth {
+ 	spinlock_t			dim_lock;
+ 
+ 	u32				rx_buf_len;
+-	u32				rx_events;
+-	u32				rx_packets;
+-	u32				rx_bytes;
+-	struct dim			rx_dim;
+ 
+ 	u32				tx_events;
+ 	u32				tx_packets;
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -1648,6 +1648,7 @@ static bool mtk_rx_get_desc(struct mtk_e
+ 	if (!(rxd->rxd2 & RX_DMA_DONE))
+ 		return false;
+ 
++	dma_rmb();
+ 	rxd->rxd1 = READ_ONCE(dma_rxd->rxd1);
+ 	rxd->rxd3 = READ_ONCE(dma_rxd->rxd3);
+ 	rxd->rxd4 = READ_ONCE(dma_rxd->rxd4);
+@@ -1976,6 +1977,17 @@ static void mtk_tx_set_dma_desc(struct n
+ 		mtk_tx_set_dma_desc_v1(dev, txd, info);
+ }
+ 
++static inline void mtk_qdma_flush_tx(struct mtk_eth *eth,
++				     struct mtk_tx_ring *ring)
++{
++	if (ring->ctx_ptr_pending) {
++		wmb();
++		mtk_w32(eth, ring->pending_ctx_ptr,
++			eth->soc->reg_map->qdma.ctx_ptr);
++		WRITE_ONCE(ring->ctx_ptr_pending, false);
++	}
++}
++
+ static int mtk_tx_map(struct sk_buff *skb, struct net_device *dev,
+ 		      int tx_num, struct mtk_tx_ring *ring, bool gso)
+ {
+@@ -2141,10 +2153,8 @@ static int mtk_tx_map(struct sk_buff *sk
+ 	 * continue
+ 	 */
+ 	if (MTK_HAS_CAPS(soc->caps, MTK_QDMA)) {
+-		if (netif_xmit_stopped(txq) || !netdev_xmit_more()) {
+-			wmb();
+-			mtk_w32(eth, txd->txd2, soc->reg_map->qdma.ctx_ptr);
+-		}
++		ring->pending_ctx_ptr = txd->txd2;
++		WRITE_ONCE(ring->ctx_ptr_pending, true);
+ 	} else {
+ 		int next_idx;
+ 
+@@ -2259,6 +2269,7 @@ static netdev_tx_t mtk_start_xmit(struct
+ 	struct net_device_stats *stats = &dev->stats;
+ 	struct sk_buff *orig_skb, *tx_list;
+ 	struct sk_buff *segs, *seg, *next;
++	struct netdev_queue *txq;
+ 	unsigned int need;
+ 	bool gso = false;
+ 
+@@ -2270,6 +2281,7 @@ static netdev_tx_t mtk_start_xmit(struct
+ 	}
+ 
+ 	orig_skb = skb;
++	txq = netdev_get_tx_queue(dev, skb_get_queue_mapping(orig_skb));
+ 	tx_list = skb;
+ 
+ 	if (skb_is_gso(orig_skb) && mtk_skb_has_small_frag(orig_skb)) {
+@@ -2318,6 +2330,8 @@ static netdev_tx_t mtk_start_xmit(struct
+ 			netif_err(eth, tx_queued, dev,
+ 				  "Tx Ring full when queue awake!\n");
+ 			atomic_inc(&ring->full_count);
++			if (MTK_HAS_CAPS(eth->soc->caps, MTK_QDMA))
++				mtk_qdma_flush_tx(eth, ring);
+ 			spin_unlock(&eth->page_lock);
+ 			if (tx_list != orig_skb) {
+ 				skb_list_walk_safe(tx_list, seg, next) {
+@@ -2378,9 +2392,17 @@ static netdev_tx_t mtk_start_xmit(struct
+ 
+ 	if (unlikely(atomic_read(&ring->free_count) <= ring->thresh)) {
+ 		netif_tx_stop_all_queues(dev);
+-		atomic_inc(&ring->full_count);
++		smp_mb();
++		if (atomic_read(&ring->free_count) > ring->thresh)
++			netif_tx_wake_all_queues(dev);
++		else
++			atomic_inc(&ring->full_count);
+ 	}
+ 
++	if (MTK_HAS_CAPS(eth->soc->caps, MTK_QDMA) &&
++	    (netif_xmit_stopped(txq) || !netdev_xmit_more()))
++		mtk_qdma_flush_tx(eth, ring);
++
+ 	spin_unlock(&eth->page_lock);
+ 
+ 	return NETDEV_TX_OK;
+@@ -2396,6 +2418,13 @@ drop_unlocked:
+ 	}
+ 	dev_kfree_skb_any(orig_skb);
+ dropped:
++	if (MTK_HAS_CAPS(eth->soc->caps, MTK_QDMA) && !netdev_xmit_more() &&
++	    READ_ONCE(ring->ctx_ptr_pending)) {
++		spin_lock(&eth->page_lock);
++		if (!test_bit(MTK_RESETTING, &eth->state))
++			mtk_qdma_flush_tx(eth, ring);
++		spin_unlock(&eth->page_lock);
++	}
+ 	stats->tx_dropped++;
+ 	return NETDEV_TX_OK;
+ }
+@@ -2412,7 +2441,7 @@ static bool mtk_page_pool_enabled(struct
+ 
+ static struct page_pool *mtk_create_page_pool(struct mtk_eth *eth,
+ 					      struct xdp_rxq_info *xdp_q,
+-					      int id, int size)
++					      int id, int size, int max_len)
+ {
+ 	struct page_pool_params pp_params = {
+ 		.order = 0,
+@@ -2421,7 +2450,7 @@ static struct page_pool *mtk_create_page
+ 		.nid = NUMA_NO_NODE,
+ 		.dev = eth->dma_dev,
+ 		.offset = MTK_PP_HEADROOM,
+-		.max_len = MTK_PP_MAX_BUF_SIZE,
++		.max_len = max_len,
+ 	};
+ 	struct page_pool *pp;
+ 	int err;
+@@ -2598,6 +2627,7 @@ static int mtk_xdp_submit_frame(struct m
+ 
+ 	if (MTK_HAS_CAPS(soc->caps, MTK_QDMA)) {
+ 		mtk_w32(eth, txd->txd2, soc->reg_map->qdma.ctx_ptr);
++		WRITE_ONCE(ring->ctx_ptr_pending, false);
+ 	} else {
+ 		int idx;
+ 
+@@ -3082,11 +3112,11 @@ rx_done:
+ 		mtk_update_rx_cpu_idx(eth, ring);
+ 	}
+ 
+-	eth->rx_packets += done;
+-	eth->rx_bytes += bytes;
+-	dim_update_sample(eth->rx_events, eth->rx_packets, eth->rx_bytes,
+-			  &dim_sample);
+-	net_dim(&eth->rx_dim, dim_sample);
++	rx_napi->rx_packets += done;
++	rx_napi->rx_bytes += bytes;
++	dim_update_sample(rx_napi->rx_events, rx_napi->rx_packets,
++			  rx_napi->rx_bytes, &dim_sample);
++	net_dim(&rx_napi->rx_dim, dim_sample);
+ 
+ 	if (xdp_flush)
+ 		xdp_do_flush();
+@@ -3161,10 +3191,19 @@ static int mtk_poll_tx_qdma(struct mtk_e
+ 		if (!tx_buf->data)
+ 			break;
+ 
++		if (next_cpu != dma && budget > 1 &&
++		    desc->txd2 >= ring->phys &&
++		    desc->txd2 < ring->phys + ring->dma_size * eth->soc->tx.desc_size)
++			prefetch(mtk_desc_to_tx_buf(ring,
++						    mtk_qdma_phys_to_virt(ring, desc->txd2),
++						    eth->soc->tx.desc_size));
++
+ 		if (tx_buf->data != (void *)MTK_DMA_DUMMY_DESC) {
+ 			if (tx_buf->type == MTK_TYPE_SKB)
+ 				mtk_poll_tx_done(eth, state, tx_buf->mac_id,
+ 						 tx_buf->data);
++			else
++				state->total++;
+ 
+ 			budget--;
+ 		}
+@@ -3175,8 +3214,10 @@ static int mtk_poll_tx_qdma(struct mtk_e
+ 
+ 		cpu = next_cpu;
+ 	}
+-	if (likely(freed))
++	if (likely(freed)) {
+ 		atomic_add(freed, &ring->free_count);
++		smp_mb__after_atomic();
++	}
+ 	xdp_flush_frame_bulk(&bq);
+ 
+ 	ring->last_free_ptr = cpu;
+@@ -3207,6 +3248,8 @@ static int mtk_poll_tx_pdma(struct mtk_e
+ 		if (tx_buf->data != (void *)MTK_DMA_DUMMY_DESC) {
+ 			if (tx_buf->type == MTK_TYPE_SKB)
+ 				mtk_poll_tx_done(eth, state, 0, tx_buf->data);
++			else
++				state->total++;
+ 			budget--;
+ 		}
+ 		mtk_tx_unmap(eth, tx_buf, &bq, true);
+@@ -3217,8 +3260,10 @@ static int mtk_poll_tx_pdma(struct mtk_e
+ 
+ 		cpu = NEXT_DESP_IDX(cpu, ring->dma_size);
+ 	}
+-	if (likely(freed))
++	if (likely(freed)) {
+ 		atomic_add(freed, &ring->free_count);
++		smp_mb__after_atomic();
++	}
+ 	xdp_flush_frame_bulk(&bq);
+ 
+ 	ring->cpu_idx = cpu;
+@@ -3398,6 +3443,7 @@ static int mtk_tx_alloc(struct mtk_eth *
+ 	ring->last_free = (void *)txd;
+ 	ring->last_free_ptr = (u32)(ring->phys + ((ring_size - 1) * sz));
+ 	ring->thresh = MAX_SKB_FRAGS;
++	ring->ctx_ptr_pending = false;
+ 
+ 	/* make sure that all changes to the dma ring are flushed before we
+ 	 * continue
+@@ -3525,7 +3571,7 @@ static int mtk_rx_alloc(struct mtk_eth *
+ 		struct page_pool *pp;
+ 
+ 		pp = mtk_create_page_pool(eth, &ring->xdp_q, ring_no,
+-					  rx_dma_size);
++					  rx_dma_size, ring->buf_size);
+ 		if (IS_ERR(pp)) {
+ 			kfree(ring->data);
+ 			ring->data = NULL;
+@@ -4453,7 +4499,7 @@ static irqreturn_t mtk_handle_irq_rx(int
+ 	struct mtk_eth *eth = rx_napi->eth;
+ 	struct mtk_rx_ring *ring = rx_napi->rx_ring;
+ 
+-	eth->rx_events++;
++	rx_napi->rx_events++;
+ 	if (unlikely(!(mtk_r32(eth, eth->soc->reg_map->pdma.irq_status) &
+ 		       mtk_r32(eth, eth->soc->reg_map->pdma.irq_mask) &
+ 		       MTK_RX_DONE_INT(ring->ring_no))))
+@@ -4914,7 +4960,8 @@ static int mtk_stop(struct net_device *d
+ 		}
+ 	}
+ 
+-	cancel_work_sync(&eth->rx_dim.work);
++	for (i = 0; i < MTK_RX_NAPI_NUM; i++)
++		cancel_work_sync(&eth->rx_napi[i].rx_dim.work);
+ 	cancel_work_sync(&eth->tx_dim.work);
+ 
+ 	if (MTK_HAS_CAPS(eth->soc->caps, MTK_QDMA))
+@@ -5077,12 +5124,14 @@ err_disable_clks:
+ static void mtk_dim_rx(struct work_struct *work)
+ {
+ 	struct dim *dim = container_of(work, struct dim, work);
+-	struct mtk_eth *eth = container_of(dim, struct mtk_eth, rx_dim);
++	struct mtk_napi *rx_napi = container_of(dim, struct mtk_napi, rx_dim);
++	struct mtk_eth *eth = rx_napi->eth;
++	u8 ring_no = rx_napi->ring_no;
+ 	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
+ 	struct dim_cq_moder cur_profile;
+ 	u32 val, cur;
+ 
+-	cur_profile = net_dim_get_rx_moderation(eth->rx_dim.mode,
++	cur_profile = net_dim_get_rx_moderation(rx_napi->rx_dim.mode,
+ 						dim->profile_ix);
+ 	spin_lock_bh(&eth->dim_lock);
+ 
+@@ -5094,18 +5143,26 @@ static void mtk_dim_rx(struct work_struc
+ 	cur = min_t(u32, cur_profile.pkts, MTK_PDMA_DELAY_PINT_MASK);
+ 	val |= cur << MTK_PDMA_DELAY_RX_PINT_SHIFT;
+ 
+-	if (MTK_HAS_CAPS(eth->soc->caps, MTK_QDMA))
++	if (ring_no == 0 && MTK_HAS_CAPS(eth->soc->caps, MTK_QDMA))
+ 		mtk_m32(eth, MTK_PDMA_DELAY_TX_MASK,
+ 			val << MTK_PDMA_DELAY_TX_PTIME_SHIFT, reg_map->qdma.delay_irq);
+ 
+ 	if (eth->soc->rx.desc_size == sizeof(struct mtk_rx_dma)) {
+-		mtk_m32(eth, MTK_PDMA_DELAY_RX_MASK, val, reg_map->pdma.delay_irq);
+-		mtk_w32(eth, val, reg_map->pdma.lro_rx1_dly_int);
+-		mtk_w32(eth, val, reg_map->pdma.lro_rx1_dly_int + 0x4);
+-		mtk_w32(eth, val, reg_map->pdma.lro_rx1_dly_int + 0x8);
+-	} else {
+-		val = val | (val << MTK_PDMA_DELAY_RX_RING_SHIFT);
+-		mtk_w32(eth, val, reg_map->pdma.rx_delay_irq);
++		if (ring_no == 0)
++			mtk_m32(eth, MTK_PDMA_DELAY_RX_MASK, val,
++				reg_map->pdma.delay_irq);
++		else if (ring_no <= 3 && reg_map->pdma.lro_rx1_dly_int)
++			mtk_w32(eth, val,
++				reg_map->pdma.lro_rx1_dly_int + (ring_no - 1) * 4);
++	} else if (ring_no < 4) {
++		/* Rings 0..3 map to RX_DELAY_INT_CFG_0/1 (+0x0/+0x4); +0x8/+0xc are DMA_RX_FC_CFG_0/1. */
++		u32 reg = reg_map->pdma.rx_delay_irq + (ring_no >> 1) * 4;
++
++		if (ring_no & 1)
++			mtk_m32(eth, MTK_PDMA_DELAY_TX_MASK,
++				val << MTK_PDMA_DELAY_RX_RING_SHIFT, reg);
++		else
++			mtk_m32(eth, MTK_PDMA_DELAY_RX_MASK, val, reg);
+ 	}
+ 
+ 	spin_unlock_bh(&eth->dim_lock);
+@@ -6605,7 +6662,7 @@ static int mtk_hw_init(struct mtk_eth *e
+ 		}
+ 
+ 		/* set interrupt delays based on current Net DIM sample */
+-		mtk_dim_rx(&eth->rx_dim.work);
++		mtk_dim_rx(&eth->rx_napi[0].rx_dim.work);
+ 		mtk_dim_tx(&eth->tx_dim.work);
+ 
+ 		/* disable delay and normal interrupt */
+@@ -6667,7 +6724,15 @@ static int mtk_hw_init(struct mtk_eth *e
+ 	}
+ 
+ 	/* set interrupt delays based on current Net DIM sample */
+-	mtk_dim_rx(&eth->rx_dim.work);
++	mtk_dim_rx(&eth->rx_napi[0].rx_dim.work);
++	if (MTK_HAS_CAPS(eth->soc->caps, MTK_RSS)) {
++		for (i = 1; i < MTK_RX_RSS_NUM; i++)
++			mtk_dim_rx(&eth->rx_napi[MTK_RSS_RING(i)].rx_dim.work);
++	} else if (MTK_HAS_CAPS(eth->soc->caps, MTK_HWLRO) &&
++		   eth->soc->rx.desc_size == sizeof(struct mtk_rx_dma)) {
++		for (i = 1; i <= 3; i++)
++			mtk_dim_rx(&eth->rx_napi[i].rx_dim.work);
++	}
+ 	mtk_dim_tx(&eth->tx_dim.work);
+ 
+ 	/* disable delay and normal interrupt */
+@@ -8453,8 +8518,13 @@ static int mtk_probe(struct platform_dev
+ 	spin_lock_init(&eth->ppe_cfg_lock);
+ 	eth->reset.event = MTK_FE_START_RESET;
+ 
+-	eth->rx_dim.mode = DIM_CQ_PERIOD_MODE_START_FROM_EQE;
+-	INIT_WORK(&eth->rx_dim.work, mtk_dim_rx);
++	for (i = 0; i < MTK_RX_NAPI_NUM; i++) {
++		eth->rx_napi[i].eth = eth;
++		eth->rx_napi[i].rx_ring = &eth->rx_ring[i];
++		eth->rx_napi[i].ring_no = i;
++		eth->rx_napi[i].rx_dim.mode = DIM_CQ_PERIOD_MODE_START_FROM_EQE;
++		INIT_WORK(&eth->rx_napi[i].rx_dim.work, mtk_dim_rx);
++	}
+ 	atomic_set(&eth->reset.force, 0);
+ 	INIT_DELAYED_WORK(&eth->reset.monitor_work, mtk_hw_reset_monitor_work);
+ 
