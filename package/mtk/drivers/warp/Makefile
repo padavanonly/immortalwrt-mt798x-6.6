@@ -49,7 +49,7 @@ PKG_KCONFIG:= \
 	TARGET_mediatek
 endif
 
-PKG_CONFIG_DEPENDS:=$(foreach c, $(PKG_KCONFIG),$(if $(CONFIG_$c),CONFIG_$(c))) CONFIG_TARGET_mediatek_filogic_mtwifi
+PKG_CONFIG_DEPENDS:=$(patsubst %,CONFIG_%,$(sort $(PKG_KCONFIG))) CONFIG_TARGET_mediatek_filogic_mtwifi
 
 include $(INCLUDE_DIR)/package.mk
 

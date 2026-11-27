@@ -24,7 +24,7 @@ PKG_KCONFIG:= \
 	FPGA_EARLY_PORTING \
 	CONNINFRA_AUTO_UP
 
-PKG_CONFIG_DEPENDS:=$(foreach c, $(PKG_KCONFIG),$(if $(CONFIG_$c),CONFIG_$(c)))
+PKG_CONFIG_DEPENDS:=$(patsubst %,CONFIG_%,$(sort $(PKG_KCONFIG)))
 
 include $(INCLUDE_DIR)/package.mk
 
