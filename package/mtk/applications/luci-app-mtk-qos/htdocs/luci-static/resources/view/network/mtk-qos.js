@@ -59,8 +59,14 @@ function updateStatusDOM(st) {
 	if (elState) {
 		if (st.conflict)
 			elState.textContent = _('Blocked (Legacy EQoS / mtkhqos active)');
-		else if (st.active && st.mode === 'coprocessor_4x')
-			elState.textContent = _('Active (4-Coprocessor Zero-CPU: PCE + PPE + QDMA + WED)');
+		else if (st.active && st.mode === 'coprocessor_4x') {
+			if (st.netsys_ver === 2)
+				elState.textContent = _('Active (NETSYS v2 Hardware QoS: PPE + QDMA + WED)');
+			else if (st.pce && st.pce.supported === 0)
+				elState.textContent = _('Active (3-Coprocessor Zero-CPU: PPE + QDMA + WED)');
+			else
+				elState.textContent = _('Active (4-Coprocessor Zero-CPU: PCE + PPE + QDMA + WED)');
+		}
 		else if (st.active)
 			elState.textContent = _('Active (Software CAKE Fallback)');
 		else
@@ -77,8 +83,10 @@ function updateStatusDOM(st) {
 	if (elCoproc) {
 		var pce = st.pce || {};
 		var pceText;
-		if (pce.supported === 0)
-			pceText = _('PPE FOE QID Hardware Lock (MT7987)');
+		if (pce.supported === 0) {
+			var socLabel = (st.soc && st.soc !== 'unknown') ? st.soc.toUpperCase() : ('NETSYS v' + (st.netsys_ver || 3));
+			pceText = _('PPE FOE QID Hardware Lock') + ' (' + socLabel + ')';
+		}
 		else
 			pceText = pce.loaded ? (_('Loaded') + ' (' + (pce.active_cls || 0) + ' CLS)') : _('Unloaded');
 		elCoproc.textContent =
@@ -140,11 +148,16 @@ return view.extend({
 	render: function(data) {
 		var status = (data && data[0]) || {};
 		var hints = (data && data[1] && data[1].hosts) || [];
+		var isV2 = (status && status.netsys_ver === 2);
+		var maxRate = (status && status.max_rate_kbps > 0) ? status.max_rate_kbps : 10000000;
+		var mapDesc = isV2
+			? _('NETSYS v2 Hardware QoS (max 2.5 Gbit/s QDMA, PPE + QDMA + WED): hardware shaping applies to Wired LAN<->WAN and Wi-Fi->WAN Uplink; Wired WAN->Wi-Fi Downlink and 5G WWAN EXT bypass QDMA HQoS.')
+			: _('Simultaneous hardware EQoS per-host shaping, connection limiting, zero-copy L7 DPI classification, and 13-queue SQM via MT7987/MT7988 PCE + PPE + QDMA + WED across Wired WAN and 5G WWAN.');
 
 		var m = new form.Map(
 			'mtk_qos',
 			_('MediaTek NPU 4-Coprocessor Unified QoS'),
-			_('Simultaneous hardware EQoS per-host shaping, connection limiting, zero-copy L7 DPI classification, and 13-queue SQM via MT7987/MT7988 PCE + PPE + QDMA + WED across Wired WAN and 5G WWAN.')
+			mapDesc
 		);
 		var s = m.section(form.NamedSection, '__status', '_status', _('Realtime 4-Coprocessor Status'));
 		s.render = function() {
@@ -212,13 +225,13 @@ return view.extend({
 		o.rmempty = false;
 
 		o = s.taboption('engine', form.Value, 'download_kbps', _('Total Download Bandwidth (kbit/s)'));
-		o.datatype = 'range(0,10000000)';
+		o.datatype = 'range(0,' + maxRate + ')';
 		o.default = '300000';
 		o.rmempty = false;
 		o.description = _('Recommended: 85-95% of measured line speed. Set 0 to only enforce per-host EQoS limits.');
 
 		o = s.taboption('engine', form.Value, 'upload_kbps', _('Total Upload Bandwidth (kbit/s)'));
-		o.datatype = 'range(0,10000000)';
+		o.datatype = 'range(0,' + maxRate + ')';
 		o.default = '50000';
 		o.rmempty = false;
 
@@ -311,12 +324,12 @@ return view.extend({
 		});
 
 		o = s.option(form.Value, 'download_kbps', _('Download Limit (kbit/s)'));
-		o.datatype = 'range(0,10000000)';
+		o.datatype = 'range(0,' + maxRate + ')';
 		o.default = '0';
 		o.rmempty = false;
 
 		o = s.option(form.Value, 'upload_kbps', _('Upload Limit (kbit/s)'));
-		o.datatype = 'range(0,10000000)';
+		o.datatype = 'range(0,' + maxRate + ')';
 		o.default = '0';
 		o.rmempty = false;
 
