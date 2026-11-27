@@ -133,6 +133,11 @@ esac
         rec_sh = lambda name: f"""#!/bin/sh
 printf '%s\\n' "$*" >> {str(self.logs / (name + '.log'))!r}
 """
+        nft_sh = f"""#!/bin/sh
+printf '%s\\n' "$*" >> {str(self.logs / 'nft.log')!r}
+[ -f {str(self.logs / 'nft_fail')!r} ] && exit 1
+exit 0
+"""
         awk_sh = f"""#!/bin/sh
 for arg do
   case "$arg" in
@@ -204,7 +209,7 @@ pathlib.Path(opts['out-slots']).write_text(('\\n'.join(slots) + '\\n') if slots 
             "uci": uci_sh,
             "ip": ip_sh,
             "tc": rec_sh("tc"),
-            "nft": rec_sh("nft"),
+            "nft": nft_sh,
             "sysctl": rec_sh("sysctl"),
             "modprobe": rec_sh("modprobe"),
             "ubus": "#!/bin/sh\necho '{}'\n",
@@ -595,6 +600,168 @@ class MtkQosTests(unittest.TestCase):
                 bad_host = env.run("start")
                 self.assertNotEqual(bad_host.returncode, 0)
                 self.assertIn("exceeds platform max 2500000", bad_host.stderr)
+
+    def test_sync_nft_failure_retries_preserving_qdma_sentinels_and_skips_third(self):
+        for cake_mode in (False, True):
+            with self.subTest(cake_mode=cake_mode), tempfile.TemporaryDirectory() as td:
+                env = FakeSysEnv(Path(td))
+                if cake_mode:
+                    (env.hnat_dir / "hook_toggle").write_text("disabled\n")
+                env.uci_kv.update({
+                    "mtk_qos.dev1.enabled": "1",
+                    "mtk_qos.dev1.mac": "AA:BB:CC:DD:EE:02",
+                    "mtk_qos.dev1.upload_kbps": "5000",
+                    "mtk_qos.dev1.download_kbps": "25000",
+                })
+                self.assertEqual(env.run("start").returncode, 0)
+                self.assertFalse((env.run_dir / "pending_apply").exists())
+                if not cake_mode:
+                    (env.hnat_dir / "sqm_toggle").write_text(
+                        "enabled=1 dpi=1 ul_eqos=1..15 ul_sqm=16..31 dl_eqos=33..47 dl_sqm=48..63 qos_toggle=1 ul=1 dl=1\n"
+                    )
+                (env.logs / "nft.log").unlink(missing_ok=True)
+                (env.logs / "tc.log").unlink(missing_ok=True)
+                (env.hnat_dir / "qos_toggle").write_text("SENTINEL_UNTOUCHED\n")
+                (env.qdma_dir / "qdma_sch2").write_text("SENTINEL_SCH2\n")
+
+                # 1. Lease IP changes and first nft -f fails -> official caches stay old, pending_apply=nft
+                env.leases.write_text("1700000100 aa:bb:cc:dd:ee:02 192.168.59.77 nas *\n")
+                (env.logs / "nft_fail").write_text("1\n")
+                r1 = env.run("sync")
+                self.assertNotEqual(r1.returncode, 0)
+                self.assertEqual((env.run_dir / "last_apply").read_text().strip(), "failed")
+                self.assertEqual((env.run_dir / "pending_apply").read_text().strip(), "nft")
+                self.assertIn("192.168.59.66", (env.run_dir / "mtk_qos.nft").read_text())
+                self.assertNotIn("192.168.59.77", (env.run_dir / "mtk_qos.nft").read_text())
+                self.assertIn("192.168.59.66", (env.run_dir / "eqos_slots.tsv").read_text())
+                self.assertEqual((env.hnat_dir / "qos_toggle").read_text().strip(), "SENTINEL_UNTOUCHED")
+                self.assertEqual((env.qdma_dir / "qdma_sch2").read_text().strip(), "SENTINEL_SCH2")
+
+                # 2. Retry with identical inputs once nft recovers -> succeeds, preserves QDMA/CAKE sentinels
+                (env.logs / "nft_fail").unlink()
+                (env.logs / "nft.log").unlink(missing_ok=True)
+                r2 = env.run("sync")
+                self.assertEqual(r2.returncode, 0, r2.stderr)
+                self.assertIn("mtk_qos.nft.tmp", (env.logs / "nft.log").read_text())
+                self.assertEqual((env.run_dir / "last_apply").read_text().strip(), "success")
+                self.assertFalse((env.run_dir / "pending_apply").exists())
+                self.assertIn("192.168.59.77", (env.run_dir / "mtk_qos.nft").read_text())
+                self.assertIn("192.168.59.77", (env.run_dir / "eqos_slots.tsv").read_text())
+                self.assertEqual((env.hnat_dir / "qos_toggle").read_text().strip(), "SENTINEL_UNTOUCHED")
+                self.assertEqual((env.qdma_dir / "qdma_sch2").read_text().strip(), "SENTINEL_SCH2")
+                if cake_mode:
+                    self.assertFalse((env.logs / "tc.log").exists())
+
+                # 3. Third identical and succeeded sync -> skipped
+                (env.logs / "nft.log").unlink(missing_ok=True)
+                r3 = env.run("sync")
+                self.assertEqual(r3.returncode, 0, r3.stderr)
+                self.assertFalse((env.logs / "nft.log").exists())
+                self.assertEqual((env.hnat_dir / "qos_toggle").read_text().strip(), "SENTINEL_UNTOUCHED")
+                self.assertEqual((env.qdma_dir / "qdma_sch2").read_text().strip(), "SENTINEL_SCH2")
+
+    def test_sync_recovers_interrupted_cache_publish_preserving_qdma_sentinels(self):
+        # Case A: nft succeeded, only mtk_qos.nft published while eqos_slots.tsv stayed stale
+        with tempfile.TemporaryDirectory() as td:
+            env = FakeSysEnv(Path(td))
+            env.uci_kv.update({
+                "mtk_qos.dev1.enabled": "1",
+                "mtk_qos.dev1.mac": "AA:BB:CC:DD:EE:02",
+                "mtk_qos.dev1.upload_kbps": "5000",
+                "mtk_qos.dev1.download_kbps": "25000",
+            })
+            self.assertEqual(env.run("start").returncode, 0)
+            (env.hnat_dir / "sqm_toggle").write_text(
+                "enabled=1 dpi=1 ul_eqos=1..15 ul_sqm=16..31 dl_eqos=33..47 dl_sqm=48..63 qos_toggle=1 ul=1 dl=1\n"
+            )
+            env.leases.write_text("1700000100 aa:bb:cc:dd:ee:02 192.168.59.77 nas *\n")
+            (env.hnat_dir / "qos_toggle").write_text("SENTINEL_UNTOUCHED\n")
+            (env.qdma_dir / "qdma_sch2").write_text("SENTINEL_SCH2\n")
+            (env.run_dir / "mtk_qos.nft").write_text(
+                (env.run_dir / "mtk_qos.nft").read_text().replace("192.168.59.66", "192.168.59.77")
+            )
+            (env.run_dir / "pending_apply").write_text("nft\n")
+            (env.logs / "nft.log").unlink(missing_ok=True)
+
+            self.assertEqual(env.run("sync").returncode, 0)
+            self.assertTrue((env.logs / "nft.log").exists())
+            self.assertFalse((env.run_dir / "pending_apply").exists())
+            self.assertIn("192.168.59.77", (env.run_dir / "eqos_slots.tsv").read_text())
+            self.assertEqual((env.hnat_dir / "qos_toggle").read_text().strip(), "SENTINEL_UNTOUCHED")
+            self.assertEqual((env.qdma_dir / "qdma_sch2").read_text().strip(), "SENTINEL_SCH2")
+
+        # Case B: pending_apply=nft remains even though both caches already match target content
+        with tempfile.TemporaryDirectory() as td:
+            env = FakeSysEnv(Path(td))
+            env.uci_kv.update({
+                "mtk_qos.dev1.enabled": "1",
+                "mtk_qos.dev1.mac": "AA:BB:CC:DD:EE:02",
+                "mtk_qos.dev1.upload_kbps": "5000",
+                "mtk_qos.dev1.download_kbps": "25000",
+            })
+            self.assertEqual(env.run("start").returncode, 0)
+            (env.hnat_dir / "sqm_toggle").write_text(
+                "enabled=1 dpi=1 ul_eqos=1..15 ul_sqm=16..31 dl_eqos=33..47 dl_sqm=48..63 qos_toggle=1 ul=1 dl=1\n"
+            )
+            (env.hnat_dir / "qos_toggle").write_text("SENTINEL_UNTOUCHED\n")
+            (env.qdma_dir / "qdma_sch2").write_text("SENTINEL_SCH2\n")
+            (env.run_dir / "pending_apply").write_text("nft\n")
+            (env.logs / "nft.log").unlink(missing_ok=True)
+
+            self.assertEqual(env.run("sync").returncode, 0)
+            self.assertTrue((env.logs / "nft.log").exists())
+            self.assertFalse((env.run_dir / "pending_apply").exists())
+            self.assertEqual((env.hnat_dir / "qos_toggle").read_text().strip(), "SENTINEL_UNTOUCHED")
+            self.assertEqual((env.qdma_dir / "qdma_sch2").read_text().strip(), "SENTINEL_SCH2")
+
+            (env.logs / "nft.log").unlink(missing_ok=True)
+            self.assertEqual(env.run("sync").returncode, 0)
+            self.assertFalse((env.logs / "nft.log").exists())
+
+    def test_full_apply_failure_after_qdma_write_forces_full_reconcile_on_next_sync(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = FakeSysEnv(Path(td))
+            env.uci_kv.update({
+                "mtk_qos.dev1.enabled": "1",
+                "mtk_qos.dev1.ip": "192.168.59.50",
+                "mtk_qos.dev1.upload_kbps": "10000",
+                "mtk_qos.dev1.download_kbps": "40000",
+            })
+            self.assertEqual(env.run("start").returncode, 0)
+            (env.hnat_dir / "sqm_toggle").write_text(
+                "enabled=1 dpi=1 ul_eqos=1..15 ul_sqm=16..31 dl_eqos=33..47 dl_sqm=48..63 qos_toggle=1 ul=1 dl=1\n"
+            )
+
+            # Fail midway through QDMA write (qdma_txq1 written, then qdma_txq33 missing)
+            (env.qdma_dir / "qdma_txq33").unlink()
+            r_fail = env.run("reload")
+            self.assertNotEqual(r_fail.returncode, 0)
+            self.assertEqual((env.run_dir / "last_apply").read_text().strip(), "failed")
+            self.assertEqual((env.run_dir / "pending_apply").read_text().strip(), "full")
+            self.assertEqual((env.qdma_dir / "qdma_txq1").read_text().strip(), "2 0 0 1 10000 4 4")
+
+            # Restore qdma_txq33 and plant sentinel on qdma_txq1; identical sync MUST run full reconcile
+            (env.qdma_dir / "qdma_txq33").write_text("scheduler: 0\npacket count: 0\npacket drop: 0\n")
+            (env.qdma_dir / "qdma_txq1").write_text("SENTINEL_Q1\n")
+            r_heal = env.run("sync")
+            self.assertEqual(r_heal.returncode, 0, r_heal.stderr)
+            self.assertEqual((env.run_dir / "last_apply").read_text().strip(), "success")
+            self.assertFalse((env.run_dir / "pending_apply").exists())
+            self.assertEqual((env.qdma_dir / "qdma_txq1").read_text().strip(), "2 0 0 1 10000 4 4")
+            self.assertEqual((env.qdma_dir / "qdma_txq33").read_text().strip(), "3 0 0 1 40000 4 4")
+
+            # Third identical sync after full recovery skips cleanly
+            (env.hnat_dir / "sqm_toggle").write_text(
+                "enabled=1 dpi=1 ul_eqos=1..15 ul_sqm=16..31 dl_eqos=33..47 dl_sqm=48..63 qos_toggle=1 ul=1 dl=1\n"
+            )
+            (env.hnat_dir / "qos_toggle").write_text("SENTINEL_UNTOUCHED\n")
+            (env.qdma_dir / "qdma_sch2").write_text("SENTINEL_SCH2\n")
+            (env.logs / "nft.log").unlink(missing_ok=True)
+            r_skip = env.run("sync")
+            self.assertEqual(r_skip.returncode, 0, r_skip.stderr)
+            self.assertFalse((env.logs / "nft.log").exists())
+            self.assertEqual((env.hnat_dir / "qos_toggle").read_text().strip(), "SENTINEL_UNTOUCHED")
+            self.assertEqual((env.qdma_dir / "qdma_sch2").read_text().strip(), "SENTINEL_SCH2")
 
 
 if __name__ == "__main__":

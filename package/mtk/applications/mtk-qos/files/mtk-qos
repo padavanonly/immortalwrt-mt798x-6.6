@@ -24,6 +24,7 @@ SYS_MOD="${MTK_QOS_SYS_MOD:-/sys/module}"
 RUN_DIR="${MTK_QOS_RUN_DIR:-/var/run/mtk_qos}"
 STATE_FILE="${MTK_QOS_STATE_FILE:-$RUN_DIR/state}"
 LAST_APPLY_FILE="${MTK_QOS_LAST_APPLY_FILE:-$RUN_DIR/last_apply}"
+PENDING_APPLY_FILE="${MTK_QOS_PENDING_APPLY_FILE:-$RUN_DIR/pending_apply}"
 IFB_DEV="${MTK_QOS_IFB_DEV:-ifb4mtkqos}"
 
 log_msg() {
@@ -389,6 +390,40 @@ hw_sig=$9
 EOF
 }
 
+read_pending_apply() {
+	local val=""
+	[ -r "$PENDING_APPLY_FILE" ] || return 0
+	val="$(tr -d ' \t\r\n' < "$PENDING_APPLY_FILE" 2>/dev/null)"
+	case "$val" in
+		nft|full) printf '%s\n' "$val" ;;
+	esac
+}
+
+set_pending_apply() {
+	local kind="$1" cur
+	cur="$(read_pending_apply)"
+	# Preserve a pending full reconcile rather than downgrading to nft-only
+	[ "$cur" = "full" ] && [ "$kind" = "nft" ] && return 0
+	mkdir -p "$RUN_DIR" 2>/dev/null || return 1
+	printf '%s\n' "$kind" > "$PENDING_APPLY_FILE"
+}
+
+clear_pending_apply() {
+	rm -f "$PENDING_APPLY_FILE"
+}
+
+write_last_apply() {
+	mkdir -p "$RUN_DIR" 2>/dev/null || true
+	printf '%s\n' "$1" > "$LAST_APPLY_FILE" 2>/dev/null || true
+}
+
+publish_nft_caches() {
+	local tmp_nft="$1" tmp_slots="$2"
+	mkdir -p "$RUN_DIR" 2>/dev/null || return 1
+	mv -f "$tmp_nft" "$RUN_DIR/mtk_qos.nft" && \
+		mv -f "$tmp_slots" "$RUN_DIR/eqos_slots.tsv"
+}
+
 eqos_rates_sig_from_file() {
 	local slots_tsv="$1"
 	[ -r "$slots_tsv" ] || return 0
@@ -548,7 +583,7 @@ validate_config() {
 }
 
 program_eqos_queues() {
-	local ul_eff="$1" dl_eff="$2" slots_tsv="$RUN_DIR/eqos_slots.tsv"
+	local ul_eff="$1" dl_eff="$2" slots_tsv="${3:-$RUN_DIR/eqos_slots.tsv}"
 	local seen_ul=" " seen_dl=" " slot ul_r dl_r max_c ip mac cmt s cap_r
 
 	detect_soc_caps
@@ -675,10 +710,61 @@ render_nft_to_paths() {
 		--mtu-fix "$mtu_fix_val" || return 1
 }
 
+apply_nft_from_tmp() {
+	local tmp_nft="$1" tmp_slots="$2" rc
+	set_pending_apply "nft" || {
+		rm -f "$tmp_nft" "$tmp_slots"
+		write_last_apply "failed"
+		return 1
+	}
+	"$NFT_BIN" -f "$tmp_nft"
+	rc=$?
+	if [ "$rc" -ne 0 ]; then
+		rm -f "$tmp_nft" "$tmp_slots"
+		write_last_apply "failed"
+		return "$rc"
+	fi
+	if ! publish_nft_caches "$tmp_nft" "$tmp_slots"; then
+		rm -f "$tmp_nft" "$tmp_slots"
+		write_last_apply "failed"
+		return 1
+	fi
+	write_last_apply "success"
+	clear_pending_apply
+	return 0
+}
+
+sync_nft_only_if_needed() {
+	local tmp_nft="$1" tmp_slots="$2" pending
+	pending="$(read_pending_apply)"
+	if [ "$pending" = "full" ]; then
+		rm -f "$tmp_nft" "$tmp_slots"
+		return 2
+	fi
+	if [ -z "$pending" ] && [ -r "$RUN_DIR/mtk_qos.nft" ] && [ -r "$RUN_DIR/eqos_slots.tsv" ] && \
+	   cmp -s "$tmp_nft" "$RUN_DIR/mtk_qos.nft" && cmp -s "$tmp_slots" "$RUN_DIR/eqos_slots.tsv"; then
+		rm -f "$tmp_nft" "$tmp_slots"
+		return 0
+	fi
+	apply_nft_from_tmp "$tmp_nft" "$tmp_slots"
+	return $?
+}
+
 render_and_apply_nft() {
 	local wan_csv="$1" lan_csv="$2"
-	render_nft_to_paths "$wan_csv" "$lan_csv" "$RUN_DIR/mtk_qos.nft" "$RUN_DIR/eqos_slots.tsv" || return 1
-	"$NFT_BIN" -f "$RUN_DIR/mtk_qos.nft" || return 1
+	local tmp_nft="$RUN_DIR/mtk_qos.nft.tmp" tmp_slots="$RUN_DIR/eqos_slots.tsv.tmp"
+	render_nft_to_paths "$wan_csv" "$lan_csv" "$tmp_nft" "$tmp_slots" || {
+		rm -f "$tmp_nft" "$tmp_slots"
+		return 1
+	}
+	"$NFT_BIN" -f "$tmp_nft" || {
+		rm -f "$tmp_nft" "$tmp_slots"
+		return 1
+	}
+	publish_nft_caches "$tmp_nft" "$tmp_slots" || {
+		rm -f "$tmp_nft" "$tmp_slots"
+		return 1
+	}
 }
 
 apply_cake_fallback() {
@@ -734,13 +820,15 @@ do_stop() {
 	fi
 
 	tc_cleanup_all "$prev_devs $cur_devs $prev_cake"
-	rm -f "$STATE_FILE" "$RUN_DIR/mtk_qos.nft" "$RUN_DIR/eqos_slots.tsv"
+	rm -f "$STATE_FILE" "$PENDING_APPLY_FILE" "$RUN_DIR/mtk_qos.nft" "$RUN_DIR/eqos_slots.tsv" \
+		"$RUN_DIR/mtk_qos.nft.tmp" "$RUN_DIR/eqos_slots.tsv.tmp"
 	return 0
 }
 
 do_start_impl() {
 	local wan_devs lan_devs wan_csv lan_csv wan_kind primary_wan prev_devs
 	local hook_on dl_eff ul_eff sch2_rate sch3_rate qos_cmd="0" eqos_rates hw_sig
+	local tmp_nft="$RUN_DIR/mtk_qos.nft.tmp" tmp_slots="$RUN_DIR/eqos_slots.tsv.tmp"
 
 	if conflict_qos_active; then
 		log_err "conflict: eqos or mtkhqos is enabled; disable it before enabling mtk-qos"
@@ -754,6 +842,10 @@ do_start_impl() {
 		return $?
 	fi
 	validate_config || return 1
+	set_pending_apply "full" || {
+		log_err "failed recording pending apply state"
+		return 1
+	}
 
 	prev_devs="$(read_state_var wan_devs)"
 	wan_devs="$(detect_wan_devs "$CFG_IFACE")"
@@ -773,8 +865,14 @@ do_start_impl() {
 
 	"$SYSCTL_BIN" -qw net.netfilter.nf_conntrack_tcp_be_liberal=1 2>/dev/null || true
 
-	render_and_apply_nft "$wan_csv" "$lan_csv" || {
-		log_err "failed rendering or applying nftables rules"
+	render_nft_to_paths "$wan_csv" "$lan_csv" "$tmp_nft" "$tmp_slots" || {
+		rm -f "$tmp_nft" "$tmp_slots"
+		log_err "failed rendering nftables rules"
+		return 1
+	}
+	"$NFT_BIN" -f "$tmp_nft" || {
+		rm -f "$tmp_nft" "$tmp_slots"
+		log_err "failed applying nftables rules"
 		return 1
 	}
 
@@ -783,69 +881,56 @@ do_start_impl() {
 
 		MTK_QOS_HAS_UL_EQOS=0
 		MTK_QOS_HAS_DL_EQOS=0
-		program_eqos_queues "$ul_eff" "$dl_eff" || {
+		program_eqos_queues "$ul_eff" "$dl_eff" "$tmp_slots" || {
+			rm -f "$tmp_nft" "$tmp_slots"
 			log_err "failed programming mandatory QDMA EQoS queues"
 			return 1
 		}
+		compute_qos_plan_from_slots "$tmp_slots" "$wan_kind" "$dl_eff" "$ul_eff"
+		qos_cmd="$MTK_QOS_QOS_CMD"
 
-		if { [ "$ul_eff" -gt 0 ] && [ "$CFG_SQM" = "1" ]; } || [ "$MTK_QOS_HAS_UL_EQOS" = "1" ]; then
+		if [ "$MTK_QOS_UL_ACTIVE" = "1" ]; then
 			sch2_rate="$ul_eff"
 			[ "$sch2_rate" -le 0 ] && sch2_rate=1000000
-			qdma_sch_write_required 2 "1 $CFG_SCH $sch2_rate" || { log_err "failed writing qdma_sch2"; return 1; }
-			program_sqm_queues 2 16 "$ul_eff" || { log_err "failed programming mandatory QDMA SQM queues for scheduler 2"; return 1; }
-			MTK_QOS_UL_ACTIVE=1
+			qdma_sch_write_required 2 "1 $CFG_SCH $sch2_rate" || { rm -f "$tmp_nft" "$tmp_slots"; log_err "failed writing qdma_sch2"; return 1; }
+			program_sqm_queues 2 16 "$ul_eff" || { rm -f "$tmp_nft" "$tmp_slots"; log_err "failed programming mandatory QDMA SQM queues for scheduler 2"; return 1; }
 		else
-			qdma_sch_write_required 2 "0 wrr 1000000" || { log_err "failed disabling qdma_sch2"; return 1; }
-			program_sqm_queues 2 16 0 || { log_err "failed clearing mandatory QDMA queues for scheduler 2"; return 1; }
-			MTK_QOS_UL_ACTIVE=0
+			qdma_sch_write_required 2 "0 wrr 1000000" || { rm -f "$tmp_nft" "$tmp_slots"; log_err "failed disabling qdma_sch2"; return 1; }
+			program_sqm_queues 2 16 0 || { rm -f "$tmp_nft" "$tmp_slots"; log_err "failed clearing mandatory QDMA queues for scheduler 2"; return 1; }
 		fi
 
-		if { [ "$dl_eff" -gt 0 ] && [ "$CFG_SQM" = "1" ]; } || [ "$MTK_QOS_HAS_DL_EQOS" = "1" ]; then
+		if [ "$MTK_QOS_DL_ACTIVE" = "1" ]; then
 			sch3_rate="$dl_eff"
 			[ "$sch3_rate" -le 0 ] && sch3_rate=1000000
-			qdma_sch_write_required 3 "1 $CFG_SCH $sch3_rate" || { log_err "failed writing qdma_sch3"; return 1; }
-			program_sqm_queues 3 48 "$dl_eff" || { log_err "failed programming mandatory QDMA SQM queues for scheduler 3"; return 1; }
-			MTK_QOS_DL_ACTIVE=1
+			qdma_sch_write_required 3 "1 $CFG_SCH $sch3_rate" || { rm -f "$tmp_nft" "$tmp_slots"; log_err "failed writing qdma_sch3"; return 1; }
+			program_sqm_queues 3 48 "$dl_eff" || { rm -f "$tmp_nft" "$tmp_slots"; log_err "failed programming mandatory QDMA SQM queues for scheduler 3"; return 1; }
 		else
-			qdma_sch_write_required 3 "0 wrr 1000000" || { log_err "failed disabling qdma_sch3"; return 1; }
-			program_sqm_queues 3 48 0 || { log_err "failed clearing mandatory QDMA queues for scheduler 3"; return 1; }
-			MTK_QOS_DL_ACTIVE=0
+			qdma_sch_write_required 3 "0 wrr 1000000" || { rm -f "$tmp_nft" "$tmp_slots"; log_err "failed disabling qdma_sch3"; return 1; }
+			program_sqm_queues 3 48 0 || { rm -f "$tmp_nft" "$tmp_slots"; log_err "failed clearing mandatory QDMA queues for scheduler 3"; return 1; }
 		fi
 
-		if [ ! -e "$HNAT_DIR/qos_dpi" ] && [ "$wan_kind" = "cellular_5g" ]; then
-			# Pre-rebuild mtkhnat loops FROM_EXT 5G->WED through QDMA twice if qos_dl_toggle=1
-			if [ "$MTK_QOS_UL_ACTIVE" = "1" ]; then
-				qos_cmd="1 uplink"
-			else
-				qos_cmd="0"
-			fi
-		elif [ "$MTK_QOS_UL_ACTIVE" = "1" ] && [ "$MTK_QOS_DL_ACTIVE" = "1" ]; then
-			qos_cmd="1"
-		elif [ "$MTK_QOS_DL_ACTIVE" = "1" ]; then
-			qos_cmd="1 downlink"
-		elif [ "$MTK_QOS_UL_ACTIVE" = "1" ]; then
-			qos_cmd="1 uplink"
-		else
-			qos_cmd="0"
-		fi
-
-		debugfs_write_required "$HNAT_DIR/hnat_setting" "11 $CFG_FAST_BIND" || { log_err "failed writing mandatory HNAT fast-bind setting"; return 1; }
-		debugfs_write_required "$HNAT_DIR/qos_toggle" "$qos_cmd" || { log_err "failed writing mandatory HNAT QoS mode"; return 1; }
+		debugfs_write_required "$HNAT_DIR/hnat_setting" "11 $CFG_FAST_BIND" || { rm -f "$tmp_nft" "$tmp_slots"; log_err "failed writing mandatory HNAT fast-bind setting"; return 1; }
+		debugfs_write_required "$HNAT_DIR/qos_toggle" "$qos_cmd" || { rm -f "$tmp_nft" "$tmp_slots"; log_err "failed writing mandatory HNAT QoS mode"; return 1; }
 		if [ -e "$HNAT_DIR/qos_dpi" ]; then
-			debugfs_write_required "$HNAT_DIR/qos_dpi" "$CFG_DPI" || { log_err "failed writing HNAT DPI setting"; return 1; }
+			debugfs_write_required "$HNAT_DIR/qos_dpi" "$CFG_DPI" || { rm -f "$tmp_nft" "$tmp_slots"; log_err "failed writing HNAT DPI setting"; return 1; }
 		fi
 		if [ -e "$HNAT_DIR/qos_ack_prio" ]; then
-			debugfs_write_required "$HNAT_DIR/qos_ack_prio" "$CFG_ACK_PRIO" || { log_err "failed writing HNAT ACK priority setting"; return 1; }
+			debugfs_write_required "$HNAT_DIR/qos_ack_prio" "$CFG_ACK_PRIO" || { rm -f "$tmp_nft" "$tmp_slots"; log_err "failed writing HNAT ACK priority setting"; return 1; }
 		fi
 		if [ "$CFG_SQM" = "1" ] && { [ "$dl_eff" -gt 0 ] || [ "$ul_eff" -gt 0 ]; }; then
-			debugfs_write_required "$HNAT_DIR/sqm_toggle" "1" || { log_err "failed enabling mandatory HNAT SQM"; return 1; }
+			debugfs_write_required "$HNAT_DIR/sqm_toggle" "1" || { rm -f "$tmp_nft" "$tmp_slots"; log_err "failed enabling mandatory HNAT SQM"; return 1; }
 		else
-			debugfs_write_required "$HNAT_DIR/sqm_toggle" "0" || { log_err "failed disabling HNAT SQM"; return 1; }
+			debugfs_write_required "$HNAT_DIR/sqm_toggle" "0" || { rm -f "$tmp_nft" "$tmp_slots"; log_err "failed disabling HNAT SQM"; return 1; }
 		fi
 		program_pce_cls "$wan_kind"
 
-		eqos_rates="$(eqos_rates_sig_from_file "$RUN_DIR/eqos_slots.tsv")"
+		eqos_rates="$(eqos_rates_sig_from_file "$tmp_slots")"
 		hw_sig="$(compute_hw_sig "coprocessor_4x" "$wan_kind" "$wan_devs" "$lan_devs" "$primary_wan" "$qos_cmd" "$eqos_rates")"
+		publish_nft_caches "$tmp_nft" "$tmp_slots" || {
+			rm -f "$tmp_nft" "$tmp_slots"
+			log_err "failed publishing nftables caches"
+			return 1
+		}
 		save_state "1" "coprocessor_4x" "$wan_kind" "$wan_devs" "$CFG_DL" "$CFG_UL" "$CFG_SCH" "" "$hw_sig"
 		log_msg "applied mode=coprocessor_4x kind=$wan_kind devs='$wan_devs' dl=${dl_eff}k ul=${ul_eff}k sch=$CFG_SCH qos='$qos_cmd' dpi=$CFG_DPI pce=$CFG_PCE"
 	else
@@ -855,11 +940,17 @@ do_start_impl() {
 		debugfs_write "$HNAT_DIR/qos_ack_prio" "1"
 		debugfs_write "$HNAT_DIR/qos_toggle" "0"
 		apply_cake_fallback "$primary_wan" "$dl_eff" "$ul_eff" || {
+			rm -f "$tmp_nft" "$tmp_slots"
 			log_err "failed applying CAKE fallback on $primary_wan"
 			return 1
 		}
-		eqos_rates="$(eqos_rates_sig_from_file "$RUN_DIR/eqos_slots.tsv")"
+		eqos_rates="$(eqos_rates_sig_from_file "$tmp_slots")"
 		hw_sig="$(compute_hw_sig "cake_fallback" "$wan_kind" "$wan_devs" "$lan_devs" "$primary_wan" "0" "$eqos_rates")"
+		publish_nft_caches "$tmp_nft" "$tmp_slots" || {
+			rm -f "$tmp_nft" "$tmp_slots"
+			log_err "failed publishing nftables caches"
+			return 1
+		}
 		save_state "1" "cake_fallback" "$wan_kind" "$wan_devs" "$CFG_DL" "$CFG_UL" "$CFG_SCH" "$primary_wan" "$hw_sig"
 		log_msg "applied mode=cake_fallback dev=$primary_wan dl=${dl_eff}k ul=${ul_eff}k"
 	fi
@@ -870,18 +961,18 @@ do_start() {
 	local rc
 	do_start_impl
 	rc=$?
-	mkdir -p "$RUN_DIR" 2>/dev/null || true
 	if [ "$rc" -eq 0 ]; then
-		printf 'success\n' > "$LAST_APPLY_FILE" 2>/dev/null || true
+		write_last_apply "success"
+		clear_pending_apply
 	else
-		printf 'failed\n' > "$LAST_APPLY_FILE" 2>/dev/null || true
+		write_last_apply "failed"
 	fi
 	return "$rc"
 }
 
 do_sync() {
 	local st_active st_mode wan_devs lan_devs wan_csv lan_csv wan_kind primary_wan
-	local hook_on dl_eff ul_eff eqos_rates new_hw_sig old_hw_sig
+	local hook_on dl_eff ul_eff eqos_rates new_hw_sig old_hw_sig pending hw_ok=0
 	local tmp_nft="$RUN_DIR/mtk_qos.nft.tmp" tmp_slots="$RUN_DIR/eqos_slots.tsv.tmp" rc
 
 	if conflict_qos_active; then
@@ -898,10 +989,14 @@ do_sync() {
 	fi
 	validate_config || return 1
 
+	pending="$(read_pending_apply)"
 	st_mode="$(read_state_var mode)"
 	old_hw_sig="$(read_state_var hw_sig)"
-	if [ "$st_active" != "1" ] || [ -z "$old_hw_sig" ] || \
-	   [ ! -r "$RUN_DIR/mtk_qos.nft" ] || [ ! -r "$RUN_DIR/eqos_slots.tsv" ]; then
+	if [ "$pending" = "full" ] || [ "$st_active" != "1" ] || [ -z "$old_hw_sig" ]; then
+		do_start
+		return $?
+	fi
+	if [ "$pending" != "nft" ] && { [ ! -r "$RUN_DIR/mtk_qos.nft" ] || [ ! -r "$RUN_DIR/eqos_slots.tsv" ]; }; then
 		do_start
 		return $?
 	fi
@@ -932,6 +1027,7 @@ do_sync() {
 
 	render_nft_to_paths "$wan_csv" "$lan_csv" "$tmp_nft" "$tmp_slots" || {
 		rm -f "$tmp_nft" "$tmp_slots"
+		write_last_apply "failed"
 		return 1
 	}
 
@@ -940,34 +1036,20 @@ do_sync() {
 		eqos_rates="$(eqos_rates_sig_from_file "$tmp_slots")"
 		new_hw_sig="$(compute_hw_sig "coprocessor_4x" "$wan_kind" "$wan_devs" "$lan_devs" "$primary_wan" "$MTK_QOS_QOS_CMD" "$eqos_rates")"
 		if [ "$new_hw_sig" = "$old_hw_sig" ] && live_hw_matches "$hook_on" "$dl_eff" "$ul_eff" "$MTK_QOS_QOS_CMD"; then
-			if cmp -s "$tmp_nft" "$RUN_DIR/mtk_qos.nft" && cmp -s "$tmp_slots" "$RUN_DIR/eqos_slots.tsv"; then
-				rm -f "$tmp_nft" "$tmp_slots"
-				return 0
-			fi
-			mv -f "$tmp_nft" "$RUN_DIR/mtk_qos.nft"
-			mv -f "$tmp_slots" "$RUN_DIR/eqos_slots.tsv"
-			"$NFT_BIN" -f "$RUN_DIR/mtk_qos.nft"
-			rc=$?
-			mkdir -p "$RUN_DIR" 2>/dev/null || true
-			[ "$rc" -eq 0 ] && printf 'success\n' > "$LAST_APPLY_FILE" 2>/dev/null || printf 'failed\n' > "$LAST_APPLY_FILE" 2>/dev/null
-			return "$rc"
+			hw_ok=1
 		fi
 	else
 		eqos_rates="$(eqos_rates_sig_from_file "$tmp_slots")"
 		new_hw_sig="$(compute_hw_sig "cake_fallback" "$wan_kind" "$wan_devs" "$lan_devs" "$primary_wan" "0" "$eqos_rates")"
 		if [ "$new_hw_sig" = "$old_hw_sig" ]; then
-			if cmp -s "$tmp_nft" "$RUN_DIR/mtk_qos.nft" && cmp -s "$tmp_slots" "$RUN_DIR/eqos_slots.tsv"; then
-				rm -f "$tmp_nft" "$tmp_slots"
-				return 0
-			fi
-			mv -f "$tmp_nft" "$RUN_DIR/mtk_qos.nft"
-			mv -f "$tmp_slots" "$RUN_DIR/eqos_slots.tsv"
-			"$NFT_BIN" -f "$RUN_DIR/mtk_qos.nft"
-			rc=$?
-			mkdir -p "$RUN_DIR" 2>/dev/null || true
-			[ "$rc" -eq 0 ] && printf 'success\n' > "$LAST_APPLY_FILE" 2>/dev/null || printf 'failed\n' > "$LAST_APPLY_FILE" 2>/dev/null
-			return "$rc"
+			hw_ok=1
 		fi
+	fi
+
+	if [ "$hw_ok" = "1" ]; then
+		sync_nft_only_if_needed "$tmp_nft" "$tmp_slots"
+		rc=$?
+		[ "$rc" -ne 2 ] && return "$rc"
 	fi
 
 	rm -f "$tmp_nft" "$tmp_slots"
