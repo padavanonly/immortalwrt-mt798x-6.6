@@ -1,0 +1,129 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] usb: net: cdc_mbim: enable NETIF_F_SG TX and RX page-frag zero-copy split
+
+Advertise NETIF_F_SG on CDC MBIM netdevs with pskb_may_pull() guards in
+cdc_mbim_tx_fixup() and add rx_frag_thresh header-split page-frag RX
+zero-copy with 48B+NET_IP_ALIGN headroom in cdc_mbim_process_dgram().
+---
+--- a/drivers/net/usb/cdc_mbim.c
++++ b/drivers/net/usb/cdc_mbim.c
+@@ -26,6 +26,11 @@
+ /* alternative VLAN for IP session 0 if not untagged */
+ #define MBIM_IPS0_VID	4094
+ 
++static uint __read_mostly rx_frag_thresh = 512;
++module_param(rx_frag_thresh, uint, 0644);
++MODULE_PARM_DESC(rx_frag_thresh,
++		 "Minimum datagram length for MBIM RX page-frag header split (default 512; min 144, 0=off)");
++
+ /* driver specific data - must match cdc_ncm usage */
+ struct cdc_mbim_state {
+ 	struct cdc_ncm_ctx *ctx;
+@@ -187,7 +192,9 @@ static int cdc_mbim_bind(struct usbnet *
+ 	dev->net->flags |= IFF_NOARP;
+ 
+ 	/* no need to put the VLAN tci in the packet headers */
+-	dev->net->features |= NETIF_F_HW_VLAN_CTAG_TX | NETIF_F_HW_VLAN_CTAG_FILTER;
++	dev->net->features |= NETIF_F_HW_VLAN_CTAG_TX | NETIF_F_HW_VLAN_CTAG_FILTER | NETIF_F_SG;
++	dev->net->hw_features |= NETIF_F_SG;
++	dev->net->vlan_features |= NETIF_F_SG;
+ 
+ 	/* monitor VLAN additions and removals */
+ 	dev->net->netdev_ops = &cdc_mbim_netdev_ops;
+@@ -237,6 +244,9 @@ static struct sk_buff *cdc_mbim_tx_fixup
+ 		if (skb->len <= ETH_HLEN)
+ 			goto error;
+ 
++		if (!pskb_may_pull(skb, ETH_HLEN))
++			goto error;
++
+ 		/* Some applications using e.g. packet sockets will
+ 		 * bypass the VLAN acceleration and create tagged
+ 		 * ethernet frames directly.  We primarily look for
+@@ -245,9 +255,17 @@ static struct sk_buff *cdc_mbim_tx_fixup
+ 		 */
+ 		skb_reset_mac_header(skb);
+ 		if (vlan_get_tag(skb, &tci) < 0 && skb->len > VLAN_ETH_HLEN &&
+-		    __vlan_get_tag(skb, &tci) == 0) {
+-			is_ip = is_ip_proto(vlan_eth_hdr(skb)->h_vlan_encapsulated_proto);
+-			skb_pull(skb, VLAN_ETH_HLEN);
++		    eth_type_vlan(eth_hdr(skb)->h_proto)) {
++			if (!pskb_may_pull(skb, VLAN_ETH_HLEN))
++				goto error;
++			skb_reset_mac_header(skb);
++			if (__vlan_get_tag(skb, &tci) == 0) {
++				is_ip = is_ip_proto(vlan_eth_hdr(skb)->h_vlan_encapsulated_proto);
++				skb_pull(skb, VLAN_ETH_HLEN);
++			} else {
++				is_ip = is_ip_proto(eth_hdr(skb)->h_proto);
++				skb_pull(skb, ETH_HLEN);
++			}
+ 		} else {
+ 			is_ip = is_ip_proto(eth_hdr(skb)->h_proto);
+ 			skb_pull(skb, ETH_HLEN);
+@@ -366,10 +384,14 @@ static bool is_neigh_solicit(u8 *buf, si
+ }
+ 
+ 
+-static struct sk_buff *cdc_mbim_process_dgram(struct usbnet *dev, u8 *buf, size_t len, u16 tci)
++static struct sk_buff *cdc_mbim_process_dgram(struct usbnet *dev, struct sk_buff *skb_in, u8 *buf, size_t len, u16 tci)
+ {
+ 	__be16 proto = htons(ETH_P_802_3);
++	const unsigned int headroom = 48 + NET_IP_ALIGN;
++	const unsigned int head_len = 128;
+ 	struct sk_buff *skb = NULL;
++	unsigned int thresh;
++	bool use_frag;
+ 
+ 	if (tci < 256 || tci == MBIM_IPS0_VID) { /* IPS session? */
+ 		if (len < sizeof(struct iphdr))
+@@ -389,12 +411,16 @@ static struct sk_buff *cdc_mbim_process_
+ 		}
+ 	}
+ 
+-	skb = netdev_alloc_skb_ip_align(dev->net, len + ETH_HLEN * 2);
++	thresh = READ_ONCE(rx_frag_thresh);
++	use_frag = skb_in->head_frag && !skb_is_nonlinear(skb_in) &&
++		   thresh >= 144 && len > thresh;
++
++	skb = netdev_alloc_skb(dev->net, headroom + ETH_HLEN + (use_frag ? head_len : len));
+ 	if (!skb)
+ 		goto err;
+ 
+-	/* add an ethernet header */
+-	skb_reserve(skb, ETH_HLEN);
++	/* add an ethernet header with sufficient headroom */
++	skb_reserve(skb, headroom);
+ 	skb_put(skb, ETH_HLEN);
+ 	skb_reset_mac_header(skb);
+ 	eth_hdr(skb)->h_proto = proto;
+@@ -403,7 +429,19 @@ static struct sk_buff *cdc_mbim_process_
+ 	memcpy(eth_hdr(skb)->h_dest, dev->net->dev_addr, ETH_ALEN);
+ 
+ 	/* add datagram */
+-	skb_put_data(skb, buf, len);
++	if (use_frag) {
++		struct page *head_page = virt_to_head_page(skb_in->head);
++		unsigned int frag_len = len - head_len;
++
++		skb_put_data(skb, buf, head_len);
++		get_page(head_page);
++		skb_add_rx_frag(skb, 0, head_page,
++				(const u8 *)(buf + head_len) -
++				(const u8 *)page_address(head_page),
++				frag_len, SKB_DATA_ALIGN(frag_len));
++	} else {
++		skb_put_data(skb, buf, len);
++	}
+ 
+ 	/* map MBIM session to VLAN */
+ 	if (tci)
+@@ -484,7 +522,7 @@ next_ndp:
+ 				goto err_ndp;
+ 			break;
+ 		} else {
+-			skb = cdc_mbim_process_dgram(dev, skb_in->data + offset, len, tci);
++			skb = cdc_mbim_process_dgram(dev, skb_in, skb_in->data + offset, len, tci);
+ 			if (!skb)
+ 				goto error;
+ 			usbnet_skb_return(dev, skb);
