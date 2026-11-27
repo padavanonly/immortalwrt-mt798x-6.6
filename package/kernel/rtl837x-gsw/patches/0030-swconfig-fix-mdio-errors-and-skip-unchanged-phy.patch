@@ -1,0 +1,164 @@
+--- a/src/rtl837x_swconfig.c
++++ b/src/rtl837x_swconfig.c
+@@ -36,27 +36,63 @@
+ }
+ 
+ static rtk_api_ret_t _phy_on(rtk_uint32 port)
+-{	
++{
+ 	rtk_api_ret_t ret;
+-	rtk_uint32 data;
+-	//READ, PHY_MMD_PCS (3) -> PCS control 1 (0)
++	rtk_uint32 data = 0;
++
+ 	ret = rtk_port_phyReg_get(port, PHY_MMD_PCS, 0, &data);
+-	if (ret == RT_ERR_OK)
+-		data &= 0xFFFFF7FF; // Low power (BIT11)
+-	ret = rtk_port_phyReg_set(1 << port, PHY_MMD_PCS, 0, data);
+-	return ret;
++	if (ret != RT_ERR_OK)
++		return ret;
++
++	data &= ~0x800U;
++	return rtk_port_phyReg_set(1U << port, PHY_MMD_PCS, 0, data);
+ }
+ 
+-static rtk_api_ret_t _phy_off(rtk_uint32 port)
+-{	
++static rtk_api_ret_t _phy_off(rtk_uint32 port, bool *was_low_power)
++{
+ 	rtk_api_ret_t ret;
+-	rtk_uint32 data;
+-	//READ, PHY_MMD_PCS (3) -> PCS control 1 (0)
++	rtk_uint32 data = 0;
++
++	*was_low_power = false;
+ 	ret = rtk_port_phyReg_get(port, PHY_MMD_PCS, 0, &data);
+-	if (ret == RT_ERR_OK)
+-		data |= 0x800; // Low power (BIT11)
+-	ret = rtk_port_phyReg_set(1 << port, PHY_MMD_PCS, 0, data);
+-	return ret;
++	if (ret != RT_ERR_OK)
++		return ret;
++
++	if (data & 0x800U) {
++		*was_low_power = true;
++		return RT_ERR_OK;
++	}
++
++	data |= 0x800U;
++	return rtk_port_phyReg_set(1U << port, PHY_MMD_PCS, 0, data);
++}
++
++static int _phy_autoneg_matches(rtk_uint32 port, bool fc_en)
++{
++	rtk_uint32 val = 0;
++	rtk_uint32 expected_an16 = 0x01E0U | (fc_en ? 0x0C00U : 0U);
++
++	if (rtk_port_phyReg_get(port, PHY_MMD_AN, 0, &val) != RT_ERR_OK)
++		return -EIO;
++	if ((val & BIT(12)) != BIT(12))
++		return 0;
++
++	if (rtk_port_phyReg_get(port, PHY_MMD_AN, 16, &val) != RT_ERR_OK)
++		return -EIO;
++	if ((val & 0x0DE0U) != expected_an16)
++		return 0;
++
++	if (rtk_port_phyReg_get(port, PHY_MMD_AN, 32, &val) != RT_ERR_OK)
++		return -EIO;
++	if ((val & 0x1180U) != BIT(7))
++		return 0;
++
++	if (rtk_port_phyReg_get(port, PHY_MMD_VEND2, 0xA412, &val) != RT_ERR_OK)
++		return -EIO;
++	if ((val & BIT(9)) != BIT(9))
++		return 0;
++
++	return 1;
+ }
+ 
+ /**
+@@ -69,16 +105,19 @@
+ {
+ 	struct rtk_gsw *gsw = container_of(swdev, struct rtk_gsw, sw_dev);
+ 
+-	int ret = 0;
++	int ret = 0, first_err = 0;
+ 
+ 	dev_info(gsw->dev, "rtl837x Apply Config\n");
+-	
+-	// ====================== 1. 应用流控配置 ======================
++
+ 	dev_info(gsw->dev, "rtl837x Apply flow control\n");
+ 	for (int port = 0; port < gsw->num_ports; port++) {
+-		// 跳过CPU端口和特定端口
+ 		rtk_uint32 port_mapped = PORT_MAPPED(port);
++
+ 		if (port_mapped != UTP_PORT3 && port_mapped != UTP_PORT8) {
++			bool fc_en = !!((gsw->flow_control_map >> port_mapped) & 1);
++			bool was_low_power = false;
++			rtk_api_ret_t on_ret = RT_ERR_OK;
++			int match = _phy_autoneg_matches(port_mapped, fc_en);
+ 			rtk_port_phy_ability_t ana = {
+ 				.Half_10 = 1,
+ 				.Full_10 = 1,
+@@ -89,21 +128,37 @@
+ 				.adv_2_5G = 1,
+ 				.adv_5G = 0,
+ 				.adv_10GBase_T = 0,
+-				.FC = 0,
+-				.AsyFC = 0,
++				.FC = fc_en ? 1 : 0,
++				.AsyFC = fc_en ? 1 : 0,
+ 			};
+-			if ((gsw->flow_control_map >> port_mapped) & 1)
+-			{
+-				ana.FC = 1;
+-				ana.AsyFC = 1;
++
++			if (match == 1)
++				continue;
++			if (match < 0) {
++				dev_err(gsw->dev, "Port %d autoNego readback failed", port);
++				if (!first_err)
++					first_err = -EIO;
++				continue;
+ 			}
+-			// 设置端口自动协商能力
+-			_phy_off(port_mapped);
++
++			ret = _phy_off(port_mapped, &was_low_power);
++			if (ret != RT_ERR_OK) {
++				dev_err(gsw->dev, "Port %d _phy_off failed: %d", port, ret);
++				if (!first_err)
++					first_err = -EIO;
++				continue;
++			}
++
+ 			ret = rtk_phy_common_c45_autoSpeed_set(port_mapped, &ana);
+-			_phy_on(port_mapped);
+-			if (ret) {
+-				dev_err(gsw->dev, "Port %d autoNegoAbility configure Failed: %d", port, ret);
+-				return -EIO;
++			if (!was_low_power)
++				on_ret = _phy_on(port_mapped);
++			if (ret != RT_ERR_OK || on_ret != RT_ERR_OK) {
++				dev_err(gsw->dev,
++					"Port %d autoNegoAbility configure Failed (set=%d, on=%d)",
++					port, ret, on_ret);
++				if (!first_err)
++					first_err = -EIO;
++				continue;
+ 			}
+ 		}
+ 	}
+@@ -179,7 +234,7 @@
+ 			return -EIO;
+ 		}
+ 	}
+-	return 0;
++	return first_err;
+ }
+ 
+ static int rtl837x_sw_get_vlan_ports(struct switch_dev *dev, struct switch_val *val)
