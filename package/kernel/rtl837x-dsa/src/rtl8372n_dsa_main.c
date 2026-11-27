@@ -267,7 +267,8 @@ static int rtl8372n_setup(struct dsa_switch *ds)
 			   RTL837X_RS_LINK_FAULT_INDI_OFF,
 			   RTL837X_RS_LINK_FAULT_INDI_OFF);
 	regmap_write(priv->map, RTL837X_MAC_L2_GLOBAL_CTRL_REG, 0x3);
-	regmap_write(priv->map, RTL837X_SMI_CTRL_REG, 0xffffffffU);
+	regmap_update_bits(priv->map, RTL837X_SMI_CTRL_REG,
+			   RTL837X_SMI_MDC_EN_MASK, RTL837X_SMI_MDC_EN_MASK);
 
 	ret = rtl837x_serdes_init_polarity(priv);
 	if (ret)
@@ -528,10 +529,9 @@ static int rtl8372n_port_bridge_flags(struct dsa_switch *ds, int port,
 	if (flags.mask & BR_LEARNING) {
 		bool learn = !!(flags.val & BR_LEARNING);
 
-		regmap_update_bits(priv->map, RTL837X_VLAN_L2_LRN_DIS_REG,
-				   BIT(port), learn ? 0 : BIT(port));
-		regmap_write(priv->map, RTL837X_LUT_PORT_LEARN_LIMIT_REG(port),
-			     learn ? RTL837X_LEARN_LIMIT_MAX : 0);
+		return regmap_write(priv->map,
+				    RTL837X_LUT_PORT_LEARN_LIMIT_REG(port),
+				    learn ? RTL837X_LEARN_LIMIT_MAX : 0);
 	}
 	return 0;
 }
@@ -541,10 +541,14 @@ static int rtl8372n_port_vlan_filtering(struct dsa_switch *ds, int port,
 					struct netlink_ext_ack *extack)
 {
 	struct rtl837x_priv *priv = ds->priv;
+	int ret;
 
 	(void)extack;
-	return regmap_update_bits(priv->map, RTL837X_VLAN_PORT_IGR_FLTR_REG,
-				  BIT(port), vlan_filtering ? BIT(port) : 0);
+	ret = regmap_update_bits(priv->map, RTL837X_VLAN_PORT_IGR_FLTR_REG,
+				 BIT(port), vlan_filtering ? BIT(port) : 0);
+	if (!ret)
+		priv->port_vlan_filtering[port] = vlan_filtering;
+	return ret;
 }
 
 static int rtl8372n_port_vlan_add(struct dsa_switch *ds, int port,
@@ -552,27 +556,41 @@ static int rtl8372n_port_vlan_add(struct dsa_switch *ds, int port,
 				  struct netlink_ext_ack *extack)
 {
 	struct rtl837x_priv *priv = ds->priv;
-	struct rtl837x_vlan_entry ve = { 0 };
+	struct rtl837x_vlan_entry ve = { 0 }, old_ve = { 0 };
 	bool untagged = !!(vlan->flags & BRIDGE_VLAN_INFO_UNTAGGED);
 	bool pvid = !!(vlan->flags & BRIDGE_VLAN_INFO_PVID);
 	int ret;
 
 	(void)extack;
-	rtl837x_vlan_read(priv, vlan->vid, &ve);
+	ret = rtl837x_vlan_read(priv, vlan->vid, &ve);
+	if (ret)
+		return ret;
+	old_ve = ve;
+
 	ve.vid = vlan->vid;
 	ve.member |= BIT(port) | BIT(priv->cpu_port);
-	if (untagged)
-		ve.untag |= BIT(port);
-	else
-		ve.untag &= ~BIT(port);
+	if (dsa_is_user_port(ds, port)) {
+		if (untagged)
+			ve.untag |= BIT(port);
+		else
+			ve.untag &= ~BIT(port);
+	}
 	ve.ivl_en = true;
 
 	ret = rtl837x_vlan_write(priv, &ve);
 	if (ret)
 		return ret;
 
-	if (pvid)
-		return rtl837x_vlan_set_pvid(priv, port, vlan->vid);
+	if (pvid) {
+		ret = rtl837x_vlan_set_pvid(priv, port, vlan->vid);
+		if (ret) {
+			rtl837x_vlan_write(priv, &old_ve);
+			return ret;
+		}
+		priv->port_user_pvid[port] = vlan->vid;
+	} else if (priv->port_user_pvid[port] == vlan->vid) {
+		priv->port_user_pvid[port] = 0;
+	}
 	return 0;
 }
 
@@ -580,30 +598,51 @@ static int rtl8372n_port_vlan_del(struct dsa_switch *ds, int port,
 				  const struct switchdev_obj_port_vlan *vlan)
 {
 	struct rtl837x_priv *priv = ds->priv;
-	struct rtl837x_vlan_entry ve = { 0 };
+	struct rtl837x_vlan_entry ve = { 0 }, old_ve = { 0 };
 	int ret;
 
 	ret = rtl837x_vlan_read(priv, vlan->vid, &ve);
 	if (ret)
 		return ret;
+	old_ve = ve;
 
 	ve.member &= ~BIT(port);
 	ve.untag &= ~BIT(port);
-	if (!(ve.member & ~BIT(priv->cpu_port)))
+	if (!(ve.member & ~BIT(priv->cpu_port))) {
 		ve.member = 0;
+		ve.untag = 0;
+	}
 
-	return rtl837x_vlan_write(priv, &ve);
+	ret = rtl837x_vlan_write(priv, &ve);
+	if (ret)
+		return ret;
+
+	if (priv->port_user_pvid[port] == vlan->vid) {
+		ret = rtl837x_vlan_set_pvid(priv, port,
+					    priv->port_tag_pvid[port]);
+		if (ret) {
+			rtl837x_vlan_write(priv, &old_ve);
+			return ret;
+		}
+		priv->port_user_pvid[port] = 0;
+	}
+	return 0;
 }
 
 static int rtl8372n_tag_8021q_vlan_add(struct dsa_switch *ds, int port,
 				       u16 vid, u16 flags)
 {
 	struct rtl837x_priv *priv = ds->priv;
-	struct rtl837x_vlan_entry ve = { 0 };
-	u32 shift = (port & 1) ? 16 : 0;
+	struct rtl837x_vlan_entry ve = { 0 }, old_ve = { 0 };
+	u32 shift = (port & 1) ? 12 : 0;
+	u32 old_svid_reg = 0;
 	int ret;
 
-	rtl837x_vlan_read(priv, vid, &ve);
+	ret = rtl837x_vlan_read(priv, vid, &ve);
+	if (ret)
+		return ret;
+	old_ve = ve;
+
 	ve.vid = vid;
 	ve.member |= BIT(port) | BIT(priv->cpu_port);
 	if (dsa_is_user_port(ds, port))
@@ -615,11 +654,32 @@ static int rtl8372n_tag_8021q_vlan_add(struct dsa_switch *ds, int port,
 		return ret;
 
 	if (flags & BRIDGE_VLAN_INFO_PVID) {
-		regmap_update_bits(priv->map,
-				   RTL837X_VS_PORT_DFLT_SVID_REG(port),
-				   0xfffU << shift,
-				   ((u32)vid & 0xfffU) << shift);
-		rtl837x_vlan_set_pvid(priv, port, vid);
+		ret = regmap_read(priv->map, RTL837X_VS_PORT_DFLT_SVID_REG(port),
+				  &old_svid_reg);
+		if (ret) {
+			rtl837x_vlan_write(priv, &old_ve);
+			return ret;
+		}
+
+		ret = regmap_update_bits(priv->map,
+					 RTL837X_VS_PORT_DFLT_SVID_REG(port),
+					 0xfffU << shift,
+					 ((u32)vid & 0xfffU) << shift);
+		if (ret) {
+			rtl837x_vlan_write(priv, &old_ve);
+			return ret;
+		}
+
+		ret = rtl837x_vlan_set_pvid(priv, port, vid);
+		if (ret) {
+			regmap_update_bits(priv->map,
+					   RTL837X_VS_PORT_DFLT_SVID_REG(port),
+					   0xfffU << shift,
+					   old_svid_reg & (0xfffU << shift));
+			rtl837x_vlan_write(priv, &old_ve);
+			return ret;
+		}
+		priv->port_tag_pvid[port] = vid;
 	}
 
 	priv->dsa_8021q_vid[vid] = true;
@@ -630,21 +690,39 @@ static int rtl8372n_tag_8021q_vlan_del(struct dsa_switch *ds, int port, u16 vid)
 {
 	struct rtl837x_priv *priv = ds->priv;
 	struct rtl837x_vlan_entry ve = { 0 };
-	u32 shift = (port & 1) ? 16 : 0;
+	u32 shift = (port & 1) ? 12 : 0;
+	int ret;
 
-	rtl837x_vlan_read(priv, vid, &ve);
+	ret = rtl837x_vlan_read(priv, vid, &ve);
+	if (ret)
+		return ret;
+
 	ve.member &= ~BIT(port);
 	ve.untag &= ~BIT(port);
 	if (!(ve.member & ~BIT(priv->cpu_port))) {
 		ve.member = 0;
-		priv->dsa_8021q_vid[vid] = false;
+		ve.untag = 0;
 	}
-	rtl837x_vlan_write(priv, &ve);
+	ret = rtl837x_vlan_write(priv, &ve);
+	if (ret)
+		return ret;
 
-	if (dsa_is_user_port(ds, port))
-		regmap_update_bits(priv->map,
-				   RTL837X_VS_PORT_DFLT_SVID_REG(port),
-				   0xfffU << shift, 0);
+	if (!ve.member)
+		priv->dsa_8021q_vid[vid] = false;
+
+	if (dsa_is_user_port(ds, port) &&
+	    (priv->port_tag_pvid[port] == vid || priv->port_tag_pvid[port] == 0)) {
+		ret = regmap_update_bits(priv->map,
+					 RTL837X_VS_PORT_DFLT_SVID_REG(port),
+					 0xfffU << shift, 0);
+		if (ret)
+			return ret;
+		ret = rtl837x_vlan_set_pvid(priv, port,
+					    priv->port_user_pvid[port]);
+		if (ret)
+			return ret;
+		priv->port_tag_pvid[port] = 0;
+	}
 	return 0;
 }
 

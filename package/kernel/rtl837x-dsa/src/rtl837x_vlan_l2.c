@@ -18,7 +18,7 @@ int rtl837x_vlan_read(struct rtl837x_priv *priv, u16 vid,
 	e->member = (u16)(out[0] & 0x3ff);
 	e->untag = (u16)((out[0] >> 10) & 0x3ff);
 	e->fid = (u8)((out[0] >> 20) & 0xf);
-	e->ivl_en = !!(out[0] & BIT(24));
+	e->ivl_en = !!(out[0] & BIT(25));
 	return 0;
 }
 
@@ -33,7 +33,7 @@ int rtl837x_vlan_write(struct rtl837x_priv *priv,
 	in[0] = ((u32)(e->member & 0x3ff)) |
 		((u32)(e->untag & 0x3ff) << 10) |
 		((u32)(e->fid & 0xf) << 20) |
-		(e->ivl_en ? BIT(24) : 0);
+		(e->ivl_en ? BIT(25) : 0);
 
 	return rtl837x_ita_exec(priv, RTL837X_TBL_CVLAN, true, e->vid, in,
 				NULL);
@@ -41,7 +41,7 @@ int rtl837x_vlan_write(struct rtl837x_priv *priv,
 
 int rtl837x_vlan_set_pvid(struct rtl837x_priv *priv, int port, u16 pvid)
 {
-	u32 shift = (port & 1) ? 16 : 0;
+	u32 shift = (port & 1) ? 12 : 0;
 	u32 mask = 0xfffU << shift;
 
 	if (port < 0 || port >= RTL837X_MAX_PORTS || pvid >= VLAN_N_VID)
@@ -84,14 +84,14 @@ int rtl837x_lut_flush_all(struct rtl837x_priv *priv)
 	return regmap_write(priv->map, RTL837X_L2_FLUSH_ALL_REG, 1);
 }
 
-/* RTLPlayground improvement: configure hardware L2 aging timer (0.1s units) */
+/* Configure L2 hardware aging timer in 0.2s units (SDK age_unit = sec * 5) */
 int rtl837x_lut_set_ageing_ms(struct rtl837x_priv *priv, unsigned int msec)
 {
-	u32 units = clamp_t(u32, msec / 100U, 10U, 0x1fffffU);
+	u32 units = clamp_t(u32, msec / 200U, 1U, 0xffffU);
 
-	return regmap_update_bits(priv->map, RTL837X_L2_CTRL_REG,
-				  RTL837X_L2_AGING_TIME_MASK,
-				  FIELD_PREP(RTL837X_L2_AGING_TIME_MASK, units));
+	return regmap_update_bits(priv->map, RTL837X_L2_AGE_CTRL_REG,
+				  RTL837X_L2_AGE_UNIT_MASK,
+				  FIELD_PREP(RTL837X_L2_AGE_UNIT_MASK, units));
 }
 
 int rtl837x_fdb_modify(struct rtl837x_priv *priv, int port,

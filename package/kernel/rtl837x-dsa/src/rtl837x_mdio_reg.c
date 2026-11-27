@@ -294,27 +294,28 @@ int rtl837x_phy_read_c45_locked(struct rtl837x_priv *priv, int port, int devad,
 	if (port < 0 || port >= RTL837X_MAX_PORTS)
 		return -EINVAL;
 
-	ret = regmap_write(priv->map_nolock, RTL837X_SMI_PHY_CTRL_2_REG,
-			   ((u32)(regnum & 0xffff) << 16));
+	ret = regmap_write(priv->map_nolock, RTL837X_SMI_PHY_CTRL_3_REG,
+			   (u32)(port & 0x1f));
 	if (ret)
 		return ret;
 
-	cmd = RTL837X_SMI_PHY_TRIGGER | RTL837X_SMI_PHY_C45 |
-	      (((u32)devad & 0x1f) << 3) | (((u32)port & 0x1f) << 8);
-	ret = regmap_write(priv->map_nolock, RTL837X_SMI_PHY_CTRL_0_REG, cmd);
+	cmd = (((u32)devad & 0x1f) << 19) |
+	      (((u32)regnum & 0xffff) << 3) |
+	      RTL837X_SMI_PHY_C45 | RTL837X_SMI_PHY_CMD;
+	ret = regmap_write(priv->map_nolock, RTL837X_SMI_PHY_CTRL_1_REG, cmd);
 	if (ret)
 		return ret;
 
 	ret = regmap_read_poll_timeout(priv->map_nolock,
-				       RTL837X_SMI_PHY_CTRL_0_REG, sts,
-				       !(sts & RTL837X_SMI_PHY_TRIGGER),
+				       RTL837X_SMI_PHY_CTRL_1_REG, sts,
+				       !(sts & RTL837X_SMI_PHY_CMD),
 				       10, 5000);
 	if (ret)
 		return ret;
-	if (sts & RTL837X_SMI_PHY_FAIL)
+	if (sts & RTL837X_SMI_PHY_FAIL_MASK)
 		return -EIO;
 
-	ret = regmap_read(priv->map_nolock, RTL837X_SMI_PHY_CTRL_3_REG, &val);
+	ret = regmap_read(priv->map_nolock, RTL837X_SMI_PHY_CTRL_2_REG, &val);
 	return ret ? ret : (int)(val & 0xffff);
 }
 
@@ -327,30 +328,32 @@ int rtl837x_phy_write_c45_locked(struct rtl837x_priv *priv, int port, int devad,
 	if (port < 0 || port >= RTL837X_MAX_PORTS)
 		return -EINVAL;
 
-	ret = regmap_write(priv->map_nolock, RTL837X_SMI_PHY_CTRL_1_REG,
+	ret = regmap_write(priv->map_nolock, RTL837X_SMI_PHY_CTRL_0_REG,
 			   BIT(port));
 	if (ret)
 		return ret;
 
-	ret = regmap_write(priv->map_nolock, RTL837X_SMI_PHY_CTRL_2_REG,
-			   ((u32)(regnum & 0xffff) << 16) | val);
+	ret = regmap_write(priv->map_nolock, RTL837X_SMI_PHY_CTRL_3_REG,
+			   (u32)(val & 0xffff));
 	if (ret)
 		return ret;
 
-	cmd = RTL837X_SMI_PHY_TRIGGER | RTL837X_SMI_PHY_WRITE |
-	      RTL837X_SMI_PHY_C45 | (((u32)devad & 0x1f) << 3);
-	ret = regmap_write(priv->map_nolock, RTL837X_SMI_PHY_CTRL_0_REG, cmd);
+	cmd = (((u32)devad & 0x1f) << 19) |
+	      (((u32)regnum & 0xffff) << 3) |
+	      RTL837X_SMI_PHY_WRITE | RTL837X_SMI_PHY_C45 |
+	      RTL837X_SMI_PHY_CMD;
+	ret = regmap_write(priv->map_nolock, RTL837X_SMI_PHY_CTRL_1_REG, cmd);
 	if (ret)
 		return ret;
 
 	ret = regmap_read_poll_timeout(priv->map_nolock,
-				       RTL837X_SMI_PHY_CTRL_0_REG, sts,
-				       !(sts & RTL837X_SMI_PHY_TRIGGER),
+				       RTL837X_SMI_PHY_CTRL_1_REG, sts,
+				       !(sts & RTL837X_SMI_PHY_CMD),
 				       10, 5000);
 	if (ret)
 		return ret;
 
-	return (sts & RTL837X_SMI_PHY_FAIL) ? -EIO : 0;
+	return (sts & RTL837X_SMI_PHY_FAIL_MASK) ? -EIO : 0;
 }
 
 static int rtl837x_slave_mii_read_c22(struct mii_bus *bus, int addr, int regnum)
