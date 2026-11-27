@@ -1,0 +1,184 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: netfilter: refresh BCM NAT expectations across offload and skip impossible promote
+
+- Add throttled nf_nat_masquerade_bcm_expect_refresh() across bcm_nat_help(),
+  Tier-2 flowtable keepalive, and Tier-1 HNAT keepalive so long-lived UDP flows
+  do not lose inbound fullcone expectation timers.
+- Add ct_hw_impossible callback to struct mtk_flow_multitier_ops and skip
+  periodic Tier-1 promotion probes when hardware offload is impossible for the ct.
+
+--- a/include/net/netfilter/nf_nat_masquerade.h
++++ b/include/net/netfilter/nf_nat_masquerade.h
+@@ -9,8 +9,17 @@
+ 		       const struct nf_nat_range2 *range,
+ 		       const struct net_device *out);
+ 
++struct nf_conn;
++
+ int nf_nat_masquerade_inet_register_notifiers(void);
+ void nf_nat_masquerade_inet_unregister_notifiers(void);
++#if IS_ENABLED(CONFIG_NF_NAT_MASQUERADE)
++void nf_nat_masquerade_bcm_expect_refresh(struct nf_conn *ct);
++#else
++static inline void nf_nat_masquerade_bcm_expect_refresh(struct nf_conn *ct)
++{
++}
++#endif
+ 
+ unsigned int
+ nf_nat_masquerade_ipv6(struct sk_buff *skb, const struct nf_nat_range2 *range,
+--- a/net/netfilter/nf_nat_masquerade.c
++++ b/net/netfilter/nf_nat_masquerade.c
+@@ -36,6 +36,10 @@
+ 	.timeout	= 240,
+ };
+ 
++struct bcm_nat_help_data {
++	unsigned long last_refresh;
++};
++
+ static void bcm_nat_expect(struct nf_conn *ct,
+ 			   struct nf_conntrack_expect *exp)
+ {
+@@ -72,9 +76,17 @@
+ 	u8 l3num = nf_ct_l3num(ct);
+ 	struct nf_conn_help *help = nfct_help(ct);
+ 	struct nf_conntrack_expect *exp;
++	int ret;
++
++	if (!help)
++		return NF_ACCEPT;
+ 
+-	if (!help || dir != IP_CT_DIR_ORIGINAL ||
+-	    help->expecting[NF_CT_EXPECT_CLASS_DEFAULT])
++	if (help->expecting[NF_CT_EXPECT_CLASS_DEFAULT]) {
++		nf_nat_masquerade_bcm_expect_refresh(ct);
++		return NF_ACCEPT;
++	}
++
++	if (dir != IP_CT_DIR_ORIGINAL)
+ 		return NF_ACCEPT;
+ 
+ 	if (l3num != AF_INET && l3num != AF_INET6)
+@@ -98,7 +110,13 @@
+ 	exp->dir = !dir;
+ 	exp->expectfn = bcm_nat_expect;
+ 
+-	nf_ct_expect_related(exp, 0);
++	ret = nf_ct_expect_related(exp, 0);
++	if (ret == 0) {
++		struct bcm_nat_help_data *hdata =
++			(struct bcm_nat_help_data *)help->data;
++
++		WRITE_ONCE(hdata->last_refresh, jiffies);
++	}
+ 	nf_ct_expect_put(exp);
+ 	pr_debug("bcm_nat: expect setup\n");
+ 
+@@ -148,6 +166,56 @@
+ 	return !!i;
+ }
+ 
++void nf_nat_masquerade_bcm_expect_refresh(struct nf_conn *ct)
++{
++	const struct nf_conntrack_helper *helper;
++	struct bcm_nat_help_data *hdata;
++	struct nf_conntrack_expect *exp;
++	struct nf_conn_help *help;
++	unsigned long now, half_timeout;
++	bool is_bcm;
++
++	NF_CT_HELPER_BUILD_BUG_ON(sizeof(*hdata));
++
++	if (!ct || nf_ct_is_dying(ct) || nf_ct_protonum(ct) != IPPROTO_UDP)
++		return;
++
++	help = nfct_help(ct);
++	if (!help || !READ_ONCE(help->expecting[NF_CT_EXPECT_CLASS_DEFAULT]))
++		return;
++
++	rcu_read_lock();
++	helper = rcu_dereference(help->helper);
++	is_bcm = (helper == &nf_conntrack_helper_bcm_nat
++#if IS_ENABLED(CONFIG_IPV6)
++		  || helper == &nf_conntrack_helper_bcm_nat6
++#endif
++		 );
++	rcu_read_unlock();
++	if (!is_bcm)
++		return;
++
++	hdata = (struct bcm_nat_help_data *)help->data;
++	now = jiffies;
++	half_timeout = (READ_ONCE(bcm_nat_exp_policy.timeout) * HZ) / 2;
++	if (!time_after(now, READ_ONCE(hdata->last_refresh) + half_timeout))
++		return;
++
++	spin_lock_bh(&nf_conntrack_expect_lock);
++	if (help->expecting[NF_CT_EXPECT_CLASS_DEFAULT] &&
++	    time_after(now, hdata->last_refresh + half_timeout)) {
++		hlist_for_each_entry(exp, &help->expectations, lnode) {
++			if (exp->expectfn == bcm_nat_expect &&
++			    timer_pending(&exp->timeout))
++				mod_timer(&exp->timeout,
++					  now + bcm_nat_exp_policy.timeout * HZ);
++		}
++		WRITE_ONCE(hdata->last_refresh, now);
++	}
++	spin_unlock_bh(&nf_conntrack_expect_lock);
++}
++EXPORT_SYMBOL_GPL(nf_nat_masquerade_bcm_expect_refresh);
++
+ static inline struct nf_conntrack_expect *
+ find_fullcone_exp(struct nf_conn *ct, u8 l3num,
+ 		  const union nf_inet_addr *ext_addr)
+@@ -279,6 +347,7 @@
+ 		if (!help)
+ 			help = nf_ct_helper_ext_add(ct, GFP_ATOMIC);
+ 		if (help) {
++			memset(help->data, 0, sizeof(struct bcm_nat_help_data));
+ 			rcu_assign_pointer(help->helper, bcm_helper);
+ 			pr_debug("bcm_nat: helper set\n");
+ 		}
+--- a/include/net/netfilter/nf_flow_table.h
++++ b/include/net/netfilter/nf_flow_table.h
+@@ -452,6 +452,7 @@
+ 				     bool *is_promote_candidate);
+ 	bool (*defer_sw_admit)(const struct sk_buff *skb,
+ 			       const struct nf_conn *ct);
++	bool (*ct_hw_impossible)(const struct nf_conn *ct);
+ };
+ 
+ #if IS_REACHABLE(CONFIG_NF_FLOW_TABLE)
+--- a/net/netfilter/nf_flow_table_core.c
++++ b/net/netfilter/nf_flow_table_core.c
+@@ -1024,6 +1024,11 @@
+ 
+ 	rcu_read_lock();
+ 	ops = rcu_dereference(mtk_flow_multitier_ops_ptr);
++	if (ops && ops->ct_hw_impossible && flow->ct &&
++	    ops->ct_hw_impossible(flow->ct)) {
++		rcu_read_unlock();
++		return false;
++	}
+ 	if (ops && ops->ingress_pass_to_hnat)
+ 		pass = ops->ingress_pass_to_hnat(skb, in_dev, &promote);
+ 	rcu_read_unlock();
+--- a/net/netfilter/nf_flow_table_ip.c
++++ b/net/netfilter/nf_flow_table_ip.c
+@@ -16,6 +16,7 @@
+ #include <net/netfilter/nf_flow_table.h>
+ #include <net/netfilter/nf_conntrack.h>
+ #include <net/netfilter/nf_conntrack_acct.h>
++#include <net/netfilter/nf_nat_masquerade.h>
+ 
+ static void
+ nf_flow_multitier_ct_keepalive(struct nf_flowtable *flow_table,
+@@ -42,6 +43,7 @@
+ 		nf_ct_refresh(flow->ct, skb, timeout);
+ 	else
+ 		nf_ct_refresh_acct(flow->ct, ctinfo, skb, timeout);
++	nf_nat_masquerade_bcm_expect_refresh(flow->ct);
+ }
+ /* For layer 4 checksum field offset. */
+ #include <linux/tcp.h>
