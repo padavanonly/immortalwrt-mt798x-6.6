@@ -93,7 +93,7 @@ return baseclass.extend({
 	},
 
 	renderRate(lease, hints, data, direction) {
-		return this.rateValue(this.clientAddresses(lease, hints), data, direction);
+		return this.rateValue(this.clientAddresses(lease, hints), data, direction, lease.macaddr);
 	},
 
 	rateValue(addresses, data, direction, mac, online) {
@@ -113,6 +113,13 @@ return baseclass.extend({
 			}
 			const value = data?.totals?.[mac?.toUpperCase()];
 			return value != null ? [Number(value), '%1024.2mB'.format(value)] : [-1, '-'];
+		}
+		const hostRate = mac ? data?.host_rates?.[mac.toUpperCase()] : null;
+		if (hostRate != null) {
+			if (!hostRate.ready)
+				return [ -1, '-' ];
+			const total = Number(hostRate[direction] || 0);
+			return [ total, '%1024.1mB/s'.format(total) ];
 		}
 		let total = 0;
 		for (const ip of addresses) {
