@@ -19,7 +19,7 @@ define KernelPackage/qmi_wwan_f
   TITLE:=Fibocom Linux USB QMI WWAN Driver
   DEPENDS:=+kmod-usb-net +kmod-usb-wdm
   FILES:=$(PKG_BUILD_DIR)/qmi_wwan_f.ko
-  AUTOLOAD:=$(call AutoLoad,82,qmi_wwan_f)
+  AUTOLOAD:=$(call AutoLoad,51,qmi_wwan_f)
 endef
 
 define KernelPackage/qmi_wwan_f/description
