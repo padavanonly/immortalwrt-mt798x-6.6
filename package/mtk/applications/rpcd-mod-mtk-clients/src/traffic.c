@@ -87,6 +87,9 @@ static bool incomplete;
 static bool dumping, initialized;
 static const char *failure = "warming_up";
 static struct blob_buf result;
+#define STATE_SAVE_INTERVAL_MS 30000ULL
+static uint64_t last_state_save;
+static bool state_saved;
 
 static void save_state(void);
 static void load_state(void);
@@ -599,7 +602,11 @@ static void finish_dump(void)
 	sampled = now;
 	dumping = false;
 	failure = NULL;
-	save_state();
+	if (!state_saved || now - last_state_save >= STATE_SAVE_INTERVAL_MS) {
+		save_state();
+		last_state_save = now;
+		state_saved = true;
+	}
 }
 
 static void receive_conntrack(struct uloop_fd *fd, unsigned int events)

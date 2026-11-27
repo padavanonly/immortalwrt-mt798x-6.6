@@ -562,9 +562,12 @@ discover_host_hints_nl(struct discover_context *dctx)
 	nl_cb_err(cb, NL_CB_CUSTOM, nl_cb_error, dctx);
 
 	dctx->pending = 1;
-	nl_send_auto_complete(sock, msg);
-	while (dctx->pending)
-		nl_recvmsgs(sock, cb);
+	if (nl_send_auto_complete(sock, msg) < 0)
+		goto out;
+	while (dctx->pending) {
+		if (nl_recvmsgs(sock, cb) < 0)
+			break;
+	}
 
 out:
 	if (sock)
