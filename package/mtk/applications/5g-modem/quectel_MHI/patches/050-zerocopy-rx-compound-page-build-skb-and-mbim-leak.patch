@@ -1,0 +1,144 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] quectel_MHI: add compound-page build_skb RX backing and page-frag QMAP/MBIM slicing
+
+- Allocate MHI RX buffers from compound pages wrapped via build_skb() (setting head_frag = 1),
+  falling back cleanly to alloc_skb() on order allocation pressure.
+- Share mhi_qmap_build_rx_skb() between rmnet_mbim_rx_handler() and rmnet_qmi_rx_handler():
+  reserve ETH_HLEN + 48B headroom, copy the 128B header inline when payload >= mhi_rx_frag_thresh,
+  and attach the remaining payload zero-copy via get_page()/skb_add_rx_frag().
+- Guard mhi_netdev->rx_allocated buffer recycling in mhi_netdev_poll() with
+  page_count(virt_to_head_page(skb->head)) == 1 so DMA cannot overwrite live sliced children.
+
+---
+diff -Naurp a/devices/mhi_netdev_quectel.c b/devices/mhi_netdev_quectel.c
+--- a/devices/mhi_netdev_quectel.c	2026-11-27 19:57:38.877757611 +0800
++++ b/devices/mhi_netdev_quectel.c	2026-11-27 19:57:38.901014958 +0800
+@@ -213,6 +213,9 @@ MODULE_PARM_DESC(qmap_ul_csum, "Enable Q
+ 
+ static uint __read_mostly poll_weight = NAPI_POLL_WEIGHT;
+ module_param(poll_weight, uint, S_IRUGO);
++static uint __read_mostly mhi_rx_frag_thresh = 512;
++module_param(mhi_rx_frag_thresh, uint, 0644);
++MODULE_PARM_DESC(mhi_rx_frag_thresh, "Minimum QMAP/MBIM RX payload bytes for page-frag zero-copy slice (0 disables)");
+ 
+ #define MHI_NETDEV_DRIVER_NAME "mhi_netdev"
+ #define WATCHDOG_TIMEOUT (30 * HZ)
+@@ -1268,6 +1271,64 @@ static rx_handler_result_t qca_nss_rx_ha
+ }
+ #endif
+ 
++static struct sk_buff *mhi_netdev_alloc_rx_skb(u32 cur_mru, gfp_t gfp)
++{
++	unsigned int size = SKB_DATA_ALIGN(cur_mru) +
++			    SKB_DATA_ALIGN(sizeof(struct skb_shared_info));
++	unsigned int order = get_order(size);
++	struct page *page;
++	struct sk_buff *skb;
++
++	page = alloc_pages(gfp | __GFP_COMP | __GFP_NOWARN, order);
++	if (!page)
++		return alloc_skb(cur_mru, gfp);
++
++	skb = build_skb(page_address(page), PAGE_SIZE << order);
++	if (unlikely(!skb)) {
++		__free_pages(page, order);
++		return NULL;
++	}
++
++	return skb;
++}
++
++static struct sk_buff *mhi_qmap_build_rx_skb(struct net_device *qmap_net,
++					     struct sk_buff *skb_in,
++					     const u8 *payload,
++					     unsigned int skb_len)
++{
++	const unsigned int headroom = ETH_HLEN + 48;
++	unsigned int thresh = READ_ONCE(mhi_rx_frag_thresh);
++	struct sk_buff *qmap_skb;
++
++	if (!skb_is_nonlinear(skb_in) && skb_in->head_frag &&
++	    thresh >= 144U && skb_len >= thresh) {
++		const unsigned int head_copy = 128U;
++		struct page *head_page = virt_to_head_page(skb_in->head);
++		unsigned long frag_off = (unsigned long)(payload + head_copy) -
++					 (unsigned long)page_address(head_page);
++		unsigned int frag_len = skb_len - head_copy;
++
++		qmap_skb = netdev_alloc_skb(qmap_net, headroom + head_copy);
++		if (!qmap_skb)
++			return NULL;
++
++		skb_reserve(qmap_skb, headroom);
++		skb_put_data(qmap_skb, payload, head_copy);
++		get_page(head_page);
++		skb_add_rx_frag(qmap_skb, 0, head_page, frag_off, frag_len, frag_len);
++		return qmap_skb;
++	}
++
++	qmap_skb = netdev_alloc_skb(qmap_net, headroom + skb_len);
++	if (!qmap_skb)
++		return NULL;
++
++	skb_reserve(qmap_skb, headroom);
++	skb_put_data(qmap_skb, payload, skb_len);
++	return qmap_skb;
++}
++
+ static void rmnet_mbim_rx_handler(void *dev, struct sk_buff *skb_in)
+ {
+ 	struct mhi_netdev *pQmapDev = (struct mhi_netdev *)dev;
+@@ -1411,18 +1472,15 @@ static void rmnet_mbim_rx_handler(void *
+ 					goto error;
+ 			}
+ 
+-			qmap_skb = netdev_alloc_skb(qmap_net,  skb_len);
++			qmap_skb = mhi_qmap_build_rx_skb(qmap_net, skb_in,
++							 skb_in->data + offset, skb_len);
+ 			if (!qmap_skb) {
+ 				mhi_netdev->stats.alloc_failed++;
+-				//MSG_ERR("skb_clone fail\n"); //do not print in softirq
+ 				goto error;
+ 			}
+ 			qmap_skb->protocol = protocol;
+ 			if (skip_nss)
+ 				qmap_skb->cb[0] = 1;
+-			
+-			skb_put(qmap_skb, skb_len);
+-			memcpy(qmap_skb->data, skb_in->data + offset, skb_len);
+ 
+ 			skb_reset_transport_header(qmap_skb);
+ 			skb_reset_network_header(qmap_skb);
+@@ -1552,11 +1610,8 @@ static void rmnet_qmi_rx_handler(void *d
+ 
+ //for Qualcomm's SFE, do not use skb_clone(), or SFE 's performace is very bad.
+ //for Qualcomm's NSS, do not use skb_clone(), or NSS 's performace is very bad.
+-		qmap_skb = netdev_alloc_skb(qmap_net,  skb_len);
+-		if (qmap_skb) {
+-			skb_put(qmap_skb, skb_len);
+-			memcpy(qmap_skb->data, skb_in->data + hdr_size, skb_len);
+-		}
++		qmap_skb = mhi_qmap_build_rx_skb(qmap_net, skb_in,
++						 skb_in->data + hdr_size, skb_len);
+ 
+ 		if (qmap_skb == NULL) {
+ 			pQmapDev->stats.alloc_failed++;
+@@ -1933,7 +1988,7 @@ static int mhi_netdev_alloc_skb(struct m
+ 	for (i = 0; i < no_tre; i++) {
+ 		skb = skb_dequeue(&mhi_netdev->rx_allocated);
+ 		if (!skb) {
+-			skb = alloc_skb(/*32+*/cur_mru, gfp_t);
++			skb = mhi_netdev_alloc_rx_skb(cur_mru, gfp_t);
+ 			if (skb)
+ 				mhi_netdev->stats.rx_allocated++;
+ 		}
+@@ -2047,7 +2102,8 @@ static int mhi_netdev_poll(struct napi_s
+ 		else
+ 			rmnet_qmi_rx_handler(mhi_netdev, skb);
+ 
+-		if (!skb_cloned(skb)) {
++		if (!skb_cloned(skb) &&
++		    (!skb->head_frag || page_count(virt_to_head_page(skb->head)) == 1)) {
+ 			if (skb_queue_len(&mhi_netdev->rx_allocated) < 128) {
+ 				skb->data = skb->head;
+ 				skb_reset_tail_pointer(skb);
