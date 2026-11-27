@@ -20,11 +20,30 @@ sysctl_write_if_writable() {
 	[ -w "$1" ] && echo "$2" > "$1"
 }
 
+with_hnat_lock() {
+	local lock_file="${HNAT_QDMA_LOCK:-/var/lock/mtk-hnat-qdma.lock}"
+	local lock_dir
+	lock_dir="$(dirname "$lock_file")"
+	if command -v flock >/dev/null 2>&1 && \
+	   mkdir -p "$lock_dir" 2>/dev/null && \
+	   touch "$lock_file" 2>/dev/null && \
+	   [ -w "$lock_file" ]; then
+		(
+			flock -x 9 || exit 1
+			"$@"
+		) 9>"$lock_file"
+	else
+		"$@"
+	fi
+}
+
+mtkhqos_main() {
 eqos_enabled="$(uci -q get eqos.config.enabled 2>/dev/null || echo 0)"
+[ "$eqos_enabled" = "1" ] || eqos_enabled="$(uci -q get 'eqos.@eqos[0].enabled' 2>/dev/null || echo 0)"
 mtk_qos_enabled="$(uci -q get mtk_qos.global.enabled 2>/dev/null || echo 0)"
 if [ "$eqos_enabled" = "1" ] || [ "$mtk_qos_enabled" = "1" ]; then
 	dbg "skipping mtkhqos: active QoS manager (eqos=${eqos_enabled}, mtk_qos=${mtk_qos_enabled})"
-	exit 0
+	return 0
 fi
 
 config_load mtkhqos
@@ -62,7 +81,7 @@ sysctl_write_if_writable "$HQOS_SYSCTL_DIR/net/core/wmem_max" 1035876
 if [ ! -d "$hqos_path" ]; then
 	modprobe mtkhnat
 	if [ "$?" != "0" ]; then
-		exit 1
+		return 1
 	fi
 fi
 
@@ -80,7 +99,7 @@ if [ "$hnat" -eq "0" ]; then
 	echo 0 > "$hqos_path/qos_toggle"
 	echo 0 > "$hqos_path/hook_toggle"
 
-	exit 0
+	return 0
 fi
 
 if [ "$hqos" -eq 0 ]; then
@@ -108,7 +127,7 @@ if [ "$hqos" -eq 0 ]; then
 	echo 1 > "$hqos_path/hook_toggle"
 	echo 0 > "$hqos_path/qos_toggle"
 
-	exit 0
+	return 0
 fi
 
 # enable hnat & hqos
@@ -177,3 +196,6 @@ config_foreach setup_queue queue
 # enable hooks
 echo 1 > "$hqos_path/hook_toggle"
 echo 1 > "$hqos_path/qos_toggle"
+}
+
+with_hnat_lock mtkhqos_main

@@ -21,7 +21,7 @@ LUCI_DEPENDS:= \
 	+kmod-nft-socket +kmod-nft-tproxy +kmod-nft-nat +kmod-inet-diag \
 	+kmod-ipt-nat6 +kmod-ipt-nat +kmod-netlink-diag \
 	+kmod-ipt-physdev +kmod-nf-ipvs +kmod-veth +kmod-wireguard \
-	+kmod-nft-fullcone +kmod-fs-btrfs +luci-app-ttyd +kmod-bonding \
+	+kmod-nft-fullcone +luci-app-ttyd +kmod-bonding \
 	@!PACKAGE_luci-app-turboacc
 LUCI_PKGARCH:=all
 
@@ -29,6 +29,7 @@ define Build/Prepare/$(PKG_NAME)
 	chmod 0755 $(PKG_BUILD_DIR)/root/etc/init.d/turboacc
 	chmod 0755 $(PKG_BUILD_DIR)/root/etc/uci-defaults/turboacc
 	chmod 0755 $(PKG_BUILD_DIR)/root/etc/hotplug.d/net/40-turboacc-vpn-flowtable
+	chmod 0755 $(PKG_BUILD_DIR)/root/usr/libexec/turboacc/fw4-vpn-sync.sh
 	chmod 0755 $(PKG_BUILD_DIR)/root/usr/libexec/rpcd/luci.turboacc
 endef
 
@@ -39,6 +40,7 @@ if [ -z "$$IPKG_INSTROOT" ]; then
 		/etc/init.d/turboacc \
 		/etc/uci-defaults/turboacc \
 		/etc/hotplug.d/net/40-turboacc-vpn-flowtable \
+		/usr/libexec/turboacc/fw4-vpn-sync.sh \
 		/usr/libexec/rpcd/luci.turboacc
 	do
 		[ -f "$$runtime_file" ] && chmod 0755 "$$runtime_file"

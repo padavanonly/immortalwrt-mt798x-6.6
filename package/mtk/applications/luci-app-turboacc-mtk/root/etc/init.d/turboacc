@@ -58,11 +58,55 @@ load_hnat_module() {
 	try_modprobe "mtkhnat" "mediatek_hnat"
 }
 
-disable_hnat_runtime() {
-	local hnat_path="${1:-$(resolve_hnat_path)}"
+with_hnat_lock() {
+	local lock_file="${HNAT_QDMA_LOCK:-/var/lock/mtk-hnat-qdma.lock}"
+	local lock_dir
+	lock_dir="$(dirname "$lock_file")"
+	if command -v flock >/dev/null 2>&1 && \
+	   mkdir -p "$lock_dir" 2>/dev/null && \
+	   touch "$lock_file" 2>/dev/null && \
+	   [ -w "$lock_file" ]; then
+		(
+			flock -x 9 || exit 1
+			"$@"
+		) 9>"$lock_file"
+	else
+		"$@"
+	fi
+}
+
+_disable_hnat_runtime_locked() {
+	local hnat_path="$1"
 
 	[ -w "$hnat_path/hook_toggle" ] && echo "0" >"$hnat_path/hook_toggle" 2>/dev/null
 	[ -w "$hnat_path/hnat_setting" ] && echo "8 0" >"$hnat_path/hnat_setting" 2>/dev/null
+}
+
+disable_hnat_runtime() {
+	with_hnat_lock _disable_hnat_runtime_locked "${1:-$(resolve_hnat_path)}"
+}
+
+_enable_hnat_runtime_locked() {
+	local hnat_path="$1"
+	local enable_val="$2"
+	local v6_val="$3"
+	local bind_rate="$4"
+
+	[ -w "$hnat_path/hook_toggle" ] || return 10
+	echo "$enable_val" >"$hnat_path/hook_toggle" 2>/dev/null || return 11
+
+	if _uci_bool_enabled "$enable_val"; then
+		if [ -w "$hnat_path/hnat_setting" ]; then
+			hwrite "$hnat_path/hnat_setting" "8 $v6_val" || return 12
+			hwrite "$hnat_path/hnat_setting" "11 $bind_rate" || return 13
+		fi
+	else
+		if [ -w "$hnat_path/hnat_setting" ]; then
+			hwrite "$hnat_path/hnat_setting" "8 0" || return 14
+		fi
+	fi
+
+	return 0
 }
 
 wait_hnat_debugfs() {
@@ -387,6 +431,9 @@ stop_service() {
 
 	# disable HNAT hook if still accessible
 	disable_hnat_runtime "$hnat_path"
+	if [ -z "${TURBOACC_HNAT_PATH:-}" ] && [ -x /usr/sbin/mtk-qos ]; then
+		/usr/sbin/mtk-qos sync >/dev/null 2>&1 || true
+	fi
 	sync_fw4_defaults "0" "0" "0" || fw4_error="$TURBOACC_START_ERROR"
 
 	# clean up fast_classifier / shortcut_fe_cm if loaded
@@ -529,20 +576,8 @@ _start_service_impl() {
 			logger -t turboacc "WARNING: $hnat_path not present after loading HNAT module"
 		hnat_path="$(resolve_hnat_path)"
 
-		# hook_toggle: 1=enable global HNAT & WHNAT hooks, 0=disable
-		if [ ! -w "$hnat_path/hook_toggle" ]; then
-			turboacc_error "MediaTek HNAT debugfs hook_toggle is not available"
-			return 1
-		fi
-
-		if ! echo "$fastpath_mh_eth_hnat" >"$hnat_path/hook_toggle" 2>/dev/null; then
-			turboacc_error "failed to write MediaTek HNAT hook_toggle"
-			return 1
-		fi
-
+		local fastpath_mh_eth_hnat_v6="0" fastpath_mh_eth_hnat_bind_rate="5" fastpath_mh_sw_fallback="0"
 		if _uci_bool_enabled "$fastpath_mh_eth_hnat"; then
-			local fastpath_mh_eth_hnat_v6 fastpath_mh_eth_hnat_bind_rate fastpath_mh_sw_fallback
-
 			config_get_bool fastpath_mh_eth_hnat_v6 "config" "fastpath_mh_eth_hnat_v6" "1"
 			config_get fastpath_mh_eth_hnat_bind_rate "config" "fastpath_mh_eth_hnat_bind_rate" "5"
 			case "$fastpath_mh_eth_hnat_bind_rate" in
@@ -554,32 +589,29 @@ _start_service_impl() {
 				;;
 			esac
 			config_get_bool fastpath_mh_sw_fallback "config" "fastpath_mh_sw_fallback" "1"
-
-			# hnat_setting: cmd 8 = IPv6 HNAT toggle, cmd 11 = bind rate threshold (single source of truth)
-			local bind_rate_log="$fastpath_mh_eth_hnat_bind_rate"
-			if [ -w "$hnat_path/hnat_setting" ]; then
-				hwrite "$hnat_path/hnat_setting" "8 $fastpath_mh_eth_hnat_v6" || {
-					turboacc_error "failed to write HNAT IPv6 setting"
-					return 1
-				}
-				hwrite "$hnat_path/hnat_setting" "11 $fastpath_mh_eth_hnat_bind_rate" || {
-					turboacc_error "failed to write HNAT bind-rate setting"
-					return 1
-				}
-			fi
-
 			if _uci_bool_enabled "$fastpath_mh_sw_fallback"; then
 				want_fw4_sw="1"
 			fi
+		fi
 
+		local hnat_wr_rc=0
+		with_hnat_lock _enable_hnat_runtime_locked \
+			"$hnat_path" "$fastpath_mh_eth_hnat" \
+			"$fastpath_mh_eth_hnat_v6" "$fastpath_mh_eth_hnat_bind_rate" || hnat_wr_rc=$?
+		case "$hnat_wr_rc" in
+		0) ;;
+		10) turboacc_error "MediaTek HNAT debugfs hook_toggle is not available"; return 1 ;;
+		11) turboacc_error "failed to write MediaTek HNAT hook_toggle"; return 1 ;;
+		12) turboacc_error "failed to write HNAT IPv6 setting"; return 1 ;;
+		13) turboacc_error "failed to write HNAT bind-rate setting"; return 1 ;;
+		14) turboacc_error "failed to disable HNAT IPv6 setting"; return 1 ;;
+		*) turboacc_error "failed updating MediaTek HNAT runtime settings"; return 1 ;;
+		esac
+
+		if _uci_bool_enabled "$fastpath_mh_eth_hnat"; then
+			local bind_rate_log="$fastpath_mh_eth_hnat_bind_rate"
 			logger -t turboacc "engine=mediatek_hnat eth=$fastpath_mh_eth_hnat v6=$fastpath_mh_eth_hnat_v6 bind_rate=$bind_rate_log sw_fallback=$fastpath_mh_sw_fallback"
 		else
-			if [ -w "$hnat_path/hnat_setting" ]; then
-				hwrite "$hnat_path/hnat_setting" "8 0" || {
-					turboacc_error "failed to disable HNAT IPv6 setting"
-					return 1
-				}
-			fi
 			logger -t turboacc "engine=mediatek_hnat eth=0 (Global HNAT/WHNAT hooks disabled by config)"
 		fi
 		;;
@@ -688,6 +720,9 @@ _start_service_impl() {
 
 	[ "$fw4_rc" -eq 0 ] || return "$fw4_rc"
 	[ "$fc_rc" -eq 0 ] || return "$fc_rc"
+	if [ -z "${TURBOACC_HNAT_PATH:-}" ] && [ -x /usr/sbin/mtk-qos ]; then
+		/usr/sbin/mtk-qos sync >/dev/null 2>&1 || true
+	fi
 	if [ "$want_fw4_sw" = "1" ]; then
 		local vpn_hp="${TURBOACC_VPN_HOTPLUG:-/etc/hotplug.d/net/40-turboacc-vpn-flowtable}"
 		[ -x "$vpn_hp" ] && "$vpn_hp" sync >/dev/null 2>&1 || true
