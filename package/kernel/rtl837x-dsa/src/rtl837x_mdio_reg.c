@@ -139,37 +139,63 @@ static const struct regmap_config rtl837x_mdio_regmap_nolock_cfg = {
 	.disable_locking = true,
 };
 
+static int rtl837x_ita_wait_idle_locked(struct rtl837x_priv *priv)
+{
+	u32 status = 0;
+
+	return regmap_read_poll_timeout(priv->map_nolock, RTL837X_TABLE_CTRL_REG,
+					status, !(status & RTL837X_TABLE_EXEC),
+					10, 10000);
+}
+
+static int rtl837x_ita_write_words_locked(struct rtl837x_priv *priv,
+					  const u32 data_in[3])
+{
+	int i, ret;
+
+	for (i = 0; i < 3; i++) {
+		ret = regmap_write(priv->map_nolock, RTL837X_TABLE_WRITE_REG(i),
+				   data_in[i]);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static int rtl837x_ita_read_words_locked(struct rtl837x_priv *priv,
+					 u32 data_out[3])
+{
+	int i, ret;
+
+	for (i = 0; i < 3; i++) {
+		ret = regmap_read(priv->map_nolock, RTL837X_TABLE_READ_REG(i),
+				  &data_out[i]);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
 int rtl837x_ita_exec(struct rtl837x_priv *priv, enum rtl837x_ita_table tbl,
 		     bool write, u16 addr, u32 data_in[3], u32 data_out[3])
 {
-	u32 cmd, status;
-	int i, ret;
+	u32 cmd;
+	int ret;
 
 	mutex_lock(&priv->map_lock);
 
-	ret = regmap_read_poll_timeout(priv->map_nolock, RTL837X_TABLE_CTRL_REG,
-				       status, !(status & RTL837X_TABLE_EXEC),
-				       10, 10000);
+	ret = rtl837x_ita_wait_idle_locked(priv);
 	if (ret)
 		goto out;
 
-	/*
-	 * RTLPlayground fix: always clear stale delete/method bits in
-	 * RTL837X_TABLE_L2_CTRL_REG (0x5cb0) before table reads/writes so a
-	 * prior L2 delete never corrupts subsequent CVLAN/LUT table walks.
-	 */
 	ret = regmap_write(priv->map_nolock, RTL837X_TABLE_L2_CTRL_REG, 0);
 	if (ret)
 		goto out;
 
-	if (write && data_in) {
-		for (i = 0; i < 3; i++) {
-			ret = regmap_write(priv->map_nolock,
-					   RTL837X_TABLE_WRITE_REG(i),
-					   data_in[i]);
-			if (ret)
-				goto out;
-		}
+	if (data_in) {
+		ret = rtl837x_ita_write_words_locked(priv, data_in);
+		if (ret)
+			goto out;
 	}
 
 	cmd = FIELD_PREP(RTL837X_TABLE_ADDR_MASK, addr) |
@@ -181,23 +207,151 @@ int rtl837x_ita_exec(struct rtl837x_priv *priv, enum rtl837x_ita_table tbl,
 	if (ret)
 		goto out;
 
-	ret = regmap_read_poll_timeout(priv->map_nolock, RTL837X_TABLE_CTRL_REG,
-				       status, !(status & RTL837X_TABLE_EXEC),
-				       10, 10000);
+	ret = rtl837x_ita_wait_idle_locked(priv);
 	if (ret)
 		goto out;
 
-	if (!write && data_out) {
-		for (i = 0; i < 3; i++) {
-			ret = regmap_read(priv->map_nolock,
-					  RTL837X_TABLE_READ_REG(i),
-					  &data_out[i]);
-			if (ret)
-				goto out;
-		}
-	}
+	if (!write && data_out)
+		ret = rtl837x_ita_read_words_locked(priv, data_out);
 
 out:
+	mutex_unlock(&priv->map_lock);
+	return ret;
+}
+
+static int rtl837x_lut_read_op(struct rtl837x_priv *priv, u32 method,
+			       u16 cursor, const u32 *data_in,
+			       u32 data_out[3], u16 *out_addr)
+{
+	u32 l2_ctrl = 0, cmd;
+	int ret;
+
+	mutex_lock(&priv->map_lock);
+
+	ret = rtl837x_ita_wait_idle_locked(priv);
+	if (ret)
+		goto out;
+
+	ret = regmap_write(priv->map_nolock, RTL837X_TABLE_L2_CTRL_REG,
+			   FIELD_PREP(RTL837X_L2_CTRL_READ_MTHD_MASK, method));
+	if (ret)
+		goto out;
+
+	if (data_in) {
+		ret = rtl837x_ita_write_words_locked(priv, data_in);
+		if (ret)
+			goto out;
+	}
+
+	cmd = FIELD_PREP(RTL837X_TABLE_ADDR_MASK, cursor) |
+	      FIELD_PREP(RTL837X_TABLE_TYPE_MASK, RTL837X_TBL_L2) |
+	      RTL837X_TABLE_EXEC;
+	ret = regmap_write(priv->map_nolock, RTL837X_TABLE_CTRL_REG, cmd);
+	if (ret)
+		goto out;
+
+	ret = rtl837x_ita_wait_idle_locked(priv);
+	if (ret)
+		goto out;
+
+	ret = regmap_read(priv->map_nolock, RTL837X_TABLE_L2_CTRL_REG, &l2_ctrl);
+	if (ret)
+		goto out;
+	if (!(l2_ctrl & RTL837X_L2_CTRL_ACT_STS)) {
+		ret = -ENOENT;
+		goto out;
+	}
+
+	if (out_addr)
+		*out_addr = (u16)FIELD_GET(RTL837X_L2_CTRL_TBL_ADDR_MASK, l2_ctrl);
+	if (data_out)
+		ret = rtl837x_ita_read_words_locked(priv, data_out);
+
+out:
+	mutex_unlock(&priv->map_lock);
+	return ret;
+}
+
+int rtl837x_lut_read_mac(struct rtl837x_priv *priv, const u32 data_in[3],
+			 u32 data_out[3], u16 *out_addr)
+{
+	return rtl837x_lut_read_op(priv, RTL837X_L2_READ_MTHD_MAC, 0, data_in,
+				   data_out, out_addr);
+}
+
+int rtl837x_lut_read_next_uc(struct rtl837x_priv *priv, u16 cursor,
+			     u32 data_out[3], u16 *out_addr)
+{
+	return rtl837x_lut_read_op(priv, RTL837X_L2_READ_MTHD_NEXT_UC, cursor,
+				   NULL, data_out, out_addr);
+}
+
+int rtl837x_lut_write_entry(struct rtl837x_priv *priv, const u32 data_in[3])
+{
+	u32 l2_ctrl = 0, cmd;
+	int ret;
+
+	mutex_lock(&priv->map_lock);
+
+	ret = rtl837x_ita_wait_idle_locked(priv);
+	if (ret)
+		goto out;
+
+	ret = regmap_write(priv->map_nolock, RTL837X_TABLE_L2_CTRL_REG, 0);
+	if (ret)
+		goto out;
+
+	ret = rtl837x_ita_write_words_locked(priv, data_in);
+	if (ret)
+		goto out;
+
+	cmd = FIELD_PREP(RTL837X_TABLE_TYPE_MASK, RTL837X_TBL_L2) |
+	      RTL837X_TABLE_OP_WRITE | RTL837X_TABLE_EXEC;
+	ret = regmap_write(priv->map_nolock, RTL837X_TABLE_CTRL_REG, cmd);
+	if (ret)
+		goto out;
+
+	ret = rtl837x_ita_wait_idle_locked(priv);
+	if (ret)
+		goto out;
+
+	ret = regmap_read(priv->map_nolock, RTL837X_TABLE_L2_CTRL_REG, &l2_ctrl);
+	if (!ret && !(l2_ctrl & RTL837X_L2_CTRL_ACT_STS))
+		ret = -ENOSPC;
+
+out:
+	mutex_unlock(&priv->map_lock);
+	return ret;
+}
+
+int rtl837x_lut_clear_addr(struct rtl837x_priv *priv, u16 addr)
+{
+	u32 cmd;
+	int ret, clr_ret;
+
+	mutex_lock(&priv->map_lock);
+
+	ret = rtl837x_ita_wait_idle_locked(priv);
+	if (ret)
+		goto out_clear_ctrl;
+
+	ret = regmap_write(priv->map_nolock, RTL837X_TABLE_L2_CTRL_REG,
+			   RTL837X_L2_CTRL_ENTRY_CLR);
+	if (ret)
+		goto out_clear_ctrl;
+
+	cmd = FIELD_PREP(RTL837X_TABLE_ADDR_MASK, addr) |
+	      FIELD_PREP(RTL837X_TABLE_TYPE_MASK, RTL837X_TBL_L2) |
+	      RTL837X_TABLE_OP_WRITE | RTL837X_TABLE_EXEC;
+	ret = regmap_write(priv->map_nolock, RTL837X_TABLE_CTRL_REG, cmd);
+	if (!ret)
+		ret = rtl837x_ita_wait_idle_locked(priv);
+
+out_clear_ctrl:
+	clr_ret = regmap_write(priv->map_nolock, RTL837X_TABLE_L2_CTRL_REG, 0);
+	if (!ret)
+		ret = clr_ret;
+
 	mutex_unlock(&priv->map_lock);
 	return ret;
 }

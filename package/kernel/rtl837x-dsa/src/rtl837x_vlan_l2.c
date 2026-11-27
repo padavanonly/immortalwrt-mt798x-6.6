@@ -94,95 +94,91 @@ int rtl837x_lut_set_ageing_ms(struct rtl837x_priv *priv, unsigned int msec)
 				  FIELD_PREP(RTL837X_L2_AGE_UNIT_MASK, units));
 }
 
-int rtl837x_fdb_modify(struct rtl837x_priv *priv, int port,
-		       const unsigned char *addr, u16 vid, bool add)
+static void rtl837x_lut_pack_mac_key(const unsigned char *addr, u16 vid,
+				     u32 in[3])
 {
-	u32 in[3] = { 0 };
-
-	/* Guard against multicast MAC in unicast FDB entry */
-	if (is_multicast_ether_addr(addr))
-		return -EINVAL;
+	bool ivl = (vid != 0);
 
 	in[0] = ((u32)addr[2] << 24) | ((u32)addr[3] << 16) |
 		((u32)addr[4] << 8) | (u32)addr[5];
 	in[1] = ((u32)addr[0] << 8) | (u32)addr[1] |
 		(((u32)vid & 0xfffU) << 16) |
-		(add ? (BIT(29) | BIT(28)) : 0); /* valid + static */
-	in[2] = (u32)(port & 0xf);
+		(ivl ? BIT(29) : 0);
+	in[2] = 0;
+}
 
-	return rtl837x_ita_exec(priv, RTL837X_TBL_L2_UC, true, 0, in, NULL);
+int rtl837x_fdb_modify(struct rtl837x_priv *priv, int port,
+		       const unsigned char *addr, u16 vid, bool add)
+{
+	u32 in[3] = { 0 }, out[3] = { 0 };
+	u16 slot = 0;
+	int ret;
+
+	/* Guard against multicast MAC in unicast FDB entry */
+	if (port < 0 || port >= RTL837X_MAX_PORTS || is_multicast_ether_addr(addr))
+		return -EINVAL;
+
+	rtl837x_lut_pack_mac_key(addr, vid, in);
+
+	if (add) {
+		in[1] |= ((u32)(port & 0x3) << 30);
+		in[2] = ((u32)(port >> 2) & 0x3) | (6U << 2) | BIT(16);
+		return rtl837x_lut_write_entry(priv, in);
+	}
+
+	ret = rtl837x_lut_read_mac(priv, in, out, &slot);
+	if (ret == -ENOENT)
+		return 0;
+	if (ret)
+		return ret;
+
+	return rtl837x_lut_clear_addr(priv, slot);
 }
 
 int rtl837x_fdb_dump_port(struct rtl837x_priv *priv, int port,
 			  dsa_fdb_dump_cb_t *cb, void *data)
 {
-	u16 cursor = 0;
-	int iter, ret = 0;
+	u16 cursor;
 
-	for (iter = 0; iter < 4096; iter++) {
-		u32 cmd, sts = 0, out[3] = { 0 };
+	for (cursor = 0; cursor < 4096;) {
+		u32 out[3] = { 0 };
 		unsigned char mac[ETH_ALEN];
-		bool is_static, valid;
-		u16 vid, next_addr;
+		bool is_static, ivl;
+		u16 vid, found_addr = 0;
 		u8 entry_port;
+		int ret;
 
-		mutex_lock(&priv->map_lock);
-		/* Clear stale delete bits before NEXT_UC walk (RTLPlayground fix) */
-		ret = regmap_write(priv->map_nolock, RTL837X_TABLE_L2_CTRL_REG,
-				   RTL837X_TABLE_L2_METHOD_NEXT_UC);
-		if (ret) {
-			mutex_unlock(&priv->map_lock);
+		ret = rtl837x_lut_read_next_uc(priv, cursor, out, &found_addr);
+		if (ret == -ENOENT)
+			return 0;
+		if (ret)
 			return ret;
+
+		/* Skip L3 (BIT(28)) and L2 multicast (mac[0] bit 0) entries */
+		if (!(out[1] & BIT(28)) && !((out[1] >> 8) & 0x1U)) {
+			entry_port = (u8)(((out[2] & 0x3U) << 2) |
+					  ((out[1] >> 30) & 0x3U));
+			vid = (u16)((out[1] >> 16) & 0xfffU);
+			ivl = !!(out[1] & BIT(29));
+			is_static = !!(out[2] & BIT(16));
+
+			if (entry_port == (u8)port &&
+			    !(ivl && vid_is_dsa_8021q(vid))) {
+				mac[0] = (u8)((out[1] >> 8) & 0xff);
+				mac[1] = (u8)(out[1] & 0xff);
+				mac[2] = (u8)((out[0] >> 24) & 0xff);
+				mac[3] = (u8)((out[0] >> 16) & 0xff);
+				mac[4] = (u8)((out[0] >> 8) & 0xff);
+				mac[5] = (u8)(out[0] & 0xff);
+				ret = cb(mac, ivl ? vid : 0, is_static, data);
+				if (ret)
+					return ret;
+			}
 		}
 
-		cmd = FIELD_PREP(RTL837X_TABLE_ADDR_MASK, cursor) |
-		      FIELD_PREP(RTL837X_TABLE_TYPE_MASK, RTL837X_TBL_L2_UC) |
-		      RTL837X_TABLE_EXEC;
-		ret = regmap_write(priv->map_nolock, RTL837X_TABLE_CTRL_REG,
-				   cmd);
-		if (!ret)
-			ret = regmap_read_poll_timeout(priv->map_nolock,
-						       RTL837X_TABLE_CTRL_REG,
-						       sts,
-						       !(sts & RTL837X_TABLE_EXEC),
-						       10, 10000);
-		if (!ret)
-			ret = regmap_read(priv->map_nolock,
-					  RTL837X_TABLE_L2_CTRL_REG, &cmd);
-		if (ret || !(cmd & RTL837X_TABLE_L2_HIT)) {
-			mutex_unlock(&priv->map_lock);
-			return ret;
-		}
-
-		next_addr = (u16)FIELD_GET(RTL837X_TABLE_ADDR_MASK, sts);
-		regmap_read(priv->map_nolock, RTL837X_TABLE_READ_REG(0),
-			    &out[0]);
-		regmap_read(priv->map_nolock, RTL837X_TABLE_READ_REG(1),
-			    &out[1]);
-		regmap_read(priv->map_nolock, RTL837X_TABLE_READ_REG(2),
-			    &out[2]);
-		mutex_unlock(&priv->map_lock);
-
-		valid = !!(out[1] & BIT(29));
-		entry_port = (u8)(out[2] & 0xf);
-		vid = (u16)((out[1] >> 16) & 0xfff);
-		is_static = !!(out[1] & BIT(28));
-
-		if (valid && entry_port == (u8)port && !vid_is_dsa_8021q(vid)) {
-			mac[0] = (u8)((out[1] >> 8) & 0xff);
-			mac[1] = (u8)(out[1] & 0xff);
-			mac[2] = (u8)((out[0] >> 24) & 0xff);
-			mac[3] = (u8)((out[0] >> 16) & 0xff);
-			mac[4] = (u8)((out[0] >> 8) & 0xff);
-			mac[5] = (u8)(out[0] & 0xff);
-			ret = cb(mac, vid, is_static, data);
-			if (ret)
-				return ret;
-		}
-
-		if (next_addr <= cursor)
+		if (found_addr < cursor)
 			break;
-		cursor = next_addr;
+		cursor = found_addr + 1;
 	}
 
 	return 0;
@@ -192,25 +188,37 @@ int rtl837x_mdb_modify(struct rtl837x_priv *priv, int port,
 		       const unsigned char *addr, u16 vid, bool add)
 {
 	u32 in[3] = { 0 }, out[3] = { 0 };
-	u16 mbr = 0;
+	bool existing = false;
+	u16 slot = 0, mbr = 0;
+	int ret;
 
-	in[0] = ((u32)addr[2] << 24) | ((u32)addr[3] << 16) |
-		((u32)addr[4] << 8) | (u32)addr[5];
-	in[1] = ((u32)addr[0] << 8) | (u32)addr[1] |
-		(((u32)vid & 0xfffU) << 16);
+	if (port < 0 || port >= RTL837X_MAX_PORTS ||
+	    !is_multicast_ether_addr(addr))
+		return -EINVAL;
 
-	if (rtl837x_ita_exec(priv, RTL837X_TBL_L2_MC, false, 0, in, out) == 0 &&
-	    (out[1] & BIT(29)))
-		mbr = (u16)(out[2] & 0x3ff);
+	rtl837x_lut_pack_mac_key(addr, vid, in);
+	ret = rtl837x_lut_read_mac(priv, in, out, &slot);
+	if (ret == 0) {
+		existing = true;
+		mbr = (u16)(((out[2] & 0xffU) << 2) | ((out[1] >> 30) & 0x3U));
+	} else if (ret == -ENOENT) {
+		existing = false;
+		mbr = 0;
+	} else {
+		return ret;
+	}
 
 	if (add)
 		mbr |= BIT(port) | BIT(priv->cpu_port);
 	else
 		mbr &= ~BIT(port);
 
-	in[1] |= mbr ? BIT(29) : 0;
-	in[2] = mbr;
-	return rtl837x_ita_exec(priv, RTL837X_TBL_L2_MC, true, 0, in, NULL);
+	if (!(mbr & ~BIT(priv->cpu_port)))
+		return existing ? rtl837x_lut_clear_addr(priv, slot) : 0;
+
+	in[1] |= ((u32)(mbr & 0x3U) << 30);
+	in[2] = (u32)((mbr >> 2) & 0xffU);
+	return rtl837x_lut_write_entry(priv, in);
 }
 
 void rtl837x_stp_state_set(struct rtl837x_priv *priv, int port, u8 state)

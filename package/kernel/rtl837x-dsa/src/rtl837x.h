@@ -181,22 +181,28 @@ enum rtl837x_sds_mode {
 #define RTL837X_L2_FLUSH_CTRL_REG		0x53dc
 #define RTL837X_L2_FLUSH_XID_REG		0x53e0
 
-/* ITA indirect table access engine */
+/* ITA indirect table access engine (RTL8373 SDK aligned) */
 #define RTL837X_TABLE_CTRL_REG			0x5cac
 #define RTL837X_TABLE_EXEC			BIT(0)
 #define RTL837X_TABLE_OP_WRITE			BIT(1)
 #define RTL837X_TABLE_TYPE_MASK			GENMASK(10, 8)
 #define RTL837X_TABLE_ADDR_MASK			GENMASK(28, 16)
 #define RTL837X_TABLE_L2_CTRL_REG		0x5cb0
-#define RTL837X_TABLE_L2_HIT			BIT(8)
-#define RTL837X_TABLE_L2_METHOD_NEXT_UC		0x3000
+#define RTL837X_L2_CTRL_PORT_MASK		GENMASK(22, 19)
+#define RTL837X_L2_CTRL_ENTRY_CLR		BIT(18)
+#define RTL837X_L2_CTRL_READ_MTHD_MASK		GENMASK(17, 14)
+#define RTL837X_L2_READ_MTHD_MAC		0
+#define RTL837X_L2_READ_MTHD_NEXT_UC		3
+#define RTL837X_L2_READ_MTHD_NEXT_MC		4
+#define RTL837X_L2_READ_MTHD_NEXT_UCSPA		7
+#define RTL837X_L2_CTRL_ACT_STS			BIT(12)
+#define RTL837X_L2_CTRL_TBL_ADDR_MASK		GENMASK(11, 0)
 #define RTL837X_TABLE_WRITE_REG(i)		(0x5cb8 + ((i) << 2))
 #define RTL837X_TABLE_READ_REG(i)		(0x5ccc + ((i) << 2))
 
 enum rtl837x_ita_table {
 	RTL837X_TBL_CVLAN	= 0x3,
-	RTL837X_TBL_L2_UC	= 0x4,
-	RTL837X_TBL_L2_MC	= 0x5,
+	RTL837X_TBL_L2		= 0x4,
 };
 
 /* CPU tag, MAC force & status, SMI, LED, and GPIO registers */
@@ -316,6 +322,12 @@ void rtl837x_tag_8021q_driver_unregister(void);
 /* rtl837x_mdio_reg.c */
 int rtl837x_ita_exec(struct rtl837x_priv *priv, enum rtl837x_ita_table tbl,
 		     bool write, u16 addr, u32 data_in[3], u32 data_out[3]);
+int rtl837x_lut_read_mac(struct rtl837x_priv *priv, const u32 data_in[3],
+			 u32 data_out[3], u16 *out_addr);
+int rtl837x_lut_read_next_uc(struct rtl837x_priv *priv, u16 cursor,
+			     u32 data_out[3], u16 *out_addr);
+int rtl837x_lut_write_entry(struct rtl837x_priv *priv, const u32 data_in[3]);
+int rtl837x_lut_clear_addr(struct rtl837x_priv *priv, u16 addr);
 int rtl837x_sds_reg_read(struct rtl837x_priv *priv, u8 sds, u8 page, u8 reg,
 			 u16 *val);
 int rtl837x_sds_reg_write(struct rtl837x_priv *priv, u8 sds, u8 page, u8 reg,
