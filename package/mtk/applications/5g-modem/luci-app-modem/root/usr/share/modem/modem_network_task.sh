@@ -46,16 +46,14 @@ reset_network_interface()
         # Output log
         echo "[$(date +"%Y-%m-%d %H:%M:%S")] Reset network interface ${interface_name}" >> "${MODEM_RUNDIR}/modem${modem_no}_dial.cache"
 
-        # Set static address
-	uci set network.wan.metric='2'
-	uci set network.wan6.metric='2'
+        # Set static address without mutating wired wan/wan6 metrics
         uci set network.${interface_name}.proto='static'
         uci set network.${interface_name}.ipaddr="${ipv4}"
         uci set network.${interface_name}.netmask='255.255.255.0'
         uci set network.${interface_name}.gateway="${ipv4%.*}.1"
         uci set network.${interface_name}.peerdns='0'
-	uci set network.${interface_name}.metric='1'
-	uci set network.${interface_name_ipv6}.metric='1'
+        uci set network.${interface_name}.metric='1'
+        uci -q get "network.${interface_name_ipv6}" >/dev/null 2>&1 && uci set "network.${interface_name_ipv6}.metric=1"
         uci -q del network.${interface_name}.dns
         uci add_list network.${interface_name}.dns="${ipv4_dns1}"
         uci add_list network.${interface_name}.dns="${ipv4_dns2}"
@@ -215,6 +213,31 @@ modemmanager_dial()
     ifup "${interface_name}";
 }
 
+# Check connectivity according to PDP type
+check_modem_connectivity()
+{
+    local ifdev="$1"
+    local pdp_type="$2"
+
+    case "$pdp_type" in
+        ipv4)
+            ping -c 2 -w 5 -I "$ifdev" 223.5.5.5 >/dev/null 2>&1
+            return $?
+            ;;
+        ipv6)
+            ping -6 -c 2 -w 5 -I "$ifdev" 2400:3200::1 >/dev/null 2>&1 && return 0
+            ping6 -c 2 -w 5 -I "$ifdev" 2400:3200::1 >/dev/null 2>&1
+            return $?
+            ;;
+        *)
+            ping -c 2 -w 5 -I "$ifdev" 223.5.5.5 >/dev/null 2>&1 && return 0
+            ping -6 -c 2 -w 5 -I "$ifdev" 2400:3200::1 >/dev/null 2>&1 && return 0
+            ping6 -c 2 -w 5 -I "$ifdev" 2400:3200::1 >/dev/null 2>&1
+            return $?
+            ;;
+    esac
+}
+
 # Check modem network connection
 # $1: Config ID
 # $2: Modem index
@@ -267,7 +290,8 @@ modem_network_task()
         fi
 
         # Network connection check
-	if ! ping -c 2 -w 5 -I "$interface_network" 223.5.5.5 > /dev/null 2>&1; then
+        local pdp_type=$(uci -q get modem.${config_id}.pdp_type)
+        if ! check_modem_connectivity "$interface_network" "${pdp_type:-ipv4v6}"; then
         echo "[$(date +"%Y-%m-%d %H:%M:%S")] ping failed" >> "${MODEM_RUNDIR}/modem${modem_no}_dial.cache"
 	local at_command="AT+CGPADDR=${define_connect}"
         local ipv4=$(at ${at_port} ${at_command} | grep "+CGPADDR: " | sed -n '1p' | awk -F',' '{print $2}' | sed 's/"//g')
@@ -333,11 +357,9 @@ modem_network_task()
                 ifup "${interface_name}"
                 ifup "${interface_name_ipv6}"
             }
-	    /etc/init.d/firewall restart
+            /etc/init.d/firewall reload
         fi
-	fi
-	rdisc6 eth2 &
-        ndisc6 fe80::1 eth2 &
+        fi
         sleep 5s
     done
 }

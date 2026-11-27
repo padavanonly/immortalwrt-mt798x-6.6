@@ -110,13 +110,22 @@ esac
 set_firewall()
 {
 	local interface_name="$1"
+	local idx=0
+	local zone_name net n
 
-	local num=$(uci show firewall | grep "name='wan'" | wc -l)
-	local wwan_num=$(uci -q get firewall.@zone[$num].network | grep -w "${interface_name}" | wc -l)
-	if [ "$wwan_num" = "0" ]; then
-		uci add_list firewall.@zone[$num].network="${interface_name}"
-	fi
-	uci commit firewall
+	while uci -q get "firewall.@zone[${idx}]" >/dev/null 2>&1; do
+		zone_name=$(uci -q get "firewall.@zone[${idx}].name")
+		if [ "$zone_name" = "wan" ]; then
+			net=$(uci -q get "firewall.@zone[${idx}].network")
+			for n in $net; do
+				[ "$n" = "$interface_name" ] && return 0
+			done
+			uci add_list "firewall.@zone[${idx}].network=${interface_name}"
+			uci commit firewall
+			return 0
+		fi
+		idx=$((idx + 1))
+	done
 }
 
 #Configure IPv4 network interface
@@ -133,12 +142,12 @@ set_ipv4_interface()
 	uci -q del network.${interface_name}.gateway
 	uci -q del network.${interface_name}.peerdns
 	uci -q del network.${interface_name}.dns
+	uci -q del network.${interface_name}.ifname
 
 	#Add or modify network config
 	uci set network.${interface_name}='interface'
 	uci set network.${interface_name}.proto='dhcp'
 	uci set network.${interface_name}.device="${network_interface}"
-	uci set network.${interface_name}.ifname="${network_interface}"
 	uci commit network
 
 	#Add to WAN firewall
@@ -151,17 +160,23 @@ set_ipv4_interface()
 #Configure IPv6 network interface
 # $1:Network interface name
 # $2:Network interface
+# $3:Extend prefix ('1' for raw-IP / point-to-point, '0' for L2 Ethernet-mode)
 set_ipv6_interface()
 {
 	local interface_name="$1"
 	local network_interface="$2"
+	local extend_prefix="${3:-1}"
 
 	#Add or modify network config
 	uci set network.${interface_name}='interface'
 	uci set network.${interface_name}.proto='dhcpv6'
-	uci set network.${interface_name}.extendprefix='1'
+	if [ "${extend_prefix}" = "1" ]; then
+		uci set network.${interface_name}.extendprefix='1'
+	else
+		uci -q del network.${interface_name}.extendprefix
+	fi
 	uci set network.${interface_name}.device="${network_interface}"
-	uci set network.${interface_name}.ifname="${network_interface}"
+	uci -q del network.${interface_name}.ifname
 	uci commit network
 
 	#Add to WAN firewall
@@ -175,38 +190,56 @@ set_ipv6_interface()
 # $1:IPV4Network interface name
 # $2:IPv6Network interface name
 # $3:Network interface
+# $4:Extend prefix flag
 set_ipv4v6_interface()
 {
 	local ipv4_interface_name="$1"
 	local ipv6_interface_name="$2"
 	local network_interface="$3"
+	local extend_prefix="${4:-1}"
 
 	#Configure IPv4 network interface
 	set_ipv4_interface "${ipv4_interface_name}" "${network_interface}"
 
 	#Configure IPv6 network interface
 	local network_interface_alias=$(uci -q get modem.@global[0].network_interface_alias)
-	case $network_interface_alias in
-		"0") set_ipv6_interface "${ipv6_interface_name}" "${network_interface}" ;;
-		"1") set_ipv6_interface "${ipv6_interface_name}" "@${ipv4_interface_name}" ;; #Alias
+	case "${network_interface_alias:-0}" in
+		"1") set_ipv6_interface "${ipv6_interface_name}" "@${ipv4_interface_name}" "${extend_prefix}" ;; #Alias
+		*) set_ipv6_interface "${ipv6_interface_name}" "${network_interface}" "${extend_prefix}" ;;
 	esac
 }
 
 #Set network interface
 # $1:Modem index
 # $2:Network interface
+# $3:Dial mode (optional)
 set_interface()
 {
 	local modem_no="$1"
 	local network_interface="$2"
+	local mode="$3"
+	local extend_prefix='1'
+	local if_type
+
+	case "$mode" in
+		ecm|rndis|ncm)
+			extend_prefix='0'
+			;;
+		"")
+			if [ -r "/sys/class/net/${network_interface}/type" ]; then
+				if_type=$(cat "/sys/class/net/${network_interface}/type" 2>/dev/null)
+				[ "$if_type" = "1" ] && extend_prefix='0'
+			fi
+			;;
+	esac
 
 	case $pdp_type in
 		"ipv4") set_ipv4_interface "wwan_5g_${modem_no}" "${network_interface}" ;;
-		"ipv6") set_ipv6_interface "wwan6_5g_${modem_no}" "${network_interface}" ;;
-		"ipv4v6") set_ipv4v6_interface "wwan_5g_${modem_no}" "wwan6_5g_${modem_no}" "${network_interface}" ;;
-		*) set_ipv4v6_interface "wwan_5g_${modem_no}" "wwan6_5g_${modem_no}" "${network_interface}" ;;
+		"ipv6") set_ipv6_interface "wwan6_5g_${modem_no}" "${network_interface}" "${extend_prefix}" ;;
+		"ipv4v6") set_ipv4v6_interface "wwan_5g_${modem_no}" "wwan6_5g_${modem_no}" "${network_interface}" "${extend_prefix}" ;;
+		*) set_ipv4v6_interface "wwan_5g_${modem_no}" "wwan6_5g_${modem_no}" "${network_interface}" "${extend_prefix}" ;;
 	esac
-	/etc/init.d/firewall restart
+	/etc/init.d/firewall reload
 }
 
 #SetQuectel modemMACAddress
@@ -668,7 +701,7 @@ dial()
 		#GetNetwork interface
 		local network_interface=$(uci -q get modem.modem${modem_no}.network_interface)
 		#Set network interface
-		set_interface "${modem_no}" "${network_interface}"
+		set_interface "${modem_no}" "${network_interface}" "${mode}"
 	else
 		local config_id=$(awk -v network="${network}" -F',' '!/^#/ && $0 ~ network { print $2 }' "${MODEM_RUN_CONFIG}")
 		#thisMobile networkalready exists, and already has otherDial configrunning
