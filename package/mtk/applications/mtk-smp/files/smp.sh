@@ -95,9 +95,9 @@ MT7987_whnat()
 		CPU3_AFFINITY="$eth_rx3"
 
 		CPU0_RPS=""
-		CPU1_RPS="$ethif1 $ethif2"
-		CPU2_RPS="$ethif1 $ethif2 $wifi1 $wifi2 $wifi1_apcli0 $wifi2_apcli0"
-		CPU3_RPS="$ethif1 $ethif2 $wifi1 $wifi2 $wifi1_apcli0 $wifi2_apcli0"
+		CPU1_RPS="$ethif1 $ethif2 $ethif3"
+		CPU2_RPS="$ethif1 $ethif2 $ethif3 $wifi1 $wifi2 $wifi1_apcli0 $wifi2_apcli0"
+		CPU3_RPS="$ethif1 $ethif2 $ethif3 $wifi1 $wifi2 $wifi1_apcli0 $wifi2_apcli0"
 	fi
 }
 
@@ -120,11 +120,11 @@ MT7990_whnat()
 	if [ -d "/proc/warp_ctrl/warp0" ]; then
 		wifi1_irq=237
 		wifi2_irq=238
-		wifi3_irq=
+		wifi3_irq=302
 	else
-        	wifi1_irq=237
-        	wifi2_irq=238
-        	wifi3_irq=
+		wifi1_irq=237
+		wifi2_irq=238
+		wifi3_irq=302
 	fi
 
 	# Please update the CPU binding in each cases.
@@ -942,11 +942,11 @@ get_virtual_irq()
 {
 	PHY_POS=`expr $NUM_OF_CPU + 3` #physical irq # position in /proc/interrups may vary with the number of CPU up
 	target_phy_irq=$1
-	cat /proc/interrupts | sed 's/:/ /g'| awk '$1 ~ /^[0-9]+$/' | while read line 
+	awk '$1 ~ /^[0-9]+$/ && $0 ~ /GICv[23]/' /proc/interrupts | sed 's/:/ /g' | while read line
 	do
 		set -- $line
 		phy_irq=$(eval "echo \$$PHY_POS")
-		if [ $phy_irq == $target_phy_irq ]; then 
+		if [ "$phy_irq" = "$target_phy_irq" ]; then
 			echo $1
 			return
 		fi
@@ -1037,7 +1037,7 @@ set_smp_affinity()
 			cpu_bit=$((2 ** $num))
 			virq=$(get_virtual_irq $i)
 			dbg2 "irq p2v $i --> $virq"
-			if [ ! -z $virq ]; then
+			if [ -n "$virq" ]; then
 				dbg "echo $cpu_bit > /proc/irq/$virq/smp_affinity"
 				echo $cpu_bit > /proc/irq/$virq/smp_affinity
 			fi
