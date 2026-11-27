@@ -174,10 +174,25 @@ get_turboacc_bind_rate() {
 	echo "$rate"
 }
 
-hnat_stop() {
-	if [ ! -d "$HNAT_DIR" ]; then
-		mkdir -p "$HNAT_DIR" || { echo "eqos: failed to mkdir $HNAT_DIR" >&2; return 1; }
+with_hnat_lock() {
+	local lock_file="${HNAT_QDMA_LOCK:-/var/lock/mtk-hnat-qdma.lock}"
+	local lock_dir
+	lock_dir=$(dirname "$lock_file")
+	if command -v flock >/dev/null 2>&1 && \
+	   mkdir -p "$lock_dir" 2>/dev/null && \
+	   touch "$lock_file" 2>/dev/null && \
+	   [ -w "$lock_file" ]; then
+		(
+			flock -x 9 || exit 1
+			"$@"
+		) 9>"$lock_file"
+	else
+		"$@"
 	fi
+}
+
+hnat_stop() {
+	[ -d "$HNAT_DIR" ] || return 0
 	local bind_rate
 	bind_rate=$(get_turboacc_bind_rate)
 	write_hnat_node "${HNAT_DIR}/qos_toggle" "0" || return 1
@@ -197,9 +212,7 @@ hnat_stop() {
 }
 
 hnat_start_initial() {
-	if [ ! -d "$HNAT_DIR" ]; then
-		mkdir -p "$HNAT_DIR" || { echo "eqos: failed to mkdir $HNAT_DIR" >&2; return 1; }
-	fi
+	[ -d "$HNAT_DIR" ] || return 0
 	local bind_rate
 	bind_rate=$(get_turboacc_bind_rate)
 	write_hnat_node "${HNAT_DIR}/qos_toggle" "1" || return 1
@@ -212,65 +225,75 @@ hnat_start_initial() {
 	return 0
 }
 
+eqos_dispatch() {
+	case "$1" in
+		"stop")
+			stop_qos || exit 1
+			hnat_stop || exit 1
+		;;
+		"start")
+			stop_qos || exit 1
+			start_qos "$2" "$3" || exit 1
+			hnat_start_initial || exit 1
+			if [ -d "$HNAT_DIR" ]; then
+				write_hnat_node "${HNAT_DIR}/qdma_sch2" "1 wrr $(($3 * 1000))" || exit 1
+				write_hnat_node "${HNAT_DIR}/qdma_sch3" "1 wrr $(($2 * 1000))" || exit 1
+			fi
+		;;
+		"add")
+			ip="$2"
+			dl="${3:-0}"
+			up="${4:-0}"
+			comment="$5"
+			macaddr="$6"
+			interface="$7"
+			explicit_slot="$8"
+			cnt=$("$TC" class show dev "$dev" 2>/dev/null | wc -l)
+
+			if [ -n "$explicit_slot" ]; then
+				id="$explicit_slot"
+			elif [ -n "$ip" ]; then
+				id="$(find_available_index "$ip")" || exit 1
+			elif [ -n "$macaddr" ]; then
+				id="$(find_available_index "$macaddr")" || exit 1
+			else
+				id=0
+			fi
+			idpair=$((id + 32))
+			if [ -d "$HNAT_DIR" ] && [ "$id" -ge 1 ] && [ "$id" -lt 32 ]; then
+				if [ "$up" -ne 0 ]; then
+					write_hnat_node "${HNAT_DIR}/qdma_txq${id}" "2 0 0 1 ${up} 4 1" || exit 1
+				fi
+				if [ "$dl" -ne 0 ]; then
+					write_hnat_node "${HNAT_DIR}/qdma_txq${idpair}" "3 0 0 1 ${dl} 4 1" || exit 1
+				fi
+			fi
+			if [ "$id" -gt 31 ]; then
+				"$TC" class add dev "$dev" parent 1:1 classid "1:1${cnt}" htb rate "${dl}kbit" ceil "${dl}kbit" || { echo "eqos: failed to add tc class on $dev" >&2; exit 1; }
+				"$TC" filter add dev "$dev" parent 1:0 protocol ip u32 match ip dst "$ip" flowid "1:1${cnt}" || { echo "eqos: failed to add tc filter on $dev" >&2; exit 1; }
+
+				"$TC" class add dev "${dev}-ifb" parent 1:1 classid "1:1${cnt}" htb rate "${up}kbit" ceil "${up}kbit" || { echo "eqos: failed to add tc class on ${dev}-ifb" >&2; exit 1; }
+				"$TC" filter add dev "${dev}-ifb" parent 1:0 protocol ip u32 match ip src "$ip" flowid "1:1${cnt}" || { echo "eqos: failed to add tc filter on ${dev}-ifb" >&2; exit 1; }
+			fi
+		;;
+		*)
+			echo "Usage: $0 <command> [options]"
+			echo "Commands:"
+			echo "  start dl_rate up_rate       #Total bandwidth (Mbit/s)"
+			echo "  stop"
+			echo "  add ip dl_rate up_rate      #Limiting the bandwidth of a single IP (kbit/s)"
+			echo "Example:"
+			echo "  $0 start 30 20              # Total bandwidth: down 30Mbit/s up 20Mbit/s"
+			echo "  $0 add 192.168.22.12 10 2   # down 10kbit/s  up 2kbit/s"
+		;;
+	esac
+}
+
 case "$1" in
-	"stop")
-		stop_qos || exit 1
-		hnat_stop || exit 1
-	;;
-	"start")
-		stop_qos || exit 1
-		start_qos "$2" "$3" || exit 1
-		hnat_start_initial || exit 1
-		write_hnat_node "${HNAT_DIR}/qdma_sch2" "1 wrr $(($3 * 1000))" || exit 1
-		write_hnat_node "${HNAT_DIR}/qdma_sch3" "1 wrr $(($2 * 1000))" || exit 1
-	;;
-	"add")
-		ip="$2"
-		dl="${3:-0}"
-		up="${4:-0}"
-		comment="$5"
-		macaddr="$6"
-		interface="$7"
-		explicit_slot="$8"
-		cnt=$("$TC" class show dev "$dev" 2>/dev/null | wc -l)
-
-		if [ -n "$explicit_slot" ]; then
-			id="$explicit_slot"
-		elif [ -n "$ip" ]; then
-			id="$(find_available_index "$ip")" || exit 1
-		elif [ -n "$macaddr" ]; then
-			id="$(find_available_index "$macaddr")" || exit 1
-		else
-			id=0
-		fi
-		idpair=$((id + 32))
-		if [ ! -d "$HNAT_DIR" ]; then
-			mkdir -p "$HNAT_DIR" || { echo "eqos: failed to mkdir $HNAT_DIR" >&2; exit 1; }
-		fi
-		if [ "$id" -ge 1 ] && [ "$id" -lt 32 ]; then
-			if [ "$up" -ne 0 ]; then
-				write_hnat_node "${HNAT_DIR}/qdma_txq${id}" "2 0 0 1 ${up} 4 1" || exit 1
-			fi
-			if [ "$dl" -ne 0 ]; then
-				write_hnat_node "${HNAT_DIR}/qdma_txq${idpair}" "3 0 0 1 ${dl} 4 1" || exit 1
-			fi
-		fi
-		if [ "$id" -gt 31 ]; then
-			"$TC" class add dev "$dev" parent 1:1 classid "1:1${cnt}" htb rate "${dl}kbit" ceil "${dl}kbit" || { echo "eqos: failed to add tc class on $dev" >&2; exit 1; }
-			"$TC" filter add dev "$dev" parent 1:0 protocol ip u32 match ip dst "$ip" flowid "1:1${cnt}" || { echo "eqos: failed to add tc filter on $dev" >&2; exit 1; }
-
-			"$TC" class add dev "${dev}-ifb" parent 1:1 classid "1:1${cnt}" htb rate "${up}kbit" ceil "${up}kbit" || { echo "eqos: failed to add tc class on ${dev}-ifb" >&2; exit 1; }
-			"$TC" filter add dev "${dev}-ifb" parent 1:0 protocol ip u32 match ip src "$ip" flowid "1:1${cnt}" || { echo "eqos: failed to add tc filter on ${dev}-ifb" >&2; exit 1; }
-		fi
+	stop|start|add)
+		with_hnat_lock eqos_dispatch "$@" || exit $?
 	;;
 	*)
-		echo "Usage: $0 <command> [options]"
-		echo "Commands:"
-		echo "  start dl_rate up_rate       #Total bandwidth (Mbit/s)"
-		echo "  stop"
-		echo "  add ip dl_rate up_rate      #Limiting the bandwidth of a single IP (kbit/s)"
-		echo "Example:"
-		echo "  $0 start 30 20              # Total bandwidth: down 30Mbit/s up 20Mbit/s"
-		echo "  $0 add 192.168.22.12 10 2   # down 10kbit/s  up 2kbit/s"
+		eqos_dispatch "$@"
 	;;
 esac

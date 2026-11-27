@@ -1060,24 +1060,52 @@ do_status() {
 	[ -r "$PCE_DIR/cls_entry" ] && printf -- '--- pce cls_entry (24..31) ---\n' && grep -A 3 -E '^CLS Entry(2[4-9]|3[01])' "$PCE_DIR/cls_entry"
 }
 
+with_hnat_lock() {
+	local lock_file="${HNAT_QDMA_LOCK:-/var/lock/mtk-hnat-qdma.lock}"
+	local lock_dir
+	lock_dir="$(dirname "$lock_file")"
+	if command -v flock >/dev/null 2>&1 && \
+	   mkdir -p "$lock_dir" 2>/dev/null && \
+	   touch "$lock_file" 2>/dev/null && \
+	   [ -w "$lock_file" ]; then
+		(
+			flock -x 9 || exit 1
+			"$@"
+		) 9>"$lock_file"
+	else
+		"$@"
+	fi
+}
+
+mtk_qos_dispatch() {
+	case "$1" in
+		start|apply|reload)
+			do_start
+			;;
+		sync)
+			do_sync
+			;;
+		stop)
+			do_stop
+			;;
+		json)
+			do_json
+			;;
+		status)
+			do_status
+			;;
+		*)
+			printf 'Usage: %s {start|stop|reload|apply|sync|status|json}\n' "$0" >&2
+			exit 1
+			;;
+	esac
+}
+
 case "${1:-status}" in
-	start|apply|reload)
-		do_start
-		;;
-	sync)
-		do_sync
-		;;
-	stop)
-		do_stop
-		;;
-	json)
-		do_json
-		;;
-	status)
-		do_status
+	start|apply|reload|sync|stop)
+		with_hnat_lock mtk_qos_dispatch "${1:-status}"
 		;;
 	*)
-		printf 'Usage: %s {start|stop|reload|apply|sync|status|json}\n' "$0" >&2
-		exit 1
+		mtk_qos_dispatch "${1:-status}"
 		;;
 esac
