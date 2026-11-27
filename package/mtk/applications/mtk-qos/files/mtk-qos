@@ -269,9 +269,40 @@ reset_all_qdma() {
 	done
 }
 
+MTK_QOS_SOC="unknown"
+MTK_QOS_NETSYS_VER=3
+MTK_QOS_MAX_RATE_KBPS=10000000
+
+detect_soc_caps() {
+	MTK_QOS_SOC="unknown"
+	MTK_QOS_NETSYS_VER=3
+	MTK_QOS_MAX_RATE_KBPS=10000000
+	if [ -r "$DT_COMPAT" ]; then
+		local compat
+		compat="$(tr '\0' '\n' < "$DT_COMPAT" 2>/dev/null)"
+		if printf '%s\n' "$compat" | grep -q '^mediatek,mt7981'; then
+			MTK_QOS_SOC="mt7981"
+			MTK_QOS_NETSYS_VER=2
+			MTK_QOS_MAX_RATE_KBPS=2500000
+		elif printf '%s\n' "$compat" | grep -q '^mediatek,mt7986'; then
+			MTK_QOS_SOC="mt7986"
+			MTK_QOS_NETSYS_VER=2
+			MTK_QOS_MAX_RATE_KBPS=2500000
+		elif printf '%s\n' "$compat" | grep -q '^mediatek,mt7987'; then
+			MTK_QOS_SOC="mt7987"
+			MTK_QOS_NETSYS_VER=3
+			MTK_QOS_MAX_RATE_KBPS=10000000
+		elif printf '%s\n' "$compat" | grep -q '^mediatek,mt7988'; then
+			MTK_QOS_SOC="mt7988"
+			MTK_QOS_NETSYS_VER=3
+			MTK_QOS_MAX_RATE_KBPS=10000000
+		fi
+	fi
+}
+
 soc_supports_pce() {
 	if [ -r "$DT_COMPAT" ]; then
-		if tr '\0' '\n' < "$DT_COMPAT" 2>/dev/null | grep -q '^mediatek,mt7987'; then
+		if tr '\0' '\n' < "$DT_COMPAT" 2>/dev/null | grep -qE '^mediatek,mt798[167]'; then
 			return 1
 		fi
 		if tr '\0' '\n' < "$DT_COMPAT" 2>/dev/null | grep -q '^mediatek,mt7988'; then
@@ -493,8 +524,9 @@ load_config() {
 }
 
 validate_config() {
-	in_range "$CFG_DL" 0 10000000 || { log_err "invalid download_kbps: $CFG_DL"; return 1; }
-	in_range "$CFG_UL" 0 10000000 || { log_err "invalid upload_kbps: $CFG_UL"; return 1; }
+	detect_soc_caps
+	in_range "$CFG_DL" 0 "$MTK_QOS_MAX_RATE_KBPS" || { log_err "invalid download_kbps: $CFG_DL (max $MTK_QOS_MAX_RATE_KBPS)"; return 1; }
+	in_range "$CFG_UL" 0 "$MTK_QOS_MAX_RATE_KBPS" || { log_err "invalid upload_kbps: $CFG_UL (max $MTK_QOS_MAX_RATE_KBPS)"; return 1; }
 	in_range "$CFG_OVERHEAD" 0 128 || { log_err "invalid overhead: $CFG_OVERHEAD"; return 1; }
 	in_range "$CFG_FAST_BIND" 1 30 || { log_err "invalid fast_bind_pkt: $CFG_FAST_BIND"; return 1; }
 	in_range "$CFG_RT_PCT" 5 100 || { log_err "invalid realtime_pct: $CFG_RT_PCT"; return 1; }
@@ -519,17 +551,26 @@ program_eqos_queues() {
 	local ul_eff="$1" dl_eff="$2" slots_tsv="$RUN_DIR/eqos_slots.tsv"
 	local seen_ul=" " seen_dl=" " slot ul_r dl_r max_c ip mac cmt s cap_r
 
+	detect_soc_caps
 	if [ -r "$slots_tsv" ]; then
 		while IFS='|' read -r slot ul_r dl_r max_c ip mac cmt; do
 			is_uint "$slot" || continue
 			[ "$slot" -ge 1 ] && [ "$slot" -le 15 ] || continue
 			if is_uint "$ul_r" && [ "$ul_r" -gt 0 ]; then
+				if [ "$ul_r" -gt "$MTK_QOS_MAX_RATE_KBPS" ]; then
+					log_err "invalid per-host upload_kbps: $ul_r exceeds platform max $MTK_QOS_MAX_RATE_KBPS"
+					return 1
+				fi
 				cap_r="$ul_r"
 				[ "$ul_eff" -gt 0 ] && [ "$cap_r" -gt "$ul_eff" ] && cap_r="$ul_eff"
 				qdma_txq_write_required "$slot" "2 0 0 1 $cap_r 4 4" || return 1
 				seen_ul="${seen_ul}${slot} "
 			fi
 			if is_uint "$dl_r" && [ "$dl_r" -gt 0 ]; then
+				if [ "$dl_r" -gt "$MTK_QOS_MAX_RATE_KBPS" ]; then
+					log_err "invalid per-host download_kbps: $dl_r exceeds platform max $MTK_QOS_MAX_RATE_KBPS"
+					return 1
+				fi
 				cap_r="$dl_r"
 				[ "$dl_eff" -gt 0 ] && [ "$cap_r" -gt "$dl_eff" ] && cap_r="$dl_eff"
 				qdma_txq_write_required "$((32 + slot))" "3 0 0 1 $cap_r 4 4" || return 1
@@ -646,6 +687,7 @@ apply_cake_fallback() {
 
 do_stop() {
 	local prev_devs cur_devs prev_cake restore_bind
+	detect_soc_caps
 	load_config
 	prev_devs="$(read_state_var wan_devs)"
 	prev_cake="$(read_state_var cake_dev)"
@@ -681,6 +723,7 @@ do_start_impl() {
 		return 1
 	fi
 
+	detect_soc_caps
 	load_config
 	if [ "$CFG_ENABLED" != "1" ]; then
 		do_stop
@@ -822,6 +865,7 @@ do_sync() {
 		return 1
 	fi
 
+	detect_soc_caps
 	load_config
 	st_active="$(read_state_var active)"
 	if [ "$CFG_ENABLED" != "1" ]; then
@@ -946,6 +990,7 @@ do_json() {
 	local u_eqos u_rt u_fair u_vid u_p2p d_eqos d_rt d_fair d_vid d_p2p
 	local slots_json="" slot ul_r dl_r max_c ip mac cmt
 
+	detect_soc_caps
 	load_config
 	wan_devs="$(detect_wan_devs "$CFG_IFACE")"
 	primary_wan="$(printf '%s' "$wan_devs" | awk '{print $1}')"
@@ -1036,7 +1081,8 @@ do_json() {
 		done < "$RUN_DIR/eqos_slots.tsv"
 	fi
 
-	printf '{"enabled":%d,"active":%d,"conflict":%d,"mode":"%s","last_apply":"%s","wan_kind":"%s","wan_dev":"%s","wan_devs":"%s","download_kbps":%d,"upload_kbps":%d,"hook_toggle":%d,"qos_toggle":%d,"sqm_toggle":%d,"dpi_enabled":%d,"fast_bind_pkt":%d,"ppe_bound":%s,"ppe_total":%d,"pce":{"supported":%d,"loaded":%d,"active_cls":%d},"wed_present":%d,"sch2":{"enabled":%d,"alg":"%s","rate":%d},"sch3":{"enabled":%d,"alg":"%s","rate":%d},"dpi_stats":{"realtime_pkts":%s,"fair_pkts":%s,"video_pkts":%s,"p2p_pkts":%s,"eqos_flows":%s},"queues":{"ul_eqos":[%s],"ul_rt":[%s],"ul_fair":[%s],"ul_video":[%s],"ul_p2p":[%s],"dl_eqos":[%s],"dl_rt":[%s],"dl_fair":[%s],"dl_video":[%s],"dl_p2p":[%s]},"eqos_slots":[%s],"cake":"%s"}\n' \
+	printf '{"soc":"%s","netsys_ver":%d,"max_rate_kbps":%d,"enabled":%d,"active":%d,"conflict":%d,"mode":"%s","last_apply":"%s","wan_kind":"%s","wan_dev":"%s","wan_devs":"%s","download_kbps":%d,"upload_kbps":%d,"hook_toggle":%d,"qos_toggle":%d,"sqm_toggle":%d,"dpi_enabled":%d,"fast_bind_pkt":%d,"ppe_bound":%s,"ppe_total":%d,"pce":{"supported":%d,"loaded":%d,"active_cls":%d},"wed_present":%d,"sch2":{"enabled":%d,"alg":"%s","rate":%d},"sch3":{"enabled":%d,"alg":"%s","rate":%d},"dpi_stats":{"realtime_pkts":%s,"fair_pkts":%s,"video_pkts":%s,"p2p_pkts":%s,"eqos_flows":%s},"queues":{"ul_eqos":[%s],"ul_rt":[%s],"ul_fair":[%s],"ul_video":[%s],"ul_p2p":[%s],"dl_eqos":[%s],"dl_rt":[%s],"dl_fair":[%s],"dl_video":[%s],"dl_p2p":[%s]},"eqos_slots":[%s],"cake":"%s"}\n' \
+		"$(json_escape "$MTK_QOS_SOC")" "$MTK_QOS_NETSYS_VER" "$MTK_QOS_MAX_RATE_KBPS" \
 		"$([ "$CFG_ENABLED" = "1" ] && echo 1 || echo 0)" \
 		"$st_active" "$conflict_flag" \
 		"$(json_escape "$st_mode")" "$(json_escape "$last_apply")" "$(json_escape "$wan_kind")" \

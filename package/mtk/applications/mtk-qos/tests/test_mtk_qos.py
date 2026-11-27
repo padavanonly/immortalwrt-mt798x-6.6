@@ -558,6 +558,44 @@ class MtkQosTests(unittest.TestCase):
             self.assertEqual(r2.returncode, 0)
             self.assertEqual(called.read_text().strip(), "sync")
 
+    def test_netsys_v2_mt7981_mt7986_rate_ceiling_and_json(self):
+        for compat_bytes, exp_soc in (
+            (b"mediatek,mt7986a-rfb\x00mediatek,mt7986\x00", "mt7986"),
+            (b"mediatek,mt7981b-rfb\x00mediatek,mt7981\x00", "mt7981"),
+        ):
+            with self.subTest(soc=exp_soc), tempfile.TemporaryDirectory() as td:
+                env = FakeSysEnv(Path(td))
+                env.dt_compat.write_bytes(compat_bytes)
+                (env.pce_dir / "cls_entry").unlink()
+
+                env.uci_kv["mtk_qos.global.download_kbps"] = "2500000"
+                env.uci_kv["mtk_qos.global.upload_kbps"] = "2500000"
+                env.uci_kv["mtk_qos.global.overhead"] = "0"
+                ok_res = env.run("start")
+                self.assertEqual(ok_res.returncode, 0, ok_res.stderr)
+
+                st = json.loads(env.run("json").stdout)
+                self.assertEqual(st["soc"], exp_soc)
+                self.assertEqual(st["netsys_ver"], 2)
+                self.assertEqual(st["max_rate_kbps"], 2500000)
+                self.assertEqual(st["pce"]["supported"], 0)
+
+                env.uci_kv["mtk_qos.global.download_kbps"] = "3000000"
+                bad_global = env.run("start")
+                self.assertNotEqual(bad_global.returncode, 0)
+                self.assertIn("invalid download_kbps", bad_global.stderr)
+
+                env.uci_kv["mtk_qos.global.download_kbps"] = "0"
+                env.uci_kv["mtk_qos.global.upload_kbps"] = "0"
+                env.uci_kv.update({
+                    "mtk_qos.dev1.enabled": "1",
+                    "mtk_qos.dev1.ip": "192.168.59.50",
+                    "mtk_qos.dev1.upload_kbps": "3000000",
+                })
+                bad_host = env.run("start")
+                self.assertNotEqual(bad_host.returncode, 0)
+                self.assertIn("exceeds platform max 2500000", bad_host.stderr)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
