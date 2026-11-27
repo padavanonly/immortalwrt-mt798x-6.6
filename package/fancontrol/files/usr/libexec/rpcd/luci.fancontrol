@@ -492,11 +492,11 @@ function wait_ready_locked(generation, fan) {
 		    `${st_inst.pid}` != ready_pid || !fc.is_confirmed_worker_pid(ready_pid))
 			continue;
 
-		let tm_mode = fc.readfile_trim('/sys/class/thermal/thermal_zone0/mode');
+		let tm_dis = fc.fan_thermal_trips_disabled(fan);
 		let cur_pwm = fc.read_fan_logical(fan, null);
 		let pwm_ok = fan.writable_only ? true : (cur_pwm != null && cur_pwm >= 0 && cur_pwm <= 255);
 
-		if (tm_mode == 'disabled' && pwm_ok)
+		if (tm_dis && pwm_ok)
 			return { ready: true, pwm: cur_pwm };
 	}
 	return { ready: false, pwm: null };
@@ -509,24 +509,24 @@ function latch_emergency_full_speed_locked(fan, cfg) {
 		if (d.ok)
 			fan = d;
 	}
-	let ok_dis = fc.write_verified('/sys/class/thermal/thermal_zone0/mode', 'disabled\n');
+	let ok_dis = fc.disable_fan_thermal_trips(fan);
 	if (fan && fan.enable_path)
 		fc.write_verified(fan.enable_path, '1\n');
 	let ok_pwm = (fan && fan.ok) ? fc.write_fan_logical(fan, 255) : false;
-	let ok_en = fc.write_verified('/sys/class/thermal/thermal_zone0/mode', 'enabled\n');
+	let ok_en = fc.restore_fan_thermal_trips(fan);
 	return { ok_tm: ok_dis && ok_en, ok_pwm: ok_pwm };
 }
 
 function apply_manual_locked(cfg, target_pwm) {
 	let fan = fc.discover_fan(cfg);
-	if (!fan.ok || !fc.check_thermal_rw() || fc.read_cpu_temp_mC() == null)
+	if (!fan.ok || !fc.check_thermal_rw(fan) || fc.read_cpu_temp_mC() == null)
 		return { ok: false, error: fan.error || 'Hardware or thermal sensor validation failed' };
 
 	if (!fc.write_fan_logical(fan, target_pwm))
 		return { ok: false, error: 'Failed to write initial target PWM' };
 
-	if (!fc.write_verified('/sys/class/thermal/thermal_zone0/mode', 'disabled\n'))
-		return { ok: false, error: 'Failed to disable kernel thermal mode' };
+	if (!fc.disable_fan_thermal_trips(fan))
+		return { ok: false, error: 'Failed to disable kernel fan thermal trips' };
 
 	if (fan.enable_path) {
 		if (!fc.write_verified(fan.enable_path, '1\n'))
@@ -560,16 +560,11 @@ function apply_manual_locked(cfg, target_pwm) {
 
 function apply_kernel_locked(cfg) {
 	let fan = fc.discover_fan(cfg);
-	if (!fc.check_thermal_rw())
-		return { ok: false, error: 'Kernel thermal mode sysfs is not writable' };
+	if (!fc.check_thermal_rw(fan))
+		return { ok: false, error: 'Kernel thermal sysfs is not writable' };
 
-	if (!fc.write_verified('/sys/class/thermal/thermal_zone0/mode', 'enabled\n'))
-		return { ok: false, error: 'Failed to enable kernel thermal control' };
-
-	if (fan.ok && fan.enable_path) {
-		if (!fc.write_verified(fan.enable_path, '2\n'))
-			return { ok: false, error: 'Failed to set pwm1_enable to automatic kernel control' };
-	}
+	if (!fc.restore_fan_thermal_trips(fan))
+		return { ok: false, error: 'Failed to restore kernel fan thermal trips' };
 
 	if (!fc.write_atomic_verified(fc.CONFIG_PATH, fc.format_config(cfg)))
 		return { ok: false, error: 'Failed to persist /etc/config/fancontrol' };
@@ -598,7 +593,7 @@ function restore_smart_locked(cfg, fan) {
 	if (!fan || !fan.ok)
 		fan = fc.discover_fan(cfg);
 	if (!fan.ok) {
-		fc.write_verified('/sys/class/thermal/thermal_zone0/mode', 'enabled\n');
+		fc.restore_fan_thermal_trips(null);
 		return false;
 	}
 
@@ -627,7 +622,7 @@ function restore_snapshot_locked(snap) {
 		return recovery_failed_locked('worker_stop_timeout');
 
 	let restore_ok = true;
-	let tm_en_ok = fc.write_verified('/sys/class/thermal/thermal_zone0/mode', 'enabled\n');
+	let tm_en_ok = fc.restore_fan_thermal_trips(null);
 
 	let cfg_ok = true;
 	if (!fc.restore_file_or_unlink(fc.CONFIG_PATH, snap.old_config))
@@ -642,19 +637,18 @@ function restore_snapshot_locked(snap) {
 	}
 
 	let prev_mode = old_cfg.mode || 'smart';
+	let prev_trips_disabled = (snap.old_thermal_disabled == true || snap.old_thermal_mode == 'disabled');
 	let pwm_restore_required = (prev_mode == 'smart' && snap.was_worker_running) ||
-				   (prev_mode != 'smart' && prev_mode != 'kernel' && snap.old_thermal_mode == 'disabled');
+				   (prev_mode != 'smart' && prev_mode != 'kernel' && prev_trips_disabled);
 	let fan = fc.discover_fan(old_cfg);
 
 	if (pwm_restore_required && !fan.ok) {
-		fc.write_verified('/sys/class/thermal/thermal_zone0/mode', 'enabled\n');
+		fc.restore_fan_thermal_trips(null);
 		return recovery_failed_locked('fan_hardware_unavailable');
 	}
 
 	if (prev_mode == 'kernel') {
 		if (!tm_en_ok)
-			restore_ok = false;
-		if (fan.ok && fan.enable_path && !fc.write_verified(fan.enable_path, '2\n'))
 			restore_ok = false;
 		if (!fc.restore_file_or_unlink(fc.READY_PATH, snap.old_ready))
 			restore_ok = false;
@@ -664,7 +658,7 @@ function restore_snapshot_locked(snap) {
 	else if (prev_mode != 'smart') {
 		fc.unlink_safe(fc.PID_PATH);
 		fc.unlink_safe(fc.OWNER_PATH);
-		if (snap.old_thermal_mode == 'disabled') {
+		if (prev_trips_disabled) {
 			let old_raw = (snap.old_raw_pwm != null) ? trim(`${snap.old_raw_pwm}`) : '';
 			if (!match(old_raw, /^-?\d+$/)) {
 				latch_emergency_full_speed_locked(fan, old_cfg);
@@ -672,7 +666,7 @@ function restore_snapshot_locked(snap) {
 				return recovery_failed_locked('invalid_snapshot_pwm');
 			}
 			let ok_init = fc.write_fan_raw_exact(fan, int(old_raw));
-			let ok_tm = fc.write_verified('/sys/class/thermal/thermal_zone0/mode', 'disabled\n');
+			let ok_tm = fc.disable_fan_thermal_trips(fan);
 			let ok_en = !fan.enable_path || fc.write_verified(fan.enable_path, '1\n');
 			let ok_rb = ok_init && fc.write_fan_raw_exact(fan, int(old_raw));
 			if (ok_tm && ok_en && ok_rb) {
@@ -688,8 +682,6 @@ function restore_snapshot_locked(snap) {
 		else {
 			if (!tm_en_ok)
 				restore_ok = false;
-			if (fan.ok && fan.enable_path && !fc.write_verified(fan.enable_path, '2\n'))
-				restore_ok = false;
 			if (!fc.unlink_verified(fc.READY_PATH))
 				restore_ok = false;
 		}
@@ -703,8 +695,6 @@ function restore_snapshot_locked(snap) {
 			restore_ok = false;
 		fc.unlink_safe(fc.PID_PATH);
 		fc.unlink_safe(fc.OWNER_PATH);
-		if (fan.ok && fan.enable_path && !fc.write_verified(fan.enable_path, '2\n'))
-			restore_ok = false;
 		if (!fc.unlink_verified(fc.READY_PATH))
 			restore_ok = false;
 	}
@@ -776,6 +766,7 @@ function capture_snapshot_locked(cfg) {
 		old_wps: fs.readfile(fc.rpath(fc.WPS_ACTIVE_PATH)),
 		old_ready: fs.readfile(fc.rpath(fc.READY_PATH)),
 		old_thermal_mode: fc.readfile_trim('/sys/class/thermal/thermal_zone0/mode'),
+		old_thermal_disabled: fan.ok ? fc.fan_thermal_trips_disabled(fan) : false,
 		old_pid: old_pid,
 		was_worker_running: pid_alive || owner_alive || st.present,
 		old_raw_pwm: (old_raw != null) ? `${old_raw}` : null
@@ -821,7 +812,7 @@ function rollback_policy_transaction_locked(snapshot, err_msg) {
 
 function apply_cfg_state_locked(next_cfg) {
 	let fan = fc.discover_fan(next_cfg);
-	if (next_cfg.mode != 'kernel' && (!fan.ok || !fc.check_thermal_rw() || fc.read_cpu_temp_mC() == null))
+	if (next_cfg.mode != 'kernel' && (!fan.ok || !fc.check_thermal_rw(fan) || fc.read_cpu_temp_mC() == null))
 		return { code: 1, error: fan.error || 'Hardware or thermal sensor validation failed' };
 
 	if (!stop_worker_locked()) {
@@ -966,7 +957,7 @@ function start_service_locked() {
 	fc.unlink_safe(fc.OWNER_PATH);
 
 	let fan = fc.discover_fan(cfg);
-	if (!fan.ok || !fc.check_thermal_rw() || fc.read_cpu_temp_mC() == null) {
+	if (!fan.ok || !fc.check_thermal_rw(fan) || fc.read_cpu_temp_mC() == null) {
 		latch_emergency_full_speed_locked(fan, cfg);
 		return { code: 1, error: fan.error || 'Hardware or thermal sensor validation failed' };
 	}
@@ -991,17 +982,14 @@ function start_service_locked() {
 function stop_service_locked() {
 	let cfg = fc.load_config().cfg;
 	let stopped = stop_worker_locked();
-	let thermal_ok = fc.write_verified('/sys/class/thermal/thermal_zone0/mode', 'enabled\n');
 	let fan = fc.discover_fan(cfg);
-	let pwm_ok = true;
-	if (fan.ok && fan.enable_path)
-		pwm_ok = fc.write_verified(fan.enable_path, '2\n');
+	let thermal_ok = fc.restore_fan_thermal_trips(fan);
 
-	if (stopped && thermal_ok && pwm_ok) {
+	if (stopped && thermal_ok) {
 		fc.unlink_safe(fc.ERROR_PATH);
 		return { code: 0, error: null };
 	}
-	if (!thermal_ok || !pwm_ok)
+	if (!thermal_ok)
 		latch_emergency_full_speed_locked(fan, cfg);
 
 	let err_code = !stopped ? 'worker_stop_failed\n' : 'thermal_restore_failed\n';
