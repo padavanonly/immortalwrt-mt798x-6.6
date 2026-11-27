@@ -7,10 +7,21 @@ NAME=pppq_ebl
 PPPQ_UCI_BIN="${PPPQ_UCI_BIN:-uci}"
 PPPQ_DEBUGFS_ROOT="${PPPQ_DEBUGFS_ROOT:-/sys/kernel/debug}"
 
-#if hnat is not exist, switch module to mtk_ppe
-module=hnat
-[ -d "${PPPQ_DEBUGFS_ROOT}/${module}" ] || {
-	module=mtk_ppe
+with_hnat_lock() {
+	local lock_file="${HNAT_QDMA_LOCK:-/var/lock/mtk-hnat-qdma.lock}"
+	local lock_dir
+	lock_dir="$(dirname "$lock_file")"
+	if command -v flock >/dev/null 2>&1 && \
+	   mkdir -p "$lock_dir" 2>/dev/null && \
+	   touch "$lock_file" 2>/dev/null && \
+	   [ -w "$lock_file" ]; then
+		(
+			flock -x 9 || exit 1
+			"$@"
+		) 9>"$lock_file"
+	else
+		"$@"
+	fi
 }
 
 qos_controller_enabled() {
@@ -28,8 +39,14 @@ qos_controller_enabled() {
 	return 1
 }
 
-start_service() {
+_start_service_locked() {
+	local module=hnat
+	[ -d "${PPPQ_DEBUGFS_ROOT}/${module}" ] || module=mtk_ppe
 	qos_controller_enabled && return 0
 	[ -w "${PPPQ_DEBUGFS_ROOT}/${module}/qos_toggle" ] || return 0
 	echo 2 > "${PPPQ_DEBUGFS_ROOT}/${module}/qos_toggle"
+}
+
+start_service() {
+	with_hnat_lock _start_service_locked
 }

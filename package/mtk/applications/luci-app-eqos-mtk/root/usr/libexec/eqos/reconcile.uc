@@ -466,6 +466,24 @@ function load_eqos_config(ctx) {
 let uci_ctx = (UCI_SAVEDIR != '') ? cursor(UCI_DIR, UCI_SAVEDIR) : cursor(UCI_DIR);
 let cfg = load_eqos_config(uci_ctx);
 
+if (cfg.enabled && uci_ctx) {
+	let mtk_qos_en = `${uci_ctx.get('mtk_qos', 'global', 'enabled') || '0'}`;
+	let mtkhqos_en = `${uci_ctx.get('mtkhqos', 'global', 'hqos') || '0'}`;
+	if (mtkhqos_en != '1') {
+		uci_ctx.foreach('mtkhqos', 'global', function(sec) {
+			if (`${sec.hqos || '0'}` == '1')
+				mtkhqos_en = '1';
+		});
+	}
+	if (mtk_qos_en == '1' || mtkhqos_en == '1') {
+		write_status('error', {
+			code: 'qos_conflict',
+			detail: 'mtk-qos or mtkhqos is enabled; disable it before enabling eqos'
+		});
+		exit(1);
+	}
+}
+
 if (!cfg.enabled) {
 	recover_prior_transaction();
 	if (trigger == 'start' || trigger == 'reload') {
@@ -1436,22 +1454,41 @@ if (trigger == 'start' || trigger == 'reload' || trigger == 'fw4' || trigger == 
 		fail_with_journal('runtime_helper_failed', eqos_res.stdout, 'tc_hnat_start', true);
 	}
 	if (cfg.smartqos) {
-		if (!mkdir_p(HNAT_DIR)) {
-			fail_with_journal('runtime_helper_failed', `failed to create ${HNAT_DIR}`, 'smartqos_debugfs', true);
+		let hnat_lock_path = getenv('HNAT_QDMA_LOCK') || '/var/lock/mtk-hnat-qdma.lock';
+		let hnat_lock_fp = null;
+		if (mkdir_p(fs.dirname(hnat_lock_path))) {
+			hnat_lock_fp = fs.open(hnat_lock_path, 'w');
+			if (hnat_lock_fp && !hnat_lock_fp.lock('x')) {
+				hnat_lock_fp.close();
+				fail_with_journal('runtime_helper_failed', `failed to acquire ${hnat_lock_path}`, 'smartqos_debugfs', true);
+			}
 		}
-		if (cfg.upload_mbit > 0) {
+		let sq_err = null;
+		if (!fs.stat(HNAT_DIR)) {
+			sq_err = `missing ${HNAT_DIR}`;
+		}
+		if (!sq_err && cfg.upload_mbit > 0) {
 			for (let i = 1; i <= 31; i++) {
 				if (!write_debugfs_node(`${HNAT_DIR}/qdma_txq${i}`, `2 1 ${cfg.upload_mbit * 225} 1 ${cfg.upload_mbit * 1000} 4 1\n`)) {
-					fail_with_journal('runtime_helper_failed', `failed to write ${HNAT_DIR}/qdma_txq${i}`, 'smartqos_debugfs', true);
+					sq_err = `failed to write ${HNAT_DIR}/qdma_txq${i}`;
+					break;
 				}
 			}
 		}
-		if (cfg.download_mbit > 0) {
+		if (!sq_err && cfg.download_mbit > 0) {
 			for (let i = 33; i <= 63; i++) {
 				if (!write_debugfs_node(`${HNAT_DIR}/qdma_txq${i}`, `3 1 ${cfg.download_mbit * 200} 1 ${cfg.download_mbit * 1000} 4 1\n`)) {
-					fail_with_journal('runtime_helper_failed', `failed to write ${HNAT_DIR}/qdma_txq${i}`, 'smartqos_debugfs', true);
+					sq_err = `failed to write ${HNAT_DIR}/qdma_txq${i}`;
+					break;
 				}
 			}
+		}
+		if (hnat_lock_fp) {
+			hnat_lock_fp.lock('u');
+			hnat_lock_fp.close();
+		}
+		if (sq_err) {
+			fail_with_journal('runtime_helper_failed', sq_err, 'smartqos_debugfs', true);
 		}
 	}
 	let programmed_slots = {};
