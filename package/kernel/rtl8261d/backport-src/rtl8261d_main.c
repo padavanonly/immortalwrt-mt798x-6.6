@@ -578,6 +578,9 @@ static int rtl8261x_config_init(struct phy_device *phydev)
 			return ret;
 	}
 
+	phydev->rate_matching = rtl8261x_get_rate_matching(phydev,
+							   phydev->interface);
+
 	ret = rtl8261x_config_serdes_polarity(phydev);
 	if (ret < 0)
 		return ret;
@@ -687,6 +690,7 @@ static void rtl8261x_decode_physr_speed(struct phy_device *phydev, int val)
 static int rtl8261x_read_status(struct phy_device *phydev)
 {
 	struct rtl8261x_priv *priv = phydev->priv;
+	bool resync_ok = true;
 	int ret, val = 0;
 
 	if (phydev->autoneg == AUTONEG_ENABLE) {
@@ -712,7 +716,7 @@ static int rtl8261x_read_status(struct phy_device *phydev)
 	if (val < 0)
 		return val;
 
-	phydev->link = !!(val & RTL8261X_PHYSR_LINK);
+	phydev->link = phydev->link && !!(val & RTL8261X_PHYSR_LINK);
 	if (!phydev->link) {
 		phydev->speed = SPEED_UNKNOWN;
 		phydev->duplex = DUPLEX_UNKNOWN;
@@ -750,24 +754,28 @@ static int rtl8261x_read_status(struct phy_device *phydev)
 		bool sds_up = false;
 
 		ret = rtl8261x_serdes_link_up(phydev, &sds_up);
-		if (ret < 0)
+		if (ret == -ETIMEDOUT) {
+			dev_warn_ratelimited(&phydev->mdio.dev,
+					     "SerDes link read timed out, continuing\n");
+			resync_ok = false;
+		} else if (ret < 0) {
 			return ret;
-
-		if (!sds_up || (priv && phydev->speed > 0 &&
-				priv->last_speed != SPEED_UNKNOWN &&
-				priv->last_speed != phydev->speed)) {
+		} else if (!sds_up || (priv && phydev->speed > 0 &&
+				       priv->last_speed != SPEED_UNKNOWN &&
+				       priv->last_speed != phydev->speed)) {
 			ret = rtl8261x_resync_serdes(phydev);
-			if (ret == -ETIMEDOUT)
-				phydev_warn(phydev,
-					    "SerDes resync timed out, continuing\n");
-			else if (ret < 0)
-				return ret;
+			if (ret < 0) {
+				dev_warn_ratelimited(&phydev->mdio.dev,
+						     "SerDes resync failed (%d), continuing\n",
+						     ret);
+				resync_ok = false;
+			}
 		}
 	}
 
 	if (priv) {
 		priv->last_link = true;
-		if (phydev->speed > 0)
+		if (resync_ok && phydev->speed > 0)
 			priv->last_speed = phydev->speed;
 	}
 
