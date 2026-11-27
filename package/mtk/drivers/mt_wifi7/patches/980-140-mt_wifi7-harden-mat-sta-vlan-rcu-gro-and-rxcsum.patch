@@ -1,0 +1,433 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi7: harden MAT bounds, STA TX list, VLAN tag errors, RCU, GRO bypass, and RX checksum
+
+Fix multi-layer control/data-path hazards and advertise self-guarded
+NETIF_F_RXCSUM support:
+- Guard DOT11_EHT_BE StaCfg[ifIdx] lookup with entry_type == ENTRY_AP
+  and ifIdx < MAX_MULTI_STA in MATEngineTxHandle().
+- Linearize nonlinear PPPoE Discovery frames, validate payload and tag
+  lengths against skb bounds, expand tailroom safely, and never return
+  the original pSkb on in-place updates in MATProto_PPPoEDis_Tx().
+- Rewrite apcli_fill_offload_tx_blk() list iteration using
+  RemoveHeadQueue()/InsertTailQueue() with clean error unwind and
+  refresh pSrcBufData alongside pSrcBufHeader in apcli_fill_non_offload_tx_blk().
+- Harden remove_vlan_tag(), propagate *pPkt = NULL when
+  RtmpOsVLANInsertTag() fails, and refresh pSrcBuf in send_data_pkt().
+- Avoid unbalanced mt_rcu_read_unlock() on !wdev || !entry in hwifi_tx_data().
+- Bypass GRO via RtmpOsPktRcvHandleEx() using netif_receive_skb() on NAPI
+  softirq HIT_UNBIND_RATE_REACH frames (preserving async netif_rx() when
+  napi is NULL under mlo_rx_lock), enable NETIF_F_RXCSUM on attached netdevs
+  with ethtool disable honored, and reset ip_summed after MAT DHCP rewrites.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+
+diff --git a/mt_wifi/common/cmm_mat.c b/mt_wifi/common/cmm_mat.c
+--- a/mt_wifi/common/cmm_mat.c
++++ b/mt_wifi/common/cmm_mat.c
+@@ -192,7 +192,8 @@
+ 				break;
+ 			}
+ #ifdef DOT11_EHT_BE
+-			if (protoType == ETH_P_ARP || protoType == ETH_P_IPV6) {
++			if ((protoType == ETH_P_ARP || protoType == ETH_P_IPV6) &&
++			    entry_type == ENTRY_AP && ifIdx < MAX_MULTI_STA) {
+ 				struct wifi_dev *wdev = &pAd->StaCfg[ifIdx].wdev;
+ 				MAC_TABLE_ENTRY *peer_entry = GetAssociatedAPByWdev(pAd, wdev);
+ 
+diff --git a/mt_wifi/common/cmm_mat_pppoe.c b/mt_wifi/common/cmm_mat_pppoe.c
+--- a/mt_wifi/common/cmm_mat_pppoe.c
++++ b/mt_wifi/common/cmm_mat_pppoe.c
+@@ -707,6 +707,19 @@
+ 	UINT32 pkt_len = GET_OS_PKT_LEN(pSkb);
+ 
+ 	pPktHdr = GET_OS_PKT_DATAPTR(pSkb);
++	if (!pPktHdr || pLayerHdr < pPktHdr || pLayerHdr >= pPktHdr + pkt_len)
++		return NULL;
++	if (skb_is_nonlinear(RTPKT_TO_OSPKT(pSkb))) {
++		UINT32 layer_off = (UINT32)(pLayerHdr - pPktHdr);
++
++		if (skb_linearize(RTPKT_TO_OSPKT(pSkb)))
++			return NULL;
++		pPktHdr = GET_OS_PKT_DATAPTR(pSkb);
++		pkt_len = GET_OS_PKT_LEN(pSkb);
++		if (layer_off >= pkt_len)
++			return NULL;
++		pLayerHdr = pPktHdr + layer_off;
++	}
+ 	pkt_end = pPktHdr + pkt_len;
+ 	pDstMac = pPktHdr;
+ 	pSrcMac = (pPktHdr + 6);
+@@ -770,12 +783,12 @@
+ 	/* Get the payload length, and  shift the payload length field(length = 2) to next field. */
+ 	os_move_mem(&payloadLen, pData, sizeof(payloadLen));
+ 	payloadLen = OS_NTOHS(payloadLen);
+-	if ((pData+payloadLen) > pkt_end)
+-		return NULL;
+ 	pPayloadLen = pData;
+-	offset = pPayloadLen - (PUCHAR)(GET_OS_PKT_DATAPTR(pSkb));
++	if ((pPayloadLen - pPktHdr) > 0xFFFF)
++		return NULL;
++	offset = (UINT16)(pPayloadLen - pPktHdr);
+ 	pData += 2;
+-	if (pData >= pkt_end)
++	if (pData >= pkt_end || payloadLen > (UINT32)(pkt_end - pData))
+ 		return NULL;
+ 	/* First parsing the PPPoE paylod to find out the required tag(e.g., x0103 or 0x0104) */
+ 	leftLen = payloadLen;
+@@ -785,17 +798,17 @@
+ 	while (leftLen >= 4) {
+ 		tagID = OS_NTOHS(get_unaligned((PUINT16)(pData)));
+ 		tagLen = OS_NTOHS(get_unaligned((PUINT16)(pData + 2)));
++		if (leftLen < (UINT32)tagLen + 4) /* handle boundary error */
++			break;
+ 
+-		if (tagID == findTag && tagLen > 0 && leftLen >= tagLen + 4) {
++		if (tagID == findTag && tagLen > 0) {
+ 			/* Move the pointer to the tag value field. 4 = 2(TAG ID) + 2(TAG_LEN) */
+ 			pTagContent = pData + 4;
+ 			/*			tagLen = tagLen > PPPOE_DIS_UID_LEN ? PPPOE_DIS_UID_LEN : tagLen; */
+ 			break;
+ 		} else {
+-			if (leftLen < tagLen + 4) /* handle boundary error */
+-				break;
+-			pData += (tagLen + 4);
+-			leftLen -= (tagLen + 4);
++			pData += ((UINT32)tagLen + 4);
++			leftLen -= ((UINT32)tagLen + 4);
+ 		}
+ 	}
+ 
+@@ -804,22 +817,29 @@
+ 
+ 	if (pEntry && (pTagContent == NULL)) {
+ 		PUCHAR tailHead;
++		struct sk_buff *os_skb = RTPKT_TO_OSPKT(pSkb);
++		PNDIS_PACKET targetSkb = pSkb;
+ 
+-		if (OS_PKT_CLONED(pSkb)) {
+-			/*			pModSkb = (PNDIS_PACKET)skb_copy(RTPKT_TO_OSPKT(pSkb), MEM_ALLOC_FLAG); */
+-			OS_PKT_COPY(RTPKT_TO_OSPKT(pSkb), pModSkb);
+-		} else
+-			pModSkb = (PNDIS_PACKET)RTPKT_TO_OSPKT(pSkb);
+-
+-		if (!pModSkb)
++		if (payloadLen > 0xFFFF - 4 - PPPOE_DIS_UID_LEN)
+ 			return NULL;
+ 
+-		/*		tailHead = skb_put(RTPKT_TO_OSPKT(pModSkb), (PPPOE_DIS_UID_LEN + 4)); */
+-		tailHead = OS_PKT_TAIL_BUF_EXTEND(pModSkb, (PPPOE_DIS_UID_LEN + 4));
++		if (OS_PKT_CLONED(pSkb) || skb_is_nonlinear(os_skb) ||
++		    skb_tailroom(os_skb) < (PPPOE_DIS_UID_LEN + 4)) {
++			pModSkb = (PNDIS_PACKET)skb_copy_expand(os_skb,
++				skb_headroom(os_skb),
++				max_t(int, skb_tailroom(os_skb), PPPOE_DIS_UID_LEN + 4),
++				GFP_ATOMIC);
++			if (!pModSkb)
++				return NULL;
++			targetSkb = pModSkb;
++		}
++
++		/*		tailHead = skb_put(RTPKT_TO_OSPKT(targetSkb), (PPPOE_DIS_UID_LEN + 4)); */
++		tailHead = OS_PKT_TAIL_BUF_EXTEND(targetSkb, (PPPOE_DIS_UID_LEN + 4));
+ 
+ 		if (tailHead) {
+-			pPayloadLen = GET_OS_PKT_DATAPTR(pModSkb) + offset;
+-			pPPPPoETail = pPayloadLen + payloadLen;
++			pPayloadLen = GET_OS_PKT_DATAPTR(targetSkb) + offset;
++			pPPPPoETail = pPayloadLen + 2 + payloadLen;
+ 
+ 			if (tailHead > pPPPPoETail)
+ 				tailHead = pPPPPoETail;
+diff --git a/mt_wifi/common/cmm_mat_iparp.c b/mt_wifi/common/cmm_mat_iparp.c
+--- a/mt_wifi/common/cmm_mat_iparp.c
++++ b/mt_wifi/common/cmm_mat_iparp.c
+@@ -515,6 +515,7 @@
+ #ifdef DHCP_UC_SUPPORT
+ 						*(UINT16 *)(pUdpHdr + 6) = RTMP_UDP_Checksum(pSkb);
+ #endif /* DHCP_UC_SUPPORT */
++						RTPKT_TO_OSPKT(pSkb)->ip_summed = CHECKSUM_NONE;
+ 					}
+ 				}
+ 			}
+diff --git a/mt_wifi/common/cmm_data.c b/mt_wifi/common/cmm_data.c
+--- a/mt_wifi/common/cmm_data.c
++++ b/mt_wifi/common/cmm_data.c
+@@ -188,6 +188,10 @@
+ 	UCHAR *pSrcBuf;
+ 	struct sk_buff *skb = RTPKT_TO_OSPKT(pkt);
+ 
++	if (!skb || skb->len < LENGTH_802_3 + LENGTH_802_1Q ||
++	    skb_ensure_writable(skb, LENGTH_802_3 + LENGTH_802_1Q))
++		return;
++
+ 	pSrcBuf = GET_OS_PKT_DATAPTR(pkt);
+ 	ASSERT(pSrcBuf);
+ 	NdisMoveMemory(GET_OS_PKT_DATAPTR(pkt) + LENGTH_802_1Q, GET_OS_PKT_DATAPTR(pkt), LENGTH_802_3_NO_TYPE);
+@@ -388,6 +392,7 @@
+ 		UINT16 tci = (wdev->VLAN_Priority<<(CFI_LEN + VID_LEN)) | wdev->VLAN_VID; /*CFI = 0*/
+ 
+ 		pkt = RtmpOsVLANInsertTag(pkt, tci);
++		*pPkt = pkt;
+ 		if (pkt == NULL) {
+ 			MTWF_DBG(pAd, DBG_CAT_TX, CATTX_VLAN, DBG_LVL_ERROR,
+ 				":vlan insert tag fail!!\n");
+@@ -1315,10 +1320,12 @@
+ 		allowed = ap_fp_tx_pkt_vlan_tag_handle(pAd, wdev, &pkt);
+ 		if (!allowed) {
+ 			tr_cnt->tx_not_allowed_drop++;
+-			RELEASE_NDIS_PACKET(pAd, pkt, NDIS_STATUS_FAILURE);
++			if (pkt)
++				RELEASE_NDIS_PACKET(pAd, pkt, NDIS_STATUS_FAILURE);
+ 			ret = NDIS_STATUS_FAILURE;
+ 			return ret;
+ 		}
++		pSrcBuf = GET_OS_PKT_DATAPTR(pkt);
+ 	}
+ #endif /*VLAN_SUPPORT*/
+ 
+diff --git a/mt_wifi/sta/sta.c b/mt_wifi/sta/sta.c
+--- a/mt_wifi/sta/sta.c
++++ b/mt_wifi/sta/sta.c
+@@ -1673,10 +1673,11 @@
+ 							pMacAddr = &pAd->StaCfg[pMacEntry->func_tb_idx].wdev.if_addr[0];
+ 					}
+ 
+-					if (apCliPkt) {
++					if (apCliPkt && apCliPkt != pPacket) {
+ 						RELEASE_NDIS_PACKET(pAd, pPacket, NDIS_STATUS_SUCCESS);
+ 						pPacket = apCliPkt;
+ 						pTxBlk->pSrcBufHeader = RTMP_GET_PKT_SRC_VA(pPacket);
++						pTxBlk->pSrcBufData = pTxBlk->pSrcBufHeader;
+ 						pTxBlk->SrcBufLen = RTMP_GET_PKT_LEN(pPacket);
+ 						pTxBlk->pPacket = apCliPkt;
+ 					} else {
+@@ -1691,6 +1692,7 @@
+ 							RELEASE_NDIS_PACKET(pAd, pPacket, NDIS_STATUS_SUCCESS);
+ 							pPacket = apCliPkt;
+ 							pTxBlk->pSrcBufHeader = RTMP_GET_PKT_SRC_VA(pPacket);
++							pTxBlk->pSrcBufData = pTxBlk->pSrcBufHeader;
+ 							pTxBlk->SrcBufLen = RTMP_GET_PKT_LEN(pPacket);
+ 							pTxBlk->pPacket = apCliPkt;
+ 						}
+@@ -1790,8 +1792,7 @@
+ 	PUCHAR pSrcBufVA = NULL;
+ 	PNDIS_PACKET convertPkt = NULL;
+ 	struct _QUEUE_HEADER TxPacketList = {NULL, NULL, 0}, *pTxPacketTmpList = &TxPacketList;
+-	struct _QUEUE_ENTRY *q_entry = pTxBlk->TxPacketList.Head;
+-	u32 i = 0;
++	struct _QUEUE_ENTRY *q_entry = NULL;
+ #endif
+ 	pPacket = pTxBlk->pPacket;
+ 	pTxBlk->Wcid = RTMP_GET_PACKET_WCID(pPacket);
+@@ -1845,11 +1846,13 @@
+ 		 (pTxBlk->TxFrameType != TX_MLME_MGMTQ_FRAME))) {
+ 
+ #ifdef MAT_SUPPORT
+-		/* Get TX pkt list from TxBlk and insert back after MAT */
+-		q_entry = pTxBlk->TxPacketList.Head;
++		/* Move TX pkt list to tmp list without losing unpopped tail ownership on error */
++		q_entry = RemoveHeadQueue(&pTxBlk->TxPacketList);
+ 
+-		for (i = 0; i < pTxBlk->TxPacketList.Number && q_entry; i++) {
++		while (q_entry) {
+ 			pPacket = QUEUE_ENTRY_TO_PACKET(q_entry);
++			convertPkt = NULL;
++			pMacAddr = NULL;
+ #ifdef MAC_REPEATER_SUPPORT
+ 			if (IS_ENTRY_REPEATER(pMacEntry) &&
+ 				IS_REPT_LINK_UP(pMacEntry->pReptCli) &&
+@@ -1867,8 +1870,10 @@
+ #ifdef DOT11_EHT_BE
+ 				MAC_TABLE_ENTRY *peer_entry = NULL;
+ #endif
+-				if (pMacEntry->func_tb_idx >= pAd->ApCfg.ApCliNum)
++				if (pMacEntry->func_tb_idx >= pAd->ApCfg.ApCliNum) {
++					RELEASE_NDIS_PACKET(pAd, pPacket, NDIS_STATUS_FAILURE);
+ 					goto err;
++				}
+ 
+ 				/* For each tx packet, update our MAT convert engine databases.*/
+ 				convertPkt = (PNDIS_PACKET)MATEngineTxHandle(pAd, pPacket, pMacEntry->func_tb_idx, pMacEntry->EntryType);
+@@ -1883,37 +1888,38 @@
+ #endif
+ 					pMacAddr = &pAd->StaCfg[pMacEntry->func_tb_idx].wdev.if_addr[0];
+ 			} else {
++				RELEASE_NDIS_PACKET(pAd, pPacket, NDIS_STATUS_FAILURE);
+ 				goto err;
+ 			}
+ 
++			if (convertPkt == pPacket)
++				convertPkt = NULL;
++
+ 			if (convertPkt == NULL && OS_PKT_CLONED(pPacket)) {
+ 				OS_PKT_COPY(pPacket, convertPkt);
+ 
+ 				if (convertPkt == NULL) {
+ 					MTWF_DBG(pAd, DBG_CAT_TX, CATTX_DATA, DBG_LVL_ERROR,
+ 						"convertPkt is NULL!!\n");
++					RELEASE_NDIS_PACKET(pAd, pPacket, NDIS_STATUS_FAILURE);
+ 					goto err;
+ 				}
+ 			}
+ 
+ 			if (convertPkt) {
+-				/* Get next packet for processing */
+-				q_entry = QUEUE_GET_NEXT_ENTRY(q_entry);
+-
+-				/* Insert new packet to temp list */
+-				InsertTailQueue(pTxPacketTmpList, PACKET_TO_QUEUE_ENTRY(convertPkt));
+-
+ 				/* Free old packet */
+ 				RELEASE_NDIS_PACKET(pAd, pPacket, NDIS_STATUS_SUCCESS);
+-
+ 				pPacket = convertPkt;
++			}
+ 
+-				if (i == 0) {
+-					/* Assign first pkt's information to TxBlk */
+-					pTxBlk->pSrcBufHeader = RTMP_GET_PKT_SRC_VA(pPacket);
+-					pTxBlk->SrcBufLen = RTMP_GET_PKT_LEN(pPacket);
+-					pTxBlk->pPacket = convertPkt;
+-				}
++			/* Insert packet to temp list */
++			InsertTailQueue(pTxPacketTmpList, PACKET_TO_QUEUE_ENTRY(pPacket));
++
++			if (pTxPacketTmpList->Number == 1) {
++				/* Assign first pkt's information to TxBlk */
++				pTxBlk->pSrcBufHeader = RTMP_GET_PKT_SRC_VA(pPacket);
++				pTxBlk->SrcBufLen = RTMP_GET_PKT_LEN(pPacket);
++				pTxBlk->pPacket = pPacket;
+ 			}
+ 
+ 			if (TX_BLK_TEST_FLAG(pTxBlk, fTX_HDR_TRANS)) {
+@@ -1925,7 +1931,9 @@
+ 					}
+ 				}
+ 			}
+-		} /* End of for loop */
++
++			q_entry = RemoveHeadQueue(&pTxBlk->TxPacketList);
++		} /* End of while loop */
+ 
+ 		if (pTxPacketTmpList->Number) {
+ 		    /* refill Pkt tmp list to TxBlk's Pkt list */
+@@ -1933,6 +1941,7 @@
+ 			pTxBlk->TxPacketList.Tail = pTxPacketTmpList->Tail;
+ 			pTxBlk->TxPacketList.Number = pTxPacketTmpList->Number;
+ 			pTxBlk->TxPacketList.state = pTxPacketTmpList->state;
++			pPacket = pTxBlk->pPacket;
+ 		}
+ 
+ #endif /* MAT_SUPPORT */
+diff --git a/mt_wifi/hw_ctrl/hwifi_main.c b/mt_wifi/hw_ctrl/hwifi_main.c
+--- a/mt_wifi/hw_ctrl/hwifi_main.c
++++ b/mt_wifi/hw_ctrl/hwifi_main.c
+@@ -1963,8 +1963,10 @@
+ 	struct mtk_mac_txq *txq;
+ 	int ret;
+ 
+-	if (!wdev || !entry)
+-		goto err;
++	if (!wdev || !entry) {
++		MTWF_DBG(ad, DBG_CAT_TX, CATTX_DATA, DBG_LVL_ERROR, "tx fail!\n");
++		return -EINVAL;
++	}
+ 
+ 	mt_rcu_read_lock();
+ 	bss = wdev->pHObj;
+diff --git a/mt_wifi/include/rt_os_util.h b/mt_wifi/include/rt_os_util.h
+--- a/mt_wifi/include/rt_os_util.h
++++ b/mt_wifi/include/rt_os_util.h
+@@ -238,6 +238,7 @@
+ VOID RtmpOsPktProtocolAssign(PNDIS_PACKET pNetPkt);
+ VOID RtmpOsPktInfPpaSend(PNDIS_PACKET pNetPkt);
+ VOID RtmpOsPktRcvHandle(PNDIS_PACKET pNetPkt, VOID *napi);
++VOID RtmpOsPktRcvHandleEx(PNDIS_PACKET pNetPkt, VOID *napi, BOOLEAN bypass_gro);
+ #ifdef CONFIG_FAST_NAT_SUPPORT
+ VOID RtmpOsPktNatMagicTag(PNDIS_PACKET pNetPkt);
+ #endif /*CONFIG_FAST_NAT_SUPPORT*/
+diff --git a/mt_wifi/os/linux/rt_linux.c b/mt_wifi/os/linux/rt_linux.c
+--- a/mt_wifi/os/linux/rt_linux.c
++++ b/mt_wifi/os/linux/rt_linux.c
+@@ -1977,6 +1977,9 @@
+ 	}
+ #endif
+ 
++	pNetDev->hw_features |= NETIF_F_RXCSUM;
++	pNetDev->features |= NETIF_F_RXCSUM;
++
+ #if	defined(RT_CFG80211_SUPPORT) && defined(BACKPORT_NOSTDINC)
+ 	netdev_set_priv_destructor(pNetDev, RtmpOSNetDevOpsFree);
+ 	if (rtnl_locked) {
+@@ -2543,7 +2546,7 @@
+  * Note:
+  * ========================================================================
+  */
+-VOID RtmpOsPktRcvHandle(PNDIS_PACKET pNetPkt, VOID *napi)
++VOID RtmpOsPktRcvHandleEx(PNDIS_PACKET pNetPkt, VOID *napi, BOOLEAN bypass_gro)
+ {
+ 	struct sk_buff *skb = RTPKT_TO_OSPKT(pNetPkt);
+ #if defined(CONFIG_CSO_SUPPORT) || defined(CONFIG_SPECIAL_RPS_SUPPORT)
+@@ -2574,6 +2577,9 @@
+ 
+ #endif /* CONFIG_CSO_SUPPORT */
+ 
++	if (skb->dev && !(skb->dev->features & NETIF_F_RXCSUM))
++		skb->ip_summed = CHECKSUM_NONE;
++
+ 	tr_cnt->rx_to_os_cnt++;
+ 
+ #ifdef CONFIG_SPECIAL_RPS_SUPPORT
+@@ -2597,9 +2603,12 @@
+ done:
+ #endif /* CONFIG_SPECIAL_RPS_SUPPORT */
+ 
+-	if (napi && in_serving_softirq())
+-		napi_gro_receive((struct napi_struct *)napi, skb);
+-	else {
++	if (napi && in_serving_softirq()) {
++		if (bypass_gro)
++			netif_receive_skb(skb);
++		else
++			napi_gro_receive((struct napi_struct *)napi, skb);
++	} else {
+ #ifdef IXIA_C50_MODE
+ 		if (IS_EXPECTED_LENGTH(pAd, skb->len + 14))
+ 			pAd->rx_cnt.rx_pkt_to_os[smp_processor_id()]++;
+@@ -2608,6 +2617,11 @@
+ 	}
+ }
+ 
++VOID RtmpOsPktRcvHandle(PNDIS_PACKET pNetPkt, VOID *napi)
++{
++	RtmpOsPktRcvHandleEx(pNetPkt, napi, FALSE);
++}
++
+ UINT32 RtmpOsCsumAdd(UINT32 csum, UINT32 addend)
+ {
+ 	UINT32 res = csum;
+diff --git a/mt_wifi/os/linux/mt_data.c b/mt_wifi/os/linux/mt_data.c
+--- a/mt_wifi/os/linux/mt_data.c
++++ b/mt_wifi/os/linux/mt_data.c
+@@ -532,7 +532,7 @@
+ 				if (ra_sw_nat_hook_rx(pRxPkt))
+ 					RtmpOsPktRcvHandle(pRxPkt, napi);
+ 			} else {
+-				VOID *deliver_napi = napi;
++				BOOLEAN bypass_gro = FALSE;
+ 
+ 				if (RTMP_GET_PACKET_TYPE(pRxPkt)
+ 						== RX_PPE_VALID) {
+@@ -543,9 +543,9 @@
+ 					 */
+ 					if (IS_SPACE_AVAILABLE_HEAD(RTPKT_TO_OSPKT(pRxPkt)) &&
+ 					    FOE_AI(RTPKT_TO_OSPKT(pRxPkt)) == HIT_UNBIND_RATE_REACH)
+-						deliver_napi = NULL;
++						bypass_gro = TRUE;
+ 				}
+-				RtmpOsPktRcvHandle(pRxPkt, deliver_napi);
++				RtmpOsPktRcvHandleEx(pRxPkt, napi, bypass_gro);
+ 			}
+ 
+ 			return;
