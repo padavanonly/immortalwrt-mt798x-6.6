@@ -234,6 +234,48 @@ function is_wifi7_dev(dev) {
 	return utils.exists("/sys/module/mtk_hwifi");
 }
 
+function derive_mld_mac(mac) {
+	if (!utils.is_valid_mac(mac))
+		return "";
+	let octets = split("" + mac, ":");
+	if (length(octets) != 6)
+		return "";
+	let b0 = int("0x" + octets[0], 0);
+	if (b0 == null)
+		return "";
+	b0 = ((b0 & 0xFE) | 0x02) ^ 0x20;
+	return sprintf("%02x:%02x:%02x:%02x:%02x:%02x",
+		b0,
+		int("0x" + octets[1], 0),
+		int("0x" + octets[2], 0),
+		int("0x" + octets[3], 0),
+		int("0x" + octets[4], 0),
+		int("0x" + octets[5], 0));
+}
+
+function resolve_chip_mld_mac(devname, dev, dats) {
+	let main_devname = (dev && dev.INDEX != null && dev.mainidx != null)
+		? (dev.INDEX + "_" + dev.mainidx + "_1")
+		: devname;
+	let main_dev = l1dat.devname_ridx[main_devname] ?? dev;
+	let base_mac = null;
+
+	if (devname == main_devname || !main_dev || main_dev.profile_path == dev.profile_path) {
+		base_mac = dats.MacAddress_Default;
+	} else if (main_dev.profile_path) {
+		let main_dats = load_profile(main_dev.profile_path);
+		if (main_dats && utils.is_valid_mac(main_dats.MacAddress_Default))
+			base_mac = main_dats.MacAddress_Default;
+	}
+	if (!utils.is_valid_mac(base_mac))
+		base_mac = dats.MacAddress_Default;
+	if (!utils.is_valid_mac(base_mac) && main_dev && main_dev.main_ifname)
+		base_mac = utils.read_sysfs_net(main_dev.main_ifname, "address");
+	if (!utils.is_valid_mac(base_mac) && dev && dev.main_ifname)
+		base_mac = utils.read_sysfs_net(dev.main_ifname, "address");
+	return derive_mld_mac(base_mac);
+}
+
 function vif_count(cfg) {
 	let vif_num = 0;
 	let ap_num = 0;
@@ -666,10 +708,15 @@ function mtwifi_cfg_setup(argv) {
 		} else if (cfg.config.band == "5g") {
 			dats.CountryRegionABand = region[1];
 			dats.RDRegion = defs.countryRdRegion[cfg.config.country] ?? "CE";
-			dats.DfsEnable = (lua_truthy(cfg.config.dfs) && "" + cfg.config.dfs != "0") ? 1 : 0;
 		} else if (cfg.config.band == "6g") {
 			dats.CountryRegionABand = defs.countryRegions6G[cfg.config.country] ?? 1;
 		}
+	}
+
+	if (cfg.config.band == "5g") {
+		let dfs_en = (lua_truthy(cfg.config.dfs) && "" + cfg.config.dfs != "0") ? 1 : 0;
+		dats.DfsEnable = dfs_en;
+		dats.AutoChannelSkipList = (cfg.config.channel == "auto" && dfs_en == 0) ? defs.dfs5gSkipList : "";
 	}
 
 	if (cfg.config.channel == "auto") {
@@ -755,6 +802,8 @@ function mtwifi_cfg_setup(argv) {
 	// setup vif cfgs
 	let apidx = 1;
 	let mlo_assigned = false;
+	let mlo_ssid = null;
+	let mlo_auth = null;
 	for (let idx = 0; idx <= vif_num - 1; idx++) {
 		let v = cfg.interfaces[sprintf("%d", idx)];
 		if (v && v.config.mode == "ap") {
@@ -779,7 +828,14 @@ function mtwifi_cfg_setup(argv) {
 					set_dat(dats, apidx, "MldGroup", "1");
 					mlo_assigned = true;
 					set_mac = false;
+					mlo_ssid = lua_or(v.config.ssid, "");
+					mlo_auth = authmode;
 				} else {
+					if (lua_truthy(v.config.mlo) && !mlo_assigned) {
+						utils.syslog("warning", sprintf(
+							"mtwifi-cfg: MLO disabled on %s VIF %d (requires EHT/BE mode and sae, sae-mixed, or owe)",
+							devname, apidx));
+					}
 					set_dat(dats, apidx, "MldGroup", "0");
 				}
 			}
@@ -884,6 +940,35 @@ function mtwifi_cfg_setup(argv) {
 			}
 
 			apidx = apidx + 1;
+		}
+	}
+
+	if (wifi7) {
+		if (mlo_assigned) {
+			let mld_mac = resolve_chip_mld_mac(devname, dev, dats);
+			if (mld_mac != "")
+				dats.MldAddr1 = mld_mac;
+			for (let k, peer in l1dat.devname_ridx) {
+				if (k != devname && peer.INDEX == dev.INDEX && peer.mainidx == dev.mainidx && peer.profile_path) {
+					let peer_dats = load_profile(peer.profile_path);
+					if (peer_dats) {
+						for (let p_idx = 1; p_idx <= defs.max_runtime_ap; p_idx++) {
+							if (utils.token_get(peer_dats.MldGroup, p_idx, "0") == "1") {
+								let peer_ssid = peer_dats["SSID" + p_idx] ?? "";
+								let peer_auth = utils.token_get(peer_dats.AuthMode, p_idx, "");
+								if (peer_ssid != mlo_ssid || peer_auth != mlo_auth) {
+									utils.syslog("warning", sprintf(
+										"mtwifi-cfg: cross-band MLO mismatch between %s (SSID='%s', AuthMode='%s') and %s (SSID='%s', AuthMode='%s')",
+										devname, mlo_ssid, mlo_auth, k, peer_ssid, peer_auth));
+								}
+								break;
+							}
+						}
+					}
+				}
+			}
+		} else {
+			dats.MldAddr1 = "";
 		}
 	}
 

@@ -164,6 +164,8 @@ mtwifi_defs.bwMap = {
 	"320": { "HT_BW": 1, "VHT_BW": 2, "EHT_ApBw": 4 },
 };
 
+mtwifi_defs.dfs5gSkipList = "52;56;60;64;100;104;108;112;116;120;124;128;132;136;140;144";
+
 mtwifi_defs.encryptionMap = mtwifi_defs.enc2dat;
 mtwifi_defs.cipherMap = mtwifi_defs.enc2dat;
 mtwifi_defs.apcliEncryptionMap = mtwifi_defs.enc2dat;
