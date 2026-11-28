@@ -64,6 +64,17 @@ function split_nonempty(s, sep) {
 	return fields;
 }
 
+function has_nonzero_token(str) {
+	if (str == null)
+		return false;
+	for (let tok in split("" + str, ";")) {
+		let t = trim(tok);
+		if (length(t) > 0 && t != "0")
+			return true;
+	}
+	return false;
+}
+
 function load_profile(path) {
 	return utils.load_profile(path);
 }
@@ -340,7 +351,12 @@ function mtwifi_down(devname, cfg) {
 }
 
 function mtwifi_reinstall() {
-	let mod_order = [ "mtk_warp", "mt_wifi", "mtk_hwifi", "connac_if", "mtk_pci", "mtk_wed", "mt799a", "mt7992", "mt7990", "mt7991", "mt7993" ];
+	if (utils.exists("/sys/module/mtk_hwifi")) {
+		utils.syslog("warning", "mtwifi-cfg: live driver reinstall disabled on mtk_hwifi; reboot to apply chip-level changes");
+		return;
+	}
+
+	let mod_order = [ "mt_wifi", "mtk_warp", "mtk_warp_proxy" ];
 	let unloaded = [];
 
 	utils.syslog("info", "mtwifi-cfg: unload mtwifi module...");
@@ -357,8 +373,12 @@ function mtwifi_reinstall() {
 
 	utils.syslog("info", "mtwifi-cfg: reload mtwifi module...");
 
+	if (utils.exists("/sbin/kmodloader"))
+		utils.exec(["/sbin/kmodloader"]);
+
 	for (let m in unloaded) {
-		utils.exec(["modprobe", "" + m]);
+		if (!utils.exists("/sys/module/" + m))
+			utils.exec(["modprobe", "" + m]);
 	}
 
 	utils.sleep(1);
@@ -480,6 +500,12 @@ function mtwifi_cfg_setup(argv) {
 		return false;
 	}
 	let dats_orig = load_profile(profile);
+	let init_whnat_orig = null;
+	if (dev.init_path && utils.exists(dev.init_path)) {
+		let init_dats_orig = load_profile(dev.init_path);
+		if (init_dats_orig && init_dats_orig.WHNAT != null)
+			init_whnat_orig = init_dats_orig.WHNAT;
+	}
 
 	// setup wireless mode
 	if (type(cfg.config.htmode) != "string") {
@@ -874,6 +900,15 @@ function mtwifi_cfg_setup(argv) {
 		if (cfg_diff[v] != null) {
 			if (v == "BssidNum" && dats_orig.BssidNum != null && int(dats_orig.BssidNum) >= bssid_num)
 				continue;
+			if (v == "WHNAT" && dats_orig.WHNAT == null &&
+			    init_whnat_orig != null && to_lua_str(init_whnat_orig) == to_lua_str(dats.WHNAT))
+				continue;
+			if (v == "WdsEnable" && !has_nonzero_token(dats_orig.WdsEnable) && !has_nonzero_token(dats.WdsEnable))
+				continue;
+			if (utils.exists("/sys/module/mtk_hwifi")) {
+				utils.syslog("warning", "mtwifi-cfg: " + v + " change on mtk_hwifi requires reboot; skipping live driver reinstall");
+				continue;
+			}
 			if (utils.exists("/sys/module/mt_wifi") == false) {
 				utils.syslog("err", "mtwifi-cfg: mtwifi module is build-in, please reboot the device!");
 				return false;
