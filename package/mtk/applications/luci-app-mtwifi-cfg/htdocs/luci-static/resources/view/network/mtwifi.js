@@ -1447,7 +1447,8 @@ return view.extend({
 					o = ss.taboption('general', form.Flag, 'hidden', _('Hide <abbr title="Extended Service Set Identifier">ESSID</abbr>'), _('Where the ESSID is hidden, clients may fail to roam and airtime efficiency may be significantly reduced.'));
 					o.depends('mode', 'ap');
 
-					o = ss.taboption('general', form.Flag, 'mlo', _('Enable MLO'));
+					o = ss.taboption('general', form.Flag, 'mlo', _('Enable MLO'),
+						_('Requires 802.11be (EHT) mode and matching SSID, passphrase, and WPA3-SAE / WPA2-WPA3 Mixed / OWE security across all MLO bands.'));
 					o.depends('mode', 'ap');
 					o.default = o.disabled;
 
