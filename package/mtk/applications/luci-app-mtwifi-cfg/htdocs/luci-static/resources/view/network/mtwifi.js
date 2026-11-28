@@ -1173,13 +1173,16 @@ return view.extend({
 						o.default = o.enabled;
 						o.rmempty = false;
 
-						o = ss.taboption('advanced', form.ListValue, 'twt', _('Target Wake Time'));
+						o = ss.taboption('advanced', form.ListValue, 'twt', _('Target Wake Time'),
+							_('ITWT (default) enables standard unicast power saving while preserving MLO stability; BTWT may reduce MLO compatibility on some clients.'));
 						add_dep_he_feature(o);
 						add_dep_be_feature(o);
-						o.value('', _('Disable'));
+						o.value('0', _('Disable'));
 						o.value('1', _('ITWT'));
 						o.value('2', _('BTWT'));
 						o.value('3', _('ITWT + BTWT'));
+						o.default = '1';
+						o.rmempty = false;
 					}
 
 					var is_dbdc_main = uci.get('wireless', radioNet.getWifiDeviceName(), 'dbdc_main') == '1';
@@ -1453,6 +1456,16 @@ return view.extend({
 					o.depends('mode', 'ap');
 					o.default = o.disabled;
 
+					o = ss.taboption('general', form.Flag, 'mlo_emlsr', _('MLO EMLSR'),
+						_('Enable Enhanced Multi-Link Single-Radio mode (with EML OMN). Disabled by default for best STR MLO compatibility with iPhone and mobile clients.'));
+					o.depends({'mode': 'ap', 'mlo': '1'});
+					o.default = o.disabled;
+
+					o = ss.taboption('general', form.Flag, 'mlo_t2lm', _('MLO TID-to-Link Mapping (T2LM)'),
+						_('Allow clients to negotiate dynamic TID-to-Link Mapping. Disabled by default to prevent clients from locking traffic onto 2.4 GHz.'));
+					o.depends({'mode': 'ap', 'mlo': '1'});
+					o.default = o.disabled;
+
 					o = ss.taboption('general', form.Flag, 'wmm', _('WMM Mode'));
 					o.depends('mode', 'ap');
 					o.default = o.enabled;
@@ -1472,8 +1485,8 @@ return view.extend({
 					o.depends('mode', 'ap');
 
 					o = ss.taboption('advanced', form.Flag, 'bss_transition', _('BSS Transition'), _('802.11v: Basic Service Set (BSS) transition management.'));
+					o.default = o.enabled;
 					o.depends('mode', 'ap');
-					o.rmempty = true;
 
 					o = ss.taboption('advanced', form.Value, 'kicklow', _('Kick low RSSI station threshold'), _('dBm'));
 					o.optional    = true;
@@ -1499,7 +1512,7 @@ return view.extend({
 
 					o = ss.taboption('advanced', form.Value, 'dtim_period', _('DTIM Interval'), _('Delivery Traffic Indication Message Interval'));
 					o.optional = true;
-					o.placeholder = 1;
+					o.placeholder = 3;
 					o.datatype = 'range(1,255)';
 					o.depends('mode', 'ap');
 
@@ -1521,10 +1534,10 @@ return view.extend({
 						o.depends('mode', 'ap');
 						o.retain = true;
 					}
-					o.default = o.disabled;
+					o.default = o.enabled;
 
 					o = ss.taboption('advanced', form.Flag, 'mumimo_ul', _('MU-MIMO UL'),
-						_('Per-SSID Wi-Fi 6/7 (HE/EHT) uplink MU-MIMO. Requires radio Beamforming & MU-MIMO enabled; leave disabled if clients show compatibility issues.'));
+						_('Per-SSID Wi-Fi 6/7 (HE/EHT) uplink MU-MIMO. Enabled by default on 5/6 GHz and disabled on 2.4 GHz; requires radio Beamforming & MU-MIMO enabled.'));
 					if (!isDisabled) {
 						for (var mi = 0; mi < heBeModes.length; mi++) {
 							var ulCond = { 'mode': 'ap', '!contains': true };
@@ -1536,7 +1549,7 @@ return view.extend({
 						o.depends('mode', 'ap');
 						o.retain = true;
 					}
-					o.default = o.disabled;
+					o.default = (band == '2g') ? o.disabled : o.enabled;
 
 					o = ss.taboption('advanced', form.Flag, 'ofdma_dl', _('OFDMA DL'));
 					o.depends('mode', 'ap');
@@ -1560,7 +1573,7 @@ return view.extend({
 
 					o = ss.taboption('advanced', form.Flag, 'igmp_snooping', _('IGMP/MLD Snooping'), _('Enable WA hardware multicast-to-unicast conversion for subscribed clients (mDNS, SSDP, and IPv6 ND remain flooded).'));
 					o.depends('mode', 'ap');
-					o.default = o.disabled;
+					o.default = o.enabled;
 
 					o = ss.taboption('advanced', form.ListValue, 'mcast_rate', _('Multicast Rate'), _('Minimum OFDM rate for non-snooped wireless multicast frames.'));
 					o.value('', _('Driver default'));
@@ -1888,10 +1901,10 @@ return view.extend({
 				};
 
 				if (hwtype == 'mtwifi') {
-					o = ss.taboption('encryption', form.Value, 'wpa_group_rekey', _('Group Key Rekey Interval'), _('Seconds (10-86400; 0 to disable; default 3600)'));
+					o = ss.taboption('encryption', form.Value, 'wpa_group_rekey', _('Group Key Rekey Interval'), _('Seconds (10-86400; 0 to disable; default 3600, disabled automatically for MLO)'));
 					o.optional    = true;
 					o.placeholder = 3600;
-					o.value('', _('Default (3600s)'));
+					o.value('', _('Auto (3600s / Disabled for MLO)'));
 					o.value('0', _('Disable'));
 					o.value('1800', '1800');
 					o.value('3600', '3600');

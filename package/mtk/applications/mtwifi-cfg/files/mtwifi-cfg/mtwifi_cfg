@@ -442,7 +442,7 @@ function mtwifi_cfg_iwpriv_hook(cfg) {
 			for (let k, j in defs.iwpriv_ap_cfgs) {
 				__exec_iwpriv_cmd(vif, j[0], lua_or(v.config[k], j[1]));
 			}
-			if (lua_truthy(v.config.igmp_snooping) && "" + v.config.igmp_snooping != "0") {
+			if (bool_opt(v.config.igmp_snooping, true)) {
 				__exec_iwpriv_cmd(vif, "IgmpSnAllowNonMembEnable", "1");
 			}
 		}
@@ -759,15 +759,19 @@ function mtwifi_cfg_setup(argv) {
 		dats.ITxBfEn = 0;
 	}
 
-	if ((eff_ax || eff_be) && cfg.config.twt != null && "" + cfg.config.twt != "") {
-		dats.TWTSupport = defs.twtMap["" + cfg.config.twt] ?? 0;
+	if (eff_ax || eff_be) {
+		if (cfg.config.twt != null && "" + cfg.config.twt != "") {
+			dats.TWTSupport = defs.twtMap["" + cfg.config.twt] ?? 1;
+		} else {
+			dats.TWTSupport = 1;
+		}
 	} else {
 		dats.TWTSupport = 0;
 	}
 
 	// reset vif cfgs to default
 	for (let k, v in defs.vif_cfgs) {
-		if (!wifi7 && (k == "MldGroup" || k == "PpMuMimoDlEnable" || k == "PpMuMimoUlEnable" || k == "PpOfdmaDlEnable" || k == "PpOfdmaUlEnable"))
+		if (!wifi7 && (k == "MldGroup" || k == "EHT_ApEmlsr_mr" || k == "EHT_ApEmlsr_mr_OMN" || k == "EHT_ApEmlsr_mr_trans_to" || k == "EHT_ApT2lmNegoSupport" || k == "PpMuMimoDlEnable" || k == "PpMuMimoUlEnable" || k == "PpOfdmaDlEnable" || k == "PpOfdmaUlEnable"))
 			continue;
 		let defv = (!wifi7 && k == "HT_BAWinSize") ? "256" : v;
 		dats[k] = "";
@@ -832,14 +836,22 @@ function mtwifi_cfg_setup(argv) {
 			set_dat(dats, apidx, "NoForwarding", v.config.isolate);
 			set_dat(dats, apidx, "HideSSID", v.config.hidden);
 			let set_mac = true;
+			let vif_mlo = false;
 			if (wifi7) {
 				if (!mlo_assigned && lua_truthy(v.config.mlo) && eff_be &&
 				    (authmode == "OWE" || authmode == "WPA3PSK" || authmode == "WPA2PSKWPA3PSK")) {
 					set_dat(dats, apidx, "MldGroup", "1");
+					vif_mlo = true;
 					mlo_assigned = true;
 					set_mac = false;
 					mlo_ssid = lua_or(v.config.ssid, "");
 					mlo_auth = authmode;
+					let emlsr_en = bool_opt(v.config.mlo_emlsr, false) ? 1 : 0;
+					let t2lm_en = bool_opt(v.config.mlo_t2lm, false) ? 1 : 0;
+					set_dat(dats, apidx, "EHT_ApEmlsr_mr", emlsr_en);
+					set_dat(dats, apidx, "EHT_ApEmlsr_mr_OMN", emlsr_en);
+					set_dat(dats, apidx, "EHT_ApEmlsr_mr_trans_to", 0);
+					set_dat(dats, apidx, "EHT_ApT2lmNegoSupport", t2lm_en);
 				} else {
 					if (lua_truthy(v.config.mlo) && !mlo_assigned) {
 						utils.syslog("warning", sprintf(
@@ -853,20 +865,17 @@ function mtwifi_cfg_setup(argv) {
 				set_idx_dat(dats, apidx - 1, "MacAddress",
 					lua_or(v.config.macaddr, lua_or(dats.MacAddress_Default, "")));
 			}
-			set_dat(dats, apidx, "WmmCapable", v.config.wmm);
-			set_dat(dats, apidx, "RRMEnable", v.config.ieee80211k);
-			set_dat(dats, apidx, "HT_AMSDU", v.config.amsdu);
-			set_dat(dats, apidx, "HT_AutoBA", v.config.autoba);
-			set_dat(dats, apidx, "APSDCapable", v.config.uapsd);
+			set_dat(dats, apidx, "WmmCapable", bool_opt(v.config.wmm, true) ? 1 : 0);
+			set_dat(dats, apidx, "RRMEnable", bool_opt(v.config.ieee80211k, true) ? 1 : 0);
+			set_dat(dats, apidx, "HT_AMSDU", bool_opt(v.config.amsdu, true) ? 1 : 0);
+			set_dat(dats, apidx, "HT_AutoBA", bool_opt(v.config.autoba, true) ? 1 : 0);
+			set_dat(dats, apidx, "APSDCapable", bool_opt(v.config.uapsd, true) ? 1 : 0);
 			set_dat(dats, apidx, "RTSThreshold", v.config.rts);
 			set_dat(dats, apidx, "FragThreshold", v.config.frag);
 			set_dat(dats, apidx, "DtimPeriod", v.config.dtim_period);
 			set_dat(dats, apidx, "WirelessMode", WirelessMode);
-			set_dat(dats, apidx, "WNMEnable", v.config.bss_transition);
-			if (v.config.igmp_snooping != null) {
-				set_dat(dats, apidx, "IgmpSnEnable",
-					(lua_truthy(v.config.igmp_snooping) && "" + v.config.igmp_snooping != "0") ? 1 : 0);
-			}
+			set_dat(dats, apidx, "WNMEnable", bool_opt(v.config.bss_transition, true) ? 1 : 0);
+			set_dat(dats, apidx, "IgmpSnEnable", bool_opt(v.config.igmp_snooping, true) ? 1 : 0);
 			let mcast_rate_key = (v.config.mcast_rate != null) ? ("" + v.config.mcast_rate) : "";
 			if (defs.mcastRateMap[mcast_rate_key] != null) {
 				set_dat(dats, apidx, "McastPhyMode", 2);
@@ -876,11 +885,18 @@ function mtwifi_cfg_setup(argv) {
 				set_dat(dats, apidx, "McastMcs", "");
 			}
 
-			let req_mumimo_dl = bool_opt(v.config.mumimo_dl, false);
-			let req_mumimo_ul = bool_opt(v.config.mumimo_ul, false);
+			let default_mumimo_dl = true;
+			let default_mumimo_ul = (cfg.config.band != "2g");
+			let req_mumimo_dl = bool_opt(v.config.mumimo_dl, default_mumimo_dl);
+			let req_mumimo_ul = bool_opt(v.config.mumimo_ul, default_mumimo_ul);
+			let explicit_mumimo_req =
+				(v.config.mumimo_dl != null && bool_opt(v.config.mumimo_dl, false)) ||
+				(v.config.mumimo_ul != null && bool_opt(v.config.mumimo_ul, false));
 			let eff_mumimo_dl = (mu_beamformer_en && req_mumimo_dl) ? 1 : 0;
 			let eff_mumimo_ul = (mu_beamformer_en && req_mumimo_ul) ? 1 : 0;
-			if (!mu_beamformer_en && (req_mumimo_dl || req_mumimo_ul) && (eff_be || eff_ax)) {
+			let eff_ofdma_dl = bool_opt(v.config.ofdma_dl, true) ? 1 : 0;
+			let eff_ofdma_ul = bool_opt(v.config.ofdma_ul, true) ? 1 : 0;
+			if (!mu_beamformer_en && explicit_mumimo_req && (eff_be || eff_ax)) {
 				utils.syslog("warning", sprintf(
 					"mtwifi-cfg: MU-MIMO DL/UL forced off on %s VIF %d because radio mu_beamformer (TxBF/MU-MIMO) is disabled",
 					devname, apidx));
@@ -889,18 +905,18 @@ function mtwifi_cfg_setup(argv) {
 			if (eff_be) {
 				set_dat(dats, apidx, "PpMuMimoDlEnable", eff_mumimo_dl);
 				set_dat(dats, apidx, "PpMuMimoUlEnable", eff_mumimo_ul);
-				set_dat(dats, apidx, "PpOfdmaDlEnable", v.config.ofdma_dl);
-				set_dat(dats, apidx, "PpOfdmaUlEnable", v.config.ofdma_ul);
+				set_dat(dats, apidx, "PpOfdmaDlEnable", eff_ofdma_dl);
+				set_dat(dats, apidx, "PpOfdmaUlEnable", eff_ofdma_ul);
 				set_dat(dats, apidx, "MuMimoDlEnable", eff_mumimo_dl);
 				set_dat(dats, apidx, "MuMimoUlEnable", eff_mumimo_ul);
-				set_dat(dats, apidx, "MuOfdmaDlEnable", v.config.ofdma_dl);
-				set_dat(dats, apidx, "MuOfdmaUlEnable", v.config.ofdma_ul);
+				set_dat(dats, apidx, "MuOfdmaDlEnable", eff_ofdma_dl);
+				set_dat(dats, apidx, "MuOfdmaUlEnable", eff_ofdma_ul);
 				set_dat(dats, apidx, "HT_BAWinSize", 1024);
 			} else if (eff_ax) {
 				set_dat(dats, apidx, "MuMimoDlEnable", eff_mumimo_dl);
 				set_dat(dats, apidx, "MuMimoUlEnable", eff_mumimo_ul);
-				set_dat(dats, apidx, "MuOfdmaDlEnable", v.config.ofdma_dl);
-				set_dat(dats, apidx, "MuOfdmaUlEnable", v.config.ofdma_ul);
+				set_dat(dats, apidx, "MuOfdmaDlEnable", eff_ofdma_dl);
+				set_dat(dats, apidx, "MuOfdmaUlEnable", eff_ofdma_ul);
 				set_dat(dats, apidx, "HT_BAWinSize", 256);
 			} else {
 				set_dat(dats, apidx, "HT_BAWinSize", 64);
@@ -953,6 +969,9 @@ function mtwifi_cfg_setup(argv) {
 				} else if (match(rekey_str, /^[0-9]+$/) && rekey_val >= 10 && rekey_val <= 86400) {
 					set_dat(dats, apidx, "RekeyMethod", "TIME");
 					set_dat(dats, apidx, "RekeyInterval", rekey_val);
+				} else if (vif_mlo) {
+					set_dat(dats, apidx, "RekeyMethod", "DISABLE");
+					set_dat(dats, apidx, "RekeyInterval", 3600);
 				} else {
 					set_dat(dats, apidx, "RekeyMethod", "TIME");
 					set_dat(dats, apidx, "RekeyInterval", 3600);
