@@ -7,9 +7,57 @@ Subject: [PATCH] net: netfilter: refresh BCM NAT expectations across offload and
 - Add ct_hw_impossible callback to struct mtk_flow_multitier_ops and skip
   periodic Tier-1 promotion probes when hardware offload is impossible for the ct.
 
---- a/include/net/netfilter/nf_nat_masquerade.h
-+++ b/include/net/netfilter/nf_nat_masquerade.h
-@@ -9,8 +9,17 @@
+--- a/include/linux/netfilter.h	2026-10-15 20:16:28.000000000 +0800
++++ b/include/linux/netfilter.h	2026-11-28 08:16:03.441769584 +0800
+@@ -377,6 +377,7 @@
+ 				  enum nf_nat_manip_type mtype,
+ 				  enum ip_conntrack_dir dir);
+ 	void (*remove_nat_bysrc)(struct nf_conn *ct);
++	void (*bcm_expect_refresh)(struct nf_conn *ct);
+ };
+ 
+ extern const struct nf_nat_hook __rcu *nf_nat_hook;
+@@ -394,6 +395,20 @@
+ 	rcu_read_unlock();
+ #endif
+ }
++
++static inline void
++nf_nat_bcm_expect_refresh(struct nf_conn *ct)
++{
++#if IS_ENABLED(CONFIG_NF_NAT) && IS_ENABLED(CONFIG_NF_NAT_MASQUERADE)
++	const struct nf_nat_hook *nat_hook;
++
++	rcu_read_lock();
++	nat_hook = rcu_dereference(nf_nat_hook);
++	if (nat_hook && nat_hook->bcm_expect_refresh)
++		nat_hook->bcm_expect_refresh(ct);
++	rcu_read_unlock();
++#endif
++}
+ 
+ #else /* !CONFIG_NETFILTER */
+ static inline int
+--- a/include/net/netfilter/nf_flow_table.h	2026-11-28 08:16:03.438188530 +0800
++++ b/include/net/netfilter/nf_flow_table.h	2026-11-28 08:16:03.440965358 +0800
+@@ -452,6 +452,7 @@
+ 				     bool *is_promote_candidate);
+ 	bool (*defer_sw_admit)(const struct sk_buff *skb,
+ 			       const struct nf_conn *ct);
++	bool (*ct_hw_impossible)(const struct nf_conn *ct);
+ };
+ 
+ #if IS_REACHABLE(CONFIG_NF_FLOW_TABLE)
+--- a/include/net/netfilter/nf_nat_masquerade.h	2026-11-28 08:16:03.437902021 +0800
++++ b/include/net/netfilter/nf_nat_masquerade.h	2026-11-28 08:16:03.441900113 +0800
+@@ -3,14 +3,29 @@
+ #define _NF_NAT_MASQUERADE_H_
+ 
+ #include <linux/skbuff.h>
++#include <linux/netfilter.h>
+ #include <net/netfilter/nf_nat.h>
+ unsigned int
+ nf_nat_masquerade_ipv4(struct sk_buff *skb, unsigned int hooknum,
  		       const struct nf_nat_range2 *range,
  		       const struct net_device *out);
  
@@ -17,8 +65,13 @@ Subject: [PATCH] net: netfilter: refresh BCM NAT expectations across offload and
 +
  int nf_nat_masquerade_inet_register_notifiers(void);
  void nf_nat_masquerade_inet_unregister_notifiers(void);
-+#if IS_ENABLED(CONFIG_NF_NAT_MASQUERADE)
++#if IS_ENABLED(CONFIG_NF_NAT_MASQUERADE) && IS_REACHABLE(CONFIG_NF_NAT)
 +void nf_nat_masquerade_bcm_expect_refresh(struct nf_conn *ct);
++#elif IS_ENABLED(CONFIG_NF_NAT_MASQUERADE)
++static inline void nf_nat_masquerade_bcm_expect_refresh(struct nf_conn *ct)
++{
++	nf_nat_bcm_expect_refresh(ct);
++}
 +#else
 +static inline void nf_nat_masquerade_bcm_expect_refresh(struct nf_conn *ct)
 +{
@@ -27,8 +80,52 @@ Subject: [PATCH] net: netfilter: refresh BCM NAT expectations across offload and
  
  unsigned int
  nf_nat_masquerade_ipv6(struct sk_buff *skb, const struct nf_nat_range2 *range,
---- a/net/netfilter/nf_nat_masquerade.c
-+++ b/net/netfilter/nf_nat_masquerade.c
+--- a/net/netfilter/nf_flow_table_core.c	2026-11-28 08:16:03.438340230 +0800
++++ b/net/netfilter/nf_flow_table_core.c	2026-11-28 08:16:03.441112797 +0800
+@@ -1024,6 +1024,11 @@
+ 
+ 	rcu_read_lock();
+ 	ops = rcu_dereference(mtk_flow_multitier_ops_ptr);
++	if (ops && ops->ct_hw_impossible && flow->ct &&
++	    ops->ct_hw_impossible(flow->ct)) {
++		rcu_read_unlock();
++		return false;
++	}
+ 	if (ops && ops->ingress_pass_to_hnat)
+ 		pass = ops->ingress_pass_to_hnat(skb, in_dev, &promote);
+ 	rcu_read_unlock();
+--- a/net/netfilter/nf_flow_table_ip.c	2026-11-28 08:16:03.438472069 +0800
++++ b/net/netfilter/nf_flow_table_ip.c	2026-11-28 08:16:03.442463811 +0800
+@@ -42,6 +42,7 @@
+ 		nf_ct_refresh(flow->ct, skb, timeout);
+ 	else
+ 		nf_ct_refresh_acct(flow->ct, ctinfo, skb, timeout);
++	nf_nat_bcm_expect_refresh(flow->ct);
+ }
+ /* For layer 4 checksum field offset. */
+ #include <linux/tcp.h>
+--- a/net/netfilter/nf_nat_core.c	2026-11-28 08:07:30.281358425 +0800
++++ b/net/netfilter/nf_nat_core.c	2026-11-28 08:16:03.442215112 +0800
+@@ -22,6 +22,7 @@
+ #include <net/netfilter/nf_conntrack_seqadj.h>
+ #include <net/netfilter/nf_conntrack_zones.h>
+ #include <net/netfilter/nf_nat.h>
++#include <net/netfilter/nf_nat_masquerade.h>
+ #include <net/netfilter/nf_nat_helper.h>
+ #include <uapi/linux/netfilter/nf_nat.h>
+ 
+@@ -1363,6 +1364,9 @@
+ #endif
+ 	.manip_pkt		= nf_nat_manip_pkt,
+ 	.remove_nat_bysrc	= nf_nat_cleanup_conntrack,
++#if IS_ENABLED(CONFIG_NF_NAT_MASQUERADE)
++	.bcm_expect_refresh	= nf_nat_masquerade_bcm_expect_refresh,
++#endif
+ };
+ 
+ static int __init nf_nat_init(void)
+--- a/net/netfilter/nf_nat_masquerade.c	2026-11-28 08:16:03.438056051 +0800
++++ b/net/netfilter/nf_nat_masquerade.c	2026-11-28 08:16:03.440838608 +0800
 @@ -36,6 +36,10 @@
  	.timeout	= 240,
  };
@@ -140,45 +237,3 @@ Subject: [PATCH] net: netfilter: refresh BCM NAT expectations across offload and
  			rcu_assign_pointer(help->helper, bcm_helper);
  			pr_debug("bcm_nat: helper set\n");
  		}
---- a/include/net/netfilter/nf_flow_table.h
-+++ b/include/net/netfilter/nf_flow_table.h
-@@ -452,6 +452,7 @@
- 				     bool *is_promote_candidate);
- 	bool (*defer_sw_admit)(const struct sk_buff *skb,
- 			       const struct nf_conn *ct);
-+	bool (*ct_hw_impossible)(const struct nf_conn *ct);
- };
- 
- #if IS_REACHABLE(CONFIG_NF_FLOW_TABLE)
---- a/net/netfilter/nf_flow_table_core.c
-+++ b/net/netfilter/nf_flow_table_core.c
-@@ -1024,6 +1024,11 @@
- 
- 	rcu_read_lock();
- 	ops = rcu_dereference(mtk_flow_multitier_ops_ptr);
-+	if (ops && ops->ct_hw_impossible && flow->ct &&
-+	    ops->ct_hw_impossible(flow->ct)) {
-+		rcu_read_unlock();
-+		return false;
-+	}
- 	if (ops && ops->ingress_pass_to_hnat)
- 		pass = ops->ingress_pass_to_hnat(skb, in_dev, &promote);
- 	rcu_read_unlock();
---- a/net/netfilter/nf_flow_table_ip.c
-+++ b/net/netfilter/nf_flow_table_ip.c
-@@ -16,6 +16,7 @@
- #include <net/netfilter/nf_flow_table.h>
- #include <net/netfilter/nf_conntrack.h>
- #include <net/netfilter/nf_conntrack_acct.h>
-+#include <net/netfilter/nf_nat_masquerade.h>
- 
- static void
- nf_flow_multitier_ct_keepalive(struct nf_flowtable *flow_table,
-@@ -42,6 +43,7 @@
- 		nf_ct_refresh(flow->ct, skb, timeout);
- 	else
- 		nf_ct_refresh_acct(flow->ct, ctinfo, skb, timeout);
-+	nf_nat_masquerade_bcm_expect_refresh(flow->ct);
- }
- /* For layer 4 checksum field offset. */
- #include <linux/tcp.h>
