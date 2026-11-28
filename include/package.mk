@@ -37,12 +37,14 @@ FILOGIC_PKG_NAME := $(strip $(PKG_NAME))
 # Tiered optimization overrides and third-party/feed compatibility lists (keeps feeds/* untouched)
 FILOGIC_A53_O2_PKGS := dnsmasq nettle gmp ucode libubox
 FILOGIC_A73_OS_PKGS := glib2 nftables modemmanager
-FILOGIC_NO_LTO_PKGS := glib2 modemmanager
+FILOGIC_NO_LTO_PKGS := glib2 modemmanager shadow-tls shadowsocks-rust
 FILOGIC_NO_GC_SECTIONS_PKGS :=
 FILOGIC_NO_SEM_INTERP_PKGS := ppp
 
 ifneq ($(FILOGIC_OPT_TARGET),)
   ifneq ($(filter $(FILOGIC_PKG_NAME),$(FILOGIC_NO_LTO_PKGS)),)
+    PKG_BUILD_FLAGS += no-lto
+  else ifneq ($(filter rust/host %:rust/host python-setuptools-rust/host,$(PKG_BUILD_DEPENDS)),)
     PKG_BUILD_FLAGS += no-lto
   endif
   ifneq ($(filter $(FILOGIC_PKG_NAME),$(FILOGIC_NO_GC_SECTIONS_PKGS)),)
