@@ -112,10 +112,16 @@ mtwifi_utils.exists = function(path) {
 };
 
 mtwifi_utils.read_sysfs_net = function(ifname, attr) {
-	if (!ifname || !attr || match("" + ifname, /[\/\x00]/) || match("" + attr, /[\/\x00]/))
+	if (!ifname || !attr)
+		return null;
+	let s_if = "" + ifname;
+	let s_at = "" + attr;
+	if (s_if == "." || s_if == ".." || s_at == "." || s_at == ".." ||
+	    index(s_if, "/") >= 0 || index(s_if, "\x00") >= 0 ||
+	    index(s_at, "/") >= 0 || index(s_at, "\x00") >= 0)
 		return null;
 	let root = getenv("MTWIFI_ROOT") || getenv("MTWIFI_SYSFS_ROOT") || "";
-	let path = root + "/sys/class/net/" + ifname + "/" + attr;
+	let path = root + "/sys/class/net/" + s_if + "/" + s_at;
 	let content = fs.readfile(path);
 	return (content != null) ? trim(content) : null;
 };
