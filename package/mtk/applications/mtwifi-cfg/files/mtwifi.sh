@@ -85,6 +85,7 @@ detect_mtwifi() {
 					set wireless.${dev}.htmode=${htmode}
 					set wireless.${dev}.country=US
 					set wireless.${dev}.mu_beamformer=1
+					set wireless.${dev}.twt=1
 					set wireless.${dev}.noscan=${htbsscoex}
 					set wireless.${dev}.serialize=1
 					

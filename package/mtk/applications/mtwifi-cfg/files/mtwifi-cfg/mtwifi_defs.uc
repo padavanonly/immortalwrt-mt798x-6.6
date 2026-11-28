@@ -44,6 +44,10 @@ mtwifi_defs.vif_cfgs = {
 	"WirelessMode": "",
 	"NoForwarding": "0",
 	"MldGroup": "0",
+	"EHT_ApEmlsr_mr": "0",
+	"EHT_ApEmlsr_mr_OMN": "0",
+	"EHT_ApEmlsr_mr_trans_to": "0",
+	"EHT_ApT2lmNegoSupport": "0",
 	"APSDCapable": "1",
 	"WmmCapable": "1",
 	"FragThreshold": "2346",
@@ -56,11 +60,11 @@ mtwifi_defs.vif_cfgs = {
 	"HT_OpMode": "0",
 	"HT_PROTECT": "1",
 	"HT_STBC": "1",
-	"IgmpSnEnable": "0",
+	"IgmpSnEnable": "1",
 	"McastPhyMode": "0",
 	"McastMcs": "",
 	"RRMEnable": "1",
-	"WNMEnable": "0",
+	"WNMEnable": "1",
 	"VHT_BW_SIGNAL": "0",
 	"VHT_LDPC": "1",
 	"VHT_SGI": "1",
@@ -77,7 +81,7 @@ mtwifi_defs.vif_cfgs = {
 	"WdsEnable": "0",
 	"WscConfMode": "0",
 	"TxRate": "0",
-	"DtimPeriod": "1",
+	"DtimPeriod": "3",
 };
 
 mtwifi_defs.vif_cfgs_idx = {
