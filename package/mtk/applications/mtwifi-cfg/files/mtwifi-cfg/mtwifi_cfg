@@ -42,6 +42,15 @@ function lua_truthy(val) {
 	return val != null && val !== false;
 }
 
+function bool_opt(val, default_val) {
+	if (val == null)
+		return default_val;
+	if (type(val) == "bool")
+		return val;
+	let s = "" + val;
+	return s != "0" && s != "" && s != "false";
+}
+
 function lua_or(a, b) {
 	return lua_truthy(a) ? a : b;
 }
@@ -735,7 +744,8 @@ function mtwifi_cfg_setup(argv) {
 		dats.TxPower = 100;
 	}
 
-	if (lua_truthy(cfg.config.mu_beamformer)) {
+	let mu_beamformer_en = bool_opt(cfg.config.mu_beamformer, true);
+	if (mu_beamformer_en) {
 		dats.ETxBfEnCond = 1;
 		if (dats.ApCliEnable == 1) {
 			dats.MUTxRxEnable = 3;
@@ -866,19 +876,29 @@ function mtwifi_cfg_setup(argv) {
 				set_dat(dats, apidx, "McastMcs", "");
 			}
 
+			let req_mumimo_dl = bool_opt(v.config.mumimo_dl, false);
+			let req_mumimo_ul = bool_opt(v.config.mumimo_ul, false);
+			let eff_mumimo_dl = (mu_beamformer_en && req_mumimo_dl) ? 1 : 0;
+			let eff_mumimo_ul = (mu_beamformer_en && req_mumimo_ul) ? 1 : 0;
+			if (!mu_beamformer_en && (req_mumimo_dl || req_mumimo_ul) && (eff_be || eff_ax)) {
+				utils.syslog("warning", sprintf(
+					"mtwifi-cfg: MU-MIMO DL/UL forced off on %s VIF %d because radio mu_beamformer (TxBF/MU-MIMO) is disabled",
+					devname, apidx));
+			}
+
 			if (eff_be) {
-				set_dat(dats, apidx, "PpMuMimoDlEnable", !lua_truthy(v.config.mumimo_dl) ? 0 : 1);
-				set_dat(dats, apidx, "PpMuMimoUlEnable", !lua_truthy(v.config.mumimo_ul) ? 0 : 1);
+				set_dat(dats, apidx, "PpMuMimoDlEnable", eff_mumimo_dl);
+				set_dat(dats, apidx, "PpMuMimoUlEnable", eff_mumimo_ul);
 				set_dat(dats, apidx, "PpOfdmaDlEnable", v.config.ofdma_dl);
 				set_dat(dats, apidx, "PpOfdmaUlEnable", v.config.ofdma_ul);
-				set_dat(dats, apidx, "MuMimoDlEnable", !lua_truthy(v.config.mumimo_dl) ? 0 : 1);
-				set_dat(dats, apidx, "MuMimoUlEnable", !lua_truthy(v.config.mumimo_ul) ? 0 : 1);
+				set_dat(dats, apidx, "MuMimoDlEnable", eff_mumimo_dl);
+				set_dat(dats, apidx, "MuMimoUlEnable", eff_mumimo_ul);
 				set_dat(dats, apidx, "MuOfdmaDlEnable", v.config.ofdma_dl);
 				set_dat(dats, apidx, "MuOfdmaUlEnable", v.config.ofdma_ul);
 				set_dat(dats, apidx, "HT_BAWinSize", 1024);
 			} else if (eff_ax) {
-				set_dat(dats, apidx, "MuMimoDlEnable", !lua_truthy(v.config.mumimo_dl) ? 0 : 1);
-				set_dat(dats, apidx, "MuMimoUlEnable", !lua_truthy(v.config.mumimo_ul) ? 0 : 1);
+				set_dat(dats, apidx, "MuMimoDlEnable", eff_mumimo_dl);
+				set_dat(dats, apidx, "MuMimoUlEnable", eff_mumimo_ul);
 				set_dat(dats, apidx, "MuOfdmaDlEnable", v.config.ofdma_dl);
 				set_dat(dats, apidx, "MuOfdmaUlEnable", v.config.ofdma_ul);
 				set_dat(dats, apidx, "HT_BAWinSize", 256);

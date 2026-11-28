@@ -1165,11 +1165,12 @@ return view.extend({
 						o.default = o.disabled;
 						o.rmempty = false;
 
-						o = ss.taboption('advanced', form.Flag, 'mu_beamformer', _('MU-MIMO'));
+						o = ss.taboption('advanced', form.Flag, 'mu_beamformer', _('Beamforming & MU-MIMO'),
+							_('Radio master switch for TxBF (Beamforming) and VHT/HE/EHT MU-MIMO. Must be enabled before using per-SSID MU-MIMO DL/UL.'));
 						add_dep_he_feature(o);
 						add_dep_vht_feature(o);
 						add_dep_be_feature(o);
-						o.default = o.disabled;
+						o.default = o.enabled;
 						o.rmempty = false;
 
 						o = ss.taboption('advanced', form.ListValue, 'twt', _('Target Wake Time'));
@@ -1502,12 +1503,39 @@ return view.extend({
 					o.datatype = 'range(1,255)';
 					o.depends('mode', 'ap');
 
-					o = ss.taboption('advanced', form.Flag, 'mumimo_dl', _('MU-MIMO DL'));
-					o.depends('mode', 'ap');
+					var devName = radioNet.getWifiDeviceName();
+					var muMasterDep = 'wireless.' + devName + '.mu_beamformer';
+					var freqDep = 'wireless.' + devName + '._freq';
+					var heBeModes = ['HE20', 'HE40', 'HE80', 'HE160', 'EHT20', 'EHT40', 'EHT80', 'EHT160', 'EHT320'];
+
+					o = ss.taboption('advanced', form.Flag, 'mumimo_dl', _('MU-MIMO DL'),
+						_('Per-SSID Wi-Fi 6/7 (HE/EHT) downlink MU-MIMO. Requires radio Beamforming & MU-MIMO enabled.'));
+					if (!isDisabled) {
+						for (var mi = 0; mi < heBeModes.length; mi++) {
+							var dlCond = { 'mode': 'ap', '!contains': true };
+							dlCond[muMasterDep] = '1';
+							dlCond[freqDep] = heBeModes[mi];
+							o.depends(dlCond);
+						}
+					} else {
+						o.depends('mode', 'ap');
+						o.retain = true;
+					}
 					o.default = o.disabled;
 
-					o = ss.taboption('advanced', form.Flag, 'mumimo_ul', _('MU-MIMO UL'));
-					o.depends('mode', 'ap');
+					o = ss.taboption('advanced', form.Flag, 'mumimo_ul', _('MU-MIMO UL'),
+						_('Per-SSID Wi-Fi 6/7 (HE/EHT) uplink MU-MIMO. Requires radio Beamforming & MU-MIMO enabled; leave disabled if clients show compatibility issues.'));
+					if (!isDisabled) {
+						for (var mi = 0; mi < heBeModes.length; mi++) {
+							var ulCond = { 'mode': 'ap', '!contains': true };
+							ulCond[muMasterDep] = '1';
+							ulCond[freqDep] = heBeModes[mi];
+							o.depends(ulCond);
+						}
+					} else {
+						o.depends('mode', 'ap');
+						o.retain = true;
+					}
 					o.default = o.disabled;
 
 					o = ss.taboption('advanced', form.Flag, 'ofdma_dl', _('OFDMA DL'));
