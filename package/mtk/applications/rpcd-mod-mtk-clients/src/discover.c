@@ -522,6 +522,34 @@ discover_add_wan_ifindex(struct discover_context *dctx, int ifindex)
 		dctx->wan_ifindices[dctx->n_wan_ifindices++] = ifindex;
 }
 
+/*
+ * Read /sys/class/net/<ifname>/ifindex directly rather than calling
+ * if_nametoindex() (SIOCGIFINDEX), because querying non-existent logical or
+ * pppoe-* interface names via ioctl as root triggers kernel dev_load() and
+ * blocks single-threaded rpcd in synchronous modprobe execution.
+ */
+static unsigned int
+discover_lookup_ifindex(const char *ifname)
+{
+	char path[sizeof("/sys/class/net/") + IFNAMSIZ + sizeof("/ifindex")];
+	FILE *fh;
+	unsigned int idx = 0;
+
+	if (!ifname || !*ifname || strlen(ifname) >= IFNAMSIZ)
+		return 0;
+	if (!strcmp(ifname, ".") || !strcmp(ifname, "..") || strchr(ifname, '/'))
+		return 0;
+
+	snprintf(path, sizeof(path), "/sys/class/net/%s/ifindex", ifname);
+	fh = fopen(path, "r");
+	if (!fh)
+		return 0;
+	if (fscanf(fh, "%u", &idx) != 1)
+		idx = 0;
+	fclose(fh);
+	return idx;
+}
+
 static void
 discover_add_wan_ifname(struct discover_context *dctx, const char *ifname)
 {
@@ -530,7 +558,7 @@ discover_add_wan_ifname(struct discover_context *dctx, const char *ifname)
 	if (!ifname || !*ifname)
 		return;
 
-	idx = if_nametoindex(ifname);
+	idx = discover_lookup_ifindex(ifname);
 	if (idx > 0)
 		discover_add_wan_ifindex(dctx, (int)idx);
 }
