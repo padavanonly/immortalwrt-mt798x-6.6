@@ -155,6 +155,16 @@ define Host/Exports/Default
 endef
 Host/Exports=$(Host/Exports/Default)
 
+ifeq ($(strip $(PKG_NAME)),upx)
+  define Host/Install/UpxCompatLink
+	if [ -x "$(STAGING_DIR_HOSTPKG)/bin/upx" ] && [ ! -e "$(STAGING_DIR_HOST)/bin/upx" ]; then \
+		mkdir -p "$(STAGING_DIR_HOST)/bin"; \
+		ln -sf ../../hostpkg/bin/upx "$(STAGING_DIR_HOST)/bin/upx"; \
+	fi
+  endef
+  Hooks/HostInstall/Post += Host/Install/UpxCompatLink
+endif
+
 .NOTPARALLEL:
 
 ifndef DUMP
