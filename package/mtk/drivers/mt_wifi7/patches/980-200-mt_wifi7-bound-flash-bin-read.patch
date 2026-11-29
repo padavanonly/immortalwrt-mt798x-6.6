@@ -1,0 +1,34 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi7: bound flash_bin_read copy against firmware length
+
+flash_bin_read() previously copied `b` bytes from `buffer + a` whenever
+`len > 0`, which could read past the allocated firmware buffer if the
+extracted `/lib/firmware/e2p` file was truncated.
+
+Validate `a <= len` and `b <= len - a` without integer overflow before
+copying, and always free `buffer`.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/mt_wifi/hw_ctrl/ee_flash.c	2026-11-29 20:31:46.730903067 +0800
++++ b/mt_wifi/hw_ctrl/ee_flash.c	2026-11-29 20:31:46.741556410 +0800
+@@ -44,11 +44,15 @@
+ 	/*load from request firmware*/
+ 	os_load_code_from_bin(ad, &buffer, name, &len);
+ 
+-	if (len > 0 && buffer != NULL) {
+-		os_move_mem(p, buffer + a, b);
+-		os_free_mem(buffer);
+-	} else if (buffer != NULL)
++	if (buffer != NULL) {
++		if (a <= (ULONG)len && b <= (ULONG)len - a)
++			os_move_mem(p, buffer + a, b);
++		else
++			MTWF_DBG(ad, DBG_CAT_FW, CATFW_EFUSE, DBG_LVL_ERROR,
++				 "EEPROM bin %s too short (len=%u, off=%lu, req=%lu)\n",
++				 name ? (char *)name : "(null)", len, a, b);
+ 		os_free_mem(buffer);
++	}
+ }
+ 
+ static void flash_bin_write(void *ctrl, UCHAR *p, ULONG a, ULONG b)

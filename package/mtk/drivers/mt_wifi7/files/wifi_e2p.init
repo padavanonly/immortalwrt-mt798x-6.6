@@ -6,17 +6,45 @@ mtk_wifi_e2p_die() {
 	echo "mtk wifi eeprom:" "$*"
 }
 
+find_emmc_factory_dev() {
+	local dev u part
+
+	dev=$(blkid -t PARTLABEL=factory -o device 2>/dev/null | head -n 1)
+	[ -n "$dev" ] || dev=$(blkid -t PARTLABEL=Factory -o device 2>/dev/null | head -n 1)
+	if [ -n "$dev" ] && [ -b "$dev" ]; then
+		echo "$dev"
+		return 0
+	fi
+
+	for u in /sys/class/block/mmcblk*p*/uevent; do
+		[ -f "$u" ] || continue
+		if grep -qi '^PARTNAME=factory$' "$u"; then
+			part="${u#/sys/class/block/}"
+			part="${part%/uevent}"
+			if [ -n "$part" ] && [ -b "/dev/$part" ]; then
+				echo "/dev/$part"
+				return 0
+			fi
+		fi
+	done
+
+	return 1
+}
+
 mtk_wifi_e2p_extract() {
 	local part=$1
 	local offset=$2
 	local count=$3
-	local mtd
+	local mtd mmc input_dev fw_dir fw_base tmp_fw actual_size
+
+	[ -n "$FIRMWARE" ] || return 1
+	[ -n "$count" ] && [ "$count" -gt 0 ] || return 1
 
 	. /lib/functions.sh
 
-	mtd=$(find_mtd_part $part)
-	mtd=`echo $mtd | sed -e 's/mtdblock/mtd/'`
-	mmc=`blkid -t PARTLABEL=factory -o device`
+	mtd=$(find_mtd_part "$part")
+	mtd=$(echo "$mtd" | sed -e 's/mtdblock/mtd/')
+	mmc=$(find_emmc_factory_dev)
 
 	if [ -n "$mtd" ]
 	then
@@ -26,60 +54,75 @@ mtk_wifi_e2p_extract() {
 		input_dev=$mmc
 	else
 		mtk_wifi_e2p_die "no flash device found for partition $part"
-		return
+		return 1
 	fi
 
-	dd if=$input_dev of=/lib/firmware/$FIRMWARE bs=$count skip=$offset count=1 2>/dev/null
+	fw_dir=$(dirname "/lib/firmware/$FIRMWARE")
+	fw_base=$(basename "/lib/firmware/$FIRMWARE")
+	mkdir -p "$fw_dir"
+	tmp_fw="${fw_dir}/.${fw_base}.tmp.$$"
+
+	if ! dd if="$input_dev" of="$tmp_fw" bs="$count" skip="$offset" count=1 2>/dev/null; then
+		rm -f "$tmp_fw"
+		mtk_wifi_e2p_die "failed to read $FIRMWARE from $input_dev"
+		return 1
+	fi
+
+	actual_size=$(wc -c < "$tmp_fw" 2>/dev/null)
+	if [ -z "$actual_size" ] || [ "$actual_size" -ne "$count" ]; then
+		rm -f "$tmp_fw"
+		mtk_wifi_e2p_die "truncated extract for $FIRMWARE (got ${actual_size:-0}, expected $count)"
+		return 1
+	fi
+
+	if ! mv -f "$tmp_fw" "/lib/firmware/$FIRMWARE"; then
+		rm -f "$tmp_fw"
+		mtk_wifi_e2p_die "failed to move $tmp_fw to /lib/firmware/$FIRMWARE"
+		return 1
+	fi
 }
 
 check_e2p() {
-	[ -f "/etc/wireless/l1profile.dat" ] || return
-	# first line "Default" is illegal in shell
-	cat /etc/wireless/l1profile.dat | grep "EEPROM" > /tmp/l1profile.sh
+	local tmp_prof l1_e2p_offset l1_e2p_size final_size cur_size
 
-	. /tmp/l1profile.sh
+	[ -f "/etc/wireless/l1profile.dat" ] || return 0
+	tmp_prof="/tmp/l1profile.$$.sh"
+	# first line "Default" is illegal in shell
+	grep "EEPROM" /etc/wireless/l1profile.dat > "$tmp_prof"
+	. "$tmp_prof"
+	rm -f "$tmp_prof"
 
 	[ "$FIRMWARE" != "" ] || FIRMWARE=$INDEX0_EEPROM_name
+	[ -n "$FIRMWARE" ] || return 0
 	FW="/lib/firmware/$FIRMWARE"
-	[ -e "$FW" ] && return
-
-	# This is the ideal way, but driver does not follow...
-	# case "$FIRMWARE" in
-	# $INDEX0_EEPROM_name)
-	# 	mtk_wifi_e2p_extract "Factory" `printf "%d" $INDEX0_EEPROM_offset` `printf "%d" $INDEX0_EEPROM_size`
-	# 	;;
-	# $INDEX1_EEPROM_name)
-	# 	mtk_wifi_e2p_extract "Factory" `printf "%d" $INDEX1_EEPROM_offset` `printf "%d" $INDEX1_EEPROM_size`
-	# 	;;
-	# $INDEX2_EEPROM_name)
-	# 	mtk_wifi_e2p_extract "Factory" `printf "%d" $INDEX2_EEPROM_offset` `printf "%d" $INDEX2_EEPROM_size`
-	# 	;;
-	# esac
-
-	# Then here's the compromised way
 
 	case "$FIRMWARE" in
-	$INDEX2_EEPROM_name)
-		l1_e2p_offset=`printf "%d" $INDEX2_EEPROM_offset`
-		l1_e2p_size=`printf "%d" $INDEX2_EEPROM_size`
-		final_size=`expr $l1_e2p_offset + $l1_e2p_size`
-		mtk_wifi_e2p_extract "Factory" 0 $final_size
+	"$INDEX2_EEPROM_name")
+		l1_e2p_offset=$(printf "%d" "${INDEX2_EEPROM_offset:-0}")
+		l1_e2p_size=$(printf "%d" "${INDEX2_EEPROM_size:-0}")
 		;;
-	$INDEX1_EEPROM_name)
-		l1_e2p_offset=`printf "%d" $INDEX1_EEPROM_offset`
-		l1_e2p_size=`printf "%d" $INDEX1_EEPROM_size`
-		final_size=`expr $l1_e2p_offset + $l1_e2p_size`
-		mtk_wifi_e2p_extract "Factory" 0 $final_size
+	"$INDEX1_EEPROM_name")
+		l1_e2p_offset=$(printf "%d" "${INDEX1_EEPROM_offset:-0}")
+		l1_e2p_size=$(printf "%d" "${INDEX1_EEPROM_size:-0}")
 		;;
-	$INDEX0_EEPROM_name)
-		l1_e2p_offset=`printf "%d" $INDEX0_EEPROM_offset`
-		l1_e2p_size=`printf "%d" $INDEX0_EEPROM_size`
-		final_size=`expr $l1_e2p_offset + $l1_e2p_size`
-		mtk_wifi_e2p_extract "Factory" 0 $final_size
+	"$INDEX0_EEPROM_name")
+		l1_e2p_offset=$(printf "%d" "${INDEX0_EEPROM_offset:-0}")
+		l1_e2p_size=$(printf "%d" "${INDEX0_EEPROM_size:-0}")
+		;;
+	*)
+		return 0
 		;;
 	esac
 
-	rm -f /tmp/l1profile.sh
+	final_size=$((l1_e2p_offset + l1_e2p_size))
+	[ "$final_size" -gt 0 ] || return 0
+
+	if [ -s "$FW" ]; then
+		cur_size=$(wc -c < "$FW" 2>/dev/null)
+		[ -n "$cur_size" ] && [ "$cur_size" -ge "$final_size" ] && return 0
+	fi
+
+	mtk_wifi_e2p_extract "Factory" 0 "$final_size"
 }
 
 
