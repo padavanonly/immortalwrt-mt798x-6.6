@@ -7,7 +7,7 @@ include $(TOPDIR)/rules.mk
 PKG_NAME:=mtwifi-cfg
 PKG_LICENSE:=GPL-2.0+
 PKG_VERSION:=1
-PKG_RELEASE:=15
+PKG_RELEASE:=16
 
 include $(INCLUDE_DIR)/package.mk
 
@@ -16,7 +16,7 @@ define Package/mtwifi-cfg
   CATEGORY:=MTK Properties
   SUBMENU:=Applications
   TITLE:=mtwifi configure scripts for mt798x
-  DEPENDS:=@!TARGET_mediatek_filogic +iwinfo +wifi-scripts +ucode +ucode-mod-fs +ucode-mod-log +ucode-mod-uci +ucode-mod-ubus +datconf @!PACKAGE_luci-app-mtk @!PACKAGE_wifi-profile
+  DEPENDS:=@!TARGET_mediatek_filogic +iwinfo +wifi-scripts +ip +wireless-tools +ucode +ucode-mod-fs +ucode-mod-log +ucode-mod-uci +ucode-mod-ubus +datconf @!PACKAGE_luci-app-mtk @!PACKAGE_wifi-profile
 endef
 
 define Build/Compile
