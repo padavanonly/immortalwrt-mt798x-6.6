@@ -6,7 +6,7 @@
 import { readfile, writefile, rename, chmod } from 'fs';
 import { connect } from 'ubus';
 import { netbios_names } from 'luci.client_names';
-import { arp_leases, update_history, reverse_names } from 'luci.client_history';
+import { arp_leases, slaac_leases, update_history, reverse_names } from 'luci.client_history';
 
 const path = '/tmp/luci-client-history.json';
 const boot_id = trim(readfile('/proc/sys/kernel/random/boot_id') || '');
@@ -17,6 +17,8 @@ try { previous = json(readfile(path) || '{}'); } catch (e) {}
 const bus = connect();
 let current = bus ? bus.call('luci-rpc', 'getDHCPLeases', {}) : null;
 current ||= {};
+const hints = bus ? (bus.call('luci-rpc', 'getHostHints', {}) || {}) : {};
+const lan_status = bus ? (bus.call('network.interface.lan', 'status', {}) || {}) : {};
 const active = arp_leases(readfile('/proc/net/arp'));
 const reverse_dns = reverse_names(previous, current, active, boot_id,
 	int(split(readfile('/proc/uptime'), ' ')[0]), function(addrs) {
@@ -31,7 +33,13 @@ for (let lease in arp_leases(readfile('/proc/net/arp')))
 	owners[lease.ipaddr] = lease.macaddr;
 current.dhcp_leases = [ ...(current.dhcp_leases || []),
 	...filter(active, lease => owners[lease.ipaddr] == lease.macaddr) ];
-const result = update_history(previous, current, boot_id);
+const known_macs = {};
+for (let lease in [ ...(previous.dhcp_leases || []), ...(current.dhcp_leases || []), ...active ])
+	if (type(lease) == 'object' && type(lease.macaddr) == 'string')
+		known_macs[uc(lease.macaddr)] = true;
+current.dhcp6_leases = [ ...(current.dhcp6_leases || []),
+	...slaac_leases(hints, lan_status, known_macs) ];
+const result = update_history(previous, current, boot_id, lan_status);
 result.reverse_dns = reverse_dns;
 const next = sprintf('%J', result);
 if (next != readfile(path)) {
