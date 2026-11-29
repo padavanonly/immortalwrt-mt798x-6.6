@@ -96,6 +96,7 @@ detect_mtwifi() {
 					set wireless.default_${dev}.ssid=${ssid}
 					set wireless.default_${dev}.encryption=$([ "${band}" = "6g" ] && echo "owe" || echo "none")
 EOF
+				[ "$band" = "5g" ] && uci -q set wireless.${dev}.dfs=1
 				uci -q commit wireless
 			}
 		done

@@ -1102,6 +1102,8 @@ return view.extend({
 				if (!isDisabled) {
 					o = ss.taboption('general', CBIWifiFrequencyValue, '_freq', '<br />' + _('Operating frequency'));
 					o.ucisection = s.section;
+					if (hwtype == 'mtwifi')
+						o.description = _('Select Wi-Fi protocol mode, band, channel, and channel width. In 5 GHz 160 MHz mode, primary channel spans 36–64 or 100–128 (DFS channels 52–64 / 100–144 require a 60s CAC scan unless DFS is disabled).');
 				}
 
 				if (hwtype == 'mac80211') {
@@ -1147,7 +1149,8 @@ return view.extend({
 					o.rmempty = true;
 				}
 				else if (hwtype == 'mtwifi') {
-					o = ss.taboption('advanced', CBIWifiCountryValue, 'country', _('Country Code'));
+					o = ss.taboption('advanced', CBIWifiCountryValue, 'country', _('Country Code'),
+						_('Regulatory domain controlling allowed channels, DFS rules, and maximum TX power (e.g. CN uses 5 GHz 36–64 and 149–165, avoiding 100–144 for domestic clients; US includes 100–144). Changing reloads the radio.'));
 					o.wifiNetwork = radioNet;
 
 					if (!isDisabled) {
@@ -1160,8 +1163,11 @@ return view.extend({
 							o.rmempty = false;
 						}
 
-						o = ss.taboption('advanced', form.Flag, 'dfs', _('Enable DFS'));
+						o = ss.taboption('advanced', form.Flag, 'dfs', _('Force Disable DFS (Dynamic Frequency Selection)'),
+							_('DFS (Dynamic Frequency Selection) detects weather/aviation radar on 5 GHz channels 52–64 and 100–144, performs a 60s CAC quiet scan before transmitting, and switches channels if radar appears. Firmware enables DFS by default; force-disabling skips radar checks and CAC (for debugging only, may violate local radio regulations and carry legal risks).'));
 						o.depends({'_freq': '5g', '!contains': true});
+						o.enabled = '0';
+						o.disabled = '1';
 						o.default = o.disabled;
 						o.rmempty = false;
 
@@ -1189,16 +1195,19 @@ return view.extend({
 
 					if (is_dbdc_main)
 					{
-						o = ss.taboption('advanced', form.Flag, 'whnat', _('Wireless HWNAT'));
+						o = ss.taboption('advanced', form.Flag, 'whnat', _('Wireless HWNAT'),
+							_('MediaTek hardware Wi-Fi NAT (WED/PPE) offload. Enabled by default to minimize CPU usage at high throughput.'));
 						o.default = o.enabled;
-	
-						o = ss.taboption('advanced', form.Value, 'beacon_int', _('Beacon Interval'));
+
+						o = ss.taboption('advanced', form.Value, 'beacon_int', _('Beacon Interval'),
+							_('Interval between Beacon management frames in TUs (1 TU = 1.024 ms, range 20–999, default 100). Lower values speed up roaming discovery with higher airtime overhead.'));
 						o.optional = true;
 						o.datatype = 'range(20,999)';
 						o.placeholder = 100;
 					}
 
-					o = ss.taboption('advanced', form.Value, 'txpower', _('Maximum transmit power'), _('%'));
+					o = ss.taboption('advanced', form.Value, 'txpower', _('Maximum transmit power'),
+						_('Transmit power percentage (1–100%, default 100%). Hardware uses 6 discrete attenuation steps: 91–100% = 0 dB (full), 61–90% = -1 dB, 31–60% = -3 dB, 16–30% = -6 dB, 10–15% = -9 dB, 1–9% = -12 dB.'));
 					o.datatype = 'range(1,100)';
 					o.placeholder = 100;
 				}
@@ -1218,6 +1227,7 @@ return view.extend({
 						o.value('ap', _('Access Point'));
 					else if (ifmode == 'sta')
 						o.value('sta', _('Client'));
+					o.description = _('Operating role of this wireless interface (Access Point broadcasts a Wi-Fi network; Client connects to an upstream AP).');
 				} else {
 					o.value('ap', _('Access Point'));
 					o.value('sta', _('Client'));
@@ -1239,6 +1249,8 @@ return view.extend({
 				o.depends('mode', 'mesh');
 
 				o = ss.taboption('general', form.Value, 'ssid', _('<abbr title="Extended Service Set Identifier">ESSID</abbr>'));
+				if (hwtype == 'mtwifi')
+					o.description = _('Wireless network name (ESSID, up to 32 bytes). All bands participating in MLO must share the exact same ESSID.');
 				o.datatype = 'maxlength(32)';
 				o.depends('mode', 'ap');
 				o.depends('mode', 'sta');
@@ -1250,6 +1262,8 @@ return view.extend({
 				o.depends('mode', 'wds');
 
 				o = ss.taboption('general', form.Value, 'bssid', _('<abbr title="Basic Service Set Identifier">BSSID</abbr>'));
+				if (hwtype == 'mtwifi')
+					o.description = _('Target AP BSSID (MAC address) to bind in Client mode; leave empty for automatic selection.');
 				o.datatype = 'macaddr';
 
 				o = ss.taboption('general', widgets.NetworkSelect, 'network', _('Network'), _('Choose the network(s) you want to attach to this wireless interface or fill out the <em>custom</em> field to define a new network.'));
@@ -1427,13 +1441,15 @@ return view.extend({
 					var bssid = ss.children[5];
 					bssid.depends('mode', 'sta');
 
-					o = ss.taboption('macfilter', form.ListValue, 'macfilter', _('MAC Address Filter'));
+					o = ss.taboption('macfilter', form.ListValue, 'macfilter', _('MAC Address Filter'),
+						_('Filter wireless clients by hardware MAC address whitelist or blacklist on this AP interface.'));
 					o.depends('mode', 'ap');
 					o.value('', _('disable'));
 					o.value('allow', _('Allow listed only'));
 					o.value('deny', _('Allow all except listed'));
 
-					o = ss.taboption('macfilter', form.DynamicList, 'maclist', _('MAC-List'));
+					o = ss.taboption('macfilter', form.DynamicList, 'maclist', _('MAC-List'),
+						_('List of client MAC addresses allowed or denied by the MAC Address Filter above.'));
 					o.datatype = 'macaddr';
 					o.retain = true;
 					o.depends('macfilter', 'allow');
@@ -1466,7 +1482,8 @@ return view.extend({
 					o.depends({'mode': 'ap', 'mlo': '1'});
 					o.default = o.disabled;
 
-					o = ss.taboption('general', form.Flag, 'wmm', _('WMM Mode'));
+					o = ss.taboption('general', form.Flag, 'wmm', _('WMM Mode'),
+						_('Wi-Fi Multimedia QoS prioritization. Enabled by default and required for 802.11n/ax/be high-throughput and MLO operation.'));
 					o.depends('mode', 'ap');
 					o.default = o.enabled;
 
@@ -1488,29 +1505,34 @@ return view.extend({
 					o.default = o.enabled;
 					o.depends('mode', 'ap');
 
-					o = ss.taboption('advanced', form.Value, 'kicklow', _('Kick low RSSI station threshold'), _('dBm'));
+					o = ss.taboption('advanced', form.Value, 'kicklow', _('Kick low RSSI station threshold'),
+						_('dBm. Disconnect already-connected stations whose signal drops below this threshold (e.g. -75; 0 or empty disables).'));
 					o.optional    = true;
 					o.placeholder = 0;
 					o.datatype = 'range(-100,0)';
 					o.depends('mode', 'ap');
 
-					o = ss.taboption('advanced', form.Value, 'assocthres', _('Station associate threshold'), _('dBm'));
+					o = ss.taboption('advanced', form.Value, 'assocthres', _('Station associate threshold'),
+						_('dBm. Reject new association requests from stations weaker than this threshold (e.g. -80; 0 or empty disables).'));
 					o.optional    = true;
 					o.placeholder = 0;
 					o.datatype    = 'range(-100,0)';
 					o.depends('mode', 'ap');
 
-					o = ss.taboption('advanced', form.Value, 'frag', _('Fragmentation Threshold'));
+					o = ss.taboption('advanced', form.Value, 'frag', _('Fragmentation Threshold'),
+						_('Maximum frame size in bytes before 802.11 fragmentation occurs (256–2346, default 2346). Rarely needs changing unless interference is severe.'));
 					o.datatype = 'range(256, 2346)';
 					o.depends('mode', 'ap');
 					o.placeholder = 2346;
 
-					o = ss.taboption('advanced', form.Value, 'rts', _('RTS/CTS Threshold'));
+					o = ss.taboption('advanced', form.Value, 'rts', _('RTS/CTS Threshold'),
+						_('Frame size threshold in bytes above which RTS/CTS handshake is used to avoid hidden-node collisions (1–2347, default 2347 disables RTS/CTS for normal frames).'));
 					o.datatype = 'range(1, 2347)';
 					o.depends('mode', 'ap');
 					o.placeholder = 2347;
 
-					o = ss.taboption('advanced', form.Value, 'dtim_period', _('DTIM Interval'), _('Delivery Traffic Indication Message Interval'));
+					o = ss.taboption('advanced', form.Value, 'dtim_period', _('DTIM Interval'),
+						_('Delivery Traffic Indication Message interval in beacon periods (1–255, default 3). Controls how often buffered multicast/broadcast traffic is delivered to sleeping clients.'));
 					o.optional = true;
 					o.placeholder = 3;
 					o.datatype = 'range(1,255)';
@@ -1551,23 +1573,28 @@ return view.extend({
 					}
 					o.default = (band == '2g') ? o.disabled : o.enabled;
 
-					o = ss.taboption('advanced', form.Flag, 'ofdma_dl', _('OFDMA DL'));
+					o = ss.taboption('advanced', form.Flag, 'ofdma_dl', _('OFDMA DL'),
+						_('Per-SSID Wi-Fi 6/7 (HE/EHT) downlink OFDMA sub-channel scheduling for multi-user concurrent transmission; enabled by default on all bands (requires WMM Mode).'));
 					o.depends('mode', 'ap');
 					o.default = o.enabled;
 
-					o = ss.taboption('advanced', form.Flag, 'ofdma_ul', _('OFDMA UL'));
+					o = ss.taboption('advanced', form.Flag, 'ofdma_ul', _('OFDMA UL'),
+						_('Per-SSID Wi-Fi 6/7 (HE/EHT) uplink OFDMA trigger-based multi-user scheduling; enabled by default on all bands (requires WMM Mode).'));
 					o.depends('mode', 'ap');
 					o.default = o.enabled;
 
-					o = ss.taboption('advanced', form.Flag, 'amsdu', _('A-MSDU'));
+					o = ss.taboption('advanced', form.Flag, 'amsdu', _('A-MSDU'),
+						_('Per-SSID MSDU frame aggregation (A-MSDU); enabled by default to pack multiple small packets into one 802.11 frame for higher throughput and airtime efficiency.'));
 					o.depends('mode', 'ap');
 					o.default = o.enabled;
 
-					o = ss.taboption('advanced', form.Flag, 'autoba', _('Auto Block ACK'));
+					o = ss.taboption('advanced', form.Flag, 'autoba', _('Auto Block ACK'),
+						_('Per-SSID automatic Block Acknowledgment negotiation; enabled by default (required for A-MPDU aggregation; disabling severely degrades HT/VHT/HE/EHT speeds).'));
 					o.depends('mode', 'ap');
 					o.default = o.enabled;
 
-					o = ss.taboption('advanced', form.Flag, 'uapsd', _('U-APSD'));
+					o = ss.taboption('advanced', form.Flag, 'uapsd', _('U-APSD'),
+						_('Per-SSID Unscheduled Automatic Power Save Delivery (WMM-PS); enabled by default to save client battery (requires WMM Mode; disable only if legacy IoT devices drop packets).'));
 					o.depends('mode', 'ap');
 					o.default = o.enabled;
 
@@ -1622,6 +1649,8 @@ return view.extend({
 				};
 
 				o = ss.taboption('encryption', form.ListValue, 'cipher', _('Cipher'));
+				if (hwtype == 'mtwifi')
+					o.description = _('Pairwise encryption cipher (Auto recommended; WPA3-SAE and OWE require CCMP or GCMP-256 and do not support TKIP).');
 				o.depends('encryption', 'wpa');
 				o.depends('encryption', 'wpa2');
 				o.depends('encryption', 'wpa3');
@@ -1798,6 +1827,7 @@ return view.extend({
 					crypto_modes.push(['wep-shared', _('WEP Shared Key'),         10]);
 				}
 				else if (hwtype == 'mtwifi') {
+					encr.description = _('Wireless authentication and encryption mode. WPA2-PSK/WPA3-SAE Mixed or WPA3-SAE is recommended and required for Wi-Fi 7 MLO.');
 					crypto_modes.push(['sae', 'WPA3-SAE', 31]);
 					crypto_modes.push(['owe', 'OWE', 1]);
 					if (band != '6g') {
@@ -1877,6 +1907,8 @@ return view.extend({
 
 
 				o = ss.taboption('encryption', form.Value, '_wpa_key', _('Key'));
+				if (hwtype == 'mtwifi')
+					o.description = _('Wireless passphrase (8–63 ASCII characters or 64 hex characters). Must match identically across all bands when MLO is enabled.');
 				o.depends('encryption', 'psk');
 				o.depends('encryption', 'psk2');
 				o.depends('encryption', 'psk+psk2');
