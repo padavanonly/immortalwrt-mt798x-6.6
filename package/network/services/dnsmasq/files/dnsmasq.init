@@ -1291,9 +1291,17 @@ dnsmasq_start()
 	config_get_bool dns_redirect "$cfg" dns_redirect 0
 	config_get dns_port "$cfg" port 53
 	if [ "$dns_redirect" = 1 ]; then
-		nft add table inet dnsmasq
-		nft add chain inet dnsmasq prerouting "{ type nat hook prerouting priority -95; policy accept; }"
-		nft add rule inet dnsmasq prerouting "meta nfproto { ipv4, ipv6 } udp dport 53 counter redirect to :$dns_port comment \"DNSMASQ HIJACK\""
+		local dns_iif
+		dns_iif="$(dnsmasq_redirect_iif "$cfg")"
+		case "$dns_port" in
+			''|*[!0-9]*) dns_port="" ;;
+			*) [ "$dns_port" -ge 1 ] && [ "$dns_port" -le 65535 ] || dns_port="" ;;
+		esac
+		if [ -n "$dns_iif" ] && [ -n "$dns_port" ]; then
+			nft add table inet dnsmasq
+			nft add chain inet dnsmasq prerouting "{ type nat hook prerouting priority -95; policy accept; }"
+			nft add rule inet dnsmasq prerouting "iifname $dns_iif meta nfproto { ipv4, ipv6 } meta l4proto { tcp, udp } th dport 53 counter redirect to :$dns_port comment \"DNSMASQ HIJACK\""
+		fi
 	fi
 }
 
@@ -1316,6 +1324,87 @@ nftables_clear()
 {
 	! nft --check list table inet dnsmasq > "/dev/null" 2>&1 || \
 		nft delete table inet dnsmasq
+}
+
+_dnsmasq_redirect_valid_dev()
+{
+	case "$1" in
+		''|*[!a-zA-Z0-9._:@-]*) return 1 ;;
+		*) return 0 ;;
+	esac
+}
+
+_dnsmasq_redirect_excl_add()
+{
+	local dev=""
+	network_get_device dev "$1" || dev="$1"
+	_dnsmasq_redirect_valid_dev "$dev" || return 0
+	case "$_dns_excl" in
+		*" $dev "*) ;;
+		*) _dns_excl="${_dns_excl}${dev} " ;;
+	esac
+}
+
+_dnsmasq_redirect_dev_add()
+{
+	local dev="$1"
+	_dnsmasq_redirect_valid_dev "$dev" || return 0
+	case "$_dns_excl" in
+		*" $dev "*) return 0 ;;
+	esac
+	case "$_dns_devs" in
+		*" $dev "*) return 0 ;;
+	esac
+	_dns_devs="${_dns_devs}${dev} "
+}
+
+_dnsmasq_redirect_explicit_add()
+{
+	local dev=""
+	_dns_has_iface=1
+	network_get_device dev "$1" || dev="$1"
+	_dnsmasq_redirect_dev_add "$dev"
+}
+
+_dnsmasq_redirect_dhcp_add()
+{
+	local dcfg="$1" ignore=0 iface="" dev=""
+	config_get_bool ignore "$dcfg" ignore 0
+	[ "$ignore" -eq 0 ] || return 0
+	config_get iface "$dcfg" interface
+	[ -n "$iface" ] || return 0
+	network_get_device dev "$iface" || return 0
+	_dnsmasq_redirect_dev_add "$dev"
+}
+
+dnsmasq_redirect_iif()
+{
+	local cfg="$1"
+	local _dns_excl=" lo "
+	local _dns_devs=" "
+	local _dns_has_iface=0
+	local count=0 out="" d
+
+	config_list_foreach "$cfg" "notinterface" _dnsmasq_redirect_excl_add
+	config_list_foreach "$cfg" "interface" _dnsmasq_redirect_explicit_add
+	if [ "$_dns_has_iface" -eq 0 ]; then
+		config_foreach filter_dnsmasq dhcp _dnsmasq_redirect_dhcp_add "$cfg"
+	fi
+
+	for d in $_dns_devs; do
+		count=$((count + 1))
+		if [ -n "$out" ]; then
+			out="${out}, \"${d}\""
+		else
+			out="\"${d}\""
+		fi
+	done
+
+	if [ "$count" -gt 1 ]; then
+		printf '{ %s }\n' "$out"
+	elif [ "$count" -eq 1 ]; then
+		printf '%s\n' "$out"
+	fi
 }
 
 add_interface_trigger()
@@ -1382,8 +1471,10 @@ start_service() {
 
 	if [ -n "$instance" ]; then
 		[ "$instance_found" -gt 0 ] || return
+		nftables_clear
 		dnsmasq_start "$instance"
 	else
+		nftables_clear
 		config_foreach dnsmasq_start dnsmasq
 	fi
 }
