@@ -31,6 +31,26 @@ drv_mtwifi_cleanup() {
 	return
 }
 
+mtwifi_lock() {
+	if command -v flock >/dev/null 2>&1; then
+		exec 200>>"$LOCK_FILE"
+		flock -x 200
+	else
+		trap 'lock -u "$LOCK_FILE" 2>/dev/null || true' EXIT INT TERM HUP
+		lock "$LOCK_FILE"
+	fi
+}
+
+mtwifi_unlock() {
+	if command -v flock >/dev/null 2>&1; then
+		flock -u 200 2>/dev/null || true
+		exec 200>&- 2>/dev/null || true
+	else
+		lock -u "$LOCK_FILE" 2>/dev/null || true
+		trap - EXIT INT TERM HUP
+	fi
+}
+
 mtwifi_vif_ap_config() {
 	local name="$1"
 	local ifname=""
@@ -118,7 +138,7 @@ drv_mtwifi_setup() {
 
 	json_add_string device "$dev"
 
-	lock "$LOCK_FILE"
+	mtwifi_lock
 
 	logger -t "netifd-mtwifi" "up: $dev"
 
@@ -136,14 +156,14 @@ drv_mtwifi_setup() {
 	if [ "$MTWIFI_VIF_LIMIT_ERROR" = 1 ]; then
 		logger -t mtwifi "Too many active virtual interfaces on $1"
 		wireless_setup_failed MTWIFI_VIF_LIMIT
-		lock -u "$LOCK_FILE"
+		mtwifi_unlock
 		return 1
 	fi
 
 	if ! json_dump | /sbin/mtwifi_cfg setup; then
 		logger -t "netifd-mtwifi" "mtwifi_cfg setup failed for $dev"
 		wireless_setup_failed MTWIFI_CFG_FAILED
-		lock -u "$LOCK_FILE"
+		mtwifi_unlock
 		return 1
 	fi
 
@@ -152,19 +172,19 @@ drv_mtwifi_setup() {
 
 	wireless_set_up
 
-	lock -u "$LOCK_FILE"
+	mtwifi_unlock
 }
 
 drv_mtwifi_teardown() {
 	local dev="$1"
 
-	lock $LOCK_FILE
+	mtwifi_lock
 
 	logger -t "netifd-mtwifi" "down: $dev"
 
 	/sbin/mtwifi_cfg down "$dev"
 
-	lock -u $LOCK_FILE
+	mtwifi_unlock
 }
 
 add_driver mtwifi
