@@ -16,6 +16,7 @@
 import * as fs from 'fs';
 
 let mtwifi_utils = {};
+let __save_tmp_seq = 0;
 
 let DAT_NOSTRIP_KEYS = {
 	"SSID": true,
@@ -390,20 +391,42 @@ mtwifi_utils.save_profile = function(cfgs, path) {
 		}
 	}
 
-	let out = fs.open(path, "w");
+	let pid = fs.readlink("/proc/self");
+	let tmp = sprintf("%s.tmp.%s.%d.%d", path, pid || "0", time(), ++__save_tmp_seq);
+	let out = fs.open(tmp, "w");
 	if (!out)
 		return false;
 
+	let write_ok = true;
 	for (let item in og_items) {
-		if (item.invalid)
-			out.write(item.key + "\n");
-		else
-			out.write(item.key + "=" + item.value + "\n");
+		let line = item.invalid ? (item.key + "\n") : (item.key + "=" + item.value + "\n");
+		if (out.write(line) != length(line)) {
+			write_ok = false;
+			break;
+		}
 	}
-	for (let item in ng_items) {
-		out.write(item.key + "=" + item.value + "\n");
+	if (write_ok) {
+		for (let item in ng_items) {
+			let line = item.key + "=" + item.value + "\n";
+			if (out.write(line) != length(line)) {
+				write_ok = false;
+				break;
+			}
+		}
 	}
-	out.close();
+	if (!write_ok || !out.flush()) {
+		out.close();
+		fs.unlink(tmp);
+		return false;
+	}
+	if (!out.close()) {
+		fs.unlink(tmp);
+		return false;
+	}
+	if (fs.rename(tmp, path) != true) {
+		fs.unlink(tmp);
+		return false;
+	}
 
 	mtwifi_utils.exec(["sync"]);
 	return true;
