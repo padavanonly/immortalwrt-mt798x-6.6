@@ -16,6 +16,12 @@ var callWirelessUp = rpc.declare({
 	params: [ 'device' ]
 });
 
+var callLuciDHCPLeases = rpc.declare({
+	object: 'luci-rpc',
+	method: 'getDHCPLeases',
+	expect: { '': {} }
+});
+
 var isReadonlyView = !L.hasViewPermission();
 
 function notifyDismissible(title, body, cls) {
@@ -805,13 +811,51 @@ return view.extend({
 
 		var table = document.querySelector('#wifi_assoclist_table'),
 		    hosts = data[0],
+		    leasesData = data[4] || {},
+		    hostMap = {},
 		    trows = [];
+
+		var mergeHostEntry = function(mac, name, ipv4, ipv6) {
+			if (!mac)
+				return;
+			var key = String(mac).toUpperCase(),
+			    cur = hostMap[key] || (hostMap[key] = {});
+			if (!cur.name && name && name != '*')
+				cur.name = name;
+			if (!cur.ipv4 && ipv4)
+				cur.ipv4 = ipv4;
+			if (!cur.ipv6 && ipv6)
+				cur.ipv6 = ipv6;
+		};
+
+		if (hosts && hosts.hosts) {
+			Object.keys(hosts.hosts).forEach(function(mac) {
+				mergeHostEntry(
+					mac,
+					hosts.getHostnameByMACAddr(mac),
+					hosts.getIPAddrByMACAddr(mac),
+					hosts.getIP6AddrByMACAddr(mac)
+				);
+			});
+		}
+
+		(Array.isArray(leasesData.dhcp_leases) ? leasesData.dhcp_leases : []).forEach(function(lease) {
+			if (lease)
+				mergeHostEntry(lease.macaddr, lease.hostname, lease.ipaddr, null);
+		});
+
+		(Array.isArray(leasesData.dhcp6_leases) ? leasesData.dhcp6_leases : []).forEach(function(lease) {
+			if (lease)
+				mergeHostEntry(lease.macaddr, lease.hostname, null, L.toArray(lease.ip6addrs || lease.ip6addr)[0] || null);
+		});
 
 		for (var i = 0; i < data[3].length; i++) {
 			var bss = data[3][i],
-			    name = hosts.getHostnameByMACAddr(bss.mac),
-			    ipv4 = hosts.getIPAddrByMACAddr(bss.mac),
-			    ipv6 = hosts.getIP6AddrByMACAddr(bss.mac);
+			    macKey = String(bss.mac || '').toUpperCase(),
+			    entry = hostMap[macKey] || {},
+			    name = (hosts ? hosts.getHostnameByMACAddr(bss.mac) : null) || entry.name || null,
+			    ipv4 = (hosts ? hosts.getIPAddrByMACAddr(bss.mac) : null) || entry.ipv4 || null,
+			    ipv6 = (hosts ? hosts.getIP6AddrByMACAddr(bss.mac) : null) || entry.ipv6 || null;
 
 			var hint = '-';
 			if (bss.network.getMode() == 'ap')
@@ -2757,6 +2801,7 @@ return view.extend({
 		return m.render().then(L.bind(function(m, nodes) {
 			poll.add(L.bind(function() {
 				var section_ids = m.children[0].cfgsections(),
+				    leaseTask = L.resolveDefault(callLuciDHCPLeases(), {}),
 				    tasks = [ network.getHostHints(), network.getWifiDevices() ];
 
 				for (var i = 0; i < section_ids.length; i++) {
@@ -2799,8 +2844,10 @@ return view.extend({
 						for (var i = 0; i < hosts_radios_wifis[2].length; i++)
 							tasks.push(hosts_radios_wifis[2][i].getAssocList());
 
-						return Promise.all(tasks).then(function(data) {
+						return Promise.all([ Promise.all(tasks), leaseTask ]).then(function(results) {
+							var data = results[0];
 							hosts_radios_wifis[3] = [];
+							hosts_radios_wifis[4] = results[1] || {};
 
 							for (var i = 0; i < data.length; i++) {
 								var wifiNetwork = hosts_radios_wifis[2][i],
