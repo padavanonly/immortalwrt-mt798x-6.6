@@ -6,7 +6,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-turboacc-mtk
-PKG_RELEASE:=13
+PKG_RELEASE:=14
 PKG_LICENSE:=GPL-3.0-only
 
 LUCI_TITLE:=LuCI support for MTK HNAT
@@ -15,6 +15,7 @@ LUCI_DEPENDS:= \
 	+luci-base \
 	+rpcd \
 	+firewall4 \
+	+ip \
 	+kmod-mediatek_hnat \
 	+ucode +ucode-mod-fs +ucode-mod-ubus \
 	+kmod-tcp-bbr \
