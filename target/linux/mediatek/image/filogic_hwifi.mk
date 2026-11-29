@@ -150,7 +150,7 @@ define Device/hiveton-h5000m
 	mt798x-2p5g-phy-firmware-internal $(MTK_WIFI7_MT7992_BE5040_PKGS) mtk-qos luci-app-mtk-qos luci-app-turboacc-mtk cpufreq luci-app-cpufreq \
 	kmod-gpio-button-hotplug kmod-leds-gpio kmod-hwmon-pwmfan luci-light luci-app-fancontrol \
 	kmod-crypto-hw-safexcel \
-	e2fsprogs f2fsck mkf2fs \
+	e2fsprogs f2fsck mkf2fs blkid \
 	kmod-usb3 luci-app-modem sms-tool quectel-CM-5G kmod-usb-acm kmod-usb-net kmod-usb-net-cdc-ether kmod-usb-net-cdc-mbim kmod-usb-net-cdc-ncm kmod-usb-net-huawei-cdc-ncm kmod-usb-net-qmi-wwan kmod-qmi_wwan_q kmod-qmi_wwan_f kmod-usb-net-rndis kmod-usb-serial kmod-usb-serial-option kmod-usb-serial-qualcomm kmod-usb-serial-wwan kmod-usb-wdm
   SUPPORTED_DEVICES += hiveton,h5000m
   IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
