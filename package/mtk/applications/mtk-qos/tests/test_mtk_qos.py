@@ -19,6 +19,7 @@ class FakeSysEnv:
         self.root = tmp
         self.bin_dir = tmp / "bin"
         self.uci_dir = tmp / "etc_config"
+        self.initd_dir = tmp / "etc_initd"
         self.qdma_dir = tmp / "qdma"
         self.hnat_dir = tmp / "hnat"
         self.pce_dir = tmp / "pce"
@@ -35,6 +36,7 @@ class FakeSysEnv:
         for d in [
             self.bin_dir,
             self.uci_dir,
+            self.initd_dir,
             self.qdma_dir,
             self.hnat_dir,
             self.pce_dir,
@@ -466,6 +468,7 @@ pathlib.Path(opts['out-slots']).write_text(('\\n'.join(slots) + '\\n') if slots 
         env["MTK_QOS_UCODE_BIN"] = str(self.bin_dir / "ucode")
         env["MTK_QOS_RENDER_UC"] = str(RENDER_UC)
         env["MTK_QOS_UCI_DIR"] = str(self.uci_dir)
+        env["MTK_QOS_INITD_DIR"] = str(self.initd_dir)
         env["MTK_QOS_LEASES_FILE"] = str(self.leases)
         env["MTK_QOS_ARP_FILE"] = str(self.arp)
         env["MTK_QOS_QDMA_DIR"] = str(self.qdma_dir)
@@ -1262,6 +1265,23 @@ class MtkQosTests(unittest.TestCase):
                 self.assertEqual(st["queues"][key], [0, 0])
             awk_calls = (env.logs / "awk_calls.log").read_text().splitlines()
             self.assertEqual(awk_calls.count("queue"), 0)
+
+    def test_stale_eqos_config_without_init_script_does_not_block(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = FakeSysEnv(Path(td))
+            env.uci_kv["eqos.config.enabled"] = "1"
+
+            # Stale /etc/config/eqos without installed /etc/init.d/eqos must not block
+            r_stale = env.run("start")
+            self.assertEqual(r_stale.returncode, 0, r_stale.stderr)
+
+            # Once executable /etc/init.d/eqos exists, active eqos must block mtk-qos
+            eqos_init = env.initd_dir / "eqos"
+            eqos_init.write_text("#!/bin/sh\nexit 0\n")
+            eqos_init.chmod(0o755)
+            r_active = env.run("start")
+            self.assertNotEqual(r_active.returncode, 0)
+            self.assertIn("conflict: eqos or mtkhqos is enabled", r_active.stderr)
 
 
 if __name__ == "__main__":
