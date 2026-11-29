@@ -1,0 +1,96 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk_eth_soc: fix link-down drain order and EEE handling
+
+Fix three Ethernet MAC issues in mtk_eth_soc.c while keeping IEEE 802.3az
+EEE operational:
+
+1. In mtk_mac_link_down(), disable the PSE GDM port before polling
+   mtk_poll_mac123_idle() so TX frames stop draining into a live queue,
+   and clear GDM MAC EEE force/LPI hardware registers without clobbering
+   mac->tx_lpi_timer.
+2. In mtk_gdm_mac_link_up(), enable MAC TX LPI only when MLO_AN_PHY
+   has a PHY operating without 2500base-X rate matching at 100/1000 Mbps
+   with phy->enable_tx_lpi enabled.
+3. In mtk_get_eee()/mtk_set_eee(), validate tx_lpi_timer <= 255000 us
+   before mutating PHY state, preserve microsecond units end-to-end,
+   honor eee->tx_lpi_enabled, and report cached tx_lpi_timer when LPI is
+   currently disabled.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c	2026-11-29 20:33:04.978527320 +0800
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c	2026-11-29 20:33:04.989341253 +0800
+@@ -1025,11 +1025,15 @@
+ 					   phylink_config);
+ 	struct mtk_eth *eth = mac->hw;
+ 
+-	mtk_poll_mac123_idle(mac);
+ 	mtk_pse_gdm_enable(mac->hw, mac->id, false);
++	mtk_poll_mac123_idle(mac);
+ 
+ 	if (!mtk_interface_mode_is_xgmii(interface)) {
+-		mtk_m32(mac->hw, MAC_MCR_TX_EN | MAC_MCR_RX_EN | MAC_MCR_FORCE_LINK, 0, MTK_MAC_MCR(mac->id));
++		mtk_m32(mac->hw,
++			MAC_MCR_TX_EN | MAC_MCR_RX_EN | MAC_MCR_FORCE_LINK |
++			MAC_MCR_FORCE_EEE100 | MAC_MCR_FORCE_EEE1000,
++			0, MTK_MAC_MCR(mac->id));
++		mtk_w32(mac->hw, 0x00000002, MTK_MAC_EEE(mac->id));
+ 	} else if (mtk_is_netsys_v3_or_greater(mac->hw) && mac->id != MTK_GMAC1_ID) {
+ 		mtk_m32(mac->hw, XMAC_MCR_TRX_DISABLE, XMAC_MCR_TRX_DISABLE, MTK_XMAC_MCR(mac->id));
+ 		if (MTK_HAS_CAPS(eth->soc->caps, MTK_XGMAC_V2))
+@@ -1266,8 +1270,14 @@
+ 	mcr |= MAC_MCR_TX_EN | MAC_MCR_RX_EN | MAC_MCR_FORCE_LINK;
+ 	mtk_w32(mac->hw, mcr, MTK_MAC_MCR(mac->id));
+ 
+-	if (mode == MLO_AN_PHY && phy)
+-		mtk_gdm_mac_setup_eee(mac, phy_init_eee(phy, false) >= 0);
++	if (mode == MLO_AN_PHY && phy &&
++	    interface != PHY_INTERFACE_MODE_2500BASEX &&
++	    phy->rate_matching == RATE_MATCH_NONE &&
++	    (speed == SPEED_100 || speed == SPEED_1000))
++		mtk_gdm_mac_setup_eee(mac, phy->enable_tx_lpi &&
++					   phy_init_eee(phy, false) >= 0);
++	else
++		mtk_gdm_mac_setup_eee(mac, false);
+ }
+ 
+ static void mtk_xgdm_mac_link_up(struct mtk_mac *mac,
+@@ -7770,7 +7780,9 @@
+ 		reg = mtk_r32(mac->hw, MTK_MAC_EEE(mac->id));
+ 
+ 		eee->tx_lpi_enabled = mac->tx_lpi_enabled;
+-		eee->tx_lpi_timer = FIELD_GET(MAC_EEE_LPI_TXIDLE_THD, reg) * 1000;
++		eee->tx_lpi_timer = mac->tx_lpi_enabled ?
++			FIELD_GET(MAC_EEE_LPI_TXIDLE_THD, reg) * 1000 :
++			mac->tx_lpi_timer;
+ 	}
+ 
+ 	return 0;
+@@ -7781,17 +7793,23 @@
+ 	struct mtk_mac *mac = netdev_priv(dev);
+ 	int ret;
+ 
++	if (!mtk_interface_mode_is_xgmii(mac->interface)) {
++		if (eee->tx_lpi_enabled && eee->tx_lpi_timer > 255000)
++			return -EINVAL;
++	}
++
+ 	ret = phylink_ethtool_set_eee(mac->phylink, eee);
+ 	if (ret)
+ 		return ret;
+ 
+ 	if (!mtk_interface_mode_is_xgmii(mac->interface)) {
+-		if (eee->tx_lpi_enabled && eee->tx_lpi_timer > 255)
+-			return -EINVAL;
++		bool mac_lpi_ok = (mac->interface != PHY_INTERFACE_MODE_2500BASEX) &&
++				  (mac->speed == SPEED_100 || mac->speed == SPEED_1000);
+ 
+-		mac->tx_lpi_timer = eee->tx_lpi_timer * 1000;
++		mac->tx_lpi_timer = eee->tx_lpi_timer;
+ 
+-		mtk_gdm_mac_setup_eee(mac, eee->eee_enabled && eee->tx_lpi_timer);
++		mtk_gdm_mac_setup_eee(mac, mac_lpi_ok && eee->eee_enabled &&
++					   eee->tx_lpi_enabled);
+ 	}
+ 
+ 	return 0;
