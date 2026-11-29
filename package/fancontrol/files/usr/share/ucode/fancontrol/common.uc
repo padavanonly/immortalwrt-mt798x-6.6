@@ -877,8 +877,16 @@ function query_at_daemon(port, cmd) {
 	let b = libubus.connect(null, 3);
 	if (!b)
 		return null;
-	let reply = b.call('at-daemon', 'sendat', { at_port: port, at_cmd: cmd, timeout: 2 });
-	let err = libubus.error();
+	let reply = null;
+	let err = null;
+	try {
+		reply = b.call('at-daemon', 'sendat', { at_port: port, at_cmd: cmd, timeout: 2 });
+		err = libubus.error();
+	}
+	catch (e) {
+		err = `${e}`;
+	}
+	try { b.disconnect(); } catch (e) {}
 	if (err != null || type(reply) != 'object')
 		return null;
 	return reply.response || reply.result || null;
