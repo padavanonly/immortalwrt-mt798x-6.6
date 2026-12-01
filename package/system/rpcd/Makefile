@@ -8,7 +8,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=rpcd
-PKG_RELEASE:=5
+PKG_RELEASE:=6
 
 PKG_SOURCE_PROTO:=git
 PKG_SOURCE_URL=$(PROJECT_GIT)/project/rpcd.git
@@ -64,6 +64,7 @@ define Package/rpcd/install
 	$(INSTALL_CONF) ./files/rpcd.config $(1)/etc/config/rpcd
 	$(INSTALL_DIR) $(1)/etc/uci-defaults
 	$(INSTALL_BIN) ./files/50-migrate-rpcd-ubus-sock.sh $(1)/etc/uci-defaults
+	$(INSTALL_BIN) ./files/50-migrate-rpcd-timeout.sh $(1)/etc/uci-defaults
 endef
 
 
