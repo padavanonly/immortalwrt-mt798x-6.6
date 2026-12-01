@@ -34,6 +34,8 @@ compose_rootfs_mount_options() {
 }
 
 do_mount_root() {
+	local rc
+
 	mount_root start "$(compose_rootfs_mount_options)"
 	boot_run_hook preinit_mount_root
 	[ -f /sysupgrade.tgz -o -f /tmp/sysupgrade.tar ] && {
@@ -41,7 +43,18 @@ do_mount_root() {
 		cp /etc/passwd /etc/group /etc/shadow /tmp
 		cd /
 		[ -f /sysupgrade.tgz ] && tar xzf /sysupgrade.tgz
-		[ -f /tmp/sysupgrade.tar ] && tar xf /tmp/sysupgrade.tar
+		if [ -f /tmp/sysupgrade.tar ]; then
+			tar xf /tmp/sysupgrade.tar 2>/tmp/sysupgrade-restore.err
+			rc=$?
+			if [ "$rc" -ne 0 ]; then
+				echo "80_mount_root: tar xf /tmp/sysupgrade.tar exited with $rc" >&2
+				head -n 200 /tmp/sysupgrade-restore.err > /tmp/sysupgrade-restore.err.tmp 2>/dev/null && \
+					mv /tmp/sysupgrade-restore.err.tmp /tmp/sysupgrade-restore.err
+			else
+				rm -f /tmp/sysupgrade-restore.err
+			fi
+			rm -f /tmp/sysupgrade.tar
+		fi
 		missing_lines /tmp/passwd /etc/passwd >> /etc/passwd
 		missing_lines /tmp/group /etc/group >> /etc/group
 		missing_lines /tmp/shadow /etc/shadow >> /etc/shadow
