@@ -80,10 +80,10 @@ int rtl8261x_thermal_sensor_init(struct phy_device *phydev, u8 max_temp_c)
 	if (ret < 0)
 		return ret;
 
-	/* Enable thermal sensor (bit 3) and program 120C speed-downscale threshold */
+	/* Clear TSSR alarm enable bit 3 and program 120C speed-downscale threshold */
 	return phy_modify_mmd(phydev, MDIO_MMD_VEND2, RTL822X_VND2_TSSR,
 			      RTL822X_VND2_TSSR_THRESH_MASK | RTL822X_VND2_TSSR_EN,
-			      ((u16)max_temp_c << 7) | RTL822X_VND2_TSSR_EN);
+			      ((u16)max_temp_c << 7));
 }
 
 int rtl8261x_hwmon_init(struct phy_device *phydev)
