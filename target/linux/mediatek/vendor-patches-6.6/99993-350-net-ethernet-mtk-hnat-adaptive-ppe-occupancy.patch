@@ -1,0 +1,354 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk_hnat: make PPE occupancy sampling adaptive and event-driven
+
+Replace the fixed 500 ms uncached DMA FOE table scan in
+hnat_sample_ppe_occupancy() with event-driven wakeup and adaptive
+occupancy-tier scheduling using a strict monotonic upper bound
+(last_scanned_bound + sw_bind_delta):
+
+- Track software BIND transitions in all four kernel BIND sites
+  (hnat_bind_crypto_entry, skb_to_hnat_info non-WHNAT,
+  mtk_sw_nat_hook_tx WHNAT, and mtk_464xlat_post_process) under
+  hnat_priv->entry_lock with zero additional datapath locks.
+- Keep 500 ms scanning at >= 650 permille (with immediate preemption and
+  optimistic >= 800 permille watermark protection), 2000 ms at >= 250
+  permille, 10000 ms at low occupancy, and park at 0% CPU when bound
+  upper bound is 0 or hook_toggle is 0.
+- Invalidate occupancy snapshots via an epoch counter across hook
+  disable/enable, hnat_warm_init(), foe_clear_all_bind_entries(), and
+  debugfs full-table entry_delete(-1), keeping the multi-MB memset outside
+  entry_lock.
+
+Dependency: builds on 99993-130, 99993-290, and 99993-325.
+Scope: drivers/net/ethernet/mediatek/mtk_hnat/{hnat.h,hnat.c,hnat_nf_hook.c,hnat_debugfs.c}.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff -ruN a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c	2026-12-01 11:05:35.377198994 +0800
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c	2026-12-01 15:43:13.755595683 +0800
+@@ -773,14 +773,100 @@
+ 	struct mtk_hnat *h, struct mtk_eth_hnat_tx *tx, u32 id);
+ 
+ #define HNAT_PPE_SAMPLE_CHUNK 256
+-#define HNAT_PPE_SAMPLE_INTERVAL_MS 500
++#define HNAT_PPE_SAMPLE_FAST_MS 500
++#define HNAT_PPE_SAMPLE_MED_MS 2000
++#define HNAT_PPE_SAMPLE_LOW_MS 10000
++#define HNAT_PPE_SAMPLE_FIRST_WAKE_MS 2000
++#define HNAT_PPE_OCC_FAST_PERMILLE 650
++#define HNAT_PPE_OCC_MED_PERMILLE 250
++
++static u32 hnat_ppe_occ_total_locked(const struct mtk_hnat *h)
++{
++	u32 total = 0;
++	u32 ppe;
++
++	if (h->ppe_occ_total)
++		return h->ppe_occ_total;
++
++	for (ppe = 0; ppe < h->ppe_num && ppe < MAX_PPE_NUM; ppe++) {
++		if (h->foe_table_cpu[ppe] && h->ppe_base[ppe])
++			total += h->foe_etry_num;
++	}
++
++	return total;
++}
++
++void hnat_invalidate_ppe_occupancy_locked(struct mtk_hnat *h)
++{
++	u32 total;
++
++	if (!h)
++		return;
++
++	h->ppe_occ_epoch++;
++	h->ppe_occ_scanned_bound = 0;
++	h->ppe_occ_scan_seq = h->ppe_bind_seq;
++	h->ppe_occ_fast_queued = false;
++
++	if (!h->ppe_occupancy_running || !READ_ONCE(hook_toggle)) {
++		atomic64_set(&h->ppe_occupancy, 0);
++		return;
++	}
++
++	total = hnat_ppe_occ_total_locked(h);
++	atomic64_set(&h->ppe_occupancy, (u64)total);
++}
++
++void hnat_note_ppe_bind_locked(struct mtk_hnat *h)
++{
++	u32 total;
++	u64 delta, upper;
++
++	if (!h)
++		return;
++
++	h->ppe_bind_seq++;
++	if (!h->ppe_occupancy_running || !READ_ONCE(hook_toggle))
++		return;
++
++	total = hnat_ppe_occ_total_locked(h);
++	delta = h->ppe_bind_seq - h->ppe_occ_scan_seq;
++	upper = total ? min_t(u64, total, (u64)h->ppe_occ_scanned_bound + delta) : 0;
++
++	if (total && upper * 1000ULL >= (u64)total * HNAT_PPE_OCC_FAST_PERMILLE) {
++		if (upper * 1000ULL >=
++		    (u64)total * MTK_PPE_OCCUPANCY_WATERMARK_PERMILLE) {
++			atomic64_set(&h->ppe_occupancy,
++				     (upper << 32) | total);
++		}
++		if (!h->ppe_occ_fast_queued) {
++			h->ppe_occ_fast_queued = true;
++			mod_delayed_work(system_unbound_wq,
++					 &h->ppe_occupancy_work, 0);
++		}
++	} else if (!delayed_work_pending(&h->ppe_occupancy_work)) {
++		queue_delayed_work(system_unbound_wq, &h->ppe_occupancy_work,
++				   msecs_to_jiffies(HNAT_PPE_SAMPLE_FIRST_WAKE_MS));
++	}
++}
+ 
+ static void hnat_sample_ppe_occupancy(struct work_struct *work)
+ {
+ 	struct mtk_hnat *h = container_of(to_delayed_work(work), struct mtk_hnat,
+ 					 ppe_occupancy_work);
+ 	u32 bound = 0, total = 0;
+-	u32 ppe, start;
++	u32 ppe, start, scan_epoch;
++	u64 scan_seq;
++
++	spin_lock_bh(&h->entry_lock);
++	if (!h->ppe_occupancy_running) {
++		spin_unlock_bh(&h->entry_lock);
++		return;
++	}
++	scan_epoch = h->ppe_occ_epoch;
++	scan_seq = h->ppe_bind_seq;
++	h->ppe_occ_fast_queued = false;
++	spin_unlock_bh(&h->entry_lock);
+ 
+ 	if (!READ_ONCE(hook_toggle))
+ 		goto publish;
+@@ -791,7 +877,8 @@
+ 			u32 end, i;
+ 
+ 			spin_lock_bh(&h->entry_lock);
+-			if (!h->ppe_occupancy_running) {
++			if (!h->ppe_occupancy_running ||
++			    h->ppe_occ_epoch != scan_epoch) {
+ 				spin_unlock_bh(&h->entry_lock);
+ 				return;
+ 			}
+@@ -819,13 +906,58 @@
+ 
+ publish:
+ 	spin_lock_bh(&h->entry_lock);
+-	if (h->ppe_occupancy_running) {
+-		u64 snapshot = READ_ONCE(hook_toggle) ?
+-			       ((u64)bound << 32) | total : 0;
++	if (!h->ppe_occupancy_running || h->ppe_occ_epoch != scan_epoch) {
++		spin_unlock_bh(&h->entry_lock);
++		return;
++	}
+ 
+-		atomic64_set(&h->ppe_occupancy, snapshot);
+-		queue_delayed_work(system_unbound_wq, &h->ppe_occupancy_work,
+-				   msecs_to_jiffies(HNAT_PPE_SAMPLE_INTERVAL_MS));
++	if (!READ_ONCE(hook_toggle)) {
++		h->ppe_occ_scanned_bound = 0;
++		h->ppe_occ_scan_seq = h->ppe_bind_seq;
++		h->ppe_occ_fast_queued = false;
++		atomic64_set(&h->ppe_occupancy, 0);
++		spin_unlock_bh(&h->entry_lock);
++		return;
++	}
++
++	h->ppe_occ_scanned_bound = bound;
++	h->ppe_occ_total = total;
++	h->ppe_occ_scan_seq = scan_seq;
++
++	{
++		u64 in_flight = h->ppe_bind_seq - scan_seq;
++		u64 upper = total ? min_t(u64, total, (u64)bound + in_flight) : 0;
++		u64 published_bound = bound;
++		unsigned int delay_ms;
++
++		if (total && upper * 1000ULL >=
++		    (u64)total * MTK_PPE_OCCUPANCY_WATERMARK_PERMILLE)
++			published_bound = upper;
++
++		atomic64_set(&h->ppe_occupancy,
++			     (published_bound << 32) | total);
++
++		if (upper == 0) {
++			/* Parked at 0% CPU until hnat_note_ppe_bind_locked() wakes us. */
++			h->ppe_occ_fast_queued = false;
++			spin_unlock_bh(&h->entry_lock);
++			return;
++		}
++
++		if (h->ppe_occ_fast_queued) {
++			delay_ms = 0;
++		} else if (total && upper * 1000ULL >=
++			   (u64)total * HNAT_PPE_OCC_FAST_PERMILLE) {
++			delay_ms = HNAT_PPE_SAMPLE_FAST_MS;
++		} else if (total && upper * 1000ULL >=
++			   (u64)total * HNAT_PPE_OCC_MED_PERMILLE) {
++			delay_ms = HNAT_PPE_SAMPLE_MED_MS;
++		} else {
++			delay_ms = HNAT_PPE_SAMPLE_LOW_MS;
++		}
++
++		mod_delayed_work(system_unbound_wq, &h->ppe_occupancy_work,
++				 msecs_to_jiffies(delay_ms));
+ 	}
+ 	spin_unlock_bh(&h->entry_lock);
+ }
+@@ -833,9 +965,11 @@
+ static void hnat_start_ppe_occupancy(struct mtk_hnat *h)
+ {
+ 	spin_lock_bh(&h->entry_lock);
+-	if (h->ppe_occupancy_registered && !h->ppe_occupancy_running) {
++	if (h->ppe_occupancy_registered && !h->ppe_occupancy_running &&
++	    READ_ONCE(hook_toggle)) {
+ 		h->ppe_occupancy_running = true;
+-		queue_delayed_work(system_unbound_wq, &h->ppe_occupancy_work, 0);
++		hnat_invalidate_ppe_occupancy_locked(h);
++		mod_delayed_work(system_unbound_wq, &h->ppe_occupancy_work, 0);
+ 	}
+ 	spin_unlock_bh(&h->entry_lock);
+ }
+@@ -846,6 +980,7 @@
+ 	if (shutdown)
+ 		h->ppe_occupancy_registered = false;
+ 	h->ppe_occupancy_running = false;
++	hnat_invalidate_ppe_occupancy_locked(h);
+ 	atomic64_set(&h->ppe_occupancy, 0);
+ 	spin_unlock_bh(&h->entry_lock);
+ 
+@@ -1305,6 +1440,7 @@
+ 			     SMA, SMA_FWD_CPU_BUILD_ENTRY);
+ 	mtk_eth_hnat_register_rx_fastpath(mtk_hnat_rx_fastpath);
+ 	WRITE_ONCE(hook_toggle, 1);
++	hnat_start_ppe_occupancy(hnat_priv);
+ 
+ 	return 0;
+ }
+@@ -1336,6 +1472,7 @@
+ 
+ 	WRITE_ONCE(hook_toggle, 0);
+ 	del_timer_sync(&hnat_priv->hnat_sma_build_entry_timer);
++	hnat_stop_ppe_occupancy(hnat_priv, false);
+ 
+ 	return 0;
+ }
+diff -ruN a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c	2026-12-01 11:05:35.377533854 +0800
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c	2026-12-01 15:43:16.947604849 +0800
+@@ -691,7 +691,16 @@
+ 	}
+ 
+ 	if (index == -1) {
++		spin_lock_bh(&h->entry_lock);
++		hnat_invalidate_ppe_occupancy_locked(h);
++		spin_unlock_bh(&h->entry_lock);
+ 		memset(h->foe_table_cpu[ppe_id], 0, h->foe_etry_num * sizeof(struct foe_entry));
++		spin_lock_bh(&h->entry_lock);
++		hnat_invalidate_ppe_occupancy_locked(h);
++		if (h->ppe_occupancy_running && READ_ONCE(hook_toggle))
++			mod_delayed_work(system_unbound_wq,
++					 &h->ppe_occupancy_work, 0);
++		spin_unlock_bh(&h->entry_lock);
+ 		pr_info("clear all foe entry\n");
+ 	} else {
+ 
+diff -ruN a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h	2026-12-01 11:05:35.376900173 +0800
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h	2026-12-01 15:43:06.667574843 +0800
+@@ -1052,6 +1052,12 @@
+ 	atomic64_t ppe_occupancy; /* bound entries in high 32 bits, total in low 32 */
+ 	bool ppe_occupancy_registered; /* protected by entry_lock */
+ 	bool ppe_occupancy_running; /* protected by entry_lock */
++	u32 ppe_occ_scanned_bound; /* protected by entry_lock */
++	u32 ppe_occ_total; /* protected by entry_lock */
++	u32 ppe_occ_epoch; /* protected by entry_lock */
++	u64 ppe_bind_seq; /* protected by entry_lock */
++	u64 ppe_occ_scan_seq; /* protected by entry_lock */
++	bool ppe_occ_fast_queued; /* protected by entry_lock */
+ 	bool ipv6_en;
+ 	bool guest_en;
+ 	bool dscp_en;
+@@ -1504,6 +1510,8 @@
+ 			 struct hnat_mib_bind_guard *guard);
+ void hnat_mib_bind_end(struct mtk_hnat *h, u32 ppe_id,
+ 		       struct hnat_mib_bind_guard *guard);
++void hnat_note_ppe_bind_locked(struct mtk_hnat *h);
++void hnat_invalidate_ppe_occupancy_locked(struct mtk_hnat *h);
+ 
+ struct mtk_eth_hnat_tx;
+ struct mtk_flow_multitier_ops;
+diff -ruN a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c	2026-12-01 11:05:35.391421905 +0800
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c	2026-12-01 15:43:50.339700997 +0800
+@@ -470,6 +470,10 @@
+ 	hnat_qos_invalidate_caches();
+ 	hnat_cache_ebl(1);
+ 
++	spin_lock_bh(&hnat_priv->entry_lock);
++	hnat_invalidate_ppe_occupancy_locked(hnat_priv);
++	spin_unlock_bh(&hnat_priv->entry_lock);
++
+ 	if (READ_ONCE(hook_toggle))
+ 		mod_timer(&hnat_priv->hnat_sma_build_entry_timer, jiffies + 3 * HZ);
+ }
+@@ -3802,6 +3806,7 @@
+ 	wmb();
+ 	memcpy(&foe->bfib1, &entry.bfib1, sizeof(entry.bfib1));
+ 	dma_wmb();
++	hnat_note_ppe_bind_locked(hnat_priv);
+ 	hnat_mib_bind_end(hnat_priv, ppe_id, &guard);
+ 	spin_unlock_bh(&hnat_priv->entry_lock);
+ 
+@@ -4693,6 +4698,8 @@
+ 	/* After other fields have been written, write info1 to BIND the entry */
+ 	memcpy(&foe->bfib1, &entry.bfib1, sizeof(entry.bfib1));
+ 	dma_wmb();
++	if (!whnat)
++		hnat_note_ppe_bind_locked(hnat_priv);
+ 	hnat_mib_bind_end(hnat_priv, skb_hnat_ppe(skb), &guard);
+ 	return 0;
+ }
+@@ -5036,6 +5043,7 @@
+         /* After other fields have been writtefn, write info1 to BIND the entry */
+         memcpy(&hw_entry->bfib1, &entry.bfib1, sizeof(entry.bfib1));
+         dma_wmb();
++	hnat_note_ppe_bind_locked(hnat_priv);
+ 	hnat_mib_bind_end(hnat_priv, skb_hnat_ppe(skb), &guard);
+ 
+ #if defined(CONFIG_MEDIATEK_NETSYS_V3)
+@@ -5710,6 +5718,7 @@
+ 	struct hnat_desc desc;
+ 	enum mtk_464xlat_result res;
+ 	u32 hash, ppe_id;
++	bool was_bound;
+ 
+ 	if (!hnat_priv || !skb)
+ 		return MTK_464XLAT_NOT_XLAT;
+@@ -5747,6 +5756,7 @@
+ 		return MTK_464XLAT_DEFERRED;
+ 
+ 	spin_lock_bh(&hnat_priv->entry_lock);
++	was_bound = entry_hnat_is_bound(foe);
+ 	if (!hnat_mib_bind_begin(hnat_priv, ppe_id, hash, &guard)) {
+ 		spin_unlock_bh(&hnat_priv->entry_lock);
+ 		return MTK_464XLAT_DEFERRED;
+@@ -5761,6 +5771,8 @@
+ 	wmb();
+ 	memcpy(&foe->bfib1, &entry.bfib1, sizeof(entry.bfib1));
+ 	dma_wmb();
++	if (!was_bound)
++		hnat_note_ppe_bind_locked(hnat_priv);
+ 	hnat_mib_bind_end(hnat_priv, ppe_id, &guard);
+ 	spin_unlock_bh(&hnat_priv->entry_lock);
+ 
