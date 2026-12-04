@@ -1,0 +1,96 @@
+#!/bin/sh /etc/rc.common
+
+START=12
+
+PSTORE_DIR="/sys/fs/pstore"
+CRASH_DIR="/etc/crash-logs"
+RAM_CONSOLE_LOG="/tmp/last-console-ramoops.log"
+MAX_ARCHIVES=5
+MAX_BYTES=262144
+CRASH_REGEX="Call trace:|Call Trace:|BUG:|Oops:|soft lockup|blocked for more than|Kernel panic|rcu_sched|Unable to handle kernel|Internal error:"
+
+_ensure_pstore_mounted() {
+	[ -d "$PSTORE_DIR" ] || return 1
+	if ! grep -qs " $PSTORE_DIR " /proc/mounts 2>/dev/null; then
+		mount -t pstore pstore "$PSTORE_DIR" 2>/dev/null || true
+	fi
+	return 0
+}
+
+_has_glob_matches() {
+	for _f in "$@"; do
+		[ -e "$_f" ] && return 0
+	done
+	return 1
+}
+
+_prune_crash_logs() {
+	local count excess idx
+	count=$(ls -1 "$CRASH_DIR"/crash-*.log 2>/dev/null | wc -l)
+	[ "$count" -gt "$MAX_ARCHIVES" ] || return 0
+	excess=$((count - MAX_ARCHIVES))
+	idx=0
+	for f in $(ls -1 "$CRASH_DIR"/crash-*.log 2>/dev/null | sort); do
+		[ "$idx" -lt "$excess" ] || break
+		rm -f "$f"
+		idx=$((idx + 1))
+	done
+}
+
+start() {
+	local has_dmesg=0 has_console=0 has_crash=0
+	local tmp_file out_file board_name
+
+	_ensure_pstore_mounted || return 0
+
+	_has_glob_matches "$PSTORE_DIR"/dmesg-* && has_dmesg=1
+	_has_glob_matches "$PSTORE_DIR"/console-ramoops-* && has_console=1
+
+	[ "$has_dmesg" -eq 0 ] && [ "$has_console" -eq 0 ] && return 0
+
+	if [ "$has_dmesg" -eq 1 ]; then
+		has_crash=1
+	elif grep -Eq "$CRASH_REGEX" "$PSTORE_DIR"/console-ramoops-* 2>/dev/null; then
+		has_crash=1
+	fi
+
+	if [ "$has_crash" -eq 1 ]; then
+		mkdir -p "$CRASH_DIR"
+		tmp_file="/tmp/crash-archive.$$"
+		board_name="$(cat /tmp/sysinfo/board_name 2>/dev/null || echo unknown)"
+		{
+			echo "=== Kernel Crash Archive ==="
+			echo "Timestamp: $(date -Iseconds 2>/dev/null || date)"
+			echo "Board: $board_name"
+			echo "Kernel: $(uname -a)"
+			if [ -f /etc/openwrt_release ]; then
+				cat /etc/openwrt_release
+			fi
+			for f in "$PSTORE_DIR"/dmesg-* "$PSTORE_DIR"/console-ramoops-*; do
+				[ -f "$f" ] || continue
+				echo ""
+				echo "=== $f ==="
+				cat "$f"
+			done
+		} > "$tmp_file" 2>/dev/null
+
+		out_file="$CRASH_DIR/crash-$(date +%Y%m%d-%H%M%S).log"
+		tail -c "$MAX_BYTES" "$tmp_file" > "$out_file" 2>/dev/null || cp "$tmp_file" "$out_file"
+		[ "$has_console" -eq 1 ] && cp "$out_file" "$RAM_CONSOLE_LOG" 2>/dev/null || true
+		rm -f "$tmp_file"
+
+		_prune_crash_logs
+		# Clear dmesg-* records so bootloader pstore check will not trigger recovery mode on next boot
+		rm -f "$PSTORE_DIR"/dmesg-* 2>/dev/null || true
+		logger -t pstore_archive "Archived kernel crash dump to $out_file"
+	elif [ "$has_console" -eq 1 ]; then
+		# Normal warm reboot: keep in RAM only to avoid flash wear
+		{
+			for f in "$PSTORE_DIR"/console-ramoops-*; do
+				[ -f "$f" ] || continue
+				echo "=== $f ==="
+				cat "$f"
+			done
+		} > "$RAM_CONSOLE_LOG" 2>/dev/null || true
+	fi
+}
