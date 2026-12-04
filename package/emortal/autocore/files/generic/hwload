@@ -1,0 +1,211 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Detailed hardware load summary for LuCI Overview (MT798x / generic)
+
+STAT_FILE="${HWLOAD_STAT:-/proc/stat}"
+IRQ_FILE="${HWLOAD_INTERRUPTS:-/proc/interrupts}"
+HNAT_STATS="${HWLOAD_HNAT_STATS:-/sys/kernel/debug/hnat/hnat_stats}"
+WARP_ROOT="${HWLOAD_WARP_ROOT:-/proc/warp_ctrl}"
+STATE_FILE="${HWLOAD_STATE_FILE:-/tmp/hwload_cpu.stat}"
+
+read_cpu_sample() {
+	[ -r "$STAT_FILE" ] || return 1
+	awk '
+		/^cpu[[:space:]]+/ {
+			total = 0
+			for (i = 2; i <= NF && i <= 11; i++)
+				total += ($i + 0)
+			idle = ($5 + 0) + ($6 + 0)
+			printf "%.0f %.0f\n", total, idle
+			exit
+		}
+	' "$STAT_FILE" 2>/dev/null
+}
+
+calc_cpu_pct() {
+	local sample total idle prev_total="" prev_idle="" prev_pct="" pct=""
+	local dt di
+
+	sample="$(read_cpu_sample)" || { printf '?'; return; }
+	set -- $sample
+	total="$1"
+	idle="$2"
+
+	if [ -r "$STATE_FILE" ]; then
+		read -r prev_total prev_idle prev_pct < "$STATE_FILE" 2>/dev/null || true
+	fi
+
+	case "$prev_total:$prev_idle" in
+		*[!0-9:]*|:*)
+			prev_total=""
+			prev_idle=""
+			;;
+	esac
+
+	if [ -z "$prev_total" ]; then
+		sleep 0.2 2>/dev/null || sleep 1
+		prev_total="$total"
+		prev_idle="$idle"
+		sample="$(read_cpu_sample)" || { printf '0'; return; }
+		set -- $sample
+		total="$1"
+		idle="$2"
+	fi
+
+	pct="$(awk -v t1="$prev_total" -v i1="$prev_idle" -v t2="$total" -v i2="$idle" -v lp="${prev_pct:-0}" '
+		BEGIN {
+			dt = t2 - t1
+			di = i2 - i1
+			if (dt > 0 && di >= 0) {
+				busy = dt - di
+				if (busy < 0) busy = 0
+				if (busy > dt) busy = dt
+				p = int((busy * 100 + dt / 2) / dt)
+			} else if (lp ~ /^[0-9]+$/) {
+				p = lp + 0
+			} else {
+				p = 0
+			}
+			if (p < 0) p = 0
+			if (p > 100) p = 100
+			printf "%d", p
+		}
+	')"
+
+	printf '%s %s %s\n' "$total" "$idle" "$pct" > "${STATE_FILE}.$$" 2>/dev/null && \
+		mv -f "${STATE_FILE}.$$" "$STATE_FILE" 2>/dev/null || rm -f "${STATE_FILE}.$$" 2>/dev/null
+
+	printf '%s' "$pct"
+}
+
+parse_irq_loads() {
+	[ -r "$IRQ_FILE" ] || return 0
+	awk '
+		NR == 1 { next }
+		/^[[:space:]]*[0-9]+:/ {
+			sum = 0
+			i = 2
+			while (i <= NF && $i ~ /^[0-9]+$/) {
+				sum += $i
+				i++
+			}
+			desc = ""
+			for (; i <= NF; i++)
+				desc = (desc == "" ? $i : desc " " $i)
+			ldesc = tolower(desc)
+			if (ldesc ~ /(15600000\.crypto|eip197)/) {
+				crypto_found = 1
+				crypto_type = "EIP-197B"
+				crypto_sum += sum
+			} else if (ldesc ~ /(10320000\.crypto|eip97)/) {
+				crypto_found = 1
+				if (crypto_type == "")
+					crypto_type = "EIP-97"
+				crypto_sum += sum
+			} else if (ldesc ~ /safexcel/) {
+				crypto_found = 1
+				if (crypto_type == "")
+					crypto_type = "EIP"
+				crypto_sum += sum
+			}
+			if (ldesc ~ /(^|[^a-z0-9])(mtk[-_]wed|wed[0-9]*|mtk[-_]wo|warp[-_]?ccif|ccif[-_]?wo[-_]?isr|warp[0-9]*|wo[-_]mcu|mtk_wo)([^a-z0-9]|$)/) {
+				wed_found = 1
+				wed_sum += sum
+			}
+		}
+		END {
+			printf "%d %s %.0f %d %.0f\n", crypto_found + 0, (crypto_type == "" ? "NONE" : crypto_type), crypto_sum + 0, wed_found + 0, wed_sum + 0
+		}
+	' "$IRQ_FILE" 2>/dev/null
+}
+
+parse_ppe_stats() {
+	[ -r "$HNAT_STATS" ] || return 0
+	awk -F'=' '
+		$1 == "PPE_NUM" { ppe_num = $2 + 0 }
+		$1 == "BIND_PPE0" { p0 = $2 + 0; seen0 = 1 }
+		$1 == "BIND_PPE1" { p1 = $2 + 0; seen1 = 1 }
+		$1 == "BIND_PPE2" { p2 = $2 + 0; seen2 = 1 }
+		$1 == "BIND_TCP" { tcp = $2 + 0; has_proto = 1 }
+		$1 == "BIND_UDP" { udp = $2 + 0 }
+		$1 == "BIND_OTHER" { other = $2 + 0 }
+		$1 == "BIND_TOTAL" { total = $2 + 0; has_total = 1 }
+		END {
+			if (!(seen0 || seen1 || seen2 || has_proto))
+				exit 0
+			if (ppe_num >= 3 || seen2)
+				pstr = sprintf("P0:%d P1:%d P2:%d", p0, p1, p2)
+			else if (seen1 || ppe_num >= 2)
+				pstr = sprintf("P0:%d P1:%d", p0, p1)
+			else
+				pstr = sprintf("P0:%d", p0)
+
+			if (has_proto) {
+				if (!has_total)
+					total = tcp + udp + other
+				printf "PPE: tcp %d udp %d other %d total %d (%s)", tcp, udp, other, total, pstr
+			} else {
+				total = p0 + p1 + p2
+				printf "PPE: total %d (%s)", total, pstr
+			}
+		}
+	' "$HNAT_STATS" 2>/dev/null
+}
+
+read_wo_state() {
+	local wo_file wo_found=0 wo_alive=0 status_txt
+	for wo_file in "$WARP_ROOT"/warp*/wo; do
+		[ -r "$wo_file" ] || continue
+		wo_found=1
+		status_txt="$(cat "$wo_file" 2>/dev/null)"
+		case "$status_txt" in
+			*Alive*) wo_alive=1 ;;
+		esac
+	done
+	if [ "$wo_found" -eq 1 ]; then
+		if [ "$wo_alive" -eq 1 ]; then
+			printf 'Alive'
+		else
+			printf 'Down'
+		fi
+	fi
+}
+
+cpu_pct="$(calc_cpu_pct)"
+out="CPU: ${cpu_pct}%"
+
+irq_line="$(parse_irq_loads)"
+crypto_found=0
+crypto_label=""
+crypto_sum=0
+wed_found=0
+wed_sum=0
+if [ -n "$irq_line" ]; then
+	set -- $irq_line
+	crypto_found="${1:-0}"
+	crypto_label="${2:-}"
+	crypto_sum="${3:-0}"
+	wed_found="${4:-0}"
+	wed_sum="${5:-0}"
+fi
+
+if [ "$crypto_found" -eq 1 ]; then
+	if [ -z "$crypto_label" ] || [ "$crypto_label" = "NONE" ]; then
+		crypto_label="EIP"
+	fi
+	out="${out}, ${crypto_label}: ${crypto_sum}"
+fi
+
+ppe_str="$(parse_ppe_stats)"
+if [ -n "$ppe_str" ]; then
+	out="${out}, ${ppe_str}"
+fi
+
+wo_state="$(read_wo_state)"
+if [ -n "$wo_state" ]; then
+	out="${out}, WED/WO: ${wo_state} (${wed_sum})"
+elif [ "$wed_found" -eq 1 ]; then
+	out="${out}, WED: ${wed_sum}"
+fi
+
+printf '%s' "$out"
