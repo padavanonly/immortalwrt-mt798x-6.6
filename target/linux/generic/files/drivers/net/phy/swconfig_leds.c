@@ -500,7 +500,8 @@ swconfig_led_work_func(struct work_struct *work)
 			}
 		}
 
-		if (swdev->ops->get_port_stats) {
+		if (swdev->ops->get_port_stats &&
+		    (!swdev->ops->get_port_link || (link & port_bit))) {
 			struct switch_port_stats port_stats;
 
 			memset(&port_stats, '\0', sizeof(port_stats));

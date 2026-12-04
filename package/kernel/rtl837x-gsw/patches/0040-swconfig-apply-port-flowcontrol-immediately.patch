@@ -1,0 +1,216 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] rtl837x-gsw: apply per-port flowcontrol immediately and check max_frame_size bounds
+
+Extract rtl837x_apply_port_flowcontrol() from rtl837x_sw_apply_config() so
+rtl837x_sw_set_port_flowcontrol() programs only the target port's PHY
+directly via the idempotent _phy_autoneg_matches() readback/update helper,
+rolling back flow_control_map on MDIO failure. This avoids requiring a
+full-switch swconfig apply (which resets and rebuilds the 4K VLAN table)
+while keeping swconfig apply/reset_hw/load behavior idempotent.
+
+Also align port max_frame_size upper bound and attribute .max to 16383
+(matching the 14-bit hardware register default on RTL8372N) and check the
+return value of dal_rtl8373_portMaxLenIncTag_set().
+
+Dependency: applies cleanly on top of 0010, 0020, and 0030.
+Scope: src/rtl837x_swconfig.c only.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/src/rtl837x_swconfig.c
++++ b/src/rtl837x_swconfig.c
+@@ -95,6 +95,59 @@
+ 	return 1;
+ }
+ 
++static int rtl837x_apply_port_flowcontrol(struct rtk_gsw *gsw, int port)
++{
++	rtk_uint32 port_mapped = PORT_MAPPED(port);
++	bool fc_en, was_low_power = false;
++	rtk_api_ret_t ret, on_ret = RT_ERR_OK;
++	rtk_port_phy_ability_t ana;
++	int match;
++
++	if (port_mapped == UTP_PORT3 || port_mapped == UTP_PORT8)
++		return 0;
++
++	fc_en = !!((gsw->flow_control_map >> port_mapped) & 1);
++	match = _phy_autoneg_matches(port_mapped, fc_en);
++	if (match == 1)
++		return 0;
++	if (match < 0) {
++		dev_err(gsw->dev, "Port %d autoNego readback failed", port);
++		return -EIO;
++	}
++
++	ana = (rtk_port_phy_ability_t){
++		.Half_10 = 1,
++		.Full_10 = 1,
++		.Half_100 = 1,
++		.Full_100 = 1,
++		.Half_1000 = 1,
++		.Full_1000 = 1,
++		.adv_2_5G = 1,
++		.adv_5G = 0,
++		.adv_10GBase_T = 0,
++		.FC = fc_en ? 1 : 0,
++		.AsyFC = fc_en ? 1 : 0,
++	};
++
++	ret = _phy_off(port_mapped, &was_low_power);
++	if (ret != RT_ERR_OK) {
++		dev_err(gsw->dev, "Port %d _phy_off failed: %d", port, ret);
++		return -EIO;
++	}
++
++	ret = rtk_phy_common_c45_autoSpeed_set(port_mapped, &ana);
++	if (!was_low_power)
++		on_ret = _phy_on(port_mapped);
++	if (ret != RT_ERR_OK || on_ret != RT_ERR_OK) {
++		dev_err(gsw->dev,
++			"Port %d autoNegoAbility configure Failed (set=%d, on=%d)",
++			port, ret, on_ret);
++		return -EIO;
++	}
++
++	return 0;
++}
++
+ /**
+  * @brief 应用交换机配置
+  * 
+@@ -111,56 +164,9 @@
+ 
+ 	dev_info(gsw->dev, "rtl837x Apply flow control\n");
+ 	for (int port = 0; port < gsw->num_ports; port++) {
+-		rtk_uint32 port_mapped = PORT_MAPPED(port);
+-
+-		if (port_mapped != UTP_PORT3 && port_mapped != UTP_PORT8) {
+-			bool fc_en = !!((gsw->flow_control_map >> port_mapped) & 1);
+-			bool was_low_power = false;
+-			rtk_api_ret_t on_ret = RT_ERR_OK;
+-			int match = _phy_autoneg_matches(port_mapped, fc_en);
+-			rtk_port_phy_ability_t ana = {
+-				.Half_10 = 1,
+-				.Full_10 = 1,
+-				.Half_100 = 1,
+-				.Full_100 = 1,
+-				.Half_1000 = 1,
+-				.Full_1000 = 1,
+-				.adv_2_5G = 1,
+-				.adv_5G = 0,
+-				.adv_10GBase_T = 0,
+-				.FC = fc_en ? 1 : 0,
+-				.AsyFC = fc_en ? 1 : 0,
+-			};
+-
+-			if (match == 1)
+-				continue;
+-			if (match < 0) {
+-				dev_err(gsw->dev, "Port %d autoNego readback failed", port);
+-				if (!first_err)
+-					first_err = -EIO;
+-				continue;
+-			}
+-
+-			ret = _phy_off(port_mapped, &was_low_power);
+-			if (ret != RT_ERR_OK) {
+-				dev_err(gsw->dev, "Port %d _phy_off failed: %d", port, ret);
+-				if (!first_err)
+-					first_err = -EIO;
+-				continue;
+-			}
+-
+-			ret = rtk_phy_common_c45_autoSpeed_set(port_mapped, &ana);
+-			if (!was_low_power)
+-				on_ret = _phy_on(port_mapped);
+-			if (ret != RT_ERR_OK || on_ret != RT_ERR_OK) {
+-				dev_err(gsw->dev,
+-					"Port %d autoNegoAbility configure Failed (set=%d, on=%d)",
+-					port, ret, on_ret);
+-				if (!first_err)
+-					first_err = -EIO;
+-				continue;
+-			}
+-		}
++		ret = rtl837x_apply_port_flowcontrol(gsw, port);
++		if (ret && !first_err)
++			first_err = ret;
+ 	}
+ 
+ 	// ====================== 2. 应用VLAN配置 ======================
+@@ -442,21 +448,30 @@
+ 
+ static int rtl837x_sw_set_port_flowcontrol(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
+ {
+-	rtk_uint32 port;
++	rtk_uint32 port, port_mapped, enabled;
++	uint16_t old_map;
++	int ret;
+ 	struct rtk_gsw *gsw = container_of(dev, struct rtk_gsw, sw_dev);
+ 
+ 	port = val->port_vlan;
+ 	if (port >= gsw->num_ports) return -EINVAL;
+ 
+-	rtk_uint32 port_mapped = PORT_MAPPED(port);
++	port_mapped = PORT_MAPPED(port);
+ 	if (port_mapped == UTP_PORT3 ||
+ 		port_mapped == UTP_PORT8) return -EINVAL;
+ 
+-	rtk_uint32 enabled = val->value.i;
++	old_map = gsw->flow_control_map;
++	enabled = val->value.i;
+ 	if (enabled)
+ 		gsw->flow_control_map |= BIT(port_mapped);
+ 	else
+ 		gsw->flow_control_map &= ~BIT(port_mapped);
++
++	ret = rtl837x_apply_port_flowcontrol(gsw, (int)port);
++	if (ret) {
++		gsw->flow_control_map = old_map;
++		return ret;
++	}
+ 	return 0;
+ }
+ 
+@@ -897,7 +912,7 @@
+ 	if (val->port_vlan >= gsw->num_ports)
+ 		return -EINVAL;
+ 
+-	if (val->value.i < 1518 || val->value.i > 16000)
++	if (val->value.i < 1518 || val->value.i > 16383)
+ 		return -EINVAL;
+ 
+ 	port = PORT_MAPPED(val->port_vlan);
+@@ -909,7 +924,9 @@
+ 	if (ret != RT_ERR_OK)
+ 		return -EIO;
+ 
+-	dal_rtl8373_portMaxLenIncTag_set(port, 1);
++	ret = dal_rtl8373_portMaxLenIncTag_set(port, 1);
++	if (ret != RT_ERR_OK)
++		return -EIO;
+ 	return 0;
+ }
+ 
+@@ -1378,6 +1395,7 @@
+ 		.description = "set hw flow control",
+ 		.set = rtl837x_sw_set_port_flowcontrol,
+ 		.get = rtl837x_sw_get_port_flowcontrol,
++		.max = 1,
+ 	},
+ #ifdef RTL837x_GSW_PORT_MIB_FEATURE
+ 	{
+@@ -1414,10 +1432,10 @@
+ 	{
+ 		.type = SWITCH_TYPE_INT,
+ 		.name = "max_frame_size",
+-		.description = "Port max frame size / MTU (1518 - 16000 bytes)",
++		.description = "Port max frame size / MTU (1518 - 16383 bytes)",
+ 		.set = rtl837x_sw_set_port_max_frame_size,
+ 		.get = rtl837x_sw_get_port_max_frame_size,
+-		.max = 16000,
++		.max = 16383,
+ 	},
+ 	{
+ 		.type = SWITCH_TYPE_STRING,
