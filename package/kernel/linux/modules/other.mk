@@ -846,6 +846,26 @@ define KernelPackage/zram/config
             select PACKAGE_kmod-lib-zstd
 
     endchoice
+
+    config KERNEL_ZRAM_DEF_COMP_LZORLE
+            bool
+            default y if ZRAM_DEF_COMP_LZORLE
+
+    config KERNEL_ZRAM_DEF_COMP_LZO
+            bool
+            default y if ZRAM_DEF_COMP_LZO
+
+    config KERNEL_ZRAM_DEF_COMP_LZ4
+            bool
+            default y if ZRAM_DEF_COMP_LZ4
+
+    config KERNEL_ZRAM_DEF_COMP_LZ4HC
+            bool
+            default y if ZRAM_DEF_COMP_LZ4HC
+
+    config KERNEL_ZRAM_DEF_COMP_ZSTD
+            bool
+            default y if ZRAM_DEF_COMP_ZSTD
   endif
 endef
 
