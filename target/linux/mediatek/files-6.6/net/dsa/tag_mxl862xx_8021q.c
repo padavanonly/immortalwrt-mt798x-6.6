@@ -22,6 +22,7 @@
 
 #include <linux/dsa/8021q.h>
 #include <linux/etherdevice.h>
+#include <linux/if_vlan.h>
 #include "tag_8021q.h"
 #include "tag.h"
 
@@ -58,10 +59,29 @@ static struct sk_buff *mxl862_8021q_tag_rcv(struct sk_buff *skb,
 {
 	int src_port = -1;
 	int switch_id = -1;
+	u16 vid;
 
-	if (unlikely(!skb_vlan_tag_present(skb) &&
-		     skb->protocol != htons(ETH_P_8021Q)))
+	if (skb_vlan_tag_present(skb)) {
+		if (unlikely(skb->vlan_proto != htons(ETH_P_8021Q)))
+			return NULL;
+		vid = skb_vlan_tag_get_id(skb);
+	} else {
+		struct vlan_hdr *vhdr;
+
+		if (unlikely(skb->protocol != htons(ETH_P_8021Q)))
+			return NULL;
+		if (unlikely(!pskb_may_pull(skb, VLAN_HLEN)))
+			return NULL;
+		vhdr = (struct vlan_hdr *)skb->data;
+		vid = ntohs(vhdr->h_vlan_TCI) & VLAN_VID_MASK;
+	}
+
+	if (unlikely(!vid_is_dsa_8021q(vid))) {
+		dev_warn_ratelimited(&dev->dev,
+				     "Dropping packet with non-8021q DSA VID: %u\n",
+				     vid);
 		return NULL;
+	}
 
 	/* removes Outer VLAN tag */
 	dsa_8021q_rcv(skb, &src_port, &switch_id, NULL);
