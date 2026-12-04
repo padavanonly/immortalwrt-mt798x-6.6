@@ -1,0 +1,1026 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] usb: net: cdc_ncm: harden bounded SG TX tail handling
+
+Preallocate the SG head and tail before taking skb ownership, count only
+accepted datagrams, and keep one padding-threshold snapshot per NTB.
+Drop a batch whose tail invariants fail while preserving and scheduling
+any deferred skb. Keep the NDP16 SG path within its 16-bit size limit.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff -ruN a/drivers/net/usb/cdc_ncm.c b/drivers/net/usb/cdc_ncm.c
+--- a/drivers/net/usb/cdc_ncm.c	2026-11-30 15:21:09.872268902 +0800
++++ b/drivers/net/usb/cdc_ncm.c	2026-11-30 15:24:06.394109901 +0800
+@@ -71,6 +71,7 @@
+ static void cdc_ncm_tx_timeout_start(struct cdc_ncm_ctx *ctx);
+ static enum hrtimer_restart cdc_ncm_tx_timer_cb(struct hrtimer *hr_timer);
+ static struct usb_driver cdc_ncm_driver;
++static struct page *cdc_ncm_zero_page;
+ 
+ struct cdc_ncm_stats {
+ 	char stat_string[ETH_GSTRING_LEN];
+@@ -99,9 +100,13 @@
+ 	CDC_NCM_SIMPLE_STAT(tx_payload_copied_bytes),
+ 	CDC_NCM_SIMPLE_STAT(rx_frag_hits),
+ 	CDC_NCM_SIMPLE_STAT(rx_full_copy),
++	CDC_NCM_SIMPLE_STAT(tx_sg_ntbs),
++	CDC_NCM_SIMPLE_STAT(tx_sg_segs_total),
++	CDC_NCM_SIMPLE_STAT(tx_sg_fallback_linear),
+ };
+ 
+ #define CDC_NCM_LOW_MEM_MAX_CNT 10
++#define CDC_NCM_SG_TX_MAX 64U
+ 
+ static int cdc_ncm_get_sset_count(struct net_device __always_unused *netdev, int sset)
+ {
+@@ -158,6 +163,41 @@
+ 	.set_link_ksettings	= NULL,
+ };
+ 
++static void cdc_ncm_sg_reset(struct cdc_ncm_ctx *ctx)
++{
++	ctx->tx_curr_skb = NULL;
++	ctx->tx_sg_tail = NULL;
++	if (ctx->tx_sg_tail_skb) {
++		dev_kfree_skb_any(ctx->tx_sg_tail_skb);
++		ctx->tx_sg_tail_skb = NULL;
++	}
++	ctx->tx_sg_cnt = 0;
++	ctx->tx_curr_is_sg = false;
++	ctx->tx_curr_min_tx_pkt = 0;
++}
++
++static void cdc_ncm_sg_clear_delayed_ndp(struct cdc_ncm_ctx *ctx)
++{
++	if (!(ctx->drvflags & CDC_NCM_FLAG_NDP_TO_END))
++		return;
++
++	if (ctx->is_ndp16 && ctx->delayed_ndp16)
++		memset(ctx->delayed_ndp16, 0, ctx->max_ndp_size);
++	else if (!ctx->is_ndp16 && ctx->delayed_ndp32)
++		memset(ctx->delayed_ndp32, 0, ctx->max_ndp_size);
++}
++
++static void cdc_ncm_drop_curr_tx_locked(struct cdc_ncm_ctx *ctx)
++{
++	if (ctx->tx_curr_skb) {
++		dev_kfree_skb_any(ctx->tx_curr_skb);
++		cdc_ncm_sg_clear_delayed_ndp(ctx);
++	}
++	cdc_ncm_sg_reset(ctx);
++	ctx->tx_curr_frame_num = 0;
++	ctx->tx_curr_frame_payload = 0;
++}
++
+ static u32 cdc_ncm_check_rx_max(struct usbnet *dev, u32 new_rx)
+ {
+ 	struct cdc_ncm_ctx *ctx = (struct cdc_ncm_ctx *)dev->data[0];
+@@ -257,7 +297,9 @@
+ 	if (kstrtoul(buf, 0, &val))
+ 		return -EINVAL;
+ 
++	spin_lock_bh(&ctx->mtx);
+ 	ctx->min_tx_pkt = val;
++	spin_unlock_bh(&ctx->mtx);
+ 	return len;
+ }
+ 
+@@ -357,6 +399,7 @@
+ 	netif_tx_lock_bh(dev->net);
+ 	usbnet_start_xmit(NULL, dev->net);
+ 	spin_lock_bh(&ctx->mtx);
++	cdc_ncm_drop_curr_tx_locked(ctx);
+ 	if (enable)
+ 		ctx->drvflags |= CDC_NCM_FLAG_NDP_TO_END;
+ 	else
+@@ -475,28 +518,36 @@
+ 	    val % usb_maxpacket(dev->udev, dev->out) == 0)
+ 		val++;
+ 
+-	/* we might need to flush any pending tx buffers if running */
+-	if (netif_running(dev->net) && val > ctx->tx_max) {
+-		netif_tx_lock_bh(dev->net);
+-		usbnet_start_xmit(NULL, dev->net);
+-		/* make sure tx_curr_skb is reallocated if it was empty */
+-		if (ctx->tx_curr_skb) {
+-			dev_kfree_skb_any(ctx->tx_curr_skb);
+-			ctx->tx_curr_skb = NULL;
++	/* Leave pending TX and an explicit min_tx_pkt untouched on an equal write. */
++	if (val != ctx->tx_max) {
++		u16 min_tx_pkt = clamp_t(u16,
++					 val - 3 * usb_maxpacket(dev->udev, dev->out),
++					 CDC_NCM_MIN_TX_PKT, val);
++
++		/* we might need to flush any pending tx buffers if running */
++		if (netif_running(dev->net)) {
++			netif_tx_lock_bh(dev->net);
++			usbnet_start_xmit(NULL, dev->net);
++			spin_lock_bh(&ctx->mtx);
++			/* reallocate cleanly after tx_max change */
++			cdc_ncm_drop_curr_tx_locked(ctx);
++			ctx->tx_max = val;
++			ctx->min_tx_pkt = min_tx_pkt;
++			spin_unlock_bh(&ctx->mtx);
++			netif_tx_unlock_bh(dev->net);
++		} else {
++			spin_lock_bh(&ctx->mtx);
++			cdc_ncm_drop_curr_tx_locked(ctx);
++			ctx->tx_max = val;
++			ctx->min_tx_pkt = min_tx_pkt;
++			spin_unlock_bh(&ctx->mtx);
+ 		}
+-		ctx->tx_max = val;
+-		netif_tx_unlock_bh(dev->net);
+-	} else {
+-		ctx->tx_max = val;
+ 	}
+ 
+ 	dev->hard_mtu = ctx->tx_max;
+ 	/* max qlen depend on hard_mtu and rx_urb_size */
+ 	usbnet_update_max_qlen(dev);
+ 
+-	/* never pad more than 3 full USB packets per transfer */
+-	ctx->min_tx_pkt = clamp_t(u16, ctx->tx_max - 3 * usb_maxpacket(dev->udev, dev->out),
+-				  CDC_NCM_MIN_TX_PKT, ctx->tx_max);
+ }
+ 
+ /* helpers for NCM and MBIM differences */
+@@ -750,6 +801,11 @@
+ 
+ 	/* clamp rx_max and tx_max and inform device */
+ 	cdc_ncm_update_rxtx_max(dev, def_rx, def_tx);
++	spin_lock_bh(&ctx->mtx);
++	ctx->min_tx_pkt = clamp_t(u16,
++				  ctx->tx_max - 3 * usb_maxpacket(dev->udev, dev->out),
++				  CDC_NCM_MIN_TX_PKT, ctx->tx_max);
++	spin_unlock_bh(&ctx->mtx);
+ 
+ 	/* sanitize the modulus and remainder values */
+ 	cdc_ncm_fix_modulus(dev);
+@@ -814,10 +870,7 @@
+ 		ctx->tx_rem_skb = NULL;
+ 	}
+ 
+-	if (ctx->tx_curr_skb != NULL) {
+-		dev_kfree_skb_any(ctx->tx_curr_skb);
+-		ctx->tx_curr_skb = NULL;
+-	}
++	cdc_ncm_drop_curr_tx_locked(ctx);
+ 
+ 	if (ctx->is_ndp16)
+ 		kfree(ctx->delayed_ndp16);
+@@ -1015,6 +1068,18 @@
+ 	if (!cdc_ncm_comm_intf_is_mbim(ctx->control->cur_altsetting)) {
+ 		dev->net->features |= NETIF_F_SG;
+ 		dev->net->hw_features |= NETIF_F_SG;
++		if (dev->udev->speed >= USB_SPEED_SUPER &&
++		    usb_device_no_sg_constraint(dev->udev) &&
++		    dev->udev->bus && dev->udev->bus->sg_tablesize > 0) {
++			unsigned int max_sgs = min_t(unsigned int,
++						     CDC_NCM_SG_TX_MAX,
++						     dev->udev->bus->sg_tablesize);
++
++			if (max_sgs >= 8) {
++				dev->can_dma_sg = 1;
++				ctx->tx_sg_max = max_sgs;
++			}
++		}
+ 	}
+ 	return 0;
+ 
+@@ -1157,8 +1222,14 @@
+ 	}
+ 
+ 	/* align new NDP */
+-	if (!(ctx->drvflags & CDC_NCM_FLAG_NDP_TO_END))
+-		cdc_ncm_align_tail(skb, ctx->tx_ndp_modulus, 0, ctx->tx_curr_size);
++	if (!(ctx->drvflags & CDC_NCM_FLAG_NDP_TO_END)) {
++		if (skb_is_nonlinear(skb))
++			return NULL;
++		cdc_ncm_align_tail(skb, ctx->tx_ndp_modulus, 0,
++				   ctx->tx_curr_size);
++		if (skb_tailroom(skb) < ctx->max_ndp_size)
++			return NULL;
++	}
+ 
+ 	/* verify that there is room for the NDP and the datagram (reserve) */
+ 	if ((ctx->tx_curr_size - skb->len - reserve) < ctx->max_ndp_size)
+@@ -1212,8 +1283,14 @@
+ 	}
+ 
+ 	/* align new NDP */
+-	if (!(ctx->drvflags & CDC_NCM_FLAG_NDP_TO_END))
+-		cdc_ncm_align_tail(skb, ctx->tx_ndp_modulus, 0, ctx->tx_curr_size);
++	if (!(ctx->drvflags & CDC_NCM_FLAG_NDP_TO_END)) {
++		if (skb_is_nonlinear(skb))
++			return NULL;
++		cdc_ncm_align_tail(skb, ctx->tx_ndp_modulus, 0,
++				   ctx->tx_curr_size);
++		if (skb_tailroom(skb) < ctx->max_ndp_size)
++			return NULL;
++	}
+ 
+ 	/* verify that there is room for the NDP and the datagram (reserve) */
+ 	if ((ctx->tx_curr_size - skb->len - reserve) < ctx->max_ndp_size)
+@@ -1236,6 +1313,686 @@
+ 	return ndp32;
+ }
+ 
++static size_t cdc_ncm_calc_align_linear(size_t cur_len, size_t modulus,
++					size_t remainder, size_t max_len)
++{
++	size_t align;
++
++	if (!modulus || cur_len >= max_len)
++		return 0;
++
++	align = ALIGN(cur_len, modulus) - cur_len + remainder;
++	if (cur_len + align > max_len)
++		align = max_len - cur_len;
++	return align;
++}
++
++static u32 cdc_ncm_sg_head_alloc_size(const struct cdc_ncm_ctx *ctx)
++{
++	u32 nth_sz = ctx->is_ndp16 ? sizeof(struct usb_cdc_ncm_nth16)
++				     : sizeof(struct usb_cdc_ncm_nth32);
++	u32 align_pad = (ctx->tx_modulus ? ctx->tx_modulus - 1 : 0) +
++			ctx->tx_remainder;
++	u32 need = nth_sz + align_pad;
++
++	if (!(ctx->drvflags & CDC_NCM_FLAG_NDP_TO_END)) {
++		u32 ndp_align = ctx->tx_ndp_modulus ?
++				ctx->tx_ndp_modulus - 1 : 0;
++
++		need += ndp_align + ctx->max_ndp_size;
++	}
++
++	return min_t(u32, ctx->tx_curr_size, max_t(u32, need, 256U));
++}
++
++static unsigned int cdc_ncm_skb_sgs(const struct sk_buff *skb)
++{
++	unsigned int count = skb_headlen(skb) ? 1 : 0;
++	int i;
++
++	for (i = 0; i < skb_shinfo(skb)->nr_frags; i++) {
++		if (skb_frag_size(&skb_shinfo(skb)->frags[i]))
++			count++;
++	}
++
++	return count;
++}
++
++static unsigned int cdc_ncm_sg_zero_sgs_needed(const struct cdc_ncm_ctx *ctx,
++					       const struct sk_buff *skb_out,
++					       size_t len)
++{
++	if (!len)
++		return 0;
++
++	if (!ctx->tx_sg_tail && !skb_is_nonlinear(skb_out) &&
++	    skb_tailroom(skb_out) >= len)
++		return 0;
++
++	return DIV_ROUND_UP(len, PAGE_SIZE);
++}
++
++static void cdc_ncm_sg_chain_skb(struct cdc_ncm_ctx *ctx,
++				 struct sk_buff *skb_out,
++				 struct sk_buff *child, unsigned int child_sgs)
++{
++	child->next = NULL;
++	if (!ctx->tx_sg_tail)
++		skb_shinfo(skb_out)->frag_list = child;
++	else
++		ctx->tx_sg_tail->next = child;
++	ctx->tx_sg_tail = child;
++	skb_out->len += child->len;
++	skb_out->data_len += child->len;
++	skb_out->truesize += child->truesize;
++	ctx->tx_sg_cnt += child_sgs;
++}
++
++static int cdc_ncm_sg_append_zero(struct cdc_ncm_ctx *ctx,
++				  struct sk_buff *skb_out, size_t len)
++{
++	if (!len)
++		return 0;
++
++	if (!ctx->tx_sg_tail && !skb_is_nonlinear(skb_out) &&
++	    skb_tailroom(skb_out) >= len) {
++		skb_put_zero(skb_out, len);
++		return 0;
++	}
++
++	while (len) {
++		struct sk_buff *pad_skb;
++		unsigned int frags = 0;
++
++		pad_skb = alloc_skb(0, GFP_ATOMIC);
++		if (!pad_skb)
++			return -ENOMEM;
++
++		while (len && frags < MAX_SKB_FRAGS) {
++			size_t chunk = min_t(size_t, len, PAGE_SIZE);
++
++			get_page(cdc_ncm_zero_page);
++			skb_fill_page_desc(pad_skb, frags++, cdc_ncm_zero_page,
++					   0, chunk);
++			pad_skb->len += chunk;
++			pad_skb->data_len += chunk;
++			pad_skb->truesize += SKB_DATA_ALIGN(chunk);
++			len -= chunk;
++		}
++		cdc_ncm_sg_chain_skb(ctx, skb_out, pad_skb, frags);
++	}
++
++	return 0;
++}
++
++static int cdc_ncm_sg_append_zero_pages(struct sk_buff *skb, size_t len)
++{
++	unsigned int frags = skb_shinfo(skb)->nr_frags;
++
++	if (DIV_ROUND_UP(len, PAGE_SIZE) > MAX_SKB_FRAGS - frags)
++		return -ENOSPC;
++
++	while (len) {
++		size_t chunk = min_t(size_t, len, PAGE_SIZE);
++
++		get_page(cdc_ncm_zero_page);
++		skb_fill_page_desc(skb, frags++, cdc_ncm_zero_page, 0, chunk);
++		skb->len += chunk;
++		skb->data_len += chunk;
++		skb->truesize += SKB_DATA_ALIGN(chunk);
++		len -= chunk;
++	}
++
++	return 0;
++}
++
++static u32 cdc_ncm_sg_tail_alloc_size(const struct cdc_ncm_ctx *ctx)
++{
++	u32 need = 1;
++
++	if (ctx->drvflags & CDC_NCM_FLAG_NDP_TO_END) {
++		u32 ndp_align = ctx->tx_ndp_modulus ?
++				ctx->tx_ndp_modulus - 1 : 0;
++
++		need = ctx->max_ndp_size + ndp_align + 1;
++	}
++
++	if (need > ctx->tx_curr_size)
++		return 0;
++
++	return need;
++}
++
++static unsigned int cdc_ncm_sg_tail_sgs_needed(const struct cdc_ncm_ctx *ctx,
++					       const struct usbnet *dev,
++					       size_t len_after_pkt,
++					       u32 tx_curr_size,
++					       u16 min_tx_pkt)
++{
++	size_t total_after_ndp, full_pad = 0;
++	unsigned int sgs = 0;
++
++	if (ctx->drvflags & CDC_NCM_FLAG_NDP_TO_END) {
++		size_t max_pre_ndp = tx_curr_size >= ctx->max_ndp_size ?
++				     tx_curr_size - ctx->max_ndp_size :
++				     tx_curr_size;
++		size_t ndp_align = cdc_ncm_calc_align_linear(len_after_pkt,
++							     ctx->tx_ndp_modulus,
++							     0, max_pre_ndp);
++
++		total_after_ndp = len_after_pkt + ndp_align + ctx->max_ndp_size;
++		sgs += 1;
++	} else {
++		total_after_ndp = len_after_pkt;
++	}
++
++	if (!(dev->driver_info->flags & FLAG_SEND_ZLP) &&
++	    total_after_ndp > min_tx_pkt &&
++	    total_after_ndp < tx_curr_size) {
++		full_pad = tx_curr_size - total_after_ndp;
++		sgs += DIV_ROUND_UP(full_pad, PAGE_SIZE);
++	} else if (total_after_ndp < tx_curr_size && dev->maxpacket &&
++		   (total_after_ndp % dev->maxpacket) == 0) {
++		if (!(ctx->drvflags & CDC_NCM_FLAG_NDP_TO_END))
++			sgs += 1;
++	}
++
++	return sgs;
++}
++
++static bool cdc_ncm_sg_tail_valid(const struct cdc_ncm_ctx *ctx,
++				 const struct sk_buff *tail_skb,
++				 size_t ndp_align, size_t full_pad,
++				 size_t short_pad)
++{
++	unsigned int pad_frags = DIV_ROUND_UP(full_pad, PAGE_SIZE);
++	unsigned int tail_sgs = 0;
++	size_t linear_need = short_pad;
++
++	if (!tail_skb || tail_skb->len || tail_skb->data_len ||
++	    skb_shinfo(tail_skb)->nr_frags || pad_frags > MAX_SKB_FRAGS)
++		return false;
++
++	if (ctx->drvflags & CDC_NCM_FLAG_NDP_TO_END) {
++		linear_need += ndp_align + ctx->max_ndp_size;
++		tail_sgs = 1;
++	} else if (short_pad) {
++		tail_sgs = 1;
++	}
++
++	if (linear_need && skb_tailroom(tail_skb) < linear_need)
++		return false;
++
++	tail_sgs += pad_frags;
++	return ctx->tx_sg_cnt + tail_sgs <= ctx->tx_sg_max;
++}
++
++static bool cdc_ncm_sg_can_start(const struct cdc_ncm_ctx *ctx,
++				 const struct usbnet *dev,
++				 const struct sk_buff *first,
++				 u16 min_tx_pkt)
++{
++	size_t nth_sz = ctx->is_ndp16 ? sizeof(struct usb_cdc_ncm_nth16)
++				      : sizeof(struct usb_cdc_ncm_nth32);
++	size_t base_len = nth_sz;
++	size_t delayed_ndp_size = 0;
++	size_t align, len_after_pkt;
++	unsigned int pkt_sgs, end_sgs;
++
++	if (ctx->is_ndp16 && ctx->tx_max > U16_MAX)
++		return false;
++	if (unlikely(!first->len))
++		return false;
++	if (skb_has_frag_list(first))
++		return false;
++	pkt_sgs = cdc_ncm_skb_sgs(first);
++	if (!pkt_sgs)
++		return false;
++
++	if (ctx->drvflags & CDC_NCM_FLAG_NDP_TO_END) {
++		delayed_ndp_size = ctx->max_ndp_size +
++			max_t(u32, ctx->tx_ndp_modulus,
++			      ctx->tx_modulus + ctx->tx_remainder) - 1;
++	} else {
++		base_len += cdc_ncm_calc_align_linear(base_len,
++						      ctx->tx_ndp_modulus, 0,
++						      ctx->tx_max);
++		base_len += ctx->max_ndp_size;
++	}
++
++	align = cdc_ncm_calc_align_linear(base_len, ctx->tx_modulus,
++					  ctx->tx_remainder, ctx->tx_max);
++	len_after_pkt = base_len + align + first->len;
++	if (len_after_pkt + delayed_ndp_size > ctx->tx_max)
++		return false;
++
++	end_sgs = cdc_ncm_sg_tail_sgs_needed(ctx, dev, len_after_pkt,
++					     ctx->tx_max, min_tx_pkt);
++	if (1U + pkt_sgs + end_sgs > ctx->tx_sg_max)
++		return false;
++
++	return true;
++}
++
++static bool cdc_ncm_sg_verify_ntb(const struct cdc_ncm_ctx *ctx,
++				  const struct sk_buff *skb_out)
++{
++	const struct sk_buff *iter;
++	u32 data_sum = 0;
++
++	skb_walk_frags(skb_out, iter)
++		data_sum += iter->len;
++	if (WARN_ON_ONCE(data_sum != skb_out->data_len))
++		return false;
++	if (WARN_ON_ONCE(ctx->tx_sg_cnt > ctx->tx_sg_max))
++		return false;
++	if (ctx->is_ndp16) {
++		const struct usb_cdc_ncm_nth16 *nth16 =
++			(const struct usb_cdc_ncm_nth16 *)skb_out->data;
++
++		if (WARN_ON_ONCE(le16_to_cpu(nth16->wBlockLength) !=
++				 skb_out->len))
++			return false;
++	} else {
++		const struct usb_cdc_ncm_nth32 *nth32 =
++			(const struct usb_cdc_ncm_nth32 *)skb_out->data;
++
++		if (WARN_ON_ONCE(le32_to_cpu(nth32->dwBlockLength) !=
++				 skb_out->len))
++			return false;
++	}
++	return true;
++}
++
++static struct sk_buff *
++cdc_ncm_fill_tx_frame_sg(struct usbnet *dev, struct sk_buff *skb,
++			 __le32 sign, u16 min_tx_pkt)
++{
++	struct cdc_ncm_ctx *ctx = (struct cdc_ncm_ctx *)dev->data[0];
++	union {
++		struct usb_cdc_ncm_nth16 *nth16;
++		struct usb_cdc_ncm_nth32 *nth32;
++	} nth;
++	union {
++		struct usb_cdc_ncm_ndp16 *ndp16;
++		struct usb_cdc_ncm_ndp32 *ndp32;
++	} ndp;
++	struct sk_buff *skb_out, *tail_skb;
++	u16 n = 0, accepted, index, ndplen, final_sgs;
++	u8 ready2send = 0;
++	u32 delayed_ndp_size, ndp_align = 0;
++	size_t full_pad = 0, short_pad = 0, total_after_ndp;
++	bool xmit_more = skb ? netdev_xmit_more() : false;
++
++	if (!skb && !ctx->tx_curr_skb && !ctx->tx_rem_skb)
++		return NULL;
++
++	if (ctx->drvflags & CDC_NCM_FLAG_NDP_TO_END)
++		delayed_ndp_size = ctx->max_ndp_size +
++			max_t(u32, ctx->tx_ndp_modulus,
++			      ctx->tx_modulus + ctx->tx_remainder) - 1;
++	else
++		delayed_ndp_size = 0;
++
++	skb_out = ctx->tx_curr_skb;
++	if (skb_out)
++		min_tx_pkt = ctx->tx_curr_min_tx_pkt;
++	if (!skb_out) {
++		u32 head_sz;
++		u32 tail_sz;
++
++		ctx->tx_curr_size = ctx->tx_max;
++		head_sz = cdc_ncm_sg_head_alloc_size(ctx);
++		skb_out = alloc_skb(head_sz, GFP_ATOMIC);
++		if (!skb_out)
++			goto fallback_linear;
++
++		tail_sz = cdc_ncm_sg_tail_alloc_size(ctx);
++		if (!tail_sz) {
++			dev_kfree_skb_any(skb_out);
++			skb_out = NULL;
++			goto fallback_linear;
++		}
++
++		tail_skb = alloc_skb(tail_sz, GFP_ATOMIC);
++		if (!tail_skb) {
++			dev_kfree_skb_any(skb_out);
++			skb_out = NULL;
++			goto fallback_linear;
++		}
++		ctx->tx_sg_tail_skb = tail_skb;
++
++		if (ctx->is_ndp16) {
++			nth.nth16 = skb_put_zero(skb_out, sizeof(*nth.nth16));
++			nth.nth16->dwSignature =
++				cpu_to_le32(USB_CDC_NCM_NTH16_SIGN);
++			nth.nth16->wHeaderLength =
++				cpu_to_le16(sizeof(*nth.nth16));
++			nth.nth16->wSequence = cpu_to_le16(ctx->tx_seq++);
++		} else {
++			nth.nth32 = skb_put_zero(skb_out, sizeof(*nth.nth32));
++			nth.nth32->dwSignature =
++				cpu_to_le32(USB_CDC_NCM_NTH32_SIGN);
++			nth.nth32->wHeaderLength =
++				cpu_to_le16(sizeof(*nth.nth32));
++			nth.nth32->wSequence = cpu_to_le16(ctx->tx_seq++);
++		}
++
++		ctx->tx_curr_frame_num = 0;
++		ctx->tx_curr_frame_payload = 0;
++		ctx->tx_curr_min_tx_pkt = min_tx_pkt;
++		ctx->tx_sg_tail = NULL;
++		ctx->tx_sg_cnt = 1;
++		ctx->tx_curr_is_sg = true;
++	}
++
++	/* Keep the incoming skb with usbnet until SG preflight has succeeded. */
++	if (skb != NULL) {
++		swap(skb, ctx->tx_rem_skb);
++		swap(sign, ctx->tx_rem_sign);
++	} else {
++		ready2send = 1;
++	}
++
++	accepted = ctx->tx_curr_frame_num;
++
++	for (n = 0; accepted < ctx->tx_max_datagrams &&
++	     n < CDC_NCM_DPT_DATAGRAMS_MAX; n++) {
++		unsigned int pkt_sgs, align_sgs, end_sgs;
++		size_t align, len_after_pkt;
++
++		if (skb == NULL) {
++			skb = ctx->tx_rem_skb;
++			sign = ctx->tx_rem_sign;
++			ctx->tx_rem_skb = NULL;
++			if (skb == NULL)
++				break;
++		}
++
++		skb = skb_share_check(skb, GFP_ATOMIC);
++		if (!skb) {
++			dev->net->stats.tx_dropped++;
++			continue;
++		}
++		if (unlikely(!skb->len)) {
++			dev_kfree_skb_any(skb);
++			skb = NULL;
++			dev->net->stats.tx_dropped++;
++			continue;
++		}
++		if (skb_has_frag_list(skb) && skb_linearize(skb)) {
++			dev_kfree_skb_any(skb);
++			skb = NULL;
++			dev->net->stats.tx_dropped++;
++			if (accepted > 0)
++				ready2send = 1;
++			break;
++		}
++
++		pkt_sgs = cdc_ncm_skb_sgs(skb);
++		if (unlikely(!pkt_sgs)) {
++			dev_kfree_skb_any(skb);
++			skb = NULL;
++			dev->net->stats.tx_dropped++;
++			continue;
++		}
++
++		if (ctx->is_ndp16)
++			ndp.ndp16 = cdc_ncm_ndp16(ctx, skb_out, sign,
++						  skb->len + ctx->tx_modulus +
++						  ctx->tx_remainder);
++		else
++			ndp.ndp32 = cdc_ncm_ndp32(ctx, skb_out, sign,
++						  skb->len + ctx->tx_modulus +
++						  ctx->tx_remainder);
++
++		align = cdc_ncm_calc_align_linear(skb_out->len,
++						  ctx->tx_modulus,
++						  ctx->tx_remainder,
++						  ctx->tx_curr_size);
++		align_sgs = cdc_ncm_sg_zero_sgs_needed(ctx, skb_out, align);
++		len_after_pkt = skb_out->len + align + skb->len;
++		end_sgs = cdc_ncm_sg_tail_sgs_needed(ctx, dev, len_after_pkt,
++						     ctx->tx_curr_size,
++						     min_tx_pkt);
++
++		if ((ctx->is_ndp16 && !ndp.ndp16) ||
++		    (!ctx->is_ndp16 && !ndp.ndp32) ||
++		    len_after_pkt + delayed_ndp_size > ctx->tx_curr_size ||
++		    ctx->tx_sg_cnt + align_sgs + pkt_sgs + end_sgs >
++		    ctx->tx_sg_max) {
++			if (accepted == 0) {
++				dev_kfree_skb_any(skb);
++				skb = NULL;
++				dev->net->stats.tx_dropped++;
++			} else {
++				if (ctx->tx_rem_skb) {
++					dev_kfree_skb_any(ctx->tx_rem_skb);
++					dev->net->stats.tx_dropped++;
++				}
++				ctx->tx_rem_skb = skb;
++				ctx->tx_rem_sign = sign;
++				skb = NULL;
++				ready2send = 1;
++				ctx->tx_reason_ntb_full++;
++			}
++			break;
++		}
++
++		if (align && cdc_ncm_sg_append_zero(ctx, skb_out, align)) {
++			if (accepted == 0) {
++				dev_kfree_skb_any(skb);
++				skb = NULL;
++				dev->net->stats.tx_dropped++;
++			} else {
++				if (ctx->tx_rem_skb) {
++					dev_kfree_skb_any(ctx->tx_rem_skb);
++					dev->net->stats.tx_dropped++;
++				}
++				ctx->tx_rem_skb = skb;
++				ctx->tx_rem_sign = sign;
++				skb = NULL;
++				ready2send = 1;
++			}
++			break;
++		}
++
++		if (ctx->is_ndp16) {
++			ndplen = le16_to_cpu(ndp.ndp16->wLength);
++			index = (ndplen - sizeof(struct usb_cdc_ncm_ndp16)) /
++				sizeof(struct usb_cdc_ncm_dpe16) - 1;
++
++			ndp.ndp16->dpe16[index].wDatagramLength =
++				cpu_to_le16(skb->len);
++			ndp.ndp16->dpe16[index].wDatagramIndex =
++				cpu_to_le16(skb_out->len);
++			ndp.ndp16->wLength = cpu_to_le16(ndplen +
++				sizeof(struct usb_cdc_ncm_dpe16));
++		} else {
++			ndplen = le16_to_cpu(ndp.ndp32->wLength);
++			index = (ndplen - sizeof(struct usb_cdc_ncm_ndp32)) /
++				sizeof(struct usb_cdc_ncm_dpe32) - 1;
++
++			ndp.ndp32->dpe32[index].dwDatagramLength =
++				cpu_to_le32(skb->len);
++			ndp.ndp32->dpe32[index].dwDatagramIndex =
++				cpu_to_le32(skb_out->len);
++			ndp.ndp32->wLength = cpu_to_le16(ndplen +
++				sizeof(struct usb_cdc_ncm_dpe32));
++		}
++
++		ctx->tx_curr_frame_payload += skb->len;
++		cdc_ncm_sg_chain_skb(ctx, skb_out, skb, pkt_sgs);
++		skb = NULL;
++		accepted++;
++
++		if (index >= CDC_NCM_DPT_DATAGRAMS_MAX) {
++			ready2send = 1;
++			ctx->tx_reason_ndp_full++;
++			break;
++		}
++	}
++
++	if (skb != NULL) {
++		dev_kfree_skb_any(skb);
++		skb = NULL;
++		dev->net->stats.tx_dropped++;
++	}
++
++	ctx->tx_curr_frame_num = accepted;
++
++	if (accepted == 0) {
++		if (ctx->tx_rem_skb) {
++			ctx->tx_curr_skb = skb_out;
++			ctx->tx_curr_is_sg = true;
++			goto exit_no_skb;
++		}
++
++		cdc_ncm_sg_clear_delayed_ndp(ctx);
++		dev_kfree_skb_any(skb_out);
++		cdc_ncm_sg_reset(ctx);
++		ctx->tx_curr_frame_num = 0;
++		ctx->tx_curr_frame_payload = 0;
++		return NULL;
++	} else if ((accepted < ctx->tx_max_datagrams) && (ready2send == 0) &&
++		   (ctx->timer_interval > 0)) {
++		if (!xmit_more && READ_ONCE(dev->txq.qlen) == 0) {
++			ctx->tx_reason_xmit_flush++;
++		} else {
++			ctx->tx_curr_skb = skb_out;
++			ctx->tx_curr_is_sg = true;
++			if (accepted < CDC_NCM_RESTART_TIMER_DATAGRAM_CNT)
++				ctx->tx_timer_pending = CDC_NCM_TIMER_PENDING_CNT;
++			goto exit_no_skb;
++		}
++	} else if (accepted == ctx->tx_max_datagrams) {
++		ctx->tx_reason_max_datagram++;
++	}
++
++	if (ctx->drvflags & CDC_NCM_FLAG_NDP_TO_END) {
++		size_t max_pre_ndp = ctx->tx_curr_size >= ctx->max_ndp_size ?
++				     ctx->tx_curr_size - ctx->max_ndp_size :
++				     ctx->tx_curr_size;
++
++		ndp_align = cdc_ncm_calc_align_linear(skb_out->len,
++						      ctx->tx_ndp_modulus, 0,
++						      max_pre_ndp);
++		total_after_ndp = skb_out->len + ndp_align + ctx->max_ndp_size;
++	} else {
++		total_after_ndp = skb_out->len;
++	}
++
++	if (!(dev->driver_info->flags & FLAG_SEND_ZLP) &&
++	    total_after_ndp > min_tx_pkt &&
++	    total_after_ndp < ctx->tx_curr_size) {
++		full_pad = ctx->tx_curr_size - total_after_ndp;
++	} else if (total_after_ndp < ctx->tx_curr_size && dev->maxpacket &&
++		   (total_after_ndp % dev->maxpacket) == 0) {
++		short_pad = 1;
++	}
++
++	if (ctx->drvflags & CDC_NCM_FLAG_NDP_TO_END) {
++		tail_skb = ctx->tx_sg_tail_skb;
++		if (!cdc_ncm_sg_tail_valid(ctx, tail_skb, ndp_align,
++					   full_pad, short_pad))
++			goto invalid_ntb;
++
++		if (ndp_align)
++			skb_put_zero(tail_skb, ndp_align);
++
++		if (ctx->is_ndp16) {
++			nth.nth16 = (struct usb_cdc_ncm_nth16 *)skb_out->data;
++			nth.nth16->wNdpIndex =
++				cpu_to_le16(skb_out->len + ndp_align);
++			skb_put_data(tail_skb, ctx->delayed_ndp16,
++				     ctx->max_ndp_size);
++		} else {
++			nth.nth32 = (struct usb_cdc_ncm_nth32 *)skb_out->data;
++			nth.nth32->dwNdpIndex =
++				cpu_to_le32(skb_out->len + ndp_align);
++			skb_put_data(tail_skb, ctx->delayed_ndp32,
++				     ctx->max_ndp_size);
++		}
++		if (short_pad)
++			skb_put_u8(tail_skb, 0);
++
++		if (cdc_ncm_sg_append_zero_pages(tail_skb, full_pad))
++			goto invalid_ntb;
++
++		ctx->tx_sg_tail_skb = NULL;
++		cdc_ncm_sg_chain_skb(ctx, skb_out, tail_skb,
++				     cdc_ncm_skb_sgs(tail_skb));
++	} else if (full_pad || short_pad) {
++		tail_skb = ctx->tx_sg_tail_skb;
++		if (!cdc_ncm_sg_tail_valid(ctx, tail_skb, 0,
++					   full_pad, short_pad))
++			goto invalid_ntb;
++
++		if (short_pad)
++			skb_put_u8(tail_skb, 0);
++		if (cdc_ncm_sg_append_zero_pages(tail_skb, full_pad))
++			goto invalid_ntb;
++
++		ctx->tx_sg_tail_skb = NULL;
++		cdc_ncm_sg_chain_skb(ctx, skb_out, tail_skb,
++				     cdc_ncm_skb_sgs(tail_skb));
++	} else {
++		dev_kfree_skb_any(ctx->tx_sg_tail_skb);
++		ctx->tx_sg_tail_skb = NULL;
++	}
++
++	if (ctx->is_ndp16) {
++		nth.nth16 = (struct usb_cdc_ncm_nth16 *)skb_out->data;
++		nth.nth16->wBlockLength = cpu_to_le16(skb_out->len);
++	} else {
++		nth.nth32 = (struct usb_cdc_ncm_nth32 *)skb_out->data;
++		nth.nth32->dwBlockLength = cpu_to_le32(skb_out->len);
++	}
++
++	if (!cdc_ncm_sg_verify_ntb(ctx, skb_out))
++		goto invalid_ntb;
++
++	cdc_ncm_sg_clear_delayed_ndp(ctx);
++
++	final_sgs = ctx->tx_sg_cnt;
++	cdc_ncm_sg_reset(ctx);
++
++	ctx->tx_overhead += skb_out->len - ctx->tx_curr_frame_payload;
++	ctx->tx_ntbs++;
++	ctx->tx_datagrams += accepted;
++	if (accepted == 1)
++		ctx->tx_single_pkt_ntbs++;
++	ctx->tx_sg_ntbs++;
++	ctx->tx_sg_segs_total += final_sgs;
++
++	usbnet_set_skb_tx_stats(skb_out, accepted,
++				(long)ctx->tx_curr_frame_payload - skb_out->len);
++
++	if (ctx->tx_rem_skb)
++		cdc_ncm_tx_timeout_start(ctx);
++
++	return skb_out;
++
++invalid_ntb:
++	ctx->tx_curr_skb = skb_out;
++	ctx->tx_curr_frame_num = accepted;
++	ctx->tx_timer_pending = 0;
++	cdc_ncm_drop_curr_tx_locked(ctx);
++	dev->net->stats.tx_dropped += accepted;
++	if (ctx->tx_rem_skb)
++		cdc_ncm_tx_timeout_start(ctx);
++	return NULL;
++
++exit_no_skb:
++	if (ctx->tx_curr_skb && (accepted > 0 || ctx->tx_rem_skb))
++		cdc_ncm_tx_timeout_start(ctx);
++	return NULL;
++
++fallback_linear:
++	ctx->tx_sg_fallback_linear++;
++	return cdc_ncm_fill_tx_frame(dev, skb, sign);
++}
++
+ struct sk_buff *
+ cdc_ncm_fill_tx_frame(struct usbnet *dev, struct sk_buff *skb, __le32 sign)
+ {
+@@ -1332,6 +2089,7 @@
+ 
+ 		/* recent payload counter for this skb_out */
+ 		ctx->tx_curr_frame_payload = 0;
++		ctx->tx_curr_is_sg = false;
+ 	}
+ 
+ 	for (n = ctx->tx_curr_frame_num; n < ctx->tx_max_datagrams; n++) {
+@@ -1517,6 +2275,7 @@
+ 
+ 	/* return skb */
+ 	ctx->tx_curr_skb = NULL;
++	ctx->tx_curr_is_sg = false;
+ 
+ 	/* keep private stats: framing overhead and number of NTBs */
+ 	ctx->tx_overhead += skb_out->len - ctx->tx_curr_frame_payload;
+@@ -1606,10 +2365,36 @@
+ 
+ 	spin_lock_bh(&ctx->mtx);
+ 
+-	if (ctx->is_ndp16)
+-		skb_out = cdc_ncm_fill_tx_frame(dev, skb, cpu_to_le32(USB_CDC_NCM_NDP16_NOCRC_SIGN));
+-	else
+-		skb_out = cdc_ncm_fill_tx_frame(dev, skb, cpu_to_le32(USB_CDC_NCM_NDP32_NOCRC_SIGN));
++	{
++		__le32 sign = cpu_to_le32(ctx->is_ndp16 ?
++					  USB_CDC_NCM_NDP16_NOCRC_SIGN :
++					  USB_CDC_NCM_NDP32_NOCRC_SIGN);
++		u16 min_tx_pkt = ctx->min_tx_pkt;
++		bool use_sg = false;
++
++		if (ctx->tx_curr_skb != NULL) {
++			use_sg = ctx->tx_curr_is_sg;
++		} else if (cdc_ncm_zero_page && dev->can_dma_sg &&
++			   ctx->tx_sg_max >= 8 &&
++			   !cdc_ncm_comm_intf_is_mbim(ctx->control->cur_altsetting)) {
++			const struct sk_buff *first =
++				ctx->tx_rem_skb ? ctx->tx_rem_skb : skb;
++
++			if (!first)
++				use_sg = false;
++			else if (cdc_ncm_sg_can_start(ctx, dev, first,
++						      min_tx_pkt))
++				use_sg = true;
++			else
++				ctx->tx_sg_fallback_linear++;
++		}
++
++		if (use_sg)
++			skb_out = cdc_ncm_fill_tx_frame_sg(dev, skb, sign,
++							   min_tx_pkt);
++		else
++			skb_out = cdc_ncm_fill_tx_frame(dev, skb, sign);
++	}
+ 
+ 	spin_unlock_bh(&ctx->mtx);
+ 	return skb_out;
+@@ -2167,7 +2952,30 @@
+ 	.disable_hub_initiated_lpm = 1,
+ };
+ 
+-module_usb_driver(cdc_ncm_driver);
++static int __init cdc_ncm_module_init(void)
++{
++	int ret;
++
++	cdc_ncm_zero_page = alloc_page(GFP_KERNEL | __GFP_ZERO);
++	ret = usb_register(&cdc_ncm_driver);
++	if (ret && cdc_ncm_zero_page) {
++		put_page(cdc_ncm_zero_page);
++		cdc_ncm_zero_page = NULL;
++	}
++
++	return ret;
++}
++module_init(cdc_ncm_module_init);
++
++static void __exit cdc_ncm_module_exit(void)
++{
++	usb_deregister(&cdc_ncm_driver);
++	if (cdc_ncm_zero_page) {
++		put_page(cdc_ncm_zero_page);
++		cdc_ncm_zero_page = NULL;
++	}
++}
++module_exit(cdc_ncm_module_exit);
+ 
+ MODULE_AUTHOR("Hans Petter Selasky");
+ MODULE_DESCRIPTION("USB CDC NCM host driver");
+diff -ruN a/include/linux/usb/cdc_ncm.h b/include/linux/usb/cdc_ncm.h
+--- a/include/linux/usb/cdc_ncm.h	2026-11-30 15:21:09.878416477 +0800
++++ b/include/linux/usb/cdc_ncm.h	2026-11-30 15:24:06.391762460 +0800
+@@ -140,6 +140,7 @@
+ 	u16 tx_seq;
+ 	u16 rx_seq;
+ 	u16 min_tx_pkt;
++	u16 tx_curr_min_tx_pkt;
+ 
+ 	/* statistics */
+ 	u32 tx_curr_frame_payload;
+@@ -157,6 +158,14 @@
+ 	u64 tx_payload_copied_bytes;
+ 	u64 rx_frag_hits;
+ 	u64 rx_full_copy;
++	u64 tx_sg_ntbs;
++	u64 tx_sg_segs_total;
++	u64 tx_sg_fallback_linear;
++	struct sk_buff *tx_sg_tail;
++	struct sk_buff *tx_sg_tail_skb;
++	u16 tx_sg_cnt;
++	u16 tx_sg_max;
++	bool tx_curr_is_sg;
+ };
+ 
+ u8 cdc_ncm_select_altsetting(struct usb_interface *intf);
