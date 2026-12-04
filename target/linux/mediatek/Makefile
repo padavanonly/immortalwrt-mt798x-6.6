@@ -19,7 +19,7 @@ ifneq ($(filter filogic_mtwifi filogic_hwifi filogic_hwifi_a73,$(SUBTARGET)),)
 endif
 endif
 DEFAULT_PACKAGES += \
-	kmod-leds-gpio kmod-gpio-button-hotplug ethtool \
+	kmod-leds-gpio kmod-gpio-button-hotplug ethtool-full \
 	kmod-nft-socket kmod-nft-tproxy kmod-nft-nat kmod-inet-diag \
 	kmod-ipt-nat6 kmod-ipt-nat \
 	kmod-ipt-physdev kmod-nf-ipvs kmod-veth kmod-wireguard 
