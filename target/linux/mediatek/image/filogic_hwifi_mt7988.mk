@@ -290,8 +290,7 @@ define Device/tplink_tl-7dr7299-v1
   DEVICE_PACKAGES := \
 	mt798x-2p5g-phy-firmware-internal mt7988-wo-firmware kmod-mt798x-2p5g-phy kmod-phy-rtl8261d kmod-switch-rtl837x swconfig kmod-sfp kmod-usb3 automount \
 	mtk-qos luci-app-mtk-qos luci-app-turboacc-mtk cpufreq luci-app-cpufreq $(MTK_WIFI7_MT7992_BE7200_PKGS) \
-	kmod-gpio-button-hotplug kmod-leds-gpio luci-light \
-	kmod-crypto-hw-safexcel
+	kmod-gpio-button-hotplug kmod-leds-gpio luci-light
   KERNEL_LOADADDR := 0x48000000
   UBINIZE_OPTS := -E 5
   BLOCKSIZE := 128k
@@ -318,8 +317,7 @@ define Device/tplink_tl-7dr7299-v1-dsa
   DEVICE_PACKAGES := \
 	mt798x-2p5g-phy-firmware-internal mt7988-wo-firmware kmod-mt798x-2p5g-phy kmod-phy-rtl8261d-backport kmod-rtl8372n-dsa kmod-sfp kmod-usb3 automount \
 	mtk-qos luci-app-mtk-qos luci-app-turboacc-mtk cpufreq luci-app-cpufreq $(MTK_WIFI7_MT7992_BE7200_PKGS) \
-	kmod-gpio-button-hotplug kmod-leds-gpio luci-light \
-	kmod-crypto-hw-safexcel
+	kmod-gpio-button-hotplug kmod-leds-gpio luci-light
   KERNEL_LOADADDR := 0x48000000
   UBINIZE_OPTS := -E 5
   BLOCKSIZE := 128k
