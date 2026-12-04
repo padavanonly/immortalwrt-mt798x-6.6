@@ -187,6 +187,8 @@ int rtl8261x_led_polarity_set(struct phy_device *phydev, int index,
 	if (active_low == active_high)
 		return -EINVAL;
 
+	priv->led_polarity_mask |= BIT(index);
+
 	if (active_low) {
 		priv->led_active_low |= BIT(index);
 		return phy_set_bits_mmd(phydev, MDIO_MMD_VEND2,
@@ -198,5 +200,19 @@ int rtl8261x_led_polarity_set(struct phy_device *phydev, int index,
 	return phy_clear_bits_mmd(phydev, MDIO_MMD_VEND2,
 				  RTL8261C_LED_POLARITY_SELECT,
 				  BIT(index));
+}
+
+int rtl8261x_led_reapply_polarity(struct phy_device *phydev)
+{
+	struct rtl8261x_priv *priv = phydev->priv;
+	u16 mask;
+
+	if (!priv || !priv->led_polarity_mask)
+		return 0;
+
+	mask = priv->led_polarity_mask & GENMASK(RTL8261C_NR_LEDS - 1, 0);
+	return phy_modify_mmd(phydev, MDIO_MMD_VEND2,
+			      RTL8261C_LED_POLARITY_SELECT, mask,
+			      priv->led_active_low & mask);
 }
 #endif /* CONFIG_PHYLIB_LEDS */

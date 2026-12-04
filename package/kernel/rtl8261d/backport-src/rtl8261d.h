@@ -14,6 +14,7 @@
 #include <linux/bitfield.h>
 #include <linux/bitops.h>
 #include <linux/crc32.h>
+#include <linux/delay.h>
 #include <linux/ethtool.h>
 #include <linux/firmware.h>
 #include <linux/hwmon.h>
@@ -47,8 +48,9 @@
 #define MDIO_AN_10GBT_STAT_MS_RES	0x4000
 #endif
 
-/* C22-mapped registers in MDIO_MMD_VEND2 (31) */
+/* C22-mapped registers and DSP patch control in MDIO_MMD_VEND2 (31) */
 #define RTL822X_VND2_C22_REG(reg)	(0xa400 + 2 * (reg))
+#define RTL8261X_OCP_BASE_MII		0xa400
 #define RTL8261X_PHY_STATE_REG		0xa420
 #define RTL8261X_PHY_STATE_MASK		GENMASK(2, 0)
 #define RTL8261X_PHY_STATE_READY	0x3
@@ -56,6 +58,20 @@
 #define RTL8261X_OCP_POWER_EDPD_EN	BIT(2)
 #define RTL8261X_OCP_EEE_CFG		0xa432
 #define RTL8261X_OCP_EEE_C45_EN		BIT(5)
+#define RTL8261X_VND2_PATCH_MODE_STAT	0xb800
+#define RTL8261X_VND2_PATCH_MODE_CTRL	0xb820
+#define RTL8261X_VND2_PATCH_CTRL	0xb82e
+#define RTL8261X_PATCH_MARK_ADDR	0x801e
+#define RTL8261X_PATCH_MARK_VAL		0x1515
+#define RTL8261X_PATCH_SETUP_ADDR	0x8023
+#define RTL8261X_PATCH_SETUP_VAL	0x6100
+
+#ifndef MDIO_AN_EEE_ADV
+#define MDIO_AN_EEE_ADV			60
+#endif
+#ifndef MDIO_AN_EEE_ADV2
+#define MDIO_AN_EEE_ADV2		62
+#endif
 #define RTL8261X_PHYSR_REG		0xa434
 #define RTL8261X_PHYSR_LINK		BIT(2)
 #define RTL8261X_PHYSR_DUPLEX		BIT(3)
@@ -202,11 +218,17 @@ struct rtl8261x_priv {
 	enum rtl8261x_chip_model model;
 	u8 sub_phy_id;
 	u8 led_active_low;
+	u8 led_polarity_mask;
 	bool fw_loaded;
 	bool last_link;
 	int last_speed;
 };
 
+int rtl8261x_load_embedded_patch(struct phy_device *phydev);
+void rtl8261x_unwind_patch_mode(struct phy_device *phydev,
+				bool patch_lock_set,
+				bool patch_mode_entered,
+				bool patch_ram_dirty);
 int rtl8261x_hwmon_init(struct phy_device *phydev);
 int rtl8261x_thermal_sensor_init(struct phy_device *phydev, u8 max_temp_c);
 
@@ -221,6 +243,7 @@ int rtl8261x_led_brightness_set(struct phy_device *phydev, u8 index,
 				enum led_brightness brightness);
 int rtl8261x_led_polarity_set(struct phy_device *phydev, int index,
 			      unsigned long modes);
+int rtl8261x_led_reapply_polarity(struct phy_device *phydev);
 #endif
 
 #endif /* _RTL8261D_H_ */

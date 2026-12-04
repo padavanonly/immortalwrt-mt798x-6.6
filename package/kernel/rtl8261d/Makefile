@@ -4,7 +4,7 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=rtl8261d
-PKG_RELEASE:=5
+PKG_RELEASE:=6
 
 PKG_SOURCE_PROTO:=git
 PKG_SOURCE_URL:=https://github.com/RuijieNetworksCommunity/rtl8261-phy-driver.git
@@ -48,15 +48,18 @@ define KernelPackage/phy-rtl8261d-backport
 endef
 
 define KernelPackage/phy-rtl8261d-backport/description
-  Clause-45 Realtek RTL8261C/CE/D 10GbE PHY driver backport with graceful
-  optional firmware loading, USXGMII/10GBASE-R rate matching and SerDes
-  resync, optional DT SerDes polarity inversion, hwmon, and PHY LEDs.
+  Clause-45 Realtek RTL8261C/CE/D 10GbE PHY driver backport with embedded
+  5-table DSP patch RAM (embedded_patch=1) and optional firmware loading,
+  USXGMII/10GBASE-R rate matching and SerDes resync, optional DT SerDes
+  polarity inversion, hwmon, and PHY LEDs.
 endef
 
 ifeq ($(BUILD_VARIANT),backport)
 define Build/Prepare
+	$(call Build/Prepare/Default)
 	mkdir -p $(PKG_BUILD_DIR)/backport-src
 	$(CP) ./backport-src/* $(PKG_BUILD_DIR)/backport-src/
+	$(CP) $(PKG_BUILD_DIR)/src/rtl8261x_patchs.h $(PKG_BUILD_DIR)/backport-src/rtl8261x_patchs.h
 endef
 
 define Build/Compile
