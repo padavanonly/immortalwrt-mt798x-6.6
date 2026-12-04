@@ -13,9 +13,14 @@
 
 MODULE_FIRMWARE(RTL8261C_CE_FW_NAME);
 
+static bool embedded_patch = true;
+module_param(embedded_patch, bool, 0444);
+MODULE_PARM_DESC(embedded_patch, "Load embedded 5-table DSP patch RAM when external firmware is absent (default: 1)");
+
 /* Non-blocking Clause-45 PMA soft-reset helper */
 static int rtl8261x_pma_soft_reset(struct phy_device *phydev)
 {
+	struct rtl8261x_priv *priv = phydev->priv;
 	int ret, val = 0;
 
 	ret = phy_set_bits_mmd(phydev, MDIO_MMD_PMAPMD, MDIO_CTRL1,
@@ -23,9 +28,13 @@ static int rtl8261x_pma_soft_reset(struct phy_device *phydev)
 	if (ret < 0)
 		return ret;
 
-	return phy_read_mmd_poll_timeout(phydev, MDIO_MMD_PMAPMD, MDIO_CTRL1,
-					 val, !(val & MDIO_CTRL1_RESET),
-					 5000, 600000, true);
+	ret = phy_read_mmd_poll_timeout(phydev, MDIO_MMD_PMAPMD, MDIO_CTRL1,
+					val, !(val & MDIO_CTRL1_RESET),
+					5000, 600000, true);
+	if (!ret && priv)
+		priv->fw_loaded = false;
+
+	return ret;
 }
 
 /* Clause-45 IEEE 802.3an Master/Slave role setup & readback */
@@ -228,6 +237,8 @@ static int rtl8261x_fw_load(struct phy_device *phydev)
 		if (ret) {
 			phydev_err(phydev, "Firmware entry %d failed: %d\n",
 				   i, ret);
+			if (i > 0)
+				rtl8261x_unwind_patch_mode(phydev, true, true, true);
 			goto release_fw;
 		}
 	}
@@ -258,7 +269,7 @@ static int rtl8261x_sds_read(struct phy_device *phydev, u16 sds_reg)
 	ret = phy_read_mmd_poll_timeout(phydev, MDIO_MMD_VEND1,
 					RTL8261X_VND1_USXGMII_CMD, cmd,
 					!(cmd & RTL8261X_USXGMII_CMD_BUSY),
-					500, 50000, false);
+					500, 250000, false);
 	if (ret < 0)
 		return ret;
 
@@ -288,7 +299,7 @@ static int rtl8261x_sds_write(struct phy_device *phydev, u16 sds_reg, u16 val)
 	return phy_read_mmd_poll_timeout(phydev, MDIO_MMD_VEND1,
 					 RTL8261X_VND1_USXGMII_CMD, cmd,
 					 !(cmd & RTL8261X_USXGMII_CMD_BUSY),
-					 500, 50000, false);
+					 500, 250000, false);
 }
 
 static int rtl8261x_sds_modify(struct phy_device *phydev, u16 sds_reg,
@@ -446,6 +457,14 @@ static int rtl8261x_config_dsp_and_eee(struct phy_device *phydev)
 {
 	int ret;
 
+	ret = phy_clear_bits_mmd(phydev, MDIO_MMD_AN, MDIO_AN_EEE_ADV, 0x000e);
+	if (ret < 0)
+		return ret;
+
+	ret = phy_clear_bits_mmd(phydev, MDIO_MMD_AN, MDIO_AN_EEE_ADV2, 0x0003);
+	if (ret < 0)
+		return ret;
+
 	ret = phy_set_bits_mmd(phydev, MDIO_MMD_VEND2, RTL8261X_OCP_EEE_CFG,
 			       RTL8261X_OCP_EEE_C45_EN);
 	if (ret < 0)
@@ -564,6 +583,13 @@ static int rtl8261x_config_init(struct phy_device *phydev)
 			return ret;
 	}
 
+	if (priv && !priv->fw_loaded && embedded_patch) {
+		ret = rtl8261x_load_embedded_patch(phydev);
+		if (ret < 0)
+			return ret;
+		priv->fw_loaded = true;
+	}
+
 	ret = rtl8261x_thermal_sensor_init(phydev, RTL8261X_THERMAL_DEFAULT_MAX_C);
 	if (ret < 0)
 		return ret;
@@ -585,7 +611,15 @@ static int rtl8261x_config_init(struct phy_device *phydev)
 	if (ret < 0)
 		return ret;
 
-	return rtl8261x_config_dsp_and_eee(phydev);
+	ret = rtl8261x_config_dsp_and_eee(phydev);
+	if (ret < 0)
+		return ret;
+
+#if IS_ENABLED(CONFIG_PHYLIB_LEDS)
+	return rtl8261x_led_reapply_polarity(phydev);
+#else
+	return 0;
+#endif
 }
 
 static int rtl8261x_get_features(struct phy_device *phydev)
@@ -731,8 +765,7 @@ static int rtl8261x_read_status(struct phy_device *phydev)
 	if (ret < 0)
 		return ret;
 
-	if (phydev->speed == SPEED_UNKNOWN || phydev->speed <= 0)
-		rtl8261x_decode_physr_speed(phydev, val);
+	rtl8261x_decode_physr_speed(phydev, val);
 
 	val = phy_read_mmd(phydev, MDIO_MMD_PMAPMD, MDIO_PMA_10GBT_SWAPPOL);
 	if (val >= 0) {
@@ -869,6 +902,18 @@ static int rtl8261x_set_tunable(struct phy_device *phydev,
 	}
 }
 
+static int rtl8261x_resume(struct phy_device *phydev)
+{
+	int ret;
+
+	ret = genphy_c45_pma_resume(phydev);
+	if (ret < 0)
+		return ret;
+
+	msleep(20);
+	return 0;
+}
+
 static struct phy_driver rtl8261x_drvs[] = {
 	{
 		PHY_ID_MATCH_EXACT(RTL_8261C_CG),
@@ -885,7 +930,7 @@ static struct phy_driver rtl8261x_drvs[] = {
 		.handle_interrupt	= rtl8261x_handle_interrupt,
 		.soft_reset		= rtl8261x_pma_soft_reset,
 		.suspend		= genphy_c45_pma_suspend,
-		.resume			= genphy_c45_pma_resume,
+		.resume			= rtl8261x_resume,
 		.get_tunable		= rtl8261x_get_tunable,
 		.set_tunable		= rtl8261x_set_tunable,
 		.set_loopback		= genphy_c45_loopback,
@@ -911,7 +956,7 @@ static struct phy_driver rtl8261x_drvs[] = {
 		.handle_interrupt	= rtl8261x_handle_interrupt,
 		.soft_reset		= rtl8261x_pma_soft_reset,
 		.suspend		= genphy_c45_pma_suspend,
-		.resume			= genphy_c45_pma_resume,
+		.resume			= rtl8261x_resume,
 		.get_tunable		= rtl8261x_get_tunable,
 		.set_tunable		= rtl8261x_set_tunable,
 		.set_loopback		= genphy_c45_loopback,
