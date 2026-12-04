@@ -66,33 +66,37 @@ MT7987_whnat()
 	wifi1_irq=237
 	wifi2_irq=
 	wifi3_irq=
+	crypto_r0=246
+	crypto_r1=247
+	crypto_r2=248
+	crypto_r3=249
 
 	dbg "[MT7987_whnat]"
 	if [ "$num_of_wifi" = "0" ]; then
-		CPU0_AFFINITY="$wifi1_irq $eth_rx0"
-		CPU1_AFFINITY="$usb_irq $eth_rx1"
-		CPU2_AFFINITY="$eth_tx $eth_rx2"
-		CPU3_AFFINITY="$eth_rx3"
+		CPU0_AFFINITY="$wifi1_irq $eth_rx0 $crypto_r0"
+		CPU1_AFFINITY="$usb_irq $eth_rx1 $crypto_r1"
+		CPU2_AFFINITY="$eth_tx $eth_rx2 $crypto_r2"
+		CPU3_AFFINITY="$eth_rx3 $crypto_r3"
 
 		CPU0_RPS=""
 		CPU1_RPS="$ethif1 $ethif2 $ethif3"
 		CPU2_RPS="$ethif1 $ethif2 $ethif3"
 		CPU3_RPS="$ethif1 $ethif2 $ethif3"
 	elif [ "$num_of_wifi" = "1" ]; then
-		CPU0_AFFINITY="$wifi1_irq $eth_rx0"
-		CPU1_AFFINITY="$usb_irq $eth_rx1"
-		CPU2_AFFINITY="$eth_tx $eth_rx2"
-		CPU3_AFFINITY="$eth_rx3"
+		CPU0_AFFINITY="$wifi1_irq $eth_rx0 $crypto_r0"
+		CPU1_AFFINITY="$usb_irq $eth_rx1 $crypto_r1"
+		CPU2_AFFINITY="$eth_tx $eth_rx2 $crypto_r2"
+		CPU3_AFFINITY="$eth_rx3 $crypto_r3"
 
 		CPU0_RPS=""
 		CPU1_RPS="$ethif1 $ethif2 $ethif3"
 		CPU2_RPS="$ethif1 $ethif2 $ethif3 $wifi1 $wifi1_apcli0"
 		CPU3_RPS="$ethif1 $ethif2 $ethif3 $wifi1 $wifi1_apcli0"
 	else
-		CPU0_AFFINITY="$wifi1_irq $eth_rx0"
-		CPU1_AFFINITY="$usb_irq $eth_rx1"
-		CPU2_AFFINITY="$eth_tx $eth_rx2"
-		CPU3_AFFINITY="$eth_rx3"
+		CPU0_AFFINITY="$wifi1_irq $eth_rx0 $crypto_r0"
+		CPU1_AFFINITY="$usb_irq $eth_rx1 $crypto_r1"
+		CPU2_AFFINITY="$eth_tx $eth_rx2 $crypto_r2"
+		CPU3_AFFINITY="$eth_rx3 $crypto_r3"
 
 		CPU0_RPS=""
 		CPU1_RPS="$ethif1 $ethif2 $ethif3"
@@ -117,6 +121,10 @@ MT7990_whnat()
 	eth_rx2=223
 	eth_rx3=224
 	usb_irq="204 205"
+	crypto_r0=246
+	crypto_r1=247
+	crypto_r2=248
+	crypto_r3=249
 	if [ -d "/proc/warp_ctrl/warp0" ]; then
 		wifi1_irq=237
 		wifi2_irq=238
@@ -126,46 +134,77 @@ MT7990_whnat()
 		wifi2_irq=238
 		wifi3_irq=302
 	fi
+	wo1_irq=243
+	wo2_irq=244
+	wo3_irq=304
+	has_wifi2_irq=""
+	has_wifi3_irq=""
+	[ -n "$wifi2_irq" ] && has_wifi2_irq="$(get_virtual_irq "$wifi2_irq")"
+	[ -n "$wifi3_irq" ] && has_wifi3_irq="$(get_virtual_irq "$wifi3_irq")"
 
 	# Please update the CPU binding in each cases.
 	# CPU#_AFFINITY="add binding irq number here"
 	# CPU#_RPS="add binding interface name here"
 	dbg "[MT7990_whnat]"
 	if [ "$num_of_wifi" = "0" ]; then
-		CPU0_AFFINITY="$wifi1_irq $eth_rx0"
-		CPU1_AFFINITY="$wifi2_irq $eth_rx1"
-		CPU2_AFFINITY="$eth_tx $eth_rx2"
-		CPU3_AFFINITY="$eth_rx3 $usb_irq"
+		CPU0_AFFINITY="$wifi1_irq $eth_rx0 $crypto_r0"
+		CPU1_AFFINITY="$wifi2_irq $eth_rx1 $crypto_r1"
+		CPU2_AFFINITY="$eth_tx $eth_rx2 $crypto_r2"
+		CPU3_AFFINITY="$eth_rx3 $usb_irq $crypto_r3"
 
 		CPU0_RPS=""
 		CPU1_RPS="$ethif1 $ethif2 $ethif3"
 		CPU2_RPS="$ethif1 $ethif2 $ethif3"
 		CPU3_RPS="$ethif1 $ethif2 $ethif3"
 	elif [ "$num_of_wifi" = "1" ]; then
-		CPU0_AFFINITY="$wifi1_irq $eth_rx0"
-		CPU1_AFFINITY="$wifi2_irq $eth_rx1"
-		CPU2_AFFINITY="$eth_tx $eth_rx2"
-		CPU3_AFFINITY="$eth_rx3 $usb_irq"
+		if [ -z "$has_wifi2_irq" ] && [ -z "$has_wifi3_irq" ]; then
+			CPU0_AFFINITY="$eth_rx0 $crypto_r0"
+			CPU1_AFFINITY="$wifi1_irq $eth_rx1 $crypto_r1"
+			CPU2_AFFINITY="$eth_tx $eth_rx2 $crypto_r2"
+			CPU3_AFFINITY="$wo1_irq $eth_rx3 $usb_irq $crypto_r3"
 
-		CPU0_RPS="                $wifi1 $wifi1_apcli0"
-		CPU1_RPS="$ethif1 $ethif2 $ethif3 $wifi1 $wifi1_apcli0"
-		CPU2_RPS="$ethif1 $ethif2 $ethif3 $wifi1 $wifi1_apcli0"
-		CPU3_RPS="$ethif1 $ethif2 $ethif3"
+			CPU0_RPS="                $wifi1 $wifi1_apcli0"
+			CPU1_RPS="$ethif1 $ethif2 $ethif3"
+			CPU2_RPS="$ethif1 $ethif2 $ethif3 $wifi1 $wifi1_apcli0"
+			CPU3_RPS="$ethif1 $ethif2 $ethif3 $wifi1 $wifi1_apcli0"
+		else
+			CPU0_AFFINITY="$wifi1_irq $eth_rx0 $crypto_r0"
+			CPU1_AFFINITY="$wifi2_irq $eth_rx1 $crypto_r1"
+			CPU2_AFFINITY="$eth_tx $wo2_irq $eth_rx2 $crypto_r2"
+			CPU3_AFFINITY="$wo1_irq $eth_rx3 $usb_irq $crypto_r3"
+
+			CPU0_RPS="                $wifi1 $wifi1_apcli0"
+			CPU1_RPS="$ethif1 $ethif2 $ethif3 $wifi1 $wifi1_apcli0"
+			CPU2_RPS="$ethif1 $ethif2 $ethif3 $wifi1 $wifi1_apcli0"
+			CPU3_RPS="$ethif1 $ethif2 $ethif3"
+		fi
 	elif [ "$num_of_wifi" = "2" ]; then
-		CPU0_AFFINITY="$wifi1_irq $eth_rx0"
-		CPU1_AFFINITY="$wifi2_irq $eth_rx1"
-		CPU2_AFFINITY="$eth_tx $eth_rx2"
-		CPU3_AFFINITY="$eth_rx3 $usb_irq"
+		if [ -z "$has_wifi2_irq" ] && [ -z "$has_wifi3_irq" ]; then
+			CPU0_AFFINITY="$eth_rx0 $crypto_r0"
+			CPU1_AFFINITY="$wifi1_irq $eth_rx1 $crypto_r1"
+			CPU2_AFFINITY="$eth_tx $eth_rx2 $crypto_r2"
+			CPU3_AFFINITY="$wo1_irq $eth_rx3 $usb_irq $crypto_r3"
 
-		CPU0_RPS="                $wifi1 $wifi2 $wifi1_apcli0 $wifi2_apcli0"
-		CPU1_RPS="$ethif1 $ethif2 $ethif3  $wifi1 $wifi2 $wifi1_apcli0 $wifi2_apcli0"
-		CPU2_RPS="$ethif1 $ethif2 $ethif3 $wifi1 $wifi2 $wifi1_apcli0 $wifi2_apcli0"
-		CPU3_RPS="$ethif1 $ethif2 $ethif3"
+			CPU0_RPS="                $wifi1 $wifi2 $wifi1_apcli0 $wifi2_apcli0"
+			CPU1_RPS="$ethif1 $ethif2 $ethif3"
+			CPU2_RPS="$ethif1 $ethif2 $ethif3 $wifi1 $wifi2 $wifi1_apcli0 $wifi2_apcli0"
+			CPU3_RPS="$ethif1 $ethif2 $ethif3 $wifi1 $wifi2 $wifi1_apcli0 $wifi2_apcli0"
+		else
+			CPU0_AFFINITY="$wifi1_irq $eth_rx0 $crypto_r0"
+			CPU1_AFFINITY="$wifi2_irq $eth_rx1 $crypto_r1"
+			CPU2_AFFINITY="$eth_tx $wo2_irq $eth_rx2 $crypto_r2"
+			CPU3_AFFINITY="$wo1_irq $eth_rx3 $usb_irq $crypto_r3"
+
+			CPU0_RPS="                $wifi1 $wifi2 $wifi1_apcli0 $wifi2_apcli0"
+			CPU1_RPS="$ethif1 $ethif2 $ethif3  $wifi1 $wifi2 $wifi1_apcli0 $wifi2_apcli0"
+			CPU2_RPS="$ethif1 $ethif2 $ethif3 $wifi1 $wifi2 $wifi1_apcli0 $wifi2_apcli0"
+			CPU3_RPS="$ethif1 $ethif2 $ethif3"
+		fi
 	elif [ "$num_of_wifi" = "3" ]; then
-		CPU0_AFFINITY="$wifi1_irq $eth_rx0"
-		CPU1_AFFINITY="$wifi2_irq $eth_rx1"
-		CPU2_AFFINITY="$PCIe0 $wifi3_irq $eth_rx2"
-		CPU3_AFFINITY="$eth_tx $eth_rx3 $usb_irq"
+		CPU0_AFFINITY="$wifi1_irq $wo2_irq $eth_rx0 $crypto_r0"
+		CPU1_AFFINITY="$wifi2_irq $wo3_irq $eth_rx1 $crypto_r1"
+		CPU2_AFFINITY="$PCIe0 $wifi3_irq $eth_rx2 $crypto_r2"
+		CPU3_AFFINITY="$eth_tx $wo1_irq $eth_rx3 $usb_irq $crypto_r3"
 
 		CPU0_RPS=""
 		CPU1_RPS="$ethif1 $ethif2 $wifi3 $wifi3_apcli0 $ethif3"
@@ -942,7 +981,7 @@ get_virtual_irq()
 {
 	PHY_POS=`expr $NUM_OF_CPU + 3` #physical irq # position in /proc/interrups may vary with the number of CPU up
 	target_phy_irq=$1
-	awk '$1 ~ /^[0-9]+$/ && $0 ~ /GICv[23]/' /proc/interrupts | sed 's/:/ /g' | while read line
+	awk '$1 ~ /^[0-9]+:$/ && $0 ~ /GICv[23]/' /proc/interrupts | sed 's/:/ /g' | while read line
 	do
 		set -- $line
 		phy_irq=$(eval "echo \$$PHY_POS")
@@ -998,6 +1037,8 @@ set_rps_cpus()
 	ps_mode="$(uci -q get network.@globals[0].packet_steering 2>/dev/null)"
 	[ -n "$ps_mode" ] || ps_mode="2"
 	all_cpu_mask="$(printf '%x' $(((1 << NUM_OF_CPU) - 1)))"
+	is_mt7988=0
+	grep -q 'mediatek,mt7988' /proc/device-tree/compatible 2>/dev/null && is_mt7988=1
 	for i in $RPS_IF_LIST; do
 		var=${VAR_PREFIX}_${i//-/_}
 		eval cpu_map=\$$var
@@ -1006,6 +1047,12 @@ set_rps_cpus()
 			rps_node="$qdir/rps_cpus"
 			flow_node="$qdir/rps_flow_cnt"
 			[ -w "$rps_node" ] || continue
+			if [ "$is_mt7988" = "1" ] && [ "$i" = "eth2" ]; then
+				dbg "echo 0 > $rps_node"
+				echo "0" > "$rps_node" 2>/dev/null || true
+				[ -w "$flow_node" ] && echo 0 > "$flow_node" 2>/dev/null || true
+				continue
+			fi
 			if [ "$ps_mode" = "0" ]; then
 				dbg "echo 0 > $rps_node"
 				echo "0" > "$rps_node" 2>/dev/null || true
