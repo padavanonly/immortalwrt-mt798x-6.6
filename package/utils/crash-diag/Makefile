@@ -4,7 +4,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=crash-diag
 PKG_VERSION:=1.0
-PKG_RELEASE:=4
+PKG_RELEASE:=5
 PKG_LICENSE:=GPL-2.0-only
 PKG_BUILD_DEPENDS:=PACKAGE_luci-base:luci-base/host
 
@@ -14,7 +14,7 @@ define Package/crash-diag
   SECTION:=utils
   CATEGORY:=Utilities
   TITLE:=Serial-less kernel crash diagnostics (pstore + netconsole)
-  DEPENDS:=+kmod-netconsole +@KERNEL_DEBUG_KERNEL +@KERNEL_SOFTLOCKUP_DETECTOR +@KERNEL_DETECT_HUNG_TASK +@KERNEL_WQ_WATCHDOG
+  DEPENDS:=+kmod-netconsole +@KERNEL_DEBUG_KERNEL +@KERNEL_SOFTLOCKUP_DETECTOR +@KERNEL_HARDLOCKUP_DETECTOR +@KERNEL_DETECT_HUNG_TASK +@KERNEL_WQ_WATCHDOG
 endef
 
 define Package/crash-diag/description

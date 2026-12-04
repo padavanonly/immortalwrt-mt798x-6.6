@@ -84,10 +84,13 @@ function formatStatusValues(statusData) {
 			: E('em', {}, _('Stopped')),
 		targetNode: d.active_target || E('em', {}, _('None')),
 		pstoreNode: pstoreText,
-		sysctlsNode: 'panic=%s, panic_on_oops=%s, softlockup_panic=%s, watchdog_thresh=%ss, hung_task=%ss (panic=%s)'.format(
+		sysctlsNode: 'panic=%s, panic_on_oops=%s, softlockup_panic=%s, nmi_watchdog=%s, hardlockup_panic=%s, panic_on_rcu_stall=%s, watchdog_thresh=%ss, hung_task=%ss (panic=%s)'.format(
 			sys.panic || '-',
 			sys.panic_on_oops || '-',
 			sys.softlockup_panic || '-',
+			sys.nmi_watchdog || '-',
+			sys.hardlockup_panic || '-',
+			sys.panic_on_rcu_stall || '-',
 			sys.watchdog_thresh || '-',
 			sys.hung_task_timeout_secs || '-',
 			sys.hung_task_panic || '-'
