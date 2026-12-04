@@ -1,0 +1,120 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] usb: net: cdc_ncm: harden TX copy commit point and add TX/RX accounting
+
+Verify output skb_tailroom() and check the return value of skb_copy_bits()
+in cdc_ncm_fill_tx_frame() before advancing skb_out->len, writing the
+datagram DPE entry, or updating tx_curr_frame_payload and NDP lengths.
+On a tailroom shortfall or copy failure, the faulty skb is dropped cleanly
+while any previously committed datagrams remain intact for immediate NTB
+transmission, and an empty NTB (n == 0) is never emitted.
+
+Expose baseline comparison counters through ethtool -S without
+altering NTB sizing, alignment, padding, or xmit_more flush timing:
+  - tx_datagrams / tx_single_pkt_ntbs / tx_payload_copied_bytes
+  - rx_frag_hits / rx_full_copy
+
+Dependency: applies on top of 99992-090 and 99992-110.
+Scope: drivers/net/usb/cdc_ncm.c and include/linux/usb/cdc_ncm.h only.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff -ruN a/drivers/net/usb/cdc_ncm.c b/drivers/net/usb/cdc_ncm.c
+--- a/drivers/net/usb/cdc_ncm.c	2026-11-30 11:45:48.882348148 +0800
++++ b/drivers/net/usb/cdc_ncm.c	2026-11-30 11:45:48.905571378 +0800
+@@ -94,6 +94,11 @@
+ 	CDC_NCM_SIMPLE_STAT(tx_ntbs),
+ 	CDC_NCM_SIMPLE_STAT(rx_overhead),
+ 	CDC_NCM_SIMPLE_STAT(rx_ntbs),
++	CDC_NCM_SIMPLE_STAT(tx_datagrams),
++	CDC_NCM_SIMPLE_STAT(tx_single_pkt_ntbs),
++	CDC_NCM_SIMPLE_STAT(tx_payload_copied_bytes),
++	CDC_NCM_SIMPLE_STAT(rx_frag_hits),
++	CDC_NCM_SIMPLE_STAT(rx_full_copy),
+ };
+ 
+ #define CDC_NCM_LOW_MEM_MAX_CNT 10
+@@ -1373,6 +1378,30 @@
+ 			break;
+ 		}
+ 
++		/* verify output tailroom and copy payload before committing DPE */
++		if (skb_tailroom(skb_out) < skb->len) {
++			dev_kfree_skb_any(skb);
++			skb = NULL;
++			dev->net->stats.tx_dropped++;
++			if (n > 0)
++				ready2send = 1;
++			break;
++		}
++		if (skb_is_nonlinear(skb)) {
++			if (skb_copy_bits(skb, 0, skb_out->data + skb_out->len,
++					  skb->len)) {
++				dev_kfree_skb_any(skb);
++				skb = NULL;
++				dev->net->stats.tx_dropped++;
++				if (n > 0)
++					ready2send = 1;
++				break;
++			}
++		} else {
++			memcpy(skb_out->data + skb_out->len, skb->data,
++			       skb->len);
++		}
++
+ 		/* calculate frame number within this NDP */
+ 		if (ctx->is_ndp16) {
+ 			ndplen = le16_to_cpu(ndp.ndp16->wLength);
+@@ -1390,11 +1419,7 @@
+ 			ndp.ndp32->dpe32[index].dwDatagramIndex = cpu_to_le32(skb_out->len);
+ 			ndp.ndp32->wLength = cpu_to_le16(ndplen + sizeof(struct usb_cdc_ncm_dpe32));
+ 		}
+-		if (skb_is_nonlinear(skb))
+-			skb_copy_bits(skb, 0, skb_put(skb_out, skb->len),
+-				      skb->len);
+-		else
+-			skb_put_data(skb_out, skb->data, skb->len);
++		skb_put(skb_out, skb->len);
+ 		ctx->tx_curr_frame_payload += skb->len;	/* count real tx payload data */
+ 		dev_kfree_skb_any(skb);
+ 		skb = NULL;
+@@ -1496,6 +1521,10 @@
+ 	/* keep private stats: framing overhead and number of NTBs */
+ 	ctx->tx_overhead += skb_out->len - ctx->tx_curr_frame_payload;
+ 	ctx->tx_ntbs++;
++	ctx->tx_datagrams += n;
++	if (n == 1)
++		ctx->tx_single_pkt_ntbs++;
++	ctx->tx_payload_copied_bytes += ctx->tx_curr_frame_payload;
+ 
+ 	/* usbnet will count all the framing overhead by default.
+ 	 * Adjust the stats so that the tx_bytes counter show real
+@@ -1871,12 +1900,14 @@
+ 						(const u8 *)(pkt_ptr + 128) -
+ 						(const u8 *)page_address(head_page),
+ 						frag_len, SKB_DATA_ALIGN(frag_len));
++				ctx->rx_frag_hits++;
+ 			} else {
+ 				/* create a fresh copy to reduce truesize */
+ 				skb = netdev_alloc_skb_ip_align(dev->net, len);
+ 				if (!skb)
+ 					goto error;
+ 				skb_put_data(skb, pkt_ptr, len);
++				ctx->rx_full_copy++;
+ 			}
+ 			usbnet_skb_return(dev, skb);
+ 			payload += len;	/* count payload bytes in this NTB */
+diff -ruN a/include/linux/usb/cdc_ncm.h b/include/linux/usb/cdc_ncm.h
+--- a/include/linux/usb/cdc_ncm.h	2026-11-30 11:45:48.883908590 +0800
++++ b/include/linux/usb/cdc_ncm.h	2026-11-30 11:45:48.905100274 +0800
+@@ -152,6 +152,11 @@
+ 	u64 tx_ntbs;
+ 	u64 rx_overhead;
+ 	u64 rx_ntbs;
++	u64 tx_datagrams;
++	u64 tx_single_pkt_ntbs;
++	u64 tx_payload_copied_bytes;
++	u64 rx_frag_hits;
++	u64 rx_full_copy;
+ };
+ 
+ u8 cdc_ncm_select_altsetting(struct usb_interface *intf);
