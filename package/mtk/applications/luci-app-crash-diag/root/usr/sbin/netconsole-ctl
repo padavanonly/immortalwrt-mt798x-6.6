@@ -1,0 +1,185 @@
+#!/bin/sh
+
+set -e
+
+usage() {
+	cat <<'EOF'
+Usage: netconsole-ctl <command> [args]
+  enable <remote_ip> [remote_port] [iface] [oops_only]
+      Resolve unicast MAC on LAN, persist UCI config, and start netconsole.
+      Defaults: remote_port=6666, iface=br-lan, oops_only=0
+  disable
+      Unload netconsole and disable auto-start.
+  status
+      Show UCI config, kernel module state, pstore files, and crash archive count.
+  test
+      Write a marker line to /dev/kmsg to verify UDP reception on listener PC.
+  logs
+      List archived crash logs in /etc/crash-logs/ and /tmp/last-console-ramoops.log.
+EOF
+}
+
+_valid_ipv4() {
+	printf '%s\n' "$1" | awk -F. '
+		NF!=4 { exit 1 }
+		{
+			for (i=1; i<=4; i++) {
+				if ($i !~ /^[0-9]+$/ || $i < 0 || $i > 255) exit 1
+			}
+			exit 0
+		}
+	'
+}
+
+_is_unicast_mac() {
+	local mac="$1" first_byte first_dec
+	case "$mac" in
+		[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]) ;;
+		*) return 1 ;;
+	esac
+	case "$(printf '%s' "$mac" | tr 'A-F' 'a-f')" in
+		00:00:00:00:00:00|ff:ff:ff:ff:ff:ff) return 1 ;;
+	esac
+	first_byte="${mac%%:*}"
+	first_dec=$((0x$first_byte))
+	[ "$((first_dec & 1))" -eq 0 ]
+}
+
+_resolve_mac() {
+	local ip="$1" iface="$2" mac=""
+	ping -c 1 -W 2 "$ip" >/dev/null 2>&1 || true
+	mac=$(ip neigh show "$ip" dev "$iface" 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i=="lladdr") {print $(i+1); exit}}')
+	if [ -z "$mac" ] && [ -r /proc/net/arp ]; then
+		mac=$(awk -v ip="$ip" -v dev="$iface" '$1==ip && $6==dev && $4!="00:00:00:00:00:00" {print $4; exit}' /proc/net/arp)
+	fi
+	printf '%s\n' "$mac"
+}
+
+_warn_if_wifi_fdb() {
+	local mac="$1" dev=""
+	command -v bridge >/dev/null 2>&1 || return 0
+	dev=$(bridge fdb show 2>/dev/null | awk -v m="$(printf '%s' "$mac" | tr 'A-F' 'a-f')" 'tolower($1)==m {for (i=1;i<=NF;i++) if ($i=="dev") {print $(i+1); exit}}')
+	case "$dev" in
+		ra*|rai*|rax*|apcli*|wlan*)
+			echo "WARNING: Target MAC $mac currently resolves behind wireless interface '$dev'." >&2
+			echo "         For catching Wi-Fi driver deadlocks, prefer a wired Ethernet LAN listener PC." >&2
+			;;
+	esac
+}
+
+cmd_enable() {
+	local remote_ip="${1:-}"
+	local remote_port="${2:-6666}"
+	local iface="${3:-br-lan}"
+	local oops_only="${4:-0}"
+	local mac
+
+	if [ -z "$remote_ip" ] || ! _valid_ipv4 "$remote_ip"; then
+		echo "Error: valid IPv4 address required for <remote_ip>." >&2
+		usage
+		exit 1
+	fi
+
+	case "$remote_port" in
+		''|*[!0-9]*) echo "Error: invalid remote_port '$remote_port'." >&2; exit 1 ;;
+	esac
+	case "$oops_only" in
+		0|1) ;;
+		*) echo "Error: oops_only must be 0 or 1." >&2; exit 1 ;;
+	esac
+
+	mac=$(_resolve_mac "$remote_ip" "$iface")
+	if ! _is_unicast_mac "$mac"; then
+		echo "Error: could not resolve unicast MAC for $remote_ip on $iface (got '$mac')." >&2
+		echo "Ensure the listener PC is reachable on wired LAN and responds to ARP/ping." >&2
+		exit 1
+	fi
+
+	_warn_if_wifi_fdb "$mac"
+
+	uci -q batch <<EOF
+set netconsole.default=netconsole
+set netconsole.default.enabled='1'
+set netconsole.default.iface='$iface'
+set netconsole.default.local_port='6665'
+set netconsole.default.remote_ip='$remote_ip'
+set netconsole.default.remote_port='$remote_port'
+set netconsole.default.remote_mac='$mac'
+set netconsole.default.oops_only='$oops_only'
+commit netconsole
+EOF
+
+	/etc/init.d/netconsole restart
+	cmd_test
+	echo "netconsole enabled: ${iface} -> ${remote_ip}:${remote_port} (MAC ${mac}, oops_only=${oops_only})"
+}
+
+cmd_disable() {
+	uci set netconsole.default.enabled='0'
+	uci commit netconsole
+	/etc/init.d/netconsole stop
+	echo "netconsole disabled."
+}
+
+cmd_test() {
+	local ts
+	ts=$(date -Iseconds 2>/dev/null || date)
+	printf '<5>netconsole-ctl TEST [%s] if you see this over UDP, netconsole works\n' "$ts" > /dev/kmsg
+	echo "Sent netconsole test marker to /dev/kmsg at $ts"
+}
+
+cmd_status() {
+	echo "=== UCI config ==="
+	uci show netconsole 2>/dev/null || echo "(no uci config)"
+	echo "=== Kernel module ==="
+	if lsmod | grep -q '^netconsole[[:space:]]'; then
+		lsmod | grep '^netconsole[[:space:]]'
+	else
+		echo "netconsole module not loaded"
+	fi
+	echo "=== Kernel watchdogs ==="
+	for k in kernel.panic kernel.panic_on_oops kernel.softlockup_panic kernel.softlockup_all_cpu_backtrace kernel.watchdog_thresh kernel.hung_task_timeout_secs kernel.hung_task_panic kernel.hung_task_all_cpu_backtrace; do
+		printf "%s = %s\n" "$k" "$(sysctl -n "$k" 2>/dev/null || echo N/A)"
+	done
+	echo "=== /sys/fs/pstore ==="
+	ls -la /sys/fs/pstore 2>/dev/null || echo "(unavailable)"
+	echo "=== /etc/crash-logs ==="
+	ls -lh /etc/crash-logs 2>/dev/null || echo "(no archived crash logs)"
+}
+
+cmd_logs() {
+	if [ -d /etc/crash-logs ] && ls -1 /etc/crash-logs/crash-*.log >/dev/null 2>&1; then
+		echo "Archived crash logs:"
+		ls -lh /etc/crash-logs/crash-*.log
+	else
+		echo "No archived crash logs in /etc/crash-logs/"
+	fi
+	if [ -f /tmp/last-console-ramoops.log ]; then
+		echo "RAM console-ramoops snapshot:"
+		ls -lh /tmp/last-console-ramoops.log
+	fi
+}
+
+case "${1:-}" in
+	enable)
+		shift
+		cmd_enable "$@"
+		;;
+	disable)
+		cmd_disable
+		;;
+	status)
+		cmd_status
+		;;
+	test)
+		cmd_test
+		;;
+	logs)
+		cmd_logs
+		;;
+	*)
+		usage
+		[ -z "${1:-}" ] && exit 1
+		exit 0
+		;;
+esac
