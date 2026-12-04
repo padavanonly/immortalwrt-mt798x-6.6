@@ -21,6 +21,7 @@
  */
 
 #include <linux/dsa/8021q.h>
+#include <linux/etherdevice.h>
 #include "tag_8021q.h"
 #include "tag.h"
 
@@ -46,10 +47,10 @@ static struct sk_buff *mxl862_8021q_tag_xmit(struct sk_buff *skb,
 	u16 queue_mapping = skb_get_queue_mapping(skb);
 	u8 pcp = netdev_txq_to_tc(dev, queue_mapping);
 
-	dsa_8021q_xmit(skb, dev, ETH_P_8021Q,
-			      ((pcp << VLAN_PRIO_SHIFT) | tx_vid));
+	skb_set_queue_mapping(skb, dp->index);
 
-	return skb;
+	return dsa_8021q_xmit(skb, dev, ETH_P_8021Q,
+			      (((u16)(pcp & 0x7) << VLAN_PRIO_SHIFT) | tx_vid));
 }
 
 static struct sk_buff *mxl862_8021q_tag_rcv(struct sk_buff *skb,
@@ -57,6 +58,10 @@ static struct sk_buff *mxl862_8021q_tag_rcv(struct sk_buff *skb,
 {
 	int src_port = -1;
 	int switch_id = -1;
+
+	if (unlikely(!skb_vlan_tag_present(skb) &&
+		     skb->protocol != htons(ETH_P_8021Q)))
+		return NULL;
 
 	/* removes Outer VLAN tag */
 	dsa_8021q_rcv(skb, &src_port, &switch_id, NULL);
@@ -73,7 +78,8 @@ static struct sk_buff *mxl862_8021q_tag_rcv(struct sk_buff *skb,
 		return NULL;
 	}
 
-	dsa_default_offload_fwd_mark(skb);
+	if (!is_link_local_ether_addr(eth_hdr(skb)->h_dest))
+		dsa_default_offload_fwd_mark(skb);
 
 	return skb;
 }
