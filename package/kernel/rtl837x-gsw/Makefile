@@ -4,7 +4,7 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=switch-rtl837x
-PKG_RELEASE:=8
+PKG_RELEASE:=20
 
 PKG_SOURCE_PROTO:=git
 PKG_SOURCE_URL:=https://github.com/RuijieNetworksCommunity/rtl837x-gsw-driver.git
@@ -18,6 +18,7 @@ PKG_MAINTAINER:=StarField Xu <air_jinkela@163.com>
 
 PKG_BUILD_PARALLEL:=1
 PKG_EXTMOD_SUBDIRS:=src
+PKG_BUILD_DEPENDS:=PACKAGE_luci-base:luci-base/host
 
 include $(INCLUDE_DIR)/package.mk
 
@@ -26,7 +27,7 @@ define KernelPackage/$(PKG_NAME)
   TITLE:=Realtek RTL837x switch driver
   FILES:=$(PKG_BUILD_DIR)/src/rtl837x_gsw.ko
   AUTOLOAD:=$(call AutoLoad,42,rtl837x_gsw,1)
-  DEPENDS:=+kmod-swconfig +jshn
+  DEPENDS:=+kmod-swconfig +swconfig +jshn
   CONFLICTS:=kmod-rtl8372n-dsa
 endef
 
@@ -45,6 +46,10 @@ define KernelPackage/$(PKG_NAME)/install
 	$(INSTALL_BIN) ./files/usr/libexec/rpcd/rtl837x $(1)/usr/libexec/rpcd/rtl837x
 	$(INSTALL_DIR) $(1)/usr/share/rpcd/acl.d
 	$(INSTALL_DATA) ./files/usr/share/rpcd/acl.d/rtl837x.json $(1)/usr/share/rpcd/acl.d/rtl837x.json
+	$(INSTALL_DIR) $(1)/usr/share/luci/menu.d
+	$(INSTALL_DATA) ./files/usr/share/luci/menu.d/luci-app-rtl837x.json $(1)/usr/share/luci/menu.d/luci-app-rtl837x.json
+	$(INSTALL_DIR) $(1)/www/luci-static/resources/view/network
+	$(INSTALL_DATA) ./files/www/luci-static/resources/view/network/rtl837x.js $(1)/www/luci-static/resources/view/network/rtl837x.js
 	$(INSTALL_DIR) $(1)/www/luci-static/resources/view/status/include
 	$(INSTALL_DATA) ./files/www/luci-static/resources/view/status/include/25_rtl837x.js $(1)/www/luci-static/resources/view/status/include/25_rtl837x.js
 	if [ -x "$(STAGING_DIR_HOSTPKG)/bin/po2lmo" ]; then \
