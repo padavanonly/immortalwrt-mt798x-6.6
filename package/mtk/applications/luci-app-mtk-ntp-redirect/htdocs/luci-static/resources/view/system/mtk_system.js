@@ -260,10 +260,11 @@ return view.extend({
 
 			o = s.taboption('zram', form.ListValue, 'zram_comp_algo', _('ZRam Compression Algorithm'));
 			o.optional    = true;
-			o.default     = 'lzo';
+			o.default     = 'zstd';
+			o.value('zstd', 'zstd');
+			o.value('lzo-rle', 'lzo-rle');
 			o.value('lzo', 'lzo');
 			o.value('lz4', 'lz4');
-			o.value('zstd', 'zstd');
 		}
 
 		/*
