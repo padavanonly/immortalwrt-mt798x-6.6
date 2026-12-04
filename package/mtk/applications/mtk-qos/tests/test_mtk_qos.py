@@ -410,8 +410,12 @@ if kv.get('mtk_qos.global.enabled') == '1' and kv.get('mtk_qos.global.eqos_enabl
         p = line.split()
         if len(p) >= 3:
             leases[p[1].lower()] = p[2]
+    min_slot = max(1, min(15, int(opts.get('eqos-min-slot', '5') or 5)))
     dev_ids = sorted({{k.split('.')[1] for k in kv if k.startswith('mtk_qos.dev')}})
-    for slot, did in enumerate(dev_ids, 1):
+    slot = min_slot
+    for did in dev_ids:
+        if slot > 15:
+            break
         if kv.get(f'mtk_qos.{{did}}.enabled', '1') == '0':
             continue
         ip = kv.get(f'mtk_qos.{{did}}.ip', '')
@@ -425,14 +429,17 @@ if kv.get('mtk_qos.global.enabled') == '1' and kv.get('mtk_qos.global.eqos_enabl
             continue
         comment = (kv.get(f'mtk_qos.{{did}}.comment', '') or '').replace('|', ' ')
         slots.append(f"{{slot}}|{{ul}}|{{dl}}|{{mc}}|{{ip}}|{{mac}}|{{comment}}")
+        ul_tag = f'0x{{0x04000000 | (slot << 20):x}}'
+        dl_tag = f'0x{{0x04000000 | ((32 + slot) << 20):x}}'
         if mc > 0 and opts.get('with-connlimit') == '1' and ip:
             lines.append(f'\\t\\toifname {{wan_expr}} ip saddr {{ip}} ct state new ct count over {{mc}} counter drop')
         if ul > 0 and ip:
-            lines.append(f'\\t\\tiifname {{lan_expr}} oifname {{wan_expr}} ip saddr {{ip}} meta mark set {{slot}}')
+            lines.append(f'\\t\\tiifname {{lan_expr}} oifname {{wan_expr}} ip saddr {{ip}} meta mark set meta mark & 0xf80fffff | {{ul_tag}}')
         if ul > 0 and mac:
-            lines.append(f'\\t\\tiifname {{lan_expr}} oifname {{wan_expr}} ether saddr {{mac}} meta mark set {{slot}}')
+            lines.append(f'\\t\\tiifname {{lan_expr}} oifname {{wan_expr}} ether saddr {{mac}} meta mark set meta mark & 0xf80fffff | {{ul_tag}}')
         if dl > 0 and ip:
-            lines.append(f'\\t\\tiifname {{wan_expr}} oifname {{lan_expr}} ip daddr {{ip}} meta mark set {{32 + slot}}')
+            lines.append(f'\\t\\tiifname {{wan_expr}} oifname {{lan_expr}} ip daddr {{ip}} meta mark set meta mark & 0xf80fffff | {{dl_tag}}')
+        slot += 1
 lines.extend(['\\t}}', '}}'])
 pathlib.Path(opts['out-nft']).write_text('\\n'.join(lines) + '\\n')
 pathlib.Path(opts['out-slots']).write_text(('\\n'.join(slots) + '\\n') if slots else '')
@@ -502,9 +509,9 @@ class MtkQosTests(unittest.TestCase):
             })
             res = env.run("start")
             self.assertEqual(res.returncode, 0, res.stderr)
-            self.assertEqual((env.qdma_dir / "qdma_txq1").read_text().strip(), "2 0 0 1 10000 4 4")
-            self.assertEqual((env.qdma_dir / "qdma_txq2").read_text().strip(), "0 0 0 0 0 4 4")
-            self.assertEqual((env.qdma_dir / "qdma_txq33").read_text().strip(), "3 0 0 1 40000 4 4")
+            self.assertEqual((env.qdma_dir / "qdma_txq5").read_text().strip(), "2 0 0 1 10000 4 4")
+            self.assertEqual((env.qdma_dir / "qdma_txq6").read_text().strip(), "0 0 0 0 0 4 4")
+            self.assertEqual((env.qdma_dir / "qdma_txq37").read_text().strip(), "3 0 0 1 40000 4 4")
             j_wired = json.loads(env.run("json").stdout)
             self.assertEqual(j_wired["eqos_slots"][0]["mac"], "")
             self.assertEqual(j_wired["eqos_slots"][0]["comment"], "host_note")
@@ -531,8 +538,8 @@ class MtkQosTests(unittest.TestCase):
             res = env.run("start")
             self.assertEqual(res.returncode, 0, res.stderr)
             nft_txt = (env.run_dir / "mtk_qos.nft").read_text()
-            self.assertIn("ip daddr 192.168.59.66 meta mark set 33", nft_txt)
-            self.assertIn("meta mark set 1", nft_txt)
+            self.assertIn("ip daddr 192.168.59.66 meta mark set meta mark & 0xf80fffff | 0x6500000", nft_txt)
+            self.assertIn("meta mark set meta mark & 0xf80fffff | 0x4500000", nft_txt)
             self.assertIn("ct count over 150", nft_txt)
             tc_log = (env.logs / "tc.log").read_text() if (env.logs / "tc.log").exists() else ""
             self.assertNotIn("cake", tc_log)
@@ -639,7 +646,7 @@ class MtkQosTests(unittest.TestCase):
     def test_json_reads_each_qdma_queue_file_once(self):
         with tempfile.TemporaryDirectory() as td:
             env = FakeSysEnv(Path(td))
-            (env.qdma_dir / "qdma_txq1").write_text(
+            (env.qdma_dir / "qdma_txq5").write_text(
                 "scheduler: 0\npacket count: 41\npacket drop: 3\n"
             )
 
@@ -654,10 +661,10 @@ class MtkQosTests(unittest.TestCase):
             self.assertEqual(awk_calls.count("queue"), 1)
 
     def test_mandatory_hardware_write_failures_are_reported(self):
-        for missing in ("qdma_txq2", "hnat_qos_toggle"):
+        for missing in ("qdma_txq6", "hnat_qos_toggle"):
             with self.subTest(missing=missing), tempfile.TemporaryDirectory() as td:
                 env = FakeSysEnv(Path(td))
-                if missing == "qdma_txq2":
+                if missing == "qdma_txq6":
                     (env.qdma_dir / missing).unlink()
                 else:
                     (env.hnat_dir / "qos_toggle").unlink()
@@ -671,7 +678,7 @@ class MtkQosTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             env = FakeSysEnv(Path(td))
             self.assertEqual(env.run("start").returncode, 0)
-            (env.qdma_dir / "qdma_txq2").unlink()
+            (env.qdma_dir / "qdma_txq6").unlink()
 
             failed = env.run("reload")
             self.assertNotEqual(failed.returncode, 0)
@@ -967,23 +974,23 @@ class MtkQosTests(unittest.TestCase):
                 "enabled=1 dpi=1 ul_eqos=1..15 ul_sqm=16..31 dl_eqos=33..47 dl_sqm=48..63 qos_toggle=1 ul=1 dl=1\n"
             )
 
-            # Fail midway through QDMA write (qdma_txq1 written, then qdma_txq33 missing)
-            (env.qdma_dir / "qdma_txq33").unlink()
+            # Fail midway through QDMA write (qdma_txq5 written, then qdma_txq37 missing)
+            (env.qdma_dir / "qdma_txq37").unlink()
             r_fail = env.run("reload")
             self.assertNotEqual(r_fail.returncode, 0)
             self.assertEqual((env.run_dir / "last_apply").read_text().strip(), "failed")
             self.assertEqual((env.run_dir / "pending_apply").read_text().strip(), "full")
-            self.assertEqual((env.qdma_dir / "qdma_txq1").read_text().strip(), "2 0 0 1 10000 4 4")
+            self.assertEqual((env.qdma_dir / "qdma_txq5").read_text().strip(), "2 0 0 1 10000 4 4")
 
-            # Restore qdma_txq33 and plant sentinel on qdma_txq1; identical sync MUST run full reconcile
-            (env.qdma_dir / "qdma_txq33").write_text("scheduler: 0\npacket count: 0\npacket drop: 0\n")
-            (env.qdma_dir / "qdma_txq1").write_text("SENTINEL_Q1\n")
+            # Restore qdma_txq37 and plant sentinel on qdma_txq5; identical sync MUST run full reconcile
+            (env.qdma_dir / "qdma_txq37").write_text("scheduler: 0\npacket count: 0\npacket drop: 0\n")
+            (env.qdma_dir / "qdma_txq5").write_text("SENTINEL_Q5\n")
             r_heal = env.run("sync")
             self.assertEqual(r_heal.returncode, 0, r_heal.stderr)
             self.assertEqual((env.run_dir / "last_apply").read_text().strip(), "success")
             self.assertFalse((env.run_dir / "pending_apply").exists())
-            self.assertEqual((env.qdma_dir / "qdma_txq1").read_text().strip(), "2 0 0 1 10000 4 4")
-            self.assertEqual((env.qdma_dir / "qdma_txq33").read_text().strip(), "3 0 0 1 40000 4 4")
+            self.assertEqual((env.qdma_dir / "qdma_txq5").read_text().strip(), "2 0 0 1 10000 4 4")
+            self.assertEqual((env.qdma_dir / "qdma_txq37").read_text().strip(), "3 0 0 1 40000 4 4")
 
             # Third identical sync after full recovery skips cleanly
             (env.hnat_dir / "sqm_toggle").write_text(
@@ -1210,7 +1217,7 @@ class MtkQosTests(unittest.TestCase):
             env = FakeSysEnv(Path(td))
             samples = {
                 0: (999, 99),
-                1: (10, 1),
+                5: (10, 1),
                 15: (20, 2),
                 16: (30, 3),
                 17: (40, 4),
@@ -1230,7 +1237,7 @@ class MtkQosTests(unittest.TestCase):
                 (env.qdma_dir / f"qdma_txq{q}").write_text(
                     f"scheduler: 0\npacket count: {pkt}\npacket drop: {drp}\n"
                 )
-            (env.qdma_dir / "qdma_txq2").write_text(
+            (env.qdma_dir / "qdma_txq6").write_text(
                 "scheduler: 0\npacket count: bad\npacket drop: NaN\n"
             )
 

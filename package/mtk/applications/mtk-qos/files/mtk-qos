@@ -16,6 +16,7 @@ INITD_DIR="${MTK_QOS_INITD_DIR:-/etc/init.d}"
 LEASES_FILE="${MTK_QOS_LEASES_FILE:-/tmp/dhcp.leases}"
 ARP_FILE="${MTK_QOS_ARP_FILE:-/proc/net/arp}"
 QDMA_DIR="${MTK_QOS_QDMA_DIR:-/sys/kernel/debug/mtketh}"
+QDMA_PPPQ="${MTK_QOS_QDMA_PPPQ:-$QDMA_DIR/qdma_pppq}"
 HNAT_DIR="${MTK_QOS_HNAT_DIR:-/sys/kernel/debug/hnat}"
 PCE_DIR="${MTK_QOS_PCE_DIR:-/sys/kernel/debug/pce}"
 PPE_STATUS="${MTK_QOS_PPE_STATUS:-/proc/net/stat/mtk_flow_multitier}"
@@ -138,18 +139,61 @@ append_unique_dev() {
 }
 
 resolve_pppoe_lower_dev() {
-	local dev="$1" lower="" link
+	local dev="$1" lower="" link p iface status l3dev obj found=0
 	case "$dev" in
 		pppoe-*)
 			link="$SYS_NET/$dev/lower_*"
 			for p in $link; do
 				if [ -e "$p" ]; then
 					lower="$(basename "$p" | sed 's/^lower_//')"
-					[ -n "$lower" ] && printf '%s\n' "$lower"
+					if [ -n "$lower" ]; then
+						printf '%s\n' "$lower"
+						found=1
+					fi
 				fi
 			done
+			if [ "$found" -eq 0 ] && command -v "$UBUS_BIN" >/dev/null 2>&1; then
+				iface="${dev#pppoe-}"
+				status="$("$UBUS_BIN" -t 2 call "network.interface.$iface" status 2>/dev/null)"
+				l3dev="$(printf '%s\n' "$status" | sed -n 's/.*"l3_device"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+				lower="$(printf '%s\n' "$status" | sed -n 's/.*"device"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+				if [ "$l3dev" = "$dev" ] && [ -n "$lower" ] && [ "$lower" != "$dev" ]; then
+					printf '%s\n' "$lower"
+					found=1
+				fi
+				if [ "$found" -eq 0 ]; then
+					for obj in $("$UBUS_BIN" -t 2 list "network.interface.*" 2>/dev/null); do
+						status="$("$UBUS_BIN" -t 2 call "$obj" status 2>/dev/null)" || continue
+						l3dev="$(printf '%s\n' "$status" | sed -n 's/.*"l3_device"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+						[ "$l3dev" = "$dev" ] || continue
+						lower="$(printf '%s\n' "$status" | sed -n 's/.*"device"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+						if [ -n "$lower" ] && [ "$lower" != "$dev" ]; then
+							printf '%s\n' "$lower"
+							found=1
+							break
+						fi
+					done
+				fi
+			fi
 			;;
 	esac
+}
+
+detect_eqos_ul_floor() {
+	local dsa_cnt=0 floor p
+	if [ -r "$QDMA_PPPQ" ]; then
+		dsa_cnt="$(awk '$1 ~ /^qdma_txq[0-9]+:$/ && $2 != "" && $2 !~ /^eth/ && !seen[$2]++ { cnt++ } END { print cnt + 0 }' "$QDMA_PPPQ" 2>/dev/null)"
+		is_uint "$dsa_cnt" || dsa_cnt=0
+	fi
+	if [ "$dsa_cnt" -eq 0 ]; then
+		for p in "$SYS_NET"/lan[0-9]*; do
+			[ -e "$p" ] && dsa_cnt=$((dsa_cnt + 1))
+		done
+	fi
+	floor=$((3 + dsa_cnt))
+	[ "$floor" -lt 5 ] && floor=5
+	[ "$floor" -gt 12 ] && floor=12
+	printf '%s\n' "$floor"
 }
 
 detect_wan_devs() {
@@ -271,6 +315,7 @@ reset_all_qdma() {
 	local q=1
 	qdma_sch_write 2 "0 wrr 1000000"
 	qdma_sch_write 3 "0 wrr 1000000"
+	qdma_txq_write 0 "0 0 0 0 0 4 4"
 	while [ "$q" -le 31 ]; do
 		qdma_txq_write "$q" "0 0 0 0 0 4 4"
 		q=$((q + 1))
@@ -327,7 +372,7 @@ soc_supports_pce() {
 }
 
 clear_pce_cls() {
-	local idx=24
+	local idx=20
 	[ -w "$PCE_DIR/cls_entry" ] || return 0
 	while [ "$idx" -le 31 ]; do
 		debugfs_write "$PCE_DIR/cls_entry" "$idx"
@@ -345,19 +390,27 @@ program_pce_cls() {
 	fi
 	[ -w "$PCE_DIR/cls_entry" ] || return 0
 
-	# High CLS slots 24..31 avoid crypto-eip slots 1..23; explicit sport bitmaps never match lo/zt*
+	# High CLS slots 20..31 avoid crypto-eip slots 1..19; explicit sport bitmaps never match lo/zt*
 	# GDM1 (LAN, sport=0x2) -> PPE0 (fport=3, tport=0)
-	debugfs_write "$PCE_DIR/cls_entry" "24 sport 2 2 tag 3 1 l4_protocol ff 11 l4_valid 4 4 l4_dport ffff 35 fport 3 tport 0"
-	debugfs_write "$PCE_DIR/cls_entry" "25 sport 2 2 tag 3 1 l4_protocol ff 11 l4_valid 4 4 l4_dport ffff 7b fport 3 tport 0"
-	debugfs_write "$PCE_DIR/cls_entry" "26 sport 2 2 tag 3 1 l4_protocol ff 11 l4_valid 4 4 l4_dport ffff 1bb fport 3 tport 0"
-	debugfs_write "$PCE_DIR/cls_entry" "27 sport 2 2 tag 3 2 udplite_l4_hdr_nez 1 1 l4_valid 3 3 l4_data ffffffff 13426974 fport 3 tport 0"
+	debugfs_write "$PCE_DIR/cls_entry" "20 sport 2 2 tag 3 1 l4_protocol ff 11 l4_valid 4 4 l4_dport ffff 35 fport 3 tport 0"
+	debugfs_write "$PCE_DIR/cls_entry" "21 sport 2 2 tag 3 1 l4_protocol ff 11 l4_valid 4 4 l4_dport ffff 7b fport 3 tport 0"
+	debugfs_write "$PCE_DIR/cls_entry" "22 sport 2 2 tag 3 1 l4_protocol ff 11 l4_valid 4 4 l4_dport ffff 1bb fport 3 tport 0"
+	debugfs_write "$PCE_DIR/cls_entry" "23 sport 2 2 tag 3 2 udplite_l4_hdr_nez 1 1 l4_valid 3 3 l4_data ffffffff 13426974 fport 3 tport 0"
 
 	# GDM2 (Wired WAN, sport=0x4) -> PPE1 (fport=4, tport=0)
 	if [ "$wan_kind" != "cellular_5g" ]; then
-		debugfs_write "$PCE_DIR/cls_entry" "28 sport 4 4 tag 3 1 l4_protocol ff 11 l4_valid 4 4 l4_dport ffff 35 fport 4 tport 0"
-		debugfs_write "$PCE_DIR/cls_entry" "29 sport 4 4 tag 3 1 l4_protocol ff 11 l4_valid 4 4 l4_dport ffff 1bb fport 4 tport 0"
-		debugfs_write "$PCE_DIR/cls_entry" "30 sport 4 4 tag 3 2 udplite_l4_hdr_nez 1 1 l4_valid 3 3 l4_data ffffffff 13426974 fport 4 tport 0"
-		debugfs_write "$PCE_DIR/cls_entry" "31 sport 4 4 tag 3 1 l4_protocol ff 11 l4_valid 4 4 l4_dport ffff d96 fport 4 tport 0"
+		debugfs_write "$PCE_DIR/cls_entry" "24 sport 4 4 tag 3 1 l4_protocol ff 11 l4_valid 4 4 l4_dport ffff 35 fport 4 tport 0"
+		debugfs_write "$PCE_DIR/cls_entry" "25 sport 4 4 tag 3 1 l4_protocol ff 11 l4_valid 4 4 l4_dport ffff 1bb fport 4 tport 0"
+		debugfs_write "$PCE_DIR/cls_entry" "26 sport 4 4 tag 3 2 udplite_l4_hdr_nez 1 1 l4_valid 3 3 l4_data ffffffff 13426974 fport 4 tport 0"
+		debugfs_write "$PCE_DIR/cls_entry" "27 sport 4 4 tag 3 1 l4_protocol ff 11 l4_valid 4 4 l4_dport ffff d96 fport 4 tport 0"
+	fi
+
+	# GDM3 (10G SFP+ / eth2, sport=0x8000) -> PPE2 (fport=0xc, tport=0)
+	if [ -d "$SYS_NET/eth2" ]; then
+		debugfs_write "$PCE_DIR/cls_entry" "28 sport 8000 8000 tag 3 1 l4_protocol ff 11 l4_valid 4 4 l4_dport ffff 35 fport c tport 0"
+		debugfs_write "$PCE_DIR/cls_entry" "29 sport 8000 8000 tag 3 1 l4_protocol ff 11 l4_valid 4 4 l4_dport ffff 1bb fport c tport 0"
+		debugfs_write "$PCE_DIR/cls_entry" "30 sport 8000 8000 tag 3 2 udplite_l4_hdr_nez 1 1 l4_valid 3 3 l4_data ffffffff 13426974 fport c tport 0"
+		debugfs_write "$PCE_DIR/cls_entry" "31 sport 8000 8000 tag 3 1 l4_protocol ff 11 l4_valid 4 4 l4_dport ffff d96 fport c tport 0"
 	fi
 }
 
@@ -693,12 +746,13 @@ compute_qos_plan_from_slots() {
 
 compute_hw_sig() {
 	local mode="$1" wan_kind="$2" wan_devs="$3" lan_devs="$4" primary_wan="$5" qos_cmd="$6" eqos_rates="$7"
-	printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
+	local min_slot="${MTK_QOS_EQOS_MIN_SLOT:-$(detect_eqos_ul_floor)}"
+	printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
 		"$mode" "$wan_kind" "$wan_devs" "$lan_devs" "$primary_wan" \
 		"$CFG_DL" "$CFG_UL" "$CFG_SCH" "$CFG_OVERHEAD" \
 		"$CFG_SQM" "$CFG_EQOS" "$CFG_DPI" "$CFG_PCE" "$CFG_FAST_BIND" \
 		"$CFG_RT_PCT" "$CFG_VID_PCT" "$CFG_P2P_PCT" "$CFG_ACK_PRIO" \
-		"$CFG_CAKE_DS" "$CFG_CAKE_ACK" "${qos_cmd};${eqos_rates}"
+		"$CFG_CAKE_DS" "$CFG_CAKE_ACK" "$min_slot" "${qos_cmd};${eqos_rates}"
 }
 
 live_hw_matches() {
@@ -805,13 +859,14 @@ validate_config() {
 
 program_eqos_queues() {
 	local ul_eff="$1" dl_eff="$2" slots_tsv="${3:-$RUN_DIR/eqos_slots.tsv}"
+	local min_slot="${MTK_QOS_EQOS_MIN_SLOT:-$(detect_eqos_ul_floor)}"
 	local seen_ul=" " seen_dl=" " slot ul_r dl_r max_c ip mac cmt s cap_r
 
 	detect_soc_caps
 	if [ -r "$slots_tsv" ]; then
 		while IFS='|' read -r slot ul_r dl_r max_c ip mac cmt; do
 			is_uint "$slot" || continue
-			[ "$slot" -ge 1 ] && [ "$slot" -le 15 ] || continue
+			[ "$slot" -ge "$min_slot" ] && [ "$slot" -le 15 ] || continue
 			if is_uint "$ul_r" && [ "$ul_r" -gt 0 ]; then
 				if [ "$ul_r" -gt "$MTK_QOS_MAX_RATE_KBPS" ]; then
 					log_err "invalid per-host upload_kbps: $ul_r exceeds platform max $MTK_QOS_MAX_RATE_KBPS"
@@ -835,12 +890,17 @@ program_eqos_queues() {
 		done < "$slots_tsv"
 	fi
 
-	s=1
+	s="$min_slot"
 	while [ "$s" -le 15 ]; do
 		case "$seen_ul" in
 			*" $s "*) ;;
 			*) qdma_txq_write_required "$s" "0 0 0 0 0 4 4" || return 1 ;;
 		esac
+		s=$((s + 1))
+	done
+
+	s=1
+	while [ "$s" -le 15 ]; do
 		case "$seen_dl" in
 			*" $s "*) ;;
 			*) qdma_txq_write_required "$((32 + s))" "0 0 0 0 0 4 4" || return 1 ;;
@@ -918,6 +978,7 @@ render_nft_to_paths() {
 		connlimit_ok=1
 	fi
 	mtu_fix_val="$(detect_mtu_fix)"
+	local min_slot="${MTK_QOS_EQOS_MIN_SLOT:-$(detect_eqos_ul_floor)}"
 
 	"$UCODE_BIN" "$RENDER_UC" \
 		--uci-dir "$UCI_DIR" \
@@ -928,7 +989,8 @@ render_nft_to_paths() {
 		--wan-devs "$wan_csv" \
 		--lan-devs "$lan_csv" \
 		--with-connlimit "$connlimit_ok" \
-		--mtu-fix "$mtu_fix_val" || return 1
+		--mtu-fix "$mtu_fix_val" \
+		--eqos-min-slot "$min_slot" || return 1
 }
 
 apply_nft_from_tmp() {
@@ -1130,6 +1192,7 @@ do_start_impl() {
 	hook_on="$(read_hook_toggle)"
 
 	"$SYSCTL_BIN" -qw net.netfilter.nf_conntrack_tcp_be_liberal=1 2>/dev/null || true
+	MTK_QOS_EQOS_MIN_SLOT="$(detect_eqos_ul_floor)"
 
 	render_nft_to_paths "$wan_csv" "$lan_csv" "$tmp_nft" "$tmp_slots" || {
 		rm -f "$tmp_nft" "$tmp_slots"
@@ -1297,6 +1360,8 @@ do_sync() {
 		return $?
 	fi
 
+	MTK_QOS_EQOS_MIN_SLOT="$(detect_eqos_ul_floor)"
+
 	render_nft_to_paths "$wan_csv" "$lan_csv" "$tmp_nft" "$tmp_slots" || {
 		rm -f "$tmp_nft" "$tmp_slots"
 		write_last_apply "failed"
@@ -1336,7 +1401,8 @@ read_sch_summary() {
 }
 
 sum_all_qdma_queues() {
-	local q=1 path
+	local q=1 path eqos_min
+	eqos_min="${MTK_QOS_EQOS_MIN_SLOT:-$(detect_eqos_ul_floor)}"
 	set --
 	while [ "$q" -le 63 ]; do
 		if [ "$q" -ne 32 ]; then
@@ -1349,7 +1415,7 @@ sum_all_qdma_queues() {
 		printf '0,0 0,0 0,0 0,0 0,0 0,0 0,0 0,0 0,0 0,0\n'
 		return 0
 	fi
-	awk -F': ' '
+	awk -F': ' -v eqos_min="$eqos_min" '
 		BEGIN {
 			for (i = 1; i <= 10; i++) {
 				pkt[i] = 0
@@ -1361,7 +1427,7 @@ sum_all_qdma_queues() {
 			sub(/^.*qdma_txq/, "", fn)
 			qid = (fn ~ /^[0-9]+$/) ? (fn + 0) : -1
 			grp = 0
-			if (qid >= 1 && qid <= 15) grp = 1
+			if (qid >= eqos_min && qid <= 15) grp = 1
 			else if (qid == 16) grp = 2
 			else if (qid >= 17 && qid <= 29) grp = 3
 			else if (qid == 30) grp = 4
@@ -1518,7 +1584,7 @@ do_status() {
 	[ -r "$QDMA_DIR/qdma_sch3" ] && printf -- '--- qdma_sch3 ---\n' && cat "$QDMA_DIR/qdma_sch3"
 	[ -r "$HNAT_DIR/sqm_toggle" ] && printf -- '--- sqm_toggle ---\n' && cat "$HNAT_DIR/sqm_toggle"
 	[ -r "$HNAT_DIR/qos_dpi" ] && printf -- '--- qos_dpi ---\n' && cat "$HNAT_DIR/qos_dpi"
-	[ -r "$PCE_DIR/cls_entry" ] && printf -- '--- pce cls_entry (24..31) ---\n' && grep -A 3 -E '^CLS Entry(2[4-9]|3[01])' "$PCE_DIR/cls_entry"
+	[ -r "$PCE_DIR/cls_entry" ] && printf -- '--- pce cls_entry (20..31) ---\n' && grep -A 3 -E '^CLS Entry(2[0-9]|3[01])' "$PCE_DIR/cls_entry"
 }
 
 with_hnat_lock() {

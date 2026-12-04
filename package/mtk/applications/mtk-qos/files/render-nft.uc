@@ -10,7 +10,7 @@ import * as uci from 'uci';
 function usage() {
 	warn('Usage: render-nft.uc [--uci-dir DIR] [--leases PATH] [--arp PATH] ' +
 	     '[--out-nft PATH] [--out-slots PATH] [--wan-devs CSV] [--lan-devs CSV] ' +
-	     '[--with-connlimit 0|1] [--mtu-fix 0|1]\n');
+	     '[--with-connlimit 0|1] [--mtu-fix 0|1] [--eqos-min-slot N]\n');
 	exit(1);
 }
 
@@ -24,6 +24,7 @@ let opts = {
 	lan_devs: 'br-lan,eth0',
 	with_connlimit: fs.access('/sys/module/nft_connlimit') ? 1 : 0,
 	mtu_fix: 0,
+	eqos_min_slot: 5,
 };
 
 for (let i = 0; i < length(ARGV); i++) {
@@ -38,8 +39,14 @@ for (let i = 0; i < length(ARGV); i++) {
 	else if (a == '--lan-devs' && v != null) { opts.lan_devs = v; i++; }
 	else if (a == '--with-connlimit' && v != null) { opts.with_connlimit = int(v); i++; }
 	else if (a == '--mtu-fix' && v != null) { opts.mtu_fix = int(v); i++; }
+	else if (a == '--eqos-min-slot' && v != null) { opts.eqos_min_slot = int(v); i++; }
 	else usage();
 }
+
+if (opts.eqos_min_slot < 1)
+	opts.eqos_min_slot = 1;
+else if (opts.eqos_min_slot > 15)
+	opts.eqos_min_slot = 15;
 
 function split_csv(s) {
 	let seen = {};
@@ -147,7 +154,7 @@ if (length(lan_devs) == 0)
 
 let maps = load_mac_ip_maps();
 let slots = [];
-let slot_id = 1;
+let slot_id = opts.eqos_min_slot;
 
 if (global_enabled && eqos_enabled) {
 	ctx.foreach('mtk_qos', 'device', function(s) {
@@ -209,6 +216,8 @@ if (opts.mtu_fix == 1) {
 for (let rule in slots) {
 	let ul_mark = rule.slot;
 	let dl_mark = 32 + rule.slot;
+	let ul_tag = sprintf('0x%x', 0x04000000 | (ul_mark << 20));
+	let dl_tag = sprintf('0x%x', 0x04000000 | (dl_mark << 20));
 
 	if (rule.max_conn > 0 && opts.with_connlimit == 1) {
 		if (rule.mac != '') {
@@ -222,23 +231,23 @@ for (let rule in slots) {
 
 	if (rule.ul_kbps > 0) {
 		if (is_ipv4(rule.ip))
-			push(lines, `\t\tiifname ${lan_expr} oifname ${wan_expr} ip saddr ${rule.ip} meta mark set ${ul_mark} comment "mtk-qos eqos ul ip slot ${rule.slot}"`);
+			push(lines, `\t\tiifname ${lan_expr} oifname ${wan_expr} ip saddr ${rule.ip} meta mark set meta mark & 0xf80fffff | ${ul_tag} comment "mtk-qos eqos ul ip slot ${rule.slot}"`);
 		else if (is_ipv6(rule.ip))
-			push(lines, `\t\tiifname ${lan_expr} oifname ${wan_expr} ip6 saddr ${rule.ip} meta mark set ${ul_mark} comment "mtk-qos eqos ul ip6 slot ${rule.slot}"`);
+			push(lines, `\t\tiifname ${lan_expr} oifname ${wan_expr} ip6 saddr ${rule.ip} meta mark set meta mark & 0xf80fffff | ${ul_tag} comment "mtk-qos eqos ul ip6 slot ${rule.slot}"`);
 		if (rule.mac != '')
-			push(lines, `\t\tiifname ${lan_expr} oifname ${wan_expr} ether saddr ${rule.mac} meta mark set ${ul_mark} comment "mtk-qos eqos ul mac slot ${rule.slot}"`);
+			push(lines, `\t\tiifname ${lan_expr} oifname ${wan_expr} ether saddr ${rule.mac} meta mark set meta mark & 0xf80fffff | ${ul_tag} comment "mtk-qos eqos ul mac slot ${rule.slot}"`);
 	}
 
 	if (rule.dl_kbps > 0) {
 		if (is_ipv4(rule.ip))
-			push(lines, `\t\tiifname ${wan_expr} oifname ${lan_expr} ip daddr ${rule.ip} meta mark set ${dl_mark} comment "mtk-qos eqos dl ip slot ${rule.slot}"`);
+			push(lines, `\t\tiifname ${wan_expr} oifname ${lan_expr} ip daddr ${rule.ip} meta mark set meta mark & 0xf80fffff | ${dl_tag} comment "mtk-qos eqos dl ip slot ${rule.slot}"`);
 		else if (is_ipv6(rule.ip))
-			push(lines, `\t\tiifname ${wan_expr} oifname ${lan_expr} ip6 daddr ${rule.ip} meta mark set ${dl_mark} comment "mtk-qos eqos dl ip6 slot ${rule.slot}"`);
+			push(lines, `\t\tiifname ${wan_expr} oifname ${lan_expr} ip6 daddr ${rule.ip} meta mark set meta mark & 0xf80fffff | ${dl_tag} comment "mtk-qos eqos dl ip6 slot ${rule.slot}"`);
 	}
 }
 
 if (has_mac_dl)
-	push(lines, `\t\tiifname ${wan_expr} oifname ${lan_expr} meta nfproto ipv6 meta mark 0 meta mark set 0x8000 comment "mtk-qos eqos dl6 tag"`);
+	push(lines, `\t\tiifname ${wan_expr} oifname ${lan_expr} meta nfproto ipv6 meta mark & 0x04008000 == 0 meta mark set meta mark | 0x8000 comment "mtk-qos eqos dl6 tag"`);
 
 push(lines, '\t}');
 push(lines, '}');
@@ -247,14 +256,15 @@ if (has_mac_dl) {
 	push(lines, 'table bridge mtk_qos {');
 	push(lines, '\tchain output {');
 	push(lines, '\t\ttype filter hook output priority 200; policy accept;');
-	push(lines, '\t\tmeta mark != 0x8000 return');
+	push(lines, '\t\tmeta mark & 0x8000 == 0 return');
 	for (let rule in slots) {
 		if (rule.dl_kbps > 0 && rule.mac != '') {
 			let dl_mark = 32 + rule.slot;
-			push(lines, `\t\tether type ip6 ether daddr ${rule.mac} meta mark set ${dl_mark} return comment "mtk-qos eqos dl6 mac slot ${rule.slot}"`);
+			let dl_tag = sprintf('0x%x', 0x04000000 | (dl_mark << 20));
+			push(lines, `\t\tether type ip6 ether daddr ${rule.mac} meta mark set meta mark & 0xf80f7fff | ${dl_tag} return comment "mtk-qos eqos dl6 mac slot ${rule.slot}"`);
 		}
 	}
-	push(lines, '\t\tmeta mark 0x8000 meta mark set 0 comment "mtk-qos eqos dl6 clear"');
+	push(lines, '\t\tmeta mark & 0x8000 != 0 meta mark set meta mark & 0xffff7fff comment "mtk-qos eqos dl6 clear"');
 	push(lines, '\t}');
 	push(lines, '}');
 }
