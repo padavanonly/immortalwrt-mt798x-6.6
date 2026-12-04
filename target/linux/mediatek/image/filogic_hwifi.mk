@@ -124,7 +124,7 @@ define Device/bananapi_bpi-r4-lite
   DEVICE_DTC_FLAGS := --pad 4096
   DEVICE_DTS_LOADADDR := 0x4ff00000
   DEVICE_PACKAGES := \
-  mt798x-2p5g-phy-firmware-internal kmod-sfp blkid \
+  mt798x-2p5g-phy-firmware-internal kmod-gpio-pca953x kmod-sfp blkid \
   kmod-i2c-mux-pca954x kmod-eeprom-at24 kmod-rtc-pcf8563 \
   kmod-usb3 kmod-hwmon-pwmfan luci-app-fancontrol
   KERNEL_LOADADDR := 0x40000000

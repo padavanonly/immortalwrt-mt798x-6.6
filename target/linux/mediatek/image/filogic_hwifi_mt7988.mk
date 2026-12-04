@@ -117,7 +117,8 @@ define Device/bananapi_bpi-r4-pro-common
   DEVICE_DTS_LOADADDR := 0x45f00000
   DEVICE_DTS_OVERLAY:= mt7988a-bananapi-bpi-r4-emmc mt7988a-bananapi-bpi-r4-rtc mt7988a-bananapi-bpi-r4-sd mt7988a-bananapi-bpi-r4-wifi-mt7996a
   DEVICE_DTC_FLAGS := --pad 4096
-  DEVICE_PACKAGES := kmod-hwmon-pwmfan kmod-i2c-mux-pca954x kmod-eeprom-at24 $(MTK_WIFI7_MT7990_BE19000_PKGS) \
+  DEVICE_PACKAGES := kmod-hwmon-pwmfan kmod-hwmon-ina2xx kmod-gpio-pca953x kmod-i2c-mux-pca954x kmod-eeprom-at24 \
+		     kmod-phy-aeonsemi-as21xxx $(MTK_WIFI7_MT7990_BE19000_PKGS) \
 		     kmod-rtc-pcf8563 kmod-sfp kmod-usb3 e2fsprogs f2fsck mkf2fs mt7988-wo-firmware luci-app-fancontrol
   IMAGES := sysupgrade.itb
   KERNEL_LOADADDR := 0x46000000
@@ -161,7 +162,7 @@ define Device/mediatek_mt7988a-rfb
   DEVICE_DTS_DIR := $(DTS_DIR)/
   DEVICE_DTC_FLAGS := --pad 4096
   DEVICE_DTS_LOADADDR := 0x45f00000
-  DEVICE_PACKAGES := mt798x-2p5g-phy-firmware-internal kmod-phy-aquantia kmod-sfp blkid
+  DEVICE_PACKAGES := mt798x-2p5g-phy-firmware-internal kmod-phy-aquantia kmod-phy-aeonsemi-as21xxx kmod-sfp blkid
   KERNEL_LOADADDR := 0x46000000
   KERNEL := kernel-bin | gzip
   KERNEL_INITRAMFS := kernel-bin | lzma | secure-boot-initramfs | \

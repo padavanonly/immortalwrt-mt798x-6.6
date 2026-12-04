@@ -143,3 +143,18 @@ define KernelPackage/phy-airoha-en8801sc/description
 endef
 
 $(eval $(call KernelPackage,phy-airoha-en8801sc))
+
+define KernelPackage/phy-aeonsemi-as21xxx
+  SUBMENU:=$(NETWORK_DEVICES_MENU)
+  TITLE:=Aeonsemi AS21xxx / Airoha AN8831X 10G Ethernet PHY driver
+  DEPENDS:=@(TARGET_mediatek_filogic||TARGET_mediatek_filogic_mtwifi||TARGET_mediatek_filogic_hwifi||TARGET_mediatek_filogic_hwifi_a73) +kmod-libphy +as21xxx-firmware
+  KCONFIG:=CONFIG_AS21XXX_PHY
+  FILES:=$(LINUX_DIR)/drivers/net/phy/as21xxx/aeon_as21xxx.ko
+  AUTOLOAD:=$(call AutoLoad,20,aeon_as21xxx,1)
+endef
+
+define KernelPackage/phy-aeonsemi-as21xxx/description
+  Kernel module for Aeonsemi AS21xxx and Airoha AN8831X 10G Ethernet PHYs
+endef
+
+$(eval $(call KernelPackage,phy-aeonsemi-as21xxx))
