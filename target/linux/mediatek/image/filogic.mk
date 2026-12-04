@@ -378,7 +378,7 @@ define Device/bananapi_bpi-r3
   DEVICE_DTS_DIR := $(DTS_DIR)/
   DEVICE_DTS_LOADADDR := 0x43f00000
   DEVICE_PACKAGES := kmod-hwmon-pwmfan kmod-i2c-gpio kmod-mt7915e kmod-mt7986-firmware kmod-sfp \
-		     kmod-usb3 f2fsck mkf2fs mt7986-wo-firmware automount luci-app-fancontrol
+		     kmod-usb3 f2fsck mkf2fs mt7986-wo-firmware automount luci-app-fancontrol luci-app-sfp-info
   IMAGES := sysupgrade.itb
   KERNEL_LOADADDR := 0x44000000
   KERNEL_INITRAMFS_SUFFIX := -recovery.itb
@@ -477,7 +477,7 @@ define Device/bananapi_bpi-r4-common
   DEVICE_DTS_OVERLAY:= mt7988a-bananapi-bpi-r4-emmc mt7988a-bananapi-bpi-r4-rtc mt7988a-bananapi-bpi-r4-sd mt7988a-bananapi-bpi-r4-wifi-mt7996a
   DEVICE_DTC_FLAGS := --pad 4096
   DEVICE_PACKAGES := kmod-hwmon-pwmfan kmod-i2c-mux-pca954x kmod-eeprom-at24 kmod-mt7996-firmware kmod-mt7996-233-firmware \
-		     kmod-rtc-pcf8563 kmod-sfp kmod-usb3 e2fsprogs f2fsck mkf2fs mt7988-wo-firmware luci-app-fancontrol
+		     kmod-rtc-pcf8563 kmod-sfp kmod-usb3 e2fsprogs f2fsck mkf2fs mt7988-wo-firmware luci-app-fancontrol luci-app-sfp-info
   IMAGES := sysupgrade.itb
   KERNEL_LOADADDR := 0x46000000
   KERNEL_INITRAMFS_SUFFIX := -recovery.itb
@@ -3281,7 +3281,7 @@ define Device/bananapi_bpi-r4-lite
   DEVICE_PACKAGES := \
   mt798x-2p5g-phy-firmware-internal kmod-sfp blkid \
   kmod-i2c-mux-pca954x kmod-eeprom-at24 kmod-rtc-pcf8563 \
-  kmod-usb3 kmod-hwmon-pwmfan luci-app-fancontrol
+  kmod-usb3 kmod-hwmon-pwmfan luci-app-fancontrol luci-app-sfp-info
   KERNEL_LOADADDR := 0x40000000
   KERNEL := kernel-bin | gzip
   KERNEL_INITRAMFS := kernel-bin | lzma | \
