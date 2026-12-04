@@ -433,10 +433,10 @@ static int rtl8261x_get_rate_matching(struct phy_device *phydev,
 	(void)phydev;
 
 	switch (iface) {
-	case PHY_INTERFACE_MODE_NA:
-	case PHY_INTERFACE_MODE_USXGMII:
 	case PHY_INTERFACE_MODE_10GBASER:
 		return RATE_MATCH_PAUSE;
+	case PHY_INTERFACE_MODE_NA:
+	case PHY_INTERFACE_MODE_USXGMII:
 	default:
 		return RATE_MATCH_NONE;
 	}

@@ -123,8 +123,9 @@ int rtl8261x_led_hw_control_set(struct phy_device *phydev, u8 index,
 	if (ret < 0)
 		return ret;
 
+	/* Hardware 0xd044 polarity bit: 0 = active-high, 1 = active-low */
 	ecr_val = BIT(index + 4);
-	if (!(priv && (priv->led_active_low & BIT(index))))
+	if (priv && (priv->led_active_low & BIT(index)))
 		ecr_val |= BIT(index);
 
 	return phy_modify_mmd(phydev, MDIO_MMD_VEND2,
@@ -188,14 +189,14 @@ int rtl8261x_led_polarity_set(struct phy_device *phydev, int index,
 
 	if (active_low) {
 		priv->led_active_low |= BIT(index);
-		return phy_clear_bits_mmd(phydev, MDIO_MMD_VEND2,
-					  RTL8261C_LED_POLARITY_SELECT,
-					  BIT(index));
+		return phy_set_bits_mmd(phydev, MDIO_MMD_VEND2,
+					RTL8261C_LED_POLARITY_SELECT,
+					BIT(index));
 	}
 
 	priv->led_active_low &= ~BIT(index);
-	return phy_set_bits_mmd(phydev, MDIO_MMD_VEND2,
-				RTL8261C_LED_POLARITY_SELECT,
-				BIT(index));
+	return phy_clear_bits_mmd(phydev, MDIO_MMD_VEND2,
+				  RTL8261C_LED_POLARITY_SELECT,
+				  BIT(index));
 }
 #endif /* CONFIG_PHYLIB_LEDS */
