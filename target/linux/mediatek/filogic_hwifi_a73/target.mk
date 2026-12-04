@@ -5,7 +5,7 @@ CPU_TYPE:=generic
 CPU_SUBTYPE:=cortex-a73
 ARCH_PACKAGES:=aarch64_cortex-a53
 CFLAGS:=-O2 -pipe -march=armv8-a+crypto+crc -mtune=cortex-a73 --param=l1-cache-size=64 --param=l1-cache-line-size=64 --param=l2-cache-size=1024 -mno-outline-atomics -mno-fix-cortex-a53-835769 -mno-fix-cortex-a53-843419 -falign-functions=16:12 -falign-loops=8:4
-DEFAULT_PACKAGES += fitblk kmod-crypto-hw-safexcel kmod-crypto-user kmod-cryptodev libopenssl-devcrypto kmod-mediatek_hnat wireless-regdb uboot-envtools kmod-mt798x-2p5g-phy mtkhqos_util crash-diag luci-app-crash-diag
+DEFAULT_PACKAGES += fitblk kmod-crypto-hw-safexcel kmod-crypto-user kmod-cryptodev libopenssl-devcrypto kmod-mediatek_hnat wireless-regdb uboot-envtools kmod-mt798x-2p5g-phy mtkhqos_util autocore-arm crash-diag luci-app-crash-diag
 KERNELNAME:=Image dtbs
 
 define Target/Description
