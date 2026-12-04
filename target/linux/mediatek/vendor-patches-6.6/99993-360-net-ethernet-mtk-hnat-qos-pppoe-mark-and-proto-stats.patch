@@ -1,0 +1,315 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk_hnat: isolate QoS mark, handle PPPoE UL path, and export protocol stats
+
+1. Isolate HQoS/EQoS QID encoding into tagged skb->mark bits [26|25:20] with
+   backwards-compatible legacy 1..63 acceptance and explicit MTK_HNAT_PPD_MARK
+   (0x78681415) isolation so OpenClash/mwan3/PPD marks are never truncated to
+   random QDMA queues, misread as QID 40, or corrupted on EXT DL.
+2. Update all remaining kernel QID readers/clearers in mtk_tx_map(),
+   do_hnat_ext_to_ge2(), do_hnat_ge_to_ext(), MAP-E HQoS, and
+   hnat_multitier_defer_sw_admit().
+3. Recognize DEV_PATH_PPPOE hw_path flags in hnat_qos_is_wan_egress_path() and
+   hnat_qos_want_hqos() so dual-WAN pppoe-wan2 on eth2.999 participates in UL SQM.
+4. Accumulate bound TCP/UDP/Other/Total entry counts inside hnat_stats_read() in
+   the existing single-pass scan of foe_table_cpu[].
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff -uNr a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c	2026-12-03 21:59:37.386631421 +0800
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c	2026-12-03 22:00:43.236191995 +0800
+@@ -2037,13 +2037,14 @@
+ 	int i, n_desc = 1;
+ 	int queue = skb_get_queue_mapping(skb);
+ 	u16 dma_qid = queue;
++	u32 mark_qid = mtk_qos_extract_mark_qid(skb->mark);
+ 	int k = 0;
+ 	bool ext_ppe = txd_info.ext_ppe;
+ 
+-	if (mtk_is_netsys_v2_or_greater(eth) && skb->mark > 0 &&
+-	    skb->mark < MTK_QDMA_HW_MAX_QUEUES &&
+-	    (ext_ppe || skb->mark >= 32)) {
+-		dma_qid = skb->mark;
++	if (mtk_is_netsys_v2_or_greater(eth) && mark_qid > 0 &&
++	    mark_qid < MTK_QDMA_HW_MAX_QUEUES &&
++	    (ext_ppe || mark_qid >= 32)) {
++		dma_qid = mark_qid;
+ 		txd_info.qid = dma_qid;
+ 	}
+ 
+@@ -7822,9 +7823,10 @@
+ 	struct mtk_eth *eth = mac->hw;
+ 	unsigned int queue = 0;
+ 	unsigned int dp_index = skb_get_queue_mapping(skb);
++	u32 mark_qid = mtk_qos_extract_mark_qid(skb->mark);
+ 
+-	if (skb->mark > 0 && skb->mark < dev->num_tx_queues)
+-		return skb->mark;
++	if (mark_qid > 0 && mark_qid < dev->num_tx_queues)
++		return mark_qid;
+ 
+ 	if (netdev_uses_dsa(dev) && mac->id < MTK_MAX_DEVS &&
+ 	    dp_index < ARRAY_SIZE(mac->dsa_user_idx))
+diff -uNr a/drivers/net/ethernet/mediatek/mtk_eth_soc.h b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h	2026-12-03 21:59:37.388454876 +0800
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h	2026-12-03 22:00:39.600188794 +0800
+@@ -31,6 +31,49 @@
+ #define MTK_QDMA_NUM_QUEUES	32
+ #define MTK_QDMA_HW_MAX_QUEUES	64
+ #define MTK_QDMA_QUEUE_MASK	(MTK_QDMA_NUM_QUEUES - 1)
++#define MTK_HNAT_PPD_MARK	0x78681415U
++#define MTK_QOS_MARK_VALID	BIT(26)
++#define MTK_QOS_MARK_SHIFT	20
++#define MTK_QOS_MARK_QID_MASK	GENMASK(25, 20)
++#define MTK_QOS_MARK_FIELD_MASK	(MTK_QOS_MARK_VALID | MTK_QOS_MARK_QID_MASK)
++
++static inline u32 mtk_qos_extract_mark_qid(u32 mark)
++{
++	if (unlikely(mark == MTK_HNAT_PPD_MARK))
++		return 0;
++
++	if (mark & MTK_QOS_MARK_VALID)
++		return (mark & MTK_QOS_MARK_QID_MASK) >> MTK_QOS_MARK_SHIFT;
++
++	if (mark > 0 && mark <= 63)
++		return mark;
++
++	return 0;
++}
++
++static inline u32 mtk_qos_encode_mark(u32 mark, u32 qid)
++{
++	if (unlikely(mark == MTK_HNAT_PPD_MARK))
++		mark = 0;
++
++	return (mark & ~MTK_QOS_MARK_FIELD_MASK) |
++	       MTK_QOS_MARK_VALID |
++	       ((qid & 0x3fU) << MTK_QOS_MARK_SHIFT);
++}
++
++static inline u32 mtk_qos_clear_mark(u32 mark)
++{
++	if (unlikely(mark == MTK_HNAT_PPD_MARK))
++		return mark;
++
++	if (mark & MTK_QOS_MARK_VALID)
++		return mark & ~MTK_QOS_MARK_FIELD_MASK;
++
++	if (mark >= 1 && mark <= 63)
++		return 0;
++
++	return mark;
++}
+ #define MTK_QDMA_PAGE_SIZE	2048
+ #define MTK_MAX_RX_LENGTH	1536
+ #define MTK_MAX_RX_LENGTH_2K	2048
+diff -uNr a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c	2026-12-03 21:59:37.389295598 +0800
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c	2026-12-03 22:00:04.208921705 +0800
+@@ -2004,6 +2004,7 @@
+ {
+ 	struct mtk_hnat *h = hnat_priv;
+ 	struct foe_entry *entry, *end;
++	int tcp_cnt = 0, udp_cnt = 0, other_cnt = 0, total_cnt = 0;
+ 	int cnt, i;
+ 
+ 	seq_printf(m, "PPE_NUM=%d\n", CFG_PPE_NUM);
+@@ -2013,14 +2014,31 @@
+ 		entry = h->foe_table_cpu[i];
+ 		end = h->foe_table_cpu[i] + hnat_priv->foe_etry_num;
+ 		while (entry < end) {
+-			if (entry->bfib1.state == dbg_entry_state)
++			if (entry->bfib1.state == dbg_entry_state) {
+ 				cnt++;
++				if (IS_IPV4_HNAPT(entry) ||
++				    IS_IPV6_5T_ROUTE(entry) ||
++				    IS_IPV6_HNAPT(entry)) {
++					if (entry->bfib1.udp)
++						udp_cnt++;
++					else
++						tcp_cnt++;
++				} else {
++					other_cnt++;
++				}
++			}
+ 			entry++;
+ 		}
++		total_cnt += cnt;
+ 		seq_printf(m, "ALL_PPE%d=%d\n", i, hnat_priv->foe_etry_num);
+ 		seq_printf(m, "BIND_PPE%d=%d\n", i, cnt);
+ 	}
+ 
++	seq_printf(m, "BIND_TCP=%d\n", tcp_cnt);
++	seq_printf(m, "BIND_UDP=%d\n", udp_cnt);
++	seq_printf(m, "BIND_OTHER=%d\n", other_cnt);
++	seq_printf(m, "BIND_TOTAL=%d\n", total_cnt);
++
+ 	return 0;
+ }
+ 
+diff -uNr a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c	2026-12-03 21:59:37.390352342 +0800
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c	2026-12-03 22:00:58.112205129 +0800
+@@ -1318,13 +1318,21 @@
+ 			hnat_priv->data->version == MTK_HNAT_V3));
+ }
+ 
++static inline bool hnat_qos_is_wan_egress_path(const struct net_device *dev,
++					       const struct flow_offload_hw_path *hw_path)
++{
++	return hnat_qos_is_wan_egress(dev) ||
++	       (hw_path && (hw_path->flags & BIT(DEV_PATH_PPPOE)));
++}
++
+ static inline bool hnat_qos_is_wan_ingress(const struct sk_buff *skb)
+ {
+ 	return skb && (FROM_GE_WAN(skb) || FROM_GE_VIRTUAL(skb) || FROM_EXT(skb));
+ }
+ 
+ static inline bool hnat_qos_want_hqos(const struct net_device *dev,
+-				      const struct sk_buff *skb, u32 qid)
++				      const struct sk_buff *skb, u32 qid,
++				      const struct flow_offload_hw_path *hw_path)
+ {
+ 	if (IS_PPPQ_MODE)
+ 		return IS_PPPQ_PATH(dev, skb) || qid >= MAX_PPPQ_PORT_NUM;
+@@ -1335,7 +1343,7 @@
+ 		return false;
+ 	if (qid != 0)
+ 		return true;
+-	return (IS_HQOS_UL_MODE && hnat_qos_is_wan_egress(dev)) ||
++	return (IS_HQOS_UL_MODE && hnat_qos_is_wan_egress_path(dev, hw_path)) ||
+ 	       (IS_HQOS_DL_MODE && IS_LAN_GRP(dev) && hnat_qos_is_wan_ingress(skb));
+ }
+ 
+@@ -1998,13 +2006,14 @@
+ 	/* set where we come from */
+ 	__vlan_hwaccel_put_tag(skb, htons(ETH_P_8021Q),
+ 			       VLAN_CFI_MASK | (ext_idx & VLAN_VID_MASK));
+-	if (IS_HQOS_DL_MODE && !(skb->mark & MTK_QDMA_TX_MASK)) {
++	if (IS_HQOS_DL_MODE && !mtk_qos_extract_mark_qid(skb->mark)) {
+ 		u32 dl_qid = hnat_ext_dl_qid_lookup_skb(skb);
+ 
+ 		if (dl_qid >= 33 && dl_qid <= 63)
+-			skb->mark = dl_qid;
++			skb->mark = mtk_qos_encode_mark(skb->mark, dl_qid);
+ 		else if (sqm_toggle)
+-			skb->mark = hnat_qos_classify_skb(skb, true, true, 0);
++			skb->mark = mtk_qos_encode_mark(skb->mark,
++							hnat_qos_classify_skb(skb, true, true, 0));
+ 	}
+ 	skb->dev = ppdev;
+ 	dev_queue_xmit(skb);
+@@ -2044,11 +2053,16 @@
+ 		if (IS_BOND(dev) && skb_hnat_is_hashed(skb))
+ 			skb_set_hash(skb, skb_hnat_entry(skb) >> 1, PKT_HASH_TYPE_L4);
+ 
+-		if (dev == READ_ONCE(ppd_dev))
+-			skb->mark = 0x78681415;
+-		else if (unlikely(skb->mark == 0x78681415) ||
+-			 (qos_toggle && skb->mark >= 33 && skb->mark <= 63))
++		if (dev == READ_ONCE(ppd_dev)) {
++			skb->mark = MTK_HNAT_PPD_MARK;
++		} else if (unlikely(skb->mark == MTK_HNAT_PPD_MARK)) {
+ 			skb->mark = 0;
++		} else if (qos_toggle) {
++			u32 dl_qid = mtk_qos_extract_mark_qid(skb->mark);
++
++			if (dl_qid >= 33 && dl_qid <= 63)
++				skb->mark = mtk_qos_clear_mark(skb->mark);
++		}
+ 
+ 		set_from_extge(skb);
+ 		if (hnat_dev_is_rawip_ext(dev)) {
+@@ -2247,8 +2261,8 @@
+ 			}
+ 			return -1;
+ 		}
+-		if (qos_toggle && skb->mark >= 1 && skb->mark <= 63)
+-			skb->mark = 0;
++		if (qos_toggle)
++			skb->mark = mtk_qos_clear_mark(skb->mark);
+ 		skb->protocol = proto;
+ 		skb->dev = dev;
+ 		dev_queue_xmit(skb);
+@@ -2265,8 +2279,8 @@
+ 		return -1;
+ 	}
+ 
+-	if (qos_toggle && skb->mark >= 1 && skb->mark <= 63)
+-		skb->mark = 0;
++	if (qos_toggle)
++		skb->mark = mtk_qos_clear_mark(skb->mark);
+ 
+ 	skb->dev = dev;
+ 	skb_set_network_header(skb, 0);
+@@ -4298,12 +4312,14 @@
+ 				entry.ipv4_hnapt.etype = htons(ETH_P_IP);
+ 
+ 				if (IS_HQOS_MODE) {
++					u32 mark_qid = mtk_qos_extract_mark_qid(skb->mark);
++
+ 					entry.ipv4_hnapt.iblk2.qid =
+ 						(hnat_priv->data->version ==
+ 						 MTK_HNAT_V2 ||
+ 						 hnat_priv->data->version ==
+ 						 MTK_HNAT_V3) ?
+-						 skb->mark & 0x7f : skb->mark & 0xf;
++						 mark_qid & 0x7f : mark_qid & 0xf;
+ #if defined(CONFIG_MEDIATEK_NETSYS_V3)
+ 					if ((IS_HQOS_UL_MODE && IS_WAN(dev)) ||
+ 					    (IS_HQOS_DL_MODE &&
+@@ -4466,7 +4482,7 @@
+  		return 0;
+  	}
+ 	{
+-		u32 mark_qid = skb->mark & MTK_QDMA_TX_MASK;
++		u32 mark_qid = mtk_qos_extract_mark_qid(skb->mark);
+ 
+ 		if (IS_HQOS_MODE && mark_qid) {
+ 			qid = mark_qid;
+@@ -4478,7 +4494,7 @@
+ 		} else if (IS_PPPQ_MODE && IS_PPPQ_PATH(dev, skb)) {
+ 			qid = port_id & MTK_QDMA_TX_MASK;
+ 		} else if (sqm_toggle && IS_HQOS_MODE) {
+-			if (IS_HQOS_UL_MODE && hnat_qos_is_wan_egress(dev))
++			if (IS_HQOS_UL_MODE && hnat_qos_is_wan_egress_path(dev, hw_path))
+ 				qid = hnat_qos_classify_skb(skb, false, false,
+ 							    skb_hnat_entry(skb));
+ 			else if (IS_HQOS_DL_MODE && IS_LAN_GRP(dev) &&
+@@ -4580,7 +4596,7 @@
+ 				entry.ipv4_hnapt.tport_id = 0;
+ #endif
+ 			} else {
+-				bool want = hnat_qos_want_hqos(dev, skb, qid);
++				bool want = hnat_qos_want_hqos(dev, skb, qid, hw_path);
+ #if defined(CONFIG_MEDIATEK_NETSYS_V3)
+ 				entry.ipv4_hnapt.tport_id = want ? 1 : 0;
+ #endif
+@@ -4635,7 +4651,7 @@
+ 				}
+ #endif
+ 			} else {
+-				bool want = hnat_qos_want_hqos(dev, skb, qid);
++				bool want = hnat_qos_want_hqos(dev, skb, qid, hw_path);
+ #if defined(CONFIG_MEDIATEK_NETSYS_V3)
+ 				switch (entry.bfib1.pkt_type) {
+ 				case IPV4_MAP_E:
+@@ -4828,7 +4844,7 @@
+ 	}
+ 
+ 	{
+-		u32 wed_qid = IS_HQOS_MODE ? (skb->mark & MTK_QDMA_TX_MASK) : 0;
++		u32 wed_qid = IS_HQOS_MODE ? mtk_qos_extract_mark_qid(skb->mark) : 0;
+ 		bool use_wed_hqos = false;
+ 
+ 		if (wed_qid >= 33 && wed_qid <= 47)
+@@ -6552,7 +6568,7 @@
+ 	if (skb->mark == HNAT_EXCEPTION_TAG)
+ 		return true;
+ 
+-	if (qos_toggle && skb->mark >= 1 && skb->mark <= 63)
++	if (qos_toggle && mtk_qos_extract_mark_qid(skb->mark))
+ 		return true;
+ 
+ 	if (hnat_multitier_ct_hw_impossible(ct))

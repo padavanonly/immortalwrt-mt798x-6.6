@@ -10,6 +10,7 @@ HQOS_HNAT_DIR="${HQOS_HNAT_DIR:-/sys/kernel/debug/hnat}"
 HQOS_DT_DIR="${HQOS_DT_DIR:-/proc/device-tree}"
 HQOS_SYSCTL_DIR="${HQOS_SYSCTL_DIR:-/proc/sys}"
 HQOS_INITD_DIR="${HQOS_INITD_DIR:-/etc/init.d}"
+HQOS_MEMINFO="${HQOS_MEMINFO:-${MTKHQOS_MEMINFO:-/proc/meminfo}}"
 hqos_path="$HQOS_HNAT_DIR"
 
 dbg() {
@@ -19,6 +20,50 @@ dbg() {
 
 sysctl_write_if_writable() {
 	[ -w "$1" ] && echo "$2" > "$1"
+}
+
+sysctl_raise_if_lower() {
+	local path="$1" target="$2" cur=""
+	[ -w "$path" ] || return 0
+	if [ -r "$path" ]; then
+		cur="$(cat "$path" 2>/dev/null | tr -dc '0-9')"
+	fi
+	if [ -n "$cur" ] && [ "$cur" -ge "$target" ] 2>/dev/null; then
+		return 0
+	fi
+	echo "$target" > "$path"
+}
+
+apply_ram_tiered_net_sysctls() {
+	local mem_kb=0 rmem=2097152 wmem=2097152 backlog=2048 budget=600
+	if [ -r "$HQOS_MEMINFO" ]; then
+		mem_kb="$(awk '/^MemTotal:/ {print int($2); exit}' "$HQOS_MEMINFO" 2>/dev/null)"
+	fi
+	case "$mem_kb" in
+		''|*[!0-9]*) mem_kb=0 ;;
+	esac
+
+	if [ "$mem_kb" -ge 3145728 ]; then
+		rmem=16777216
+		wmem=16777216
+		backlog=16384
+		budget=1000
+	elif [ "$mem_kb" -ge 1572864 ]; then
+		rmem=8388608
+		wmem=8388608
+		backlog=8192
+		budget=800
+	elif [ "$mem_kb" -ge 786432 ]; then
+		rmem=4194304
+		wmem=4194304
+		backlog=4096
+		budget=600
+	fi
+
+	sysctl_raise_if_lower "$HQOS_SYSCTL_DIR/net/core/rmem_max" "$rmem"
+	sysctl_raise_if_lower "$HQOS_SYSCTL_DIR/net/core/wmem_max" "$wmem"
+	sysctl_raise_if_lower "$HQOS_SYSCTL_DIR/net/core/netdev_max_backlog" "$backlog"
+	sysctl_raise_if_lower "$HQOS_SYSCTL_DIR/net/core/netdev_budget" "$budget"
 }
 
 with_hnat_lock() {
@@ -39,6 +84,8 @@ with_hnat_lock() {
 }
 
 mtkhqos_main() {
+apply_ram_tiered_net_sysctls
+
 eqos_enabled="0"
 if [ -x "$HQOS_INITD_DIR/eqos" ]; then
 	eqos_enabled="$(uci -q get eqos.config.enabled 2>/dev/null || echo 0)"
@@ -83,8 +130,6 @@ sysctl_write_if_writable "$HQOS_SYSCTL_DIR/net/bridge/bridge-nf-call-ip6tables" 
 sysctl_write_if_writable "$HQOS_SYSCTL_DIR/net/bridge/bridge-nf-filter-pppoe-tagged" 0
 sysctl_write_if_writable "$HQOS_SYSCTL_DIR/net/bridge/bridge-nf-filter-vlan-tagged" 0
 sysctl_write_if_writable "$HQOS_SYSCTL_DIR/net/bridge/bridge-nf-pass-vlan-input-dev" 0
-sysctl_write_if_writable "$HQOS_SYSCTL_DIR/net/core/rmem_max" 1035876
-sysctl_write_if_writable "$HQOS_SYSCTL_DIR/net/core/wmem_max" 1035876
 if [ ! -d "$hqos_path" ]; then
 	modprobe mtkhnat
 	if [ "$?" != "0" ]; then
