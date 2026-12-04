@@ -144,9 +144,14 @@ function is_dbdc_inited(ifname) {
 
 function ifup(ifname) {
 	if (ifname && length(ifname) > 0) {
-		utils.exec(["ip", "link", "set", "dev", "" + ifname, "up"]);
+		let ret = utils.exec(["ip", "link", "set", "dev", "" + ifname, "up"]);
+		if (ret != 0) {
+			utils.syslog("err", "mtwifi-cfg: ip link set dev up failed for " + ifname + " (status " + ret + ")");
+			return false;
+		}
 		utils.syslog("info", "mtwifi-cfg: ip link set dev up " + ifname);
 	}
+	return true;
 }
 
 function ifdown(ifname) {
@@ -331,18 +336,28 @@ function __apcli_auto_connect(ifname) {
 function mtwifi_up(devname, cfg, restore_vifs, is_dbdc) {
 	utils.syslog("info", "mtwifi-cfg: start " + devname);
 	if (!l1dat || !l1dat.devname_ridx)
-		return;
+		return false;
 	let dev = l1dat.devname_ridx[devname];
 	if (!dev)
-		return;
+		return false;
 
+	let up_ok = true;
 	if (is_dbdc) {
 		let dbdc_main_dev = dev.INDEX + "_1_1";
 		let dbdc_main_ifname = l1dat.devname_ridx[dbdc_main_dev] ? l1dat.devname_ridx[dbdc_main_dev].main_ifname : null;
+		let main_vif_will_up = false;
 
-		if (dbdc_main_ifname && !is_dbdc_inited(dbdc_main_ifname)) {
+		if (utils.exists("/sys/module/mtk_hwifi") && devname == dbdc_main_dev && dbdc_main_ifname &&
+		    !(restore_vifs && devname != cfg.device) && cfg && cfg.interfaces && cfg.interfaces["0"]) {
+			let v0 = cfg.interfaces["0"];
+			if (!lua_truthy(v0.config.disabled) && v0.config.mode == "ap" && v0.mtwifi_ifname == dbdc_main_ifname)
+				main_vif_will_up = true;
+		}
+
+		if (dbdc_main_ifname && !is_dbdc_inited(dbdc_main_ifname) && !main_vif_will_up) {
 			utils.syslog("info", "mtwifi-cfg: dbdc card init...");
-			ifup(dbdc_main_ifname);
+			if (!ifup(dbdc_main_ifname))
+				up_ok = false;
 			utils.sleep(1);
 			ifdown(dbdc_main_ifname);
 		}
@@ -352,18 +367,21 @@ function mtwifi_up(devname, cfg, restore_vifs, is_dbdc) {
 			for (let vif in restore_vifs) {
 				if (vif_in_dev(vif, dev) && !vif_is_apcli(vif, dev)) {
 					utils.syslog("info", "mtwifi-cfg: restore ap vif: " + vif);
-					ifup(vif);
+					if (!ifup(vif))
+						up_ok = false;
 				}
 			}
 			// restart apcli vif
 			for (let vif in restore_vifs) {
 				if (vif_is_apcli(vif, dev)) {
 					utils.syslog("info", "mtwifi-cfg: restore apcli vif: " + vif);
-					ifup(vif);
-					__apcli_auto_connect(vif);
+					if (!ifup(vif))
+						up_ok = false;
+					else
+						__apcli_auto_connect(vif);
 				}
 			}
-			return;
+			return up_ok;
 		}
 	}
 
@@ -371,12 +389,14 @@ function mtwifi_up(devname, cfg, restore_vifs, is_dbdc) {
 		if (!lua_truthy(v.config.disabled) && v.mtwifi_ifname) {
 			let vif = v.mtwifi_ifname;
 			utils.syslog("info", "mtwifi-cfg: up vif: " + vif);
-			ifup(vif);
+			if (!ifup(vif))
+				up_ok = false;
 		}
 	};
 
 	mtwifi_cfg_foreach_vif(cfg, "ap", start_vif);
 	mtwifi_cfg_foreach_vif(cfg, "sta", start_vif);
+	return up_ok;
 }
 
 function mtwifi_down(devname, cfg) {
@@ -818,6 +838,7 @@ function mtwifi_cfg_setup(argv) {
 	let mlo_assigned = false;
 	let mlo_ssid = null;
 	let mlo_auth = null;
+	let mlo_pmf_req = null;
 	for (let idx = 0; idx <= vif_num - 1; idx++) {
 		let v = cfg.interfaces[sprintf("%d", idx)];
 		if (v && v.config.mode == "ap") {
@@ -835,7 +856,6 @@ function mtwifi_cfg_setup(argv) {
 			set_idx_dat(dats, apidx, "WPAPSK", lua_or(v.config.key, ""));
 			set_dat(dats, apidx, "NoForwarding", v.config.isolate);
 			set_dat(dats, apidx, "HideSSID", v.config.hidden);
-			let set_mac = true;
 			let vif_mlo = false;
 			if (wifi7) {
 				if (!mlo_assigned && lua_truthy(v.config.mlo) && eff_be &&
@@ -843,7 +863,7 @@ function mtwifi_cfg_setup(argv) {
 					set_dat(dats, apidx, "MldGroup", "1");
 					vif_mlo = true;
 					mlo_assigned = true;
-					set_mac = false;
+					// MacAddress remains per-link; MldAddr1 is shared across radios.
 					mlo_ssid = lua_or(v.config.ssid, "");
 					mlo_auth = authmode;
 					let emlsr_en = bool_opt(v.config.mlo_emlsr, false) ? 1 : 0;
@@ -861,10 +881,8 @@ function mtwifi_cfg_setup(argv) {
 					set_dat(dats, apidx, "MldGroup", "0");
 				}
 			}
-			if (set_mac) {
-				set_idx_dat(dats, apidx - 1, "MacAddress",
-					lua_or(v.config.macaddr, lua_or(dats.MacAddress_Default, "")));
-			}
+			set_idx_dat(dats, apidx - 1, "MacAddress",
+				lua_or(v.config.macaddr, lua_or(dats.MacAddress_Default, "")));
 			set_dat(dats, apidx, "WmmCapable", bool_opt(v.config.wmm, true) ? 1 : 0);
 			set_dat(dats, apidx, "RRMEnable", bool_opt(v.config.ieee80211k, true) ? 1 : 0);
 			set_dat(dats, apidx, "HT_AMSDU", bool_opt(v.config.amsdu, true) ? 1 : 0);
@@ -956,6 +974,8 @@ function mtwifi_cfg_setup(argv) {
 				set_dat(dats, apidx, "PMFMFPR", 0);
 				set_dat(dats, apidx, "PMFSHA256", 0);
 			}
+			if (vif_mlo)
+				mlo_pmf_req = utils.token_get(dats.PMFMFPR, apidx, "0");
 
 			if (authmode == "OPEN" || authmode == "OWE") {
 				set_dat(dats, apidx, "RekeyMethod", "DISABLE");
@@ -995,10 +1015,13 @@ function mtwifi_cfg_setup(argv) {
 							if (utils.token_get(peer_dats.MldGroup, p_idx, "0") == "1") {
 								let peer_ssid = peer_dats["SSID" + p_idx] ?? "";
 								let peer_auth = utils.token_get(peer_dats.AuthMode, p_idx, "");
-								if (peer_ssid != mlo_ssid || peer_auth != mlo_auth) {
-									utils.syslog("warning", sprintf(
-										"mtwifi-cfg: cross-band MLO mismatch between %s (SSID='%s', AuthMode='%s') and %s (SSID='%s', AuthMode='%s')",
-										devname, mlo_ssid, mlo_auth, k, peer_ssid, peer_auth));
+								let peer_pmf_req = utils.token_get(peer_dats.PMFMFPR, p_idx, "0");
+								if (peer_ssid != mlo_ssid || peer_auth != mlo_auth || peer_pmf_req != mlo_pmf_req) {
+									let mlo_warn = sprintf(
+										"mtwifi-cfg: cross-band MLO mismatch between %s (SSID='%s', AuthMode='%s', PMFMFPR=%s) and %s (SSID='%s', AuthMode='%s', PMFMFPR=%s)",
+										devname, mlo_ssid, mlo_auth, mlo_pmf_req, k, peer_ssid, peer_auth, peer_pmf_req);
+									utils.syslog("warning", mlo_warn);
+									utils.log2file(mlo_warn);
 								}
 								break;
 							}
@@ -1049,13 +1072,15 @@ function mtwifi_cfg_setup(argv) {
 
 			mtwifi_reinstall();
 
+			let selected_up = false;
 			for (let k, _ in l1dat.devname_ridx) {
-				if (k == devname) {
-					mtwifi_up(k, cfg, null, true);
-				} else {
+				if (k == devname)
+					selected_up = mtwifi_up(k, cfg, null, true);
+				else
 					utils.exec(["/sbin/wifi", "up", "" + k]);
-				}
 			}
+			if (!selected_up)
+				return false;
 		} else {
 			let restore_vifs = [];
 			let restart_other_dbdc_dev = (length(keys(cfg_diff)) > 0);
@@ -1073,14 +1098,20 @@ function mtwifi_cfg_setup(argv) {
 					utils.syslog("info", "mtwifi-cfg: dbdc restore_vifs: " + sprintf("%J", restore_vifs));
 				}
 
+				let selected_up = false;
 				for (let k, j in l1dat.devname_ridx) {
 					if (j.INDEX == dev.INDEX && j.mainidx == dev.mainidx) {
-						mtwifi_up(k, cfg, restore_vifs, true);
+						let dev_up = mtwifi_up(k, cfg, restore_vifs, true);
+						if (k == devname)
+							selected_up = dev_up;
 					}
 				}
+				if (!selected_up)
+					return false;
 			} else {
 				mtwifi_down(devname);
-				mtwifi_up(devname, cfg, null, true);
+				if (!mtwifi_up(devname, cfg, null, true))
+					return false;
 			}
 		}
 	} else {
@@ -1090,7 +1121,8 @@ function mtwifi_cfg_setup(argv) {
 			mtwifi_reinstall();
 		}
 
-		mtwifi_up(devname, cfg);
+		if (!mtwifi_up(devname, cfg))
+			return false;
 	}
 
 	mtwifi_cfg_iwpriv_hook(cfg);
