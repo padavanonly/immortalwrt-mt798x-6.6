@@ -1,7 +1,8 @@
 #!/bin/sh
 
-IEEE_PATH="/sys/class/ieee80211"
-THERMAL_PATH="/sys/class/thermal"
+IEEE_PATH="${TEMPINFO_IEEE:-/sys/class/ieee80211}"
+THERMAL_PATH="${TEMPINFO_THERMAL:-/sys/class/thermal}"
+HWMON_PATH="${TEMPINFO_HWMON:-/sys/class/hwmon}"
 
 get_mtwifi_temp() {
 	local ifname="$1"
@@ -45,7 +46,7 @@ if [ -z "$vendor_wifi_temp" ]; then
 		done
 
 		if [ -z "$generic_wifi_temp" ]; then
-			for h in /sys/class/hwmon/hwmon*; do
+			for h in "$HWMON_PATH"/hwmon*; do
 				[ -d "$h" ] || continue
 				hname="$(cat "$h/name" 2>/dev/null)"
 				case "$hname" in
@@ -106,15 +107,74 @@ if [ -d "$THERMAL_PATH" ]; then
 	fi
 fi
 
-if [ -z "$cpu_temp" ] && [ -s "/sys/class/hwmon/hwmon0/temp1_input" ]; then
-	cpu_temp="$(awk '{ if ($1 > 0 && $1 < 150000) printf("%.1f°C", $1 / 1000) }' "/sys/class/hwmon/hwmon0/temp1_input" 2>/dev/null)"
+if [ -z "$cpu_temp" ] && [ -s "$HWMON_PATH/hwmon0/temp1_input" ]; then
+	cpu_temp="$(awk '{ if ($1 > 0 && $1 < 150000) printf("%.1f°C", $1 / 1000) }' "$HWMON_PATH/hwmon0/temp1_input" 2>/dev/null)"
 fi
 
+# 3.5 External MDIO PHY Temperature detection (e.g. RTL8261D hwmon mdio_bus:*)
+phy_temp=""
+for h in "$HWMON_PATH"/hwmon*; do
+	[ -d "$h" ] || continue
+	hname="$(cat "$h/name" 2>/dev/null)"
+	case "$hname" in
+		mdio_bus:*)
+			if [ -s "$h/temp1_input" ]; then
+				t="$(awk '{ if ($1 > 0 && $1 < 150000) printf("%.1f°C", $1 / 1000) }' "$h/temp1_input" 2>/dev/null)"
+				[ -n "$t" ] && phy_temp="${phy_temp:+$phy_temp }$t"
+			fi
+			;;
+	esac
+done
+
+# 3.6 Switch Chip Temperature detection (e.g. RTL8372N/RTL8373 hwmon rtl837*)
+switch_temp=""
+for h in "$HWMON_PATH"/hwmon*; do
+	[ -d "$h" ] || continue
+	hname="$(cat "$h/name" 2>/dev/null)"
+	case "$hname" in
+		rtl837*)
+			if [ -s "$h/temp1_input" ]; then
+				t="$(awk '{ if ($1 ~ /^-?[0-9]+$/ && $1 >= -40000 && $1 < 150000) printf("%.1f°C", $1 / 1000) }' "$h/temp1_input" 2>/dev/null)"
+				[ -n "$t" ] && switch_temp="${switch_temp:+$switch_temp }$t"
+			fi
+			;;
+	esac
+done
+
+# 3.7 SFP Module Temperature detection (e.g. sff,sfp hwmon sfp*)
+sfp_temp=""
+for h in "$HWMON_PATH"/hwmon*; do
+	[ -d "$h" ] || continue
+	hname="$(cat "$h/name" 2>/dev/null)"
+	case "$hname" in
+		sfp*)
+			is_sfp_hwmon=0
+			if [ ! -e "$h/device" ]; then
+				is_sfp_hwmon=1
+			else
+				drv="$(readlink "$h/device/driver" 2>/dev/null)"
+				case "$drv" in
+					*/sfp) is_sfp_hwmon=1 ;;
+				esac
+				if [ "$is_sfp_hwmon" -eq 0 ] && [ -r "$h/device/of_node/compatible" ]; then
+					if tr '\0' '\n' < "$h/device/of_node/compatible" 2>/dev/null | grep -qx "sff,sfp"; then
+						is_sfp_hwmon=1
+					fi
+				fi
+			fi
+			if [ "$is_sfp_hwmon" -eq 1 ] && [ -s "$h/temp1_input" ]; then
+				t="$(awk '{ if ($1 ~ /^-?[0-9]+$/ && $1 >= -40000 && $1 < 150000) printf("%.1f°C", $1 / 1000) }' "$h/temp1_input" 2>/dev/null)"
+				[ -n "$t" ] && sfp_temp="${sfp_temp:+$sfp_temp }$t"
+			fi
+			;;
+	esac
+done
+
 # 4. Standard formatting
-if [ -n "$cpu_temp" ] && [ -n "$wifi_temp" ]; then
-	echo -n "CPU: ${cpu_temp}, WiFi: ${wifi_temp}"
-elif [ -n "$cpu_temp" ]; then
-	echo -n "CPU: ${cpu_temp}"
-elif [ -n "$wifi_temp" ]; then
-	echo -n "WiFi: ${wifi_temp}"
-fi
+out=""
+[ -n "$cpu_temp" ] && out="CPU: ${cpu_temp}"
+[ -n "$wifi_temp" ] && out="${out:+$out, }WiFi: ${wifi_temp}"
+[ -n "$phy_temp" ] && out="${out:+$out, }PHY: ${phy_temp}"
+[ -n "$switch_temp" ] && out="${out:+$out, }Switch: ${switch_temp}"
+[ -n "$sfp_temp" ] && out="${out:+$out, }SFP: ${sfp_temp}"
+[ -n "$out" ] && echo -n "$out"
