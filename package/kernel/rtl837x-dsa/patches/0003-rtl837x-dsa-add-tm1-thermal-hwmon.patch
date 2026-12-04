@@ -1,0 +1,315 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] rtl837x-dsa: expose internal TM1 thermal sensor via hwmon
+
+Register the RTL8372N/RTL8373 internal TM1 temperature sensor through
+the Linux hwmon subsystem and hook it into the driver Makefile.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff --git a/src/Makefile b/src/Makefile
+index 28e9cb6..a9380fb 100644
+--- a/src/Makefile
++++ b/src/Makefile
+@@ -20,3 +20,4 @@ rtl8372n_dsa-objs += rtl837x_gpio.o
+ rtl8372n_dsa-objs += rtl837x_led.o
+ rtl8372n_dsa-objs += rtl837x_serdes.o
+ rtl8372n_dsa-objs += rtl837x_table.o
++rtl8372n_dsa-objs += rtl837x_hwmon.o
+diff --git a/src/rtl8372n.c b/src/rtl8372n.c
+index 51ec36d..be07fd0 100644
+--- a/src/rtl8372n.c
++++ b/src/rtl8372n.c
+@@ -561,6 +561,7 @@ static int rtl8372n_detect(struct realtek_priv *priv)
+ 	}
+ 
+ 	chip_data->chip_info = chip_info;
++	priv->chip_name = chip_info->name;
+ 	priv->num_ports = RTL837X_NUM_PORTS;
+ 	priv->mib_counters = rtl8372n_mib_counters;
+ 	priv->num_mib_counters = ARRAY_SIZE(rtl8372n_mib_counters);
+diff --git a/src/rtl837x.h b/src/rtl837x.h
+index f4418e9..6864130 100644
+--- a/src/rtl837x.h
++++ b/src/rtl837x.h
+@@ -71,6 +71,11 @@ struct realtek_priv {
+ 	const struct rtl837x_ops *ops;
+ 
+ 	void			*chip_data; /* Per-chip extra variant data */
++
++	const char *chip_name;
++	struct device *hwmon_dev;
++	bool tm_ready;
++	bool stopping;
+ };
+ 
+ struct rtl837x_vlan_4k {
+@@ -127,6 +132,9 @@ int rtl837x_set_led(struct realtek_priv *priv);
+ int rtl837x_debug_proc_init(struct realtek_priv *priv);
+ int rtl837x_debug_proc_deinit(struct realtek_priv *priv);
+ 
++void rtl837x_hwmon_init(struct realtek_priv *priv);
++void rtl837x_hwmon_exit(struct realtek_priv *priv);
++
+ int rtl837x_phy_read_ocp(struct realtek_priv *priv, u16 phy, int regnum,
+ 			 u16 *pval);
+ int rtl837x_phy_write_ocp(struct realtek_priv *priv, u16 phy, int regnum,
+diff --git a/src/rtl837x_hwmon.c b/src/rtl837x_hwmon.c
+new file mode 100644
+index 0000000..b4369f7
+--- /dev/null
++++ b/src/rtl837x_hwmon.c
+@@ -0,0 +1,223 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * On-chip Thermal Monitor 1 (TM1) hwmon support for Realtek RTL8372/RTL8373
++ */
++#include <linux/bitfield.h>
++#include <linux/bitops.h>
++#include <linux/hwmon.h>
++#include <linux/math64.h>
++#include <linux/string.h>
++
++#include "rtl837x.h"
++
++#define RTL837X_TM1_CTRL0_REG			0x0330
++#define RTL837X_TM1_CTRL1_REG			0x0334
++#define RTL837X_TM1_CTRL2_REG			0x0338
++#define   RTL837X_TM1_CTRL2_EN_LATCH		BIT(2)
++#define   RTL837X_TM1_CTRL2_RSTB_TM		BIT(14)
++#define RTL837X_TM1_CTRL3_REG			0x033c
++#define   RTL837X_TM1_CTRL3_HIGH_THR_MASK	GENMASK(18, 10)
++#define   RTL837X_TM1_CTRL3_LOW_THR_MASK	GENMASK(8, 0)
++#define RTL837X_TM1_RESULT0_REG			0x0340
++#define   RTL837X_TM1_RESULT0_OUT_18_3_MASK	GENMASK(15, 0)
++#define   RTL837X_TM1_RESULT0_OUT_2_0_MASK	GENMASK(18, 16)
++
++static const char *rtl837x_chip_hwmon_name(const struct realtek_priv *priv)
++{
++	if (priv->chip_name) {
++		if (!strcmp(priv->chip_name, "RTL8372N"))
++			return "rtl8372n";
++		if (!strcmp(priv->chip_name, "RTL8372"))
++			return "rtl8372";
++		if (!strcmp(priv->chip_name, "RTL8373N"))
++			return "rtl8373n";
++		if (!strcmp(priv->chip_name, "RTL8373"))
++			return "rtl8373";
++	}
++	return "rtl837x";
++}
++
++static const char *rtl837x_chip_label(const struct realtek_priv *priv)
++{
++	return (priv && priv->chip_name) ? priv->chip_name : "RTL837x";
++}
++
++static void rtl837x_tm_init(struct realtek_priv *priv)
++{
++	u32 ctrl0 = 0, ctrl1 = 0, ctrl2 = 0;
++
++	if (regmap_read(priv->map, RTL837X_TM1_CTRL0_REG, &ctrl0) ||
++	    regmap_read(priv->map, RTL837X_TM1_CTRL1_REG, &ctrl1) ||
++	    regmap_read(priv->map, RTL837X_TM1_CTRL2_REG, &ctrl2)) {
++		priv->tm_ready = false;
++		return;
++	}
++
++	if (!(ctrl2 & RTL837X_TM1_CTRL2_RSTB_TM) || (!ctrl0 && !ctrl1)) {
++		priv->tm_ready = false;
++		return;
++	}
++
++	if (regmap_update_bits(priv->map, RTL837X_TM1_CTRL2_REG,
++			       RTL837X_TM1_CTRL2_EN_LATCH, 0)) {
++		priv->tm_ready = false;
++		return;
++	}
++
++	priv->tm_ready = true;
++	dev_info(priv->dev, "RTL837x on-chip thermal sensor (TM1) enabled\n");
++}
++
++static int rtl837x_tm_read_mc(struct realtek_priv *priv, long *temp_mc)
++{
++	u32 raw = 0;
++	s32 raw19;
++	long mc;
++	int ret;
++
++	if (!priv || !temp_mc || READ_ONCE(priv->stopping) || !priv->tm_ready)
++		return -ENODEV;
++
++	ret = regmap_read(priv->map, RTL837X_TM1_RESULT0_REG, &raw);
++	if (ret)
++		return ret;
++
++	raw19 = sign_extend32(((u32)FIELD_GET(RTL837X_TM1_RESULT0_OUT_18_3_MASK,
++					      raw) << 3) |
++			      (u32)FIELD_GET(RTL837X_TM1_RESULT0_OUT_2_0_MASK,
++					     raw), 18);
++	mc = (long)div_s64((s64)raw19 * 1000LL, 1024);
++	if (mc < -40000L || mc > 135000L)
++		return -EIO;
++
++	*temp_mc = mc;
++	return 0;
++}
++
++#if IS_REACHABLE(CONFIG_HWMON)
++static umode_t rtl837x_hwmon_is_visible(const void *drvdata,
++					enum hwmon_sensor_types type,
++					u32 attr, int channel)
++{
++	(void)drvdata;
++	if (type != hwmon_temp || channel != 0)
++		return 0;
++
++	switch (attr) {
++	case hwmon_temp_input:
++	case hwmon_temp_label:
++	case hwmon_temp_max:
++	case hwmon_temp_min:
++		return 0444;
++	default:
++		return 0;
++	}
++}
++
++static int rtl837x_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
++			      u32 attr, int channel, long *val)
++{
++	struct realtek_priv *priv = dev_get_drvdata(dev);
++	u32 ctrl3 = 0;
++	int ret;
++
++	if (type != hwmon_temp || channel != 0)
++		return -EOPNOTSUPP;
++	if (!priv || READ_ONCE(priv->stopping) || !priv->tm_ready)
++		return -ENODEV;
++
++	switch (attr) {
++	case hwmon_temp_input:
++		return rtl837x_tm_read_mc(priv, val);
++	case hwmon_temp_max:
++		ret = regmap_read(priv->map, RTL837X_TM1_CTRL3_REG, &ctrl3);
++		if (ret)
++			return ret;
++		*val = (long)sign_extend32(FIELD_GET(RTL837X_TM1_CTRL3_HIGH_THR_MASK,
++						     ctrl3), 8) * 1000L;
++		return 0;
++	case hwmon_temp_min:
++		ret = regmap_read(priv->map, RTL837X_TM1_CTRL3_REG, &ctrl3);
++		if (ret)
++			return ret;
++		*val = (long)sign_extend32(FIELD_GET(RTL837X_TM1_CTRL3_LOW_THR_MASK,
++						     ctrl3), 8) * 1000L;
++		return 0;
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
++static int rtl837x_hwmon_read_string(struct device *dev,
++				     enum hwmon_sensor_types type,
++				     u32 attr, int channel, const char **str)
++{
++	struct realtek_priv *priv = dev_get_drvdata(dev);
++
++	if (type != hwmon_temp || channel != 0 || attr != hwmon_temp_label ||
++	    !priv)
++		return -EOPNOTSUPP;
++
++	*str = rtl837x_chip_label(priv);
++	return 0;
++}
++
++static const struct hwmon_ops rtl837x_hwmon_ops = {
++	.is_visible	= rtl837x_hwmon_is_visible,
++	.read		= rtl837x_hwmon_read,
++	.read_string	= rtl837x_hwmon_read_string,
++};
++
++static const struct hwmon_channel_info * const rtl837x_hwmon_info[] = {
++	HWMON_CHANNEL_INFO(temp,
++			   HWMON_T_INPUT | HWMON_T_LABEL |
++			   HWMON_T_MAX | HWMON_T_MIN),
++	NULL
++};
++
++static const struct hwmon_chip_info rtl837x_hwmon_chip_info = {
++	.ops	= &rtl837x_hwmon_ops,
++	.info	= rtl837x_hwmon_info,
++};
++
++void rtl837x_hwmon_init(struct realtek_priv *priv)
++{
++	struct device *hdev;
++
++	if (!priv)
++		return;
++
++	rtl837x_tm_init(priv);
++	if (!priv->tm_ready)
++		return;
++
++	hdev = hwmon_device_register_with_info(priv->dev,
++					       rtl837x_chip_hwmon_name(priv),
++					       priv, &rtl837x_hwmon_chip_info,
++					       NULL);
++	if (IS_ERR(hdev)) {
++		dev_warn(priv->dev, "failed to register hwmon device: %ld\n",
++			 PTR_ERR(hdev));
++		return;
++	}
++	priv->hwmon_dev = hdev;
++}
++
++void rtl837x_hwmon_exit(struct realtek_priv *priv)
++{
++	if (priv && priv->hwmon_dev) {
++		hwmon_device_unregister(priv->hwmon_dev);
++		priv->hwmon_dev = NULL;
++	}
++}
++#else
++void rtl837x_hwmon_init(struct realtek_priv *priv)
++{
++	(void)priv;
++}
++
++void rtl837x_hwmon_exit(struct realtek_priv *priv)
++{
++	(void)priv;
++}
++#endif
+diff --git a/src/rtl837x_mdio.c b/src/rtl837x_mdio.c
+index 0680b0f..322123e 100644
+--- a/src/rtl837x_mdio.c
++++ b/src/rtl837x_mdio.c
+@@ -246,6 +246,8 @@ static int rtl837x_mdio_probe(struct mdio_device *mdiodev)
+ 
+ 	rtl837x_debug_proc_init(priv);
+ 
++	rtl837x_hwmon_init(priv);
++
+ 	return 0;
+ }
+ 
+@@ -256,6 +258,8 @@ static void rtl837x_mdio_remove(struct mdio_device *mdiodev)
+ 	if (!priv)
+ 		return;
+ 
++	WRITE_ONCE(priv->stopping, true);
++	rtl837x_hwmon_exit(priv);
+ 	rtl837x_debug_proc_deinit(priv);
+ 
+ 	if (priv->ds->tag_8021q_ctx) {
+@@ -278,6 +282,8 @@ static void rtl837x_mdio_shutdown(struct mdio_device *mdiodev)
+ 	if (!priv)
+ 		return;
+ 
++	WRITE_ONCE(priv->stopping, true);
++	rtl837x_hwmon_exit(priv);
+ 	dsa_switch_shutdown(priv->ds);
+ 
+ 	dev_set_drvdata(&mdiodev->dev, NULL);
