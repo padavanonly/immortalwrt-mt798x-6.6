@@ -63,7 +63,7 @@ define Device/bananapi_bpi-r4-common
   DEVICE_DTC_FLAGS := --pad 4096
   DEVICE_PACKAGES := kmod-hwmon-pwmfan kmod-i2c-mux-pca954x kmod-eeprom-at24 \
 		     kmod-rtc-pcf8563 kmod-sfp kmod-usb3 e2fsprogs f2fsck mkf2fs mt7988-wo-firmware \
-		     cpufreq luci-app-cpufreq luci-app-fancontrol $(MTK_WIFI7_MT7990_BE19000_PKGS)
+		     cpufreq luci-app-cpufreq luci-app-fancontrol luci-app-sfp-info $(MTK_WIFI7_MT7990_BE19000_PKGS)
   IMAGES := sysupgrade.itb
   KERNEL_LOADADDR := 0x46000000
   KERNEL_INITRAMFS_SUFFIX := -recovery.itb
@@ -119,7 +119,7 @@ define Device/bananapi_bpi-r4-pro-common
   DEVICE_DTC_FLAGS := --pad 4096
   DEVICE_PACKAGES := kmod-hwmon-pwmfan kmod-hwmon-ina2xx kmod-gpio-pca953x kmod-i2c-mux-pca954x kmod-eeprom-at24 \
 		     kmod-phy-aeonsemi-as21xxx $(MTK_WIFI7_MT7990_BE19000_PKGS) \
-		     kmod-rtc-pcf8563 kmod-sfp kmod-usb3 e2fsprogs f2fsck mkf2fs mt7988-wo-firmware luci-app-fancontrol
+		     kmod-rtc-pcf8563 kmod-sfp kmod-usb3 e2fsprogs f2fsck mkf2fs mt7988-wo-firmware luci-app-fancontrol luci-app-sfp-info
   IMAGES := sysupgrade.itb
   KERNEL_LOADADDR := 0x46000000
   KERNEL_INITRAMFS_SUFFIX := -recovery.itb
@@ -289,9 +289,9 @@ define Device/tplink_tl-7dr7299-v1
   DEVICE_DTS := mt7988a-tplink-tl-7dr7299-v1
   DEVICE_DTS_DIR := ../dts
   DEVICE_PACKAGES := \
-	mt798x-2p5g-phy-firmware-internal mt7988-wo-firmware kmod-mt798x-2p5g-phy kmod-phy-rtl8261d kmod-switch-rtl837x swconfig kmod-sfp kmod-usb3 automount \
+	mt7988-wo-firmware kmod-phy-rtl8261d kmod-switch-rtl837x swconfig kmod-sfp kmod-usb3 automount \
 	mtk-qos luci-app-mtk-qos luci-app-turboacc-mtk cpufreq luci-app-cpufreq $(MTK_WIFI7_MT7992_BE7200_PKGS) \
-	kmod-gpio-button-hotplug kmod-leds-gpio luci-light
+	kmod-gpio-button-hotplug kmod-leds-gpio luci-light luci-app-sfp-info
   KERNEL_LOADADDR := 0x48000000
   UBINIZE_OPTS := -E 5
   BLOCKSIZE := 128k
@@ -316,9 +316,9 @@ define Device/tplink_tl-7dr7299-v1-dsa
   DEVICE_DTS := mt7988a-tplink-tl-7dr7299-v1-dsa
   DEVICE_DTS_DIR := ../dts
   DEVICE_PACKAGES := \
-	mt798x-2p5g-phy-firmware-internal mt7988-wo-firmware kmod-mt798x-2p5g-phy kmod-phy-rtl8261d-backport kmod-rtl8372n-dsa kmod-sfp kmod-usb3 automount \
+	mt7988-wo-firmware kmod-phy-rtl8261d-backport kmod-rtl8372n-dsa kmod-sfp kmod-usb3 automount \
 	mtk-qos luci-app-mtk-qos luci-app-turboacc-mtk cpufreq luci-app-cpufreq $(MTK_WIFI7_MT7992_BE7200_PKGS) \
-	kmod-gpio-button-hotplug kmod-leds-gpio luci-light
+	kmod-gpio-button-hotplug kmod-leds-gpio luci-light luci-app-sfp-info
   KERNEL_LOADADDR := 0x48000000
   UBINIZE_OPTS := -E 5
   BLOCKSIZE := 128k

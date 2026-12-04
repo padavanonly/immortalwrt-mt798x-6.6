@@ -126,7 +126,7 @@ define Device/bananapi_bpi-r4-lite
   DEVICE_PACKAGES := \
   mt798x-2p5g-phy-firmware-internal kmod-gpio-pca953x kmod-sfp blkid \
   kmod-i2c-mux-pca954x kmod-eeprom-at24 kmod-rtc-pcf8563 \
-  kmod-usb3 kmod-hwmon-pwmfan luci-app-fancontrol
+  kmod-usb3 kmod-hwmon-pwmfan luci-app-fancontrol luci-app-sfp-info
   KERNEL_LOADADDR := 0x40000000
   KERNEL := kernel-bin | gzip
   KERNEL_INITRAMFS := kernel-bin | lzma | \

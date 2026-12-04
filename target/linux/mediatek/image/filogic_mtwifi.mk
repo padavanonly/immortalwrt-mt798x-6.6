@@ -317,7 +317,7 @@ define Device/bananapi_bpi-r3
   DEVICE_DTS_DIR := $(DTS_DIR)/
   DEVICE_DTS_LOADADDR := 0x43f00000
   DEVICE_PACKAGES := kmod-hwmon-pwmfan kmod-i2c-gpio kmod-sfp \
-		     kmod-usb3 e2fsprogs f2fsck mkf2fs automount luci-app-fancontrol
+		     kmod-usb3 e2fsprogs f2fsck mkf2fs automount luci-app-fancontrol luci-app-sfp-info
   IMAGES := sysupgrade.itb
   KERNEL_LOADADDR := 0x44000000
   KERNEL_INITRAMFS_SUFFIX := -recovery.itb
