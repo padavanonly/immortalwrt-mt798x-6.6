@@ -1,0 +1,437 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk_eth: harden SER reset handshake, fix hang checks, and dump regs on hang
+
+1. Synchronize mtk_wifi_num, mtk_rest_cnt, mtk_ack_cnt, and mtk_stop_fail
+   under mtk_ser_lock, reinit completions before waiting, bound all SER
+   wait_for_completion() calls with MTK_SER_WAIT_TIMEOUT (5 s), handle
+   underflow and offline wakeup safely, and protect mtk_restore_qdma_cfg()
+   tx_sch_rate writes while restoring immediately after DMA restart.
+2. Emit explicit error log when warm reset falls back to full reset under
+   MTK_FE_STOP_TRAFFIC (which resets WDMA as well).
+3. Fix PPE2 register dump offsets in mtk_hw_dump_partial() (0xe00/0xf80),
+   log single-line QDMA/PSE/flow-control summary on QDMA hang plus 60 s
+   rate-limited mtk_hw_dump_partial() when reset.force == 0, clear stale
+   qdma_hang_count, and fix ADMA ring stride (MTK_QRX_OFFSET) and FSM
+   equality comparison in mtk_hw_check_dma_hang().
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff -uNr a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c	2026-12-05 13:19:36.589119797 +0800
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c	2026-12-05 13:19:36.600906995 +0800
+@@ -28,6 +28,7 @@
+ #include <linux/gpio/consumer.h>
+ #include <linux/jhash.h>
+ #include <linux/lockdep.h>
++#include <linux/ratelimit.h>
+ #include <linux/mutex.h>
+ #include <linux/rcupdate.h>
+ #include <linux/rtnetlink.h>
+@@ -5333,8 +5334,8 @@
+ 		mtk_hw_dump_reg(eth, "PPE1", reg_map->ppe_base + 0x780, 0x20);
+ 	}
+ 	if (mtk_is_netsys_v3_or_greater(eth)) {
+-		mtk_hw_dump_reg(eth, "PPE2", reg_map->ppe_base + 0xa00, 0x10);
+-		mtk_hw_dump_reg(eth, "PPE2", reg_map->ppe_base + 0xb80, 0x20);
++		mtk_hw_dump_reg(eth, "PPE2", reg_map->ppe_base + 0xe00, 0x10);
++		mtk_hw_dump_reg(eth, "PPE2", reg_map->ppe_base + 0xf80, 0x20);
+ 	}
+ 	mtk_hw_dump_reg(eth, "GMAC1", 0x10100, 0x10);
+ 	mtk_hw_dump_reg(eth, "GMAC2", 0x10200, 0x10);
+@@ -5400,7 +5401,10 @@
+ 			   RSTCTRL_FE);
+ 	if (readx_poll_timeout_atomic(mtk_hw_reset_read, eth, val,
+ 				      val & RSTCTRL_FE, 1, 1000)) {
+-		dev_err(eth->dev, "warm reset failed\n");
++		if (eth->reset.event == MTK_FE_STOP_TRAFFIC)
++			dev_err(eth->dev, "warm reset failed during STOP_TRAFFIC; WDMA reset forced\n");
++		else
++			dev_err(eth->dev, "warm reset failed\n");
+ 		mtk_hw_reset(eth);
+ 		return;
+ 	}
+@@ -6408,6 +6412,38 @@
+ 	return ((mtk_r32(eth, reg_map->pse_oq_sta + offset) >> shift) & mask);
+ }
+ 
++static void mtk_hw_dump_qdma_summary(struct mtk_eth *eth, u32 qfsm_val,
++				     u32 qfwd_val, u32 fe_int_val)
++{
++	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
++	u32 fq_cnt = reg_map->qdma.fq_count ? mtk_r32(eth, reg_map->qdma.fq_count) : 0;
++	u32 ctx = reg_map->qdma.ctx_ptr ? mtk_r32(eth, reg_map->qdma.ctx_ptr) : 0;
++	u32 dtx = reg_map->qdma.dtx_ptr ? mtk_r32(eth, reg_map->qdma.dtx_ptr) : 0;
++	u32 crx = reg_map->qdma.crx_ptr ? mtk_r32(eth, reg_map->qdma.crx_ptr) : 0;
++	u32 drx = reg_map->qdma.drx_ptr ? mtk_r32(eth, reg_map->qdma.drx_ptr) : 0;
++	u32 pse_free = mtk_r32(eth, MTK_FE_PSE_FREE);
++	u32 drop_fq = mtk_is_netsys_v3_or_greater(eth) ? mtk_r32(eth, MTK_FE_DROP_FQ) : 0;
++	u64 rxfc0 = (eth->mac[0] && eth->mac[0]->hw_stats) ?
++		    eth->mac[0]->hw_stats->rx_flow_control_packets : 0;
++	u64 rxfc1 = (eth->mac[1] && eth->mac[1]->hw_stats) ?
++		    eth->mac[1]->hw_stats->rx_flow_control_packets : 0;
++	u64 rxfc2 = (eth->mac[2] && eth->mac[2]->hw_stats) ?
++		    eth->mac[2]->hw_stats->rx_flow_control_packets : 0;
++
++	dev_warn(eth->dev,
++		 "QDMA hang regs: fe_int=%08x pse_free=%08x drop_fq=%08x fsm=%08x fwd=%08x fq_cnt=%08x ctx=%08x dtx=%08x crx=%08x drx=%08x oq_gdm=%04x/%04x/%04x oq_qdma=%04x oq_wdma=%04x/%04x/%04x rxfc=%llu/%llu/%llu\n",
++		 fe_int_val, pse_free, drop_fq, qfsm_val, qfwd_val, fq_cnt,
++		 ctx, dtx, crx, drx,
++		 mtk_get_oq_sta(eth, PSE_GDM1_PORT),
++		 mtk_get_oq_sta(eth, PSE_GDM2_PORT),
++		 mtk_get_oq_sta(eth, PSE_GDM3_PORT),
++		 mtk_get_oq_sta(eth, PSE_QDMA_TX_PORT),
++		 mtk_get_oq_sta(eth, PSE_WDMA0_PORT),
++		 mtk_get_oq_sta(eth, PSE_WDMA1_PORT),
++		 mtk_get_oq_sta(eth, PSE_WDMA2_PORT),
++		 rxfc0, rxfc1, rxfc2);
++}
++
+ static bool mtk_hw_check_dma_hang(struct mtk_eth *eth, u32 *event)
+ {
+ 	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
+@@ -6415,7 +6451,9 @@
+ 	bool gmac_tx, gmac_rx;
+ 	bool iq_hang, oq_hang, adma_hang = true;
+ 	bool wtx_busy, cdm_busy, oq_free;
++	static DEFINE_RATELIMIT_STATE(qdma_hang_dump_rs, 60 * HZ, 1);
+ 	u32 adidx, wdidx, val;
++	u32 qfsm_val, qfwd_val, fe_int_val;
+ 	u32 cdma_rxfsm, gdm_txfsm, gdm_rxfsm;
+ 	u32 txgp_cnt, rxgp_cnt, rxfc_cnt;
+ 	bool qfsm_hang, qfwd_hang, qpse_fc;
+@@ -6466,19 +6504,25 @@
+ 	}
+ 
+ 	/* QDMA sanity checks */
+-	val = mtk_r32(eth, reg_map->qdma.qtx_cfg + 0x234);
+-	qfsm_hang = !!FIELD_GET(GENMASK(12,8), val);
++	qfsm_val = mtk_r32(eth, reg_map->qdma.qtx_cfg + 0x234);
++	qfsm_hang = !!FIELD_GET(GENMASK(12,8), qfsm_val);
+ 
+-	qfwd_hang = !mtk_r32(eth, reg_map->qdma.qtx_cfg + 0x308);
++	qfwd_val = mtk_r32(eth, reg_map->qdma.qtx_cfg + 0x308);
++	qfwd_hang = !qfwd_val;
+ 
+-	val = mtk_r32(eth, MTK_FE_INT_STATUS);
+-	qpse_fc = !!(FIELD_GET(BIT(PSE_QDMA_TX_PORT), val));
++	fe_int_val = mtk_r32(eth, MTK_FE_INT_STATUS);
++	qpse_fc = !!(FIELD_GET(BIT(PSE_QDMA_TX_PORT), fe_int_val));
+ 	if (qpse_fc)
+ 		mtk_w32(eth, BIT(PSE_QDMA_TX_PORT), MTK_FE_INT_STATUS);
+ 
+ 	if (!qpse_fc && qfsm_hang && qfwd_hang) {
+ 		if (++eth->reset.qdma_hang_count > 2) {
+ 			dev_warn(eth->dev, "detect QDMA Tx hang !\n");
++			mtk_stats_update(eth);
++			mtk_hw_dump_qdma_summary(eth, qfsm_val, qfwd_val, fe_int_val);
++			if (!atomic_read(&eth->reset.force) &&
++			    __ratelimit(&qdma_hang_dump_rs))
++				mtk_hw_dump_partial(eth);
+ 			if (event)
+ 				*event = MTK_FE_STOP_TRAFFIC;
+ 			eth->reset.qdma_hang_count = 0;
+@@ -6486,6 +6530,7 @@
+ 		}
+ 		goto out;
+ 	}
++	eth->reset.qdma_hang_count = 0;
+ 
+ 	mtk_stats_update(eth);
+ 
+@@ -6587,10 +6632,10 @@
+ 
+ 	/* ADMA sanity checks */
+ 	for (i = 0; i < 4; i++) {
+-		if (!mtk_r32(eth, reg_map->pdma.rx_ptr + (i * 0x100)))
++		if (!mtk_r32(eth, reg_map->pdma.rx_ptr + (i * MTK_QRX_OFFSET)))
+ 			continue;
+ 
+-		adidx = mtk_r32(eth, reg_map->pdma.rx_ptr + (i * 0x100) + 0xc);
++		adidx = mtk_r32(eth, reg_map->pdma.rx_ptr + (i * MTK_QRX_OFFSET) + 0xc);
+ 		if (adidx != eth->reset.adidx[i])
+ 			adma_hang = false;
+ 
+@@ -6600,7 +6645,7 @@
+ 	oq_hang = !!(mtk_get_oq_sta(eth, PSE_ADMA_PORT));
+ 	cdma_rxfsm = FIELD_GET(GENMASK(27, 16), mtk_r32(eth, MTK_FE_CDM1_FSM));
+ 	if (oq_hang && adma_hang &&
+-	    ((cdma_rxfsm != 0) && (cdma_rxfsm != eth->reset.cdma_rxfsm))) {
++	    ((cdma_rxfsm != 0) && (cdma_rxfsm == eth->reset.cdma_rxfsm))) {
+ 		if (++eth->reset.adma_hang_count > 2) {
+ 			dev_warn(eth->dev, "detect ADMA Rx hang!\n");
+ 			if (event)
+@@ -7118,6 +7163,7 @@
+ 	struct mtk_qdma_params *params = &eth->qdma_params;
+ 	void __iomem *page_reg = eth->base + reg_map->qdma.page;
+ 	int hw_queues = mtk_qdma_hw_queue_count(eth);
++	unsigned long flags;
+ 	int i;
+ 
+ 	for (i = 0; i < hw_queues; i++) {
+@@ -7133,10 +7179,12 @@
+ 		mtk_qdma_restore_page(&page, page_reg);
+ 	}
+ 
++	spin_lock_irqsave(&mtk_qdma_window_lock, flags);
+ 	mtk_w32(eth, params->tx_sch[0], reg_map->qdma.tx_sch_rate);
+ 	if (mtk_is_netsys_v2_or_greater(eth))
+ 		mtk_w32(eth, params->tx_sch[1],
+ 			reg_map->qdma.tx_sch_rate + 0x4);
++	spin_unlock_irqrestore(&mtk_qdma_window_lock, flags);
+ }
+ 
+ static void mtk_prepare_for_reset(struct mtk_eth *eth)
+@@ -7189,7 +7237,7 @@
+ 	unsigned long restart = 0;
+ 	unsigned long flags;
+ 	u32 cur_event;
+-	int i;
++	int i, wifi_num;
+ 
+ 	if (test_bit(MTK_REMOVING, &eth->state))
+ 		return;
+@@ -7221,9 +7269,14 @@
+ 	mtk_prepare_for_reset(eth);
+ 	mutex_unlock(&mtk_hnat_provider_lock);
+ 	for (i = 0; i < MTK_MAX_DEVS; i++) {
++		bool stop_fail;
++
+ 		if (!eth->netdev[i])
+ 			continue;
+ 
++		wifi_num = mtk_eth_ser_prepare_wait(true);
++		reinit_completion(&wait_tops_done);
++
+ 		pr_info("send event:%x !\n", cur_event);
+ 		if (cur_event == MTK_FE_STOP_TRAFFIC)
+ 			call_netdevice_notifiers(MTK_FE_STOP_TRAFFIC,
+@@ -7233,11 +7286,14 @@
+ 						 eth->netdev[i]);
+ 
+ 		rtnl_unlock();
+-		if (mtk_wifi_num > 0) {
++		if (wifi_num > 0) {
+ 			pr_info("waiting event from wifi\n");
+-			wait_for_completion(&wait_ser_done);
+-			if (mtk_is_netsys_v3_or_greater(eth) && mtk_stop_fail) {
+-				mtk_stop_fail = false;
++			if (!wait_for_completion_timeout(&wait_ser_done,
++							 MTK_SER_WAIT_TIMEOUT))
++				dev_warn(eth->dev, "timeout waiting for wifi SER event (0x%x)\n",
++					 cur_event);
++			stop_fail = mtk_eth_ser_take_stop_fail();
++			if (mtk_is_netsys_v3_or_greater(eth) && stop_fail) {
+ 				rtnl_lock();
+ 				if (test_bit(MTK_REMOVING, &eth->state)) {
+ 					clear_bit(MTK_RESETTING, &eth->state);
+@@ -7248,13 +7304,16 @@
+ 				cur_event = MTK_FE_START_RESET;
+ 				eth->reset.event = MTK_FE_START_RESET;
+ 				spin_unlock_irqrestore(&eth->reset.lock, flags);
++				wifi_num = mtk_eth_ser_prepare_wait(true);
+ 				call_netdevice_notifiers(MTK_FE_START_RESET,
+ 							 eth->netdev[i]);
+ 				rtnl_unlock();
+-				pr_info("waiting event when stop fail\n");
+-				wait_for_completion(&wait_ser_done);
+-			} else {
+-				mtk_stop_fail = false;
++				if (wifi_num > 0) {
++					pr_info("waiting event when stop fail\n");
++					if (!wait_for_completion_timeout(&wait_ser_done,
++									 MTK_SER_WAIT_TIMEOUT))
++						dev_warn(eth->dev, "timeout waiting for wifi SER after stop fail\n");
++				}
+ 			}
+ 		}
+ 		if (!try_wait_for_completion(&wait_tops_done))
+@@ -7295,6 +7354,7 @@
+ 
+ 	/* restart DMA and enable IRQs */
+ 	mtk_dma_restart_running(eth, restart, true);
++	mtk_restore_qdma_cfg(eth);
+ 	for (i = 0; i < MTK_MAX_DEVS; i++) {
+ 		if (!eth->netdev[i] || !test_bit(i, &restart) ||
+ 		    !netif_running(eth->netdev[i]))
+@@ -7316,15 +7376,18 @@
+ 			call_netdevice_notifiers(MTK_FE_START_TRAFFIC,
+ 						 eth->netdev[i]);
+ 		} else {
++			wifi_num = mtk_eth_ser_prepare_wait(false);
+ 			pr_info("send MTK_FE_RESET_DONE event !\n");
+ 			call_netdevice_notifiers(MTK_FE_RESET_DONE,
+ 						 eth->netdev[i]);
+ 
+ 			if (mtk_is_netsys_v3_or_greater(eth) &&
+-			    mtk_wifi_num > 0) {
++			    wifi_num > 0) {
+ 				pr_info("waiting done ack from wifi\n");
+ 				rtnl_unlock();
+-				wait_for_completion(&wait_ack_done);
++				if (!wait_for_completion_timeout(&wait_ack_done,
++								 MTK_SER_WAIT_TIMEOUT))
++					dev_warn(eth->dev, "timeout waiting for wifi L1SER done ack\n");
+ 				rtnl_lock();
+ 				if (test_bit(MTK_REMOVING, &eth->state)) {
+ 					clear_bit(MTK_RESETTING, &eth->state);
+@@ -7340,7 +7403,6 @@
+ 	clear_bit(MTK_RESETTING, &eth->state);
+ 
+ 	mtk_wed_fe_reset_complete();
+-	mtk_restore_qdma_cfg(eth);
+ 
+ 	rtnl_unlock();
+ }
+--- a/drivers/net/ethernet/mediatek/mtk_eth_reset.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_reset.c
+@@ -11,7 +11,9 @@
+ 
+ extern struct mtk_eth *g_eth;
+ 
++static DEFINE_SPINLOCK(mtk_ser_lock);
+ static int mtk_rest_cnt;
++static int mtk_ack_cnt;
+ int mtk_wifi_num;
+ u32 mtk_reset_flag = MTK_FE_START_RESET;
+ bool mtk_stop_fail;
+@@ -20,6 +22,39 @@
+ DECLARE_COMPLETION(wait_ser_done);
+ DECLARE_COMPLETION(wait_tops_done);
+ 
++int mtk_eth_ser_prepare_wait(bool clear_stop_fail)
++{
++	unsigned long flags;
++	int wifi_num;
++
++	spin_lock_irqsave(&mtk_ser_lock, flags);
++	if (mtk_wifi_num < 0)
++		mtk_wifi_num = 0;
++	wifi_num = mtk_wifi_num;
++	mtk_rest_cnt = wifi_num;
++	mtk_ack_cnt = wifi_num;
++	if (clear_stop_fail)
++		mtk_stop_fail = false;
++	reinit_completion(&wait_ser_done);
++	reinit_completion(&wait_ack_done);
++	spin_unlock_irqrestore(&mtk_ser_lock, flags);
++
++	return wifi_num;
++}
++
++bool mtk_eth_ser_take_stop_fail(void)
++{
++	unsigned long flags;
++	bool stop_fail;
++
++	spin_lock_irqsave(&mtk_ser_lock, flags);
++	stop_fail = mtk_stop_fail;
++	mtk_stop_fail = false;
++	spin_unlock_irqrestore(&mtk_ser_lock, flags);
++
++	return stop_fail;
++}
++
+ bool (*mtk_check_wifi_busy)(u32 wdma_idx) = NULL;
+ EXPORT_SYMBOL(mtk_check_wifi_busy);
+ 
+@@ -44,6 +79,7 @@
+ int mtk_eth_netdevice_event(struct notifier_block *n, unsigned long event, void *ptr)
+ {
+ 	struct mtk_eth *eth = container_of(n, struct mtk_eth, reset.netdevice_notifier);
++	unsigned long flags;
+ 
+ 	switch (event) {
+ 	case MTK_TOPS_DUMP_DONE:
+@@ -52,26 +88,44 @@
+ 	case MTK_WIFI_RESET_DONE:
+ 	case MTK_FE_STOP_TRAFFIC_DONE:
+ 		pr_info("%s rcv done event:%lx\n", __func__, event);
+-		mtk_rest_cnt--;
+-		if (!mtk_rest_cnt) {
++		spin_lock_irqsave(&mtk_ser_lock, flags);
++		if (mtk_rest_cnt > 0 && --mtk_rest_cnt == 0) {
+ 			complete(&wait_ser_done);
+ 			mtk_rest_cnt = mtk_wifi_num;
+ 		}
++		spin_unlock_irqrestore(&mtk_ser_lock, flags);
+ 		break;
+ 	case MTK_WIFI_CHIP_ONLINE:
++		spin_lock_irqsave(&mtk_ser_lock, flags);
+ 		mtk_wifi_num++;
+-		mtk_rest_cnt = mtk_wifi_num;
++		if (mtk_rest_cnt <= 0)
++			mtk_rest_cnt = mtk_wifi_num;
++		if (mtk_ack_cnt <= 0)
++			mtk_ack_cnt = mtk_wifi_num;
++		spin_unlock_irqrestore(&mtk_ser_lock, flags);
+ 		break;
+ 	case MTK_WIFI_CHIP_OFFLINE:
+-		mtk_wifi_num--;
+-		mtk_rest_cnt = mtk_wifi_num;
++		spin_lock_irqsave(&mtk_ser_lock, flags);
++		if (mtk_wifi_num > 0)
++			mtk_wifi_num--;
++		if (mtk_rest_cnt > mtk_wifi_num)
++			mtk_rest_cnt = mtk_wifi_num;
++		if (mtk_ack_cnt > mtk_wifi_num)
++			mtk_ack_cnt = mtk_wifi_num;
++		if (mtk_wifi_num == 0) {
++			complete(&wait_ser_done);
++			complete(&wait_ack_done);
++		}
++		spin_unlock_irqrestore(&mtk_ser_lock, flags);
+ 		break;
+ 	case MTK_FE_STOP_TRAFFIC_DONE_FAIL:
++		pr_info("%s rcv done event:%lx\n", __func__, event);
++		spin_lock_irqsave(&mtk_ser_lock, flags);
+ 		mtk_stop_fail = true;
+ 		mtk_reset_flag = MTK_FE_START_RESET;
+-		pr_info("%s rcv done event:%lx\n", __func__, event);
++		mtk_rest_cnt = 0;
+ 		complete(&wait_ser_done);
+-		mtk_rest_cnt = mtk_wifi_num;
++		spin_unlock_irqrestore(&mtk_ser_lock, flags);
+ 		break;
+ 	case MTK_FE_START_RESET_INIT:
+ 		pr_info("%s rcv fe start reset init event:%lx\n", __func__, event);
+@@ -80,7 +134,12 @@
+ 		break;
+ 	case MTK_WIFI_L1SER_DONE:
+ 		pr_info("%s rcv wifi done ack :%lx\n", __func__, event);
+-		complete(&wait_ack_done);
++		spin_lock_irqsave(&mtk_ser_lock, flags);
++		if (mtk_ack_cnt > 0 && --mtk_ack_cnt == 0) {
++			complete(&wait_ack_done);
++			mtk_ack_cnt = mtk_wifi_num;
++		}
++		spin_unlock_irqrestore(&mtk_ser_lock, flags);
+ 		break;
+ 	default:
+ 		break;
+--- a/drivers/net/ethernet/mediatek/mtk_eth_reset.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_reset.h
+@@ -8,6 +8,7 @@
+ #define MTK_ETH_RESET_H
+ 
+ #include <linux/bits.h>
++#include <linux/jiffies.h>
+ #include <linux/types.h>
+ 
+ struct device;
+@@ -26,6 +27,7 @@
+ #define MTK_WIFI_L1SER_DONE		(0x200a)
+ #define MTK_TOPS_DUMP_DONE		(0x3001)
+ #define MTK_FE_RESET_NAT_DONE		(0x4001)
++#define MTK_SER_WAIT_TIMEOUT		msecs_to_jiffies(5000)
+ 
+ extern struct completion wait_ser_done;
+ extern struct completion wait_ack_done;
+@@ -37,6 +39,8 @@
+ void mtk_set_pse_drop(u32 config);
+ int mtk_eth_netdevice_event_init(struct mtk_eth *eth);
+ bool mtk_eth_queue_reset(struct mtk_eth *eth, u32 event);
++int mtk_eth_ser_prepare_wait(bool clear_stop_fail);
++bool mtk_eth_ser_take_stop_fail(void);
+ 
+ #define MTK_PPE_OWNER_MAX 3
+ 
