@@ -6,8 +6,8 @@ preinit_set_mac_address() {
 	case $(board_name) in
 	acer,predator-w6|\
 	acer,predator-w6d)
-		$(mmc_get_mac_ascii u-boot-env WANMAC)
-		$(mmc_get_mac_ascii u-boot-env LANMAC)
+		wan_mac=$(mmc_get_mac_ascii u-boot-env WANMAC)
+		lan_mac=$(mmc_get_mac_ascii u-boot-env LANMAC)
 		ip link set dev lan1 address "$lan_mac"
 		ip link set dev lan2 address "$lan_mac"
 		ip link set dev lan3 address "$lan_mac"

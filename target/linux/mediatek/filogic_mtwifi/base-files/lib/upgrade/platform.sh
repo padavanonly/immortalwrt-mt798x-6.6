@@ -1,5 +1,5 @@
 REQUIRE_IMAGE_METADATA=1
-RAMFS_COPY_BIN='fitblk'
+RAMFS_COPY_BIN='fitblk blkid dmsetup'
 
 asus_initial_setup()
 {
@@ -307,6 +307,7 @@ platform_copy_config() {
 _qmodem_soft_reboot_dev() {
 	local cfg="$1"
 	local soft_reboot state at_port i resp
+	local sent=0
 
 	config_get soft_reboot "$cfg" soft_reboot
 	[ "$soft_reboot" = "1" ] || return 0
@@ -317,9 +318,11 @@ _qmodem_soft_reboot_dev() {
 
 	for i in 1 2 3; do
 		resp="$(tom_modem -d "$at_port" -o a -c "AT+CFUN=1,1" 2>/dev/null)"
+		sent=1
 		echo "$resp" | grep -qi "ok" && break
 		sleep 1
 	done
+	[ "$sent" = "1" ] && sleep 1
 }
 
 qmodem_pre_upgrade_soft_reboot() {
@@ -333,6 +336,7 @@ qmodem_pre_upgrade_soft_reboot() {
 
 platform_pre_upgrade() {
 	local board=$(board_name)
+	local dev
 
 	ifconfig apclix0 down 2>/dev/null || true
 	ifconfig apclii0 down 2>/dev/null || true
@@ -340,6 +344,15 @@ platform_pre_upgrade() {
 	ifconfig rax0 down 2>/dev/null || true
 	ifconfig rai0 down 2>/dev/null || true
 	ifconfig ra0 down 2>/dev/null || true
+
+	if [ -w /sys/kernel/debug/hnat/hook_toggle ]; then
+		echo 0 > /sys/kernel/debug/hnat/hook_toggle 2>/dev/null || true
+	fi
+
+	for dev in hnat eth2 eth1 eth0 br-lan; do
+		ip link set dev "$dev" down 2>/dev/null || ifconfig "$dev" down 2>/dev/null || true
+	done
+
 	qmodem_pre_upgrade_soft_reboot 2>/dev/null || true
 	rmmod xhci-mtk-hcd 2>/dev/null || true
 
