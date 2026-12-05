@@ -1,0 +1,48 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk_eth_soc: enable NETSYS v2 FE SER and WDMA reset
+
+Reset WDMA0/WDMA1 alongside ETH/PPE during NETSYS v2 FE/full resets,
+and enable STOP_TRAFFIC stop_fail escalation plus L1SER_DONE waits on all
+SER-capable platforms rather than gating them on NETSYS v3.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -5369,6 +5369,8 @@
+ 
+ 		if (MTK_HAS_CAPS(eth->soc->caps, MTK_RSTCTRL_PPE1))
+ 			val |= RSTCTRL_PPE1;
++
++		val |= RSTCTRL_WDMA0 | RSTCTRL_WDMA1;
+ 	} else {
+ 		val = RSTCTRL_PPE0;
+ 	}
+@@ -5421,6 +5423,8 @@
+ 		rst_mask = RSTCTRL_ETH | RSTCTRL_PPE0_V2;
+ 		if (MTK_HAS_CAPS(eth->soc->caps, MTK_RSTCTRL_PPE1))
+ 			rst_mask |= RSTCTRL_PPE1;
++		if (eth->reset.event == MTK_FE_START_RESET)
++			rst_mask |= RSTCTRL_WDMA0 | RSTCTRL_WDMA1;
+ 	} else {
+ 		rst_mask = RSTCTRL_ETH | RSTCTRL_PPE0;
+ 	}
+@@ -7293,7 +7297,7 @@
+ 				dev_warn(eth->dev, "timeout waiting for wifi SER event (0x%x)\n",
+ 					 cur_event);
+ 			stop_fail = mtk_eth_ser_take_stop_fail();
+-			if (mtk_is_netsys_v3_or_greater(eth) && stop_fail) {
++			if (stop_fail) {
+ 				rtnl_lock();
+ 				if (test_bit(MTK_REMOVING, &eth->state)) {
+ 					clear_bit(MTK_RESETTING, &eth->state);
+@@ -7381,8 +7385,7 @@
+ 			call_netdevice_notifiers(MTK_FE_RESET_DONE,
+ 						 eth->netdev[i]);
+ 
+-			if (mtk_is_netsys_v3_or_greater(eth) &&
+-			    wifi_num > 0) {
++			if (wifi_num > 0) {
+ 				pr_info("waiting done ack from wifi\n");
+ 				rtnl_unlock();
+ 				if (!wait_for_completion_timeout(&wait_ack_done,
