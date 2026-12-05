@@ -1,0 +1,145 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi7: replay per-STA PAO RMVL after SER and pick active pAd in fe_reset
+
+After SER_ACTION_SET_DMA_TK 1 resets WED PAO STA info in mt7990/mt7992 L1
+recovery, replay hc_set_wed_rmvl_per_sta() under MacTabLock for all active
+unicast entries matching VLAN_SUPPORT/MAP_R2 RMVL policy; pick an active
+START_UP pAd in mt7990_fe_reset() and mt7992_fe_reset() matching
+fe_wdma_reset().
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/mt_wifi/include/hw_ctrl/ser_mngr.h
++++ b/mt_wifi/include/hw_ctrl/ser_mngr.h
+@@ -186,9 +186,16 @@
+ 	struct _RTMP_ADAPTER **ret_pAd_list,
+ 	UINT32 chip_id,
+ 	UINT32 hw_id);
++void ser_replay_pao_rmvl(
++	struct _RTMP_ADAPTER *pAd_list[],
++	int pAd_num,
++	UINT32 started_mask);
+ #ifdef MTK_FE_RESET_RECOVER
+ struct _RTMP_ADAPTER *ser_get_fe_pAd_by_mainpAd(
+ 	struct _RTMP_ADAPTER *ad);
++struct _RTMP_ADAPTER *ser_pick_active_pAd(
++	struct _RTMP_ADAPTER *pAd_list[],
++	int pAd_num);
+ #endif
+ 
+ void ser_dump_ser_stat(
+--- a/mt_wifi/hw_ctrl/ser_mngr/ser_mngr.c
++++ b/mt_wifi/hw_ctrl/ser_mngr/ser_mngr.c
+@@ -565,6 +565,51 @@
+ 	return pAd_num;
+ }
+ 
++void ser_replay_pao_rmvl(
++	struct _RTMP_ADAPTER *pAd_list[],
++	int pAd_num,
++	UINT32 started_mask)
++{
++#ifdef WHNAT_SUPPORT
++	int i;
++
++	for (i = 0; i < pAd_num; i++) {
++		struct _RTMP_ADAPTER *pAd = pAd_list[i];
++		UINT16 max_wcid, wcid;
++
++		if (!pAd || i >= 32)
++			continue;
++		if (started_mask ? !(started_mask & BIT(i)) :
++		    !RTMP_TEST_FLAG(pAd, fRTMP_ADAPTER_START_UP))
++			continue;
++		if (!pAd->physical_dev || !PD_GET_WHNAT_ENABLE(pAd->physical_dev) ||
++		    !pAd->MacTab || !pAd->MacTabLock)
++			continue;
++
++		max_wcid = GET_MAX_UCAST_NUM(pAd);
++		NdisAcquireSpinLock(pAd->MacTabLock);
++		for (wcid = 0; wcid < max_wcid; wcid++) {
++			struct _MAC_TABLE_ENTRY *entry = entry_get(pAd, wcid);
++			u8 remove_vlan = TRUE;
++
++			if (!entry || IS_ENTRY_NONE(entry) || IS_ENTRY_MCAST(entry) ||
++			    !entry->wdev)
++				continue;
++#if defined(VLAN_SUPPORT) || defined(APCLI_AS_WDS_STA_SUPPORT) || defined(MBSS_AS_WDS_AP_SUPPORT)
++			if (entry->wdev->bVLAN_Tag)
++				remove_vlan = FALSE;
++#endif
++#ifdef MAP_R2
++			if (IS_MAP_R2_ENABLE(pAd))
++				remove_vlan = FALSE;
++#endif
++			hc_set_wed_rmvl_per_sta(pAd, entry->wcid, remove_vlan);
++		}
++		NdisReleaseSpinLock(pAd->MacTabLock);
++	}
++#endif
++}
++
+ #ifdef MTK_FE_RESET_RECOVER
+ struct _RTMP_ADAPTER *
+ ser_get_fe_pAd_by_mainpAd(struct _RTMP_ADAPTER *ad)
+@@ -581,6 +626,20 @@
+ 
+ 	return fe_pAd;
+ }
++
++struct _RTMP_ADAPTER *
++ser_pick_active_pAd(struct _RTMP_ADAPTER *pAd_list[], int pAd_num)
++{
++	int i;
++
++	for (i = 0; i < pAd_num; i++) {
++		if (pAd_list[i] &&
++		    RTMP_TEST_FLAG(pAd_list[i], fRTMP_ADAPTER_START_UP))
++			return pAd_list[i];
++	}
++
++	return pAd_num > 0 ? pAd_list[0] : NULL;
++}
+ #endif
+ 
+ void ser_dump_ser_stat(
+--- a/mt_wifi/chip/mt7990/mt7990_ser.c
++++ b/mt_wifi/chip/mt7990/mt7990_ser.c
+@@ -213,6 +213,8 @@
+ 				goto err_stop_pdma0;
+ 			}
+ 
++			ser_replay_pao_rmvl(pAd_list, pAd_num, ser_cb->started_mask);
++
+ 			for (i = 0; i < pAd_num; i++) {
+ 				pAd = pAd_list[i];
+ 				if (pAd) {
+@@ -541,7 +543,7 @@
+ 	int pAd_num;
+ 
+ 	pAd_num = ser_get_all_pAd_by_chipid_hwid(pAd_list, chip_id, hw_id);
+-	pAd = pAd_list[0];
++	pAd = ser_pick_active_pAd(pAd_list, pAd_num);
+ 	if (pAd_num == 0 || pAd == NULL) {
+ 		MTWF_DBG(NULL, DBG_CAT_HW, CATHW_SER, DBG_LVL_ERROR,
+ 			"pAd_num is 0 or main_pAd is NULL\n");
+--- a/mt_wifi/chip/mt7992/mt7992_ser.c
++++ b/mt_wifi/chip/mt7992/mt7992_ser.c
+@@ -212,6 +212,8 @@
+ 				goto err_stop_pdma0;
+ 			}
+ 
++			ser_replay_pao_rmvl(pAd_list, pAd_num, ser_cb->started_mask);
++
+ 			for (i = 0; i < pAd_num; i++) {
+ 				pAd = pAd_list[i];
+ 				if (pAd) {
+@@ -540,7 +542,7 @@
+ 	int pAd_num;
+ 
+ 	pAd_num = ser_get_all_pAd_by_chipid_hwid(pAd_list, chip_id, hw_id);
+-	pAd = pAd_list[0];
++	pAd = ser_pick_active_pAd(pAd_list, pAd_num);
+ 	if (pAd_num == 0 || pAd == NULL) {
+ 		MTWF_DBG(NULL, DBG_CAT_HW, CATHW_SER, DBG_LVL_ERROR,
+ 			"pAd_num is 0 or main_pAd is NULL\n");
