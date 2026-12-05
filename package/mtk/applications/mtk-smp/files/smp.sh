@@ -784,6 +784,10 @@ get_eth_if_name()
 	dbg2 "# Ethernet interface list"
 	dbg2 "\$ethif1=$ethif1\n\$ethif2=$ethif2"
 	RPS_IF_LIST="$RPS_IF_LIST $ethif1 $ethif2 $ethif3"
+	if [ -d /sys/class/net/hnat ]; then
+		dbg2 "\$ethif4=hnat"
+		RPS_IF_LIST="$RPS_IF_LIST hnat"
+	fi
 }
 
 # Try to get Wi-Fi interface name from l1profile
@@ -1042,6 +1046,17 @@ set_rps_cpus()
 	for i in $RPS_IF_LIST; do
 		var=${VAR_PREFIX}_${i//-/_}
 		eval cpu_map=\$$var
+		drv=""
+		if [ -L "/sys/class/net/$i/device/driver" ]; then
+			drv="$(readlink "/sys/class/net/$i/device/driver" 2>/dev/null)"
+			drv="${drv##*/}"
+		elif [ -r "/sys/class/net/$i/device/uevent" ]; then
+			drv="$(awk -F= '/^DRIVER=/{print $2; exit}' "/sys/class/net/$i/device/uevent" 2>/dev/null)"
+		fi
+		rx_qcnt=0
+		for qdir in "/sys/class/net/$i/queues"/rx-*; do
+			[ -d "$qdir" ] && rx_qcnt=$((rx_qcnt + 1))
+		done
 		for qdir in "/sys/class/net/$i/queues"/rx-*; do
 			[ -d "$qdir" ] || continue
 			rps_node="$qdir/rps_cpus"
@@ -1053,13 +1068,18 @@ set_rps_cpus()
 				[ -w "$flow_node" ] && echo 0 > "$flow_node" 2>/dev/null || true
 				continue
 			fi
-			if [ "$ps_mode" = "0" ]; then
+			if [ "$ps_mode" = "0" ] || { [ "$drv" = "mtk_soc_eth" ] && [ "$rx_qcnt" -ge 2 ]; }; then
 				dbg "echo 0 > $rps_node"
 				echo "0" > "$rps_node" 2>/dev/null || true
 				[ -w "$flow_node" ] && echo 0 > "$flow_node" 2>/dev/null || true
 			elif [ "$ps_mode" = "2" ]; then
-				dbg "echo $all_cpu_mask > $rps_node"
-				echo "$all_cpu_mask" > "$rps_node" 2>/dev/null || true
+				if [ -n "$cpu_map" ]; then
+					target_mask="$(printf '%x' "$cpu_map")"
+				else
+					target_mask="$all_cpu_mask"
+				fi
+				dbg "echo $target_mask > $rps_node"
+				echo "$target_mask" > "$rps_node" 2>/dev/null || true
 				[ -w "$flow_node" ] && echo 4096 > "$flow_node" 2>/dev/null || true
 			elif [ -n "$cpu_map" ]; then
 				cpu_map_hex=`printf '%x' $cpu_map`
