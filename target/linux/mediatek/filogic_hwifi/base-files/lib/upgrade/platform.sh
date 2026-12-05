@@ -353,6 +353,7 @@ platform_pre_upgrade() {
 	local board=$(board_name)
 	local dev
 
+	ifconfig rax0 down 2>/dev/null || true
 	ifconfig rai0 down 2>/dev/null || true
 	ifconfig ra0 down 2>/dev/null || true
 
@@ -360,7 +361,7 @@ platform_pre_upgrade() {
 		echo 0 > /sys/kernel/debug/hnat/hook_toggle 2>/dev/null || true
 	fi
 
-	for dev in hnat eth1 eth0 br-lan; do
+	for dev in hnat eth2 eth1 eth0 br-lan; do
 		ip link set dev "$dev" down 2>/dev/null || ifconfig "$dev" down 2>/dev/null || true
 	done
 
