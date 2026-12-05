@@ -1,0 +1,97 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi7: enforce non-GAS WCID check and demote KDE_MLO_IGTK log
+
+Restrict unassociated PeerPublicAction() exemption to validated GAS,
+DPP vendor-specific, and FTM request frames with length bounds instead of
+bypassing VALID_UCAST_ENTRY_WCID() whenever GasEnable() or bDppEnable is
+active, and demote "Insert KDE_MLO_IGTK" from DBG_LVL_WARN to DBG_LVL_INFO.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/mt_wifi/common/action.c
++++ b/mt_wifi/common/action.c
+@@ -1239,7 +1239,8 @@
+ 
+ VOID PeerPublicAction(RTMP_ADAPTER *pAd, MLME_QUEUE_ELEM *Elem)
+ {
+-	UCHAR Action = Elem->Msg[LENGTH_802_11 + 1];
++	UCHAR Action;
++	BOOLEAN allow_unauth_public = FALSE;
+ #ifdef CONFIG_STA_SUPPORT
+ 	PSTA_ADMIN_CONFIG pStaCfg = GetStaCfgByWdev(pAd, Elem->wdev);
+ #endif
+@@ -1248,18 +1249,47 @@
+ 	struct _RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
+ #endif /* RACTRL_FW_OFFLOAD_SUPPORT */
+ #endif /* CONFIG_AP_SUPPORT */
++
++	if (Elem->MsgLen < LENGTH_802_11 + 2)
++		return;
++
++	Action = Elem->Msg[LENGTH_802_11 + 1];
++
++	if (!VALID_UCAST_ENTRY_WCID(pAd, Elem->Wcid)) {
++		switch (Action) {
+ #if defined(WAPP_SUPPORT) && defined(CONFIG_AP_SUPPORT) && defined(CONFIG_DOT11U_INTERWORKING)
++		case ACTION_GAS_INIT_REQ:
++		case ACTION_GAS_INIT_RSP:
++		case ACTION_GAS_CB_REQ:
++		case ACTION_GAS_CB_RSP:
++			if (GasEnable(pAd, Elem)
+ #ifdef DPP_SUPPORT
+-	if (!pAd->bDppEnable)
++			    || pAd->bDppEnable
+ #endif /* DPP_SUPPORT */
+-		if (!GasEnable(pAd, Elem))
++			   )
++				allow_unauth_public = TRUE;
++			break;
+ #endif
+-			if ((!VALID_UCAST_ENTRY_WCID(pAd, Elem->Wcid))
++		case ACTION_WIFI_DIRECT:
++#ifdef DPP_SUPPORT
++			if (pAd->bDppEnable &&
++			    Elem->MsgLen >= LENGTH_802_11 + 6 &&
++			    NdisEqualMemory(&(Elem->Msg[LENGTH_802_11 + 2]), DPP_OUI, OUI_LEN) &&
++			    Elem->Msg[LENGTH_802_11 + 5] == WFA_DPP_SUBTYPE)
++				allow_unauth_public = TRUE;
++#endif /* DPP_SUPPORT */
++			break;
+ #ifdef FTM_SUPPORT
+-				&& (Action != ACTION_FTM_REQUEST)
++		case ACTION_FTM_REQUEST:
++			allow_unauth_public = TRUE;
++			break;
+ #endif /* FTM_SUPPORT */
+-			)
+-				return;
++		default:
++			break;
++		}
++		if (!allow_unauth_public)
++			return;
++	}
+ 
+ 	switch (Action) {
+ #ifdef DOT11_N_SUPPORT
+@@ -1311,7 +1341,8 @@
+ 
+ 	case ACTION_WIFI_DIRECT:
+ #ifdef DPP_SUPPORT
+-		if (NdisEqualMemory(&(Elem->Msg[LENGTH_802_11 + 2]), DPP_OUI, OUI_LEN) &&
++		if (Elem->MsgLen >= LENGTH_802_11 + 6 &&
++		    NdisEqualMemory(&(Elem->Msg[LENGTH_802_11 + 2]), DPP_OUI, OUI_LEN) &&
+ 			Elem->Msg[LENGTH_802_11 + 5] == WFA_DPP_SUBTYPE) {
+ 			if (pAd->bDppEnable) {
+ 				wext_send_dpp_action_frame(pAd, Elem->wdev, &Elem->Msg[10], Elem->Channel,
+--- a/mt_wifi/common/security/cmm_wpa.c
++++ b/mt_wifi/common/security/cmm_wpa.c
+@@ -3897,7 +3897,7 @@
+ #ifdef DOT11W_PMF_SUPPORT
+ 		if (pEntry->SecConfig.PmfCfg.UsePMFConnect == TRUE) {
+ 			build_mlo_kde(KDE_MLO_IGTK, pEntry, is_all_link, &buf[*offset], offset);
+-			MTWF_DBG(pEntry->pAd, DBG_CAT_SEC, CATSEC_MLO, DBG_LVL_WARN,
++			MTWF_DBG(pEntry->pAd, DBG_CAT_SEC, CATSEC_MLO, DBG_LVL_INFO,
+ 				"Insert KDE_MLO_IGTK\n");
+ 		}
+ #endif
