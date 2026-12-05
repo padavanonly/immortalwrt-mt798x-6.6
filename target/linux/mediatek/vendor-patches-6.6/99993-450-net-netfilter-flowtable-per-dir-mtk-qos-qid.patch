@@ -1,0 +1,228 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: netfilter: carry per-direction MediaTek QoS qid in flow_offload_tuple
+
+Share MTK QoS skb->mark bit helpers via <linux/mtk_qos_mark.h>, store a
+per-direction mtk_qos_qid byte in struct flow_offload_tuple populated
+from the offloading packet's skb->mark in nft_flow_offload and
+xt_FLOWOFFLOAD (never from bidirectional ct->mark), and restore it into
+skb->mark in Tier-2 flowtable forwarding when no QoS/PPD mark is present.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/include/linux/mtk_qos_mark.h
++++ b/include/linux/mtk_qos_mark.h
+@@ -0,0 +1,56 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_MTK_QOS_MARK_H
++#define _LINUX_MTK_QOS_MARK_H
++
++#include <linux/bits.h>
++#include <linux/compiler.h>
++#include <linux/types.h>
++
++#define MTK_HNAT_PPD_MARK	0x78681415U
++#define MTK_QOS_MARK_VALID	BIT(26)
++#define MTK_QOS_MARK_SHIFT	20
++#define MTK_QOS_MARK_QID_MASK	GENMASK(25, 20)
++#define MTK_QOS_MARK_FIELD_MASK	(MTK_QOS_MARK_VALID | MTK_QOS_MARK_QID_MASK)
++
++#define MTK_FLOW_QOS_QID_VALID	BIT(7)
++#define MTK_FLOW_QOS_QID_MASK	0x3fU
++
++static inline u32 mtk_qos_extract_mark_qid(u32 mark)
++{
++	if (unlikely(mark == MTK_HNAT_PPD_MARK))
++		return 0;
++
++	if (mark & MTK_QOS_MARK_VALID)
++		return (mark & MTK_QOS_MARK_QID_MASK) >> MTK_QOS_MARK_SHIFT;
++
++	if (mark > 0 && mark <= 63)
++		return mark;
++
++	return 0;
++}
++
++static inline u32 mtk_qos_encode_mark(u32 mark, u32 qid)
++{
++	if (unlikely(mark == MTK_HNAT_PPD_MARK))
++		mark = 0;
++
++	return (mark & ~MTK_QOS_MARK_FIELD_MASK) |
++	       MTK_QOS_MARK_VALID |
++	       ((qid & MTK_FLOW_QOS_QID_MASK) << MTK_QOS_MARK_SHIFT);
++}
++
++static inline u32 mtk_qos_clear_mark(u32 mark)
++{
++	if (unlikely(mark == MTK_HNAT_PPD_MARK))
++		return mark;
++
++	if (mark & MTK_QOS_MARK_VALID)
++		return mark & ~MTK_QOS_MARK_FIELD_MASK;
++
++	if (mark >= 1 && mark <= 63)
++		return 0;
++
++	return mark;
++}
++
++#endif /* _LINUX_MTK_QOS_MARK_H */
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -31,49 +31,7 @@
+ #define MTK_QDMA_NUM_QUEUES	32
+ #define MTK_QDMA_HW_MAX_QUEUES	64
+ #define MTK_QDMA_QUEUE_MASK	(MTK_QDMA_NUM_QUEUES - 1)
+-#define MTK_HNAT_PPD_MARK	0x78681415U
+-#define MTK_QOS_MARK_VALID	BIT(26)
+-#define MTK_QOS_MARK_SHIFT	20
+-#define MTK_QOS_MARK_QID_MASK	GENMASK(25, 20)
+-#define MTK_QOS_MARK_FIELD_MASK	(MTK_QOS_MARK_VALID | MTK_QOS_MARK_QID_MASK)
+-
+-static inline u32 mtk_qos_extract_mark_qid(u32 mark)
+-{
+-	if (unlikely(mark == MTK_HNAT_PPD_MARK))
+-		return 0;
+-
+-	if (mark & MTK_QOS_MARK_VALID)
+-		return (mark & MTK_QOS_MARK_QID_MASK) >> MTK_QOS_MARK_SHIFT;
+-
+-	if (mark > 0 && mark <= 63)
+-		return mark;
+-
+-	return 0;
+-}
+-
+-static inline u32 mtk_qos_encode_mark(u32 mark, u32 qid)
+-{
+-	if (unlikely(mark == MTK_HNAT_PPD_MARK))
+-		mark = 0;
+-
+-	return (mark & ~MTK_QOS_MARK_FIELD_MASK) |
+-	       MTK_QOS_MARK_VALID |
+-	       ((qid & 0x3fU) << MTK_QOS_MARK_SHIFT);
+-}
+-
+-static inline u32 mtk_qos_clear_mark(u32 mark)
+-{
+-	if (unlikely(mark == MTK_HNAT_PPD_MARK))
+-		return mark;
+-
+-	if (mark & MTK_QOS_MARK_VALID)
+-		return mark & ~MTK_QOS_MARK_FIELD_MASK;
+-
+-	if (mark >= 1 && mark <= 63)
+-		return 0;
+-
+-	return mark;
+-}
++#include <linux/mtk_qos_mark.h>
+ #define MTK_QDMA_PAGE_SIZE	2048
+ #define MTK_MAX_RX_LENGTH	1536
+ #define MTK_MAX_RX_LENGTH_2K	2048
+--- a/include/net/netfilter/nf_flow_table.h
++++ b/include/net/netfilter/nf_flow_table.h
+@@ -3,6 +3,7 @@
+ 
+ #include <linux/in.h>
+ #include <linux/in6.h>
++#include <linux/mtk_qos_mark.h>
+ #include <linux/netdevice.h>
+ #include <linux/rhashtable-types.h>
+ #include <linux/rcupdate.h>
+@@ -140,6 +141,7 @@
+ 					encap_num:2,
+ 					in_vlan_ingress:2;
+ 	u8				tos;
++	u8				mtk_qos_qid;
+ 	u16				mtu;
+ 	union {
+ 		struct {
+@@ -194,6 +196,29 @@
+ 	struct rcu_head				rcu_head;
+ };
+ 
++static inline void flow_offload_mtk_qos_init(struct flow_offload *flow,
++					     enum ip_conntrack_dir dir,
++					     const struct sk_buff *skb)
++{
++	u32 qid;
++
++	if (!skb || (unsigned int)dir >= FLOW_OFFLOAD_DIR_MAX ||
++	    unlikely(skb->mark == MTK_HNAT_PPD_MARK))
++		return;
++
++	if (skb->mark & MTK_QOS_MARK_VALID) {
++		qid = (skb->mark & MTK_QOS_MARK_QID_MASK) >> MTK_QOS_MARK_SHIFT;
++		flow->tuplehash[dir].tuple.mtk_qos_qid =
++			MTK_FLOW_QOS_QID_VALID | (qid & MTK_FLOW_QOS_QID_MASK);
++		return;
++	}
++
++	qid = mtk_qos_extract_mark_qid(skb->mark);
++	if (qid)
++		flow->tuplehash[dir].tuple.mtk_qos_qid =
++			MTK_FLOW_QOS_QID_VALID | (qid & MTK_FLOW_QOS_QID_MASK);
++}
++
+ enum flow_offload_tnl {
+ 	FLOW_OFFLOAD_TNL_GRETAP,
+ 	FLOW_OFFLOAD_TNL_PPTP,
+--- a/net/netfilter/nft_flow_offload.c
++++ b/net/netfilter/nft_flow_offload.c
+@@ -618,6 +618,7 @@
+ 		flow_offload_ct_tcp(ct);
+ 
+ 	nft_flow_offload_dscp_init(flow, ct, dir);
++	flow_offload_mtk_qos_init(flow, dir, pkt->skb);
+ 
+ 	__set_bit(NF_FLOW_HW_BIDIRECTIONAL, &flow->flags);
+ 	ret = flow_offload_add(flowtable, flow);
+--- a/net/netfilter/xt_FLOWOFFLOAD.c
++++ b/net/netfilter/xt_FLOWOFFLOAD.c
+@@ -759,6 +759,7 @@
+ 	flow_offload_route_init(flow, &route);
+ 
+ 	xt_flowoffload_dscp_init(flow, ct, dir);
++	flow_offload_mtk_qos_init(flow, dir, skb);
+ 
+ 	if (tcph) {
+ 		ct->proto.tcp.seen[0].flags |= IP_CT_TCP_FLAG_BE_LIBERAL;
+--- a/net/netfilter/nf_flow_table_ip.c
++++ b/net/netfilter/nf_flow_table_ip.c
+@@ -17,6 +17,18 @@
+ #include <net/netfilter/nf_conntrack.h>
+ #include <net/netfilter/nf_conntrack_acct.h>
+ 
++static inline void
++nf_flow_restore_mtk_qos(struct sk_buff *skb,
++			const struct flow_offload_tuple *tuple)
++{
++	if ((tuple->mtk_qos_qid & MTK_FLOW_QOS_QID_VALID) &&
++	    likely(skb->mark != MTK_HNAT_PPD_MARK) &&
++	    !(skb->mark & MTK_QOS_MARK_VALID) &&
++	    !mtk_qos_extract_mark_qid(skb->mark))
++		skb->mark = mtk_qos_encode_mark(skb->mark,
++						tuple->mtk_qos_qid & MTK_FLOW_QOS_QID_MASK);
++}
++
+ static void
+ nf_flow_multitier_ct_keepalive(struct nf_flowtable *flow_table,
+ 			       struct flow_offload *flow,
+@@ -523,6 +535,7 @@
+ 
+ 	nf_flow_multitier_account_sw_pkt(skb->len);
+ 	nf_flow_multitier_ct_keepalive(flow_table, flow, dir, skb);
++	nf_flow_restore_mtk_qos(skb, &tuplehash->tuple);
+ 
+ 	if (unlikely(tuplehash->tuple.xmit_type == FLOW_OFFLOAD_XMIT_XFRM)) {
+ 		rt = (struct rtable *)tuplehash->tuple.dst_cache;
+@@ -830,6 +843,7 @@
+ 
+ 	nf_flow_multitier_account_sw_pkt(skb->len);
+ 	nf_flow_multitier_ct_keepalive(flow_table, flow, dir, skb);
++	nf_flow_restore_mtk_qos(skb, &tuplehash->tuple);
+ 
+ 	if (unlikely(tuplehash->tuple.xmit_type == FLOW_OFFLOAD_XMIT_XFRM)) {
+ 		rt = dst_rt6_info(tuplehash->tuple.dst_cache);
