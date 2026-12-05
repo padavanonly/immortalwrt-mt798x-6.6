@@ -1,0 +1,95 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] rtl837x-gsw: debounce CPU port watchdog and support DT rtl837x,cpu-no-pause
+
+Gate SerDes watchdog polling on netif_carrier_ok(ethernet_master) with a
+3-tick (~3s) debounce to prevent false SerDes flapping during FE SER,
+and honor optional DT boolean rtl837x,cpu-no-pause to disable SDS0 TX/RX
+pause symmetry on fixed-link no-pause hosts.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/src/rtl837x_common.h
++++ b/src/rtl837x_common.h
+@@ -130,6 +130,8 @@
+ 	bool sfp_auto_valid;
+ 	bool sfp_upstream_up;
+ 	int retry_cnt;
++	int sds_down_cnt;
++	bool cpu_no_pause;
+ 
+ 	struct rtl837x_mib_counter *mib_counters;
+ 	unsigned int num_mib_counters;
+--- a/src/rtl837x_mdio.c
++++ b/src/rtl837x_mdio.c
+@@ -765,8 +765,11 @@
+ 	if (!gsw->ethernet_master)
+ 		return;
+ 
+-	if (!netif_running(gsw->ethernet_master))
++	if (!netif_running(gsw->ethernet_master) ||
++	    !netif_carrier_ok(gsw->ethernet_master)) {
++		gsw->sds_down_cnt = 0;
+ 		goto requeue;
++	}
+ 
+ 	ret = rtk_port_macStatus_get(PORT_MAPPED(gsw->cpu_port), &port_status);
+ 	if (ret != RT_ERR_OK) {
+@@ -781,6 +784,10 @@
+ 			return;
+ 		}
+ 
++		if (++gsw->sds_down_cnt < 3)
++			goto requeue;
++		gsw->sds_down_cnt = 0;
++
+ 		if (gsw->retry_cnt < 3) {
+ 			gsw->retry_cnt++;
+ 			dev_info(gsw->dev, "CPU Port Down (attempt %d/3), re-initializing Serdes, mode: 0x%x\n",
+@@ -794,6 +801,7 @@
+ 			dev_warn(gsw->dev, "CPU Port Down after 3 retries, stopping watchdog SerDes reset\n");
+ 		}
+ 	} else {
++		gsw->sds_down_cnt = 0;
+ 		gsw->retry_cnt = 0;
+ 	}
+ 
+@@ -1217,6 +1225,9 @@
+ 	if (of_property_read_bool(np, "phy-tx-polarity-swap"))
+ 		gsw->swap_cfg.phy_tx_polarity_swap = 1;
+ 
++	gsw->cpu_no_pause = of_property_read_bool(np, "rtl837x,cpu-no-pause");
++	rtk_sds0_fc_en = gsw->cpu_no_pause ? 0 : 1;
++
+ 	gsw->mdio_addr = mdiodev->addr;
+ 	gsw->mib_counters = rtl837x_mib_counters;
+ 	gsw->num_mib_counters = ARRAY_SIZE(rtl837x_mib_counters);
+--- a/src/rtk-api/dal/rtl8373/dal_rtl8373_switch.h
++++ b/src/rtk-api/dal/rtl8373/dal_rtl8373_switch.h
+@@ -308,6 +308,7 @@
+ 
+ 
+ extern void  fiber_fc_en (rtk_uint32 SDS_INDX ,rtk_uint32 SDS_MODE, rtk_uint32 fc_en);
++extern rtk_uint32 rtk_sds0_fc_en;
+ 
+ extern void  sds_nway_set (rtk_uint32 SDS_INDX ,rtk_uint32 SDS_MODE, rtk_uint32 an_en);
+ 
+--- a/src/rtk-api/dal/rtl8373/dal_rtl8373_switch.c
++++ b/src/rtk-api/dal/rtl8373/dal_rtl8373_switch.c
+@@ -40,6 +40,8 @@
+ #define SDS_FIBER_FC_EN (1)
+ #define SDS_NWAY_EN (1)
+ 
++rtk_uint32 rtk_sds0_fc_en = SDS_FIBER_FC_EN;
++
+ static rtk_uint32 spd_8221_last = 0xff;
+ 
+ /*
+@@ -1083,7 +1085,7 @@
+ 
+         /*8221B SETTING OUTSIDE THIS PROGRES*/
+         serdes_patch(CHIP_MODE, SDS_INDX, SDS_MODE);
+-        fiber_fc_en(SDS_INDX, SDS_MODE, SDS_FIBER_FC_EN);
++        fiber_fc_en(SDS_INDX, SDS_MODE, (SDS_INDX == 0) ? rtk_sds0_fc_en : SDS_FIBER_FC_EN);
+         sds_nway_set(SDS_INDX, SDS_MODE, SDS_NWAY_EN);
+ 
+         delay_loop(1000);
