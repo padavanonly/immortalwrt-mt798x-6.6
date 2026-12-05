@@ -19,14 +19,7 @@ Subject: [PATCH] net: netfilter: flowtable VLAN mask, QinQ, skb_cow_head, and as
  			if (!pskb_may_pull(skb, offset + VLAN_HLEN))
 --- a/net/netfilter/nf_flow_table_ip.c
 +++ b/net/netfilter/nf_flow_table_ip.c
-@@ -174,17 +174,17 @@ static void nf_flow_tuple_encap(struct s
- 	int i = 0;
- 
- 	if (skb_vlan_tag_present(skb)) {
--		tuple->encap[i].id = skb_vlan_tag_get(skb);
-+		tuple->encap[i].id = skb_vlan_tag_get_id(skb);
- 		tuple->encap[i].proto = skb->vlan_proto;
- 		i++;
+@@ -182,7 +182,7 @@ static void nf_flow_tuple_encap(struct s
  	}
  
  	while (i < NF_FLOW_TABLE_ENCAP_MAX) {
@@ -35,11 +28,6 @@ Subject: [PATCH] net: netfilter: flowtable VLAN mask, QinQ, skb_cow_head, and as
  			struct vlan_hdr *vhdr;
  
  			vhdr = (struct vlan_hdr *)(skb->data + offset);
--			tuple->encap[i].id = ntohs(vhdr->h_vlan_TCI);
-+			tuple->encap[i].id = ntohs(vhdr->h_vlan_TCI) & VLAN_VID_MASK;
- 			tuple->encap[i].proto = proto;
- 			proto = vhdr->h_vlan_encapsulated_proto;
- 			offset += VLAN_HLEN;
 @@ -319,7 +319,7 @@ static bool nf_flow_skb_encap_protocol(s
  	int i;
  
@@ -57,16 +45,16 @@ Subject: [PATCH] net: netfilter: flowtable VLAN mask, QinQ, skb_cow_head, and as
  			vlan_hdr = (struct vlan_hdr *)skb->data;
  			__skb_pull(skb, VLAN_HLEN);
  			vlan_set_encap_proto(skb, vlan_hdr);
-@@ -390,6 +391,9 @@ static unsigned int nf_flow_queue_xmit(s
- 	if (!outdev)
- 		return NF_DROP;
- 
+@@ -412,6 +412,9 @@ static unsigned int nf_flow_queue_xmit(s
+ 	skb = nf_flow_xmit_headroom(skb, outdev);
+ 	if (!skb)
+ 		return NF_STOLEN;
++
 +	if (skb_cow_head(skb, LL_RESERVED_SPACE(outdev)))
 +		return NF_DROP;
-+
+ 
  	skb->dev = outdev;
  	dev_hard_header(skb, skb->dev, type, tuplehash->tuple.out.h_dest,
- 			tuplehash->tuple.out.h_source, skb->len);
 --- a/net/netfilter/nf_flow_table_core.c
 +++ b/net/netfilter/nf_flow_table_core.c
 @@ -10,6 +10,7 @@
