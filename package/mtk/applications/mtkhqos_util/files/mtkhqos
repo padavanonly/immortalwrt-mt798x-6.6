@@ -34,6 +34,24 @@ sysctl_raise_if_lower() {
 	echo "$target" > "$path"
 }
 
+sysctl_raise_triple_max_if_lower() {
+	local path="$1" target="$2" raw="" min="" def="" cur_max=""
+	[ -w "$path" ] && [ -r "$path" ] || return 0
+	raw="$(cat "$path" 2>/dev/null | tr '\t\r\n' '   ')" || return 0
+	[ -n "$raw" ] || return 0
+	case "$raw" in
+		*[!0-9\ ]*) return 0 ;;
+	esac
+	set -- $raw
+	[ "$#" -eq 3 ] || return 0
+	min="$1"
+	def="$2"
+	cur_max="$3"
+	if [ "$cur_max" -lt "$target" ] 2>/dev/null; then
+		echo "$min $def $target" > "$path"
+	fi
+}
+
 apply_ram_tiered_net_sysctls() {
 	local mem_kb=0 rmem=2097152 wmem=2097152 backlog=2048 budget=600
 	if [ -r "$HQOS_MEMINFO" ]; then
@@ -54,8 +72,8 @@ apply_ram_tiered_net_sysctls() {
 		backlog=8192
 		budget=800
 	elif [ "$mem_kb" -ge 786432 ]; then
-		rmem=4194304
-		wmem=4194304
+		rmem=8388608
+		wmem=8388608
 		backlog=4096
 		budget=600
 	fi
@@ -64,6 +82,16 @@ apply_ram_tiered_net_sysctls() {
 	sysctl_raise_if_lower "$HQOS_SYSCTL_DIR/net/core/wmem_max" "$wmem"
 	sysctl_raise_if_lower "$HQOS_SYSCTL_DIR/net/core/netdev_max_backlog" "$backlog"
 	sysctl_raise_if_lower "$HQOS_SYSCTL_DIR/net/core/netdev_budget" "$budget"
+
+	if [ "$mem_kb" -ge 786432 ]; then
+		sysctl_raise_if_lower "$HQOS_SYSCTL_DIR/net/core/rmem_default" 1048576
+		sysctl_raise_if_lower "$HQOS_SYSCTL_DIR/net/core/wmem_default" 524288
+		sysctl_raise_triple_max_if_lower "$HQOS_SYSCTL_DIR/net/ipv4/tcp_rmem" "$rmem"
+		sysctl_raise_triple_max_if_lower "$HQOS_SYSCTL_DIR/net/ipv4/tcp_wmem" "$wmem"
+	fi
+
+	sysctl_write_if_writable "$HQOS_SYSCTL_DIR/net/ipv4/tcp_slow_start_after_idle" 0
+	sysctl_write_if_writable "$HQOS_SYSCTL_DIR/net/ipv4/tcp_mtu_probing" 1
 }
 
 with_hnat_lock() {
