@@ -1,0 +1,194 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] pce: serialize netsys RMW helpers and track debugfs CLS slots
+
+1. Protect mtk_pce_netsys_setbits(), mtk_pce_netsys_clrbits(), and
+   mtk_pce_netsys_rmw() with netsys.lock, delegating internal callers inside
+   mtk_pce_fe_mem_read/write() to unlocked __mtk_pce_netsys_rmw().
+2. Track debugfs CLS slot allocations via cls_dbg_used so
+   mtk_pce_cls_entry_alloc() cannot overwrite debugfs-programmed slots and
+   debugfs rejects slots owned by runtime callers with -EBUSY.
+3. Bound mtk_pce_cls_entry_alloc() to valid 1-based slots 1..FE_MEM_CLS_MAX_INDEX-1.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff -uNr a/cls.c b/cls.c
+--- a/cls.c	2026-12-05 13:15:57.044026313 +0800
++++ b/cls.c	2026-12-05 13:15:57.045200329 +0800
+@@ -10,6 +10,7 @@
+ #include <linux/err.h>
+ #include <linux/lockdep.h>
+ #include <linux/spinlock.h>
++#include <linux/string.h>
+ 
+ #include "pce/cls.h"
+ #include "pce/internal.h"
+@@ -40,6 +41,7 @@
+ struct cls_hw {
+ 	struct cls_entry cls_tbl[FE_MEM_CLS_MAX_INDEX];
+ 	DECLARE_BITMAP(cls_used, FE_MEM_CLS_MAX_INDEX);
++	DECLARE_BITMAP(cls_dbg_used, FE_MEM_CLS_MAX_INDEX);
+ 	spinlock_t lock;
+ };
+ 
+@@ -78,6 +80,8 @@
+ 		if (ret)
+ 			goto unlock;
+ 	}
++	bitmap_zero(cls_hw.cls_used, FE_MEM_CLS_MAX_INDEX);
++	bitmap_zero(cls_hw.cls_dbg_used, FE_MEM_CLS_MAX_INDEX);
+ 
+ unlock:
+ 	spin_unlock_irqrestore(&cls_hw.lock, flag);
+@@ -143,6 +147,43 @@
+ 	return mtk_pce_fe_mem_msg_send(&msg);
+ }
+ 
++int mtk_pce_cls_desc_dbg_write(struct cls_desc *cdesc, u32 idx)
++{
++	unsigned long flag;
++	bool is_empty;
++	u32 slot;
++	int ret;
++
++	if (unlikely(!cdesc || !idx || idx >= FE_MEM_CLS_MAX_INDEX))
++		return -EINVAL;
++
++	slot = idx - 1;
++	is_empty = !memchr_inv(cdesc, 0, sizeof(*cdesc));
++
++	spin_lock_irqsave(&cls_hw.lock, flag);
++	if (test_bit(slot, cls_hw.cls_used) &&
++	    !test_bit(slot, cls_hw.cls_dbg_used)) {
++		ret = -EBUSY;
++		goto unlock;
++	}
++
++	ret = mtk_pce_cls_desc_write(cdesc, idx);
++	if (!ret) {
++		if (is_empty) {
++			clear_bit(slot, cls_hw.cls_used);
++			clear_bit(slot, cls_hw.cls_dbg_used);
++		} else {
++			set_bit(slot, cls_hw.cls_used);
++			set_bit(slot, cls_hw.cls_dbg_used);
++		}
++	}
++
++unlock:
++	spin_unlock_irqrestore(&cls_hw.lock, flag);
++
++	return ret;
++}
++
+ int mtk_pce_cls_entry_write(struct cls_entry *cls)
+ {
+ 	if (unlikely(!cls))
+@@ -160,8 +201,8 @@
+ 
+ 	spin_lock_irqsave(&cls_hw.lock, flag);
+ 
+-	idx = find_first_zero_bit(cls_hw.cls_used, FE_MEM_CLS_MAX_INDEX);
+-	if (idx == FE_MEM_CLS_MAX_INDEX) {
++	idx = find_first_zero_bit(cls_hw.cls_used, FE_MEM_CLS_MAX_INDEX - 1);
++	if (idx >= FE_MEM_CLS_MAX_INDEX - 1) {
+ 		cls = ERR_PTR(-ENOMEM);
+ 		goto unlock;
+ 	}
+@@ -190,6 +231,7 @@
+ 
+ 	spin_lock_irqsave(&cls_hw.lock, flag);
+ 	clear_bit(cls->idx - 1, cls_hw.cls_used);
++	clear_bit(cls->idx - 1, cls_hw.cls_dbg_used);
+ 	spin_unlock_irqrestore(&cls_hw.lock, flag);
+ }
+ EXPORT_SYMBOL(mtk_pce_cls_entry_free);
+diff -uNr a/debugfs.c b/debugfs.c
+--- a/debugfs.c	2026-12-05 13:15:57.045336759 +0800
++++ b/debugfs.c	2026-12-05 13:15:57.045484430 +0800
+@@ -448,7 +448,7 @@
+ 			return ret;
+ 	}
+ 
+-	ret = mtk_pce_cls_desc_write(&cdesc, idx);
++	ret = mtk_pce_cls_desc_dbg_write(&cdesc, idx);
+ 	if (ret)
+ 		return ret;
+ 
+diff -uNr a/inc/pce/cls.h b/inc/pce/cls.h
+--- a/inc/pce/cls.h	2026-12-05 13:15:57.047011939 +0800
++++ b/inc/pce/cls.h	2026-12-05 13:15:57.047139050 +0800
+@@ -43,6 +43,7 @@
+ 
+ int mtk_pce_cls_desc_read(struct cls_desc *cdesc, u32 idx);
+ int mtk_pce_cls_desc_write(struct cls_desc *cdesc, u32 idx);
++int mtk_pce_cls_desc_dbg_write(struct cls_desc *cdesc, u32 idx);
+ 
+ int mtk_pce_cls_entry_write(struct cls_entry *cls);
+ 
+diff -uNr a/netsys.c b/netsys.c
+--- a/netsys.c	2026-12-05 13:15:57.043570239 +0800
++++ b/netsys.c	2026-12-05 13:15:57.043711290 +0800
+@@ -64,19 +64,36 @@
+ 	writel(val, netsys.base + reg);
+ }
+ 
++static inline void __mtk_pce_netsys_rmw(u32 reg, u32 mask, u32 val)
++{
++	writel((readl(netsys.base + reg) & (~mask)) | val, netsys.base + reg);
++}
++
+ void mtk_pce_netsys_setbits(u32 reg, u32 mask)
+ {
+-	writel(readl(netsys.base + reg) | mask, netsys.base + reg);
++	unsigned long flag;
++
++	spin_lock_irqsave(&netsys.lock, flag);
++	__mtk_pce_netsys_rmw(reg, 0, mask);
++	spin_unlock_irqrestore(&netsys.lock, flag);
+ }
+ 
+ void mtk_pce_netsys_clrbits(u32 reg, u32 mask)
+ {
+-	writel(readl(netsys.base + reg) & (~mask), netsys.base + reg);
++	unsigned long flag;
++
++	spin_lock_irqsave(&netsys.lock, flag);
++	__mtk_pce_netsys_rmw(reg, mask, 0);
++	spin_unlock_irqrestore(&netsys.lock, flag);
+ }
+ 
+ void mtk_pce_netsys_rmw(u32 reg, u32 mask, u32 val)
+ {
+-	writel((readl(netsys.base + reg) & (~mask)) | val, netsys.base + reg);
++	unsigned long flag;
++
++	spin_lock_irqsave(&netsys.lock, flag);
++	__mtk_pce_netsys_rmw(reg, mask, val);
++	spin_unlock_irqrestore(&netsys.lock, flag);
+ }
+ 
+ u32 mtk_pce_netsys_read(u32 reg)
+@@ -87,12 +104,12 @@
+ static inline void mtk_pce_fe_mem_config(enum fe_mem_type type, u32 idx)
+ {
+ 	/* select memory index to program */
+-	mtk_pce_netsys_rmw(GLO_MEM_CTRL,
++	__mtk_pce_netsys_rmw(GLO_MEM_CTRL,
+ 		   GLO_MEM_CTRL_ADDR_MASK,
+ 		   FIELD_PREP(GLO_MEM_CTRL_ADDR_MASK, idx));
+ 
+ 	/* select memory type to program */
+-	mtk_pce_netsys_rmw(GLO_MEM_CTRL,
++	__mtk_pce_netsys_rmw(GLO_MEM_CTRL,
+ 		   GLO_MEM_CTRL_INDEX_MASK,
+ 		   FIELD_PREP(GLO_MEM_CTRL_INDEX_MASK, type));
+ }
+@@ -100,7 +117,7 @@
+ static inline void mtk_pce_fe_mem_start(enum fe_mem_cmd cmd)
+ {
+ 	/* trigger start */
+-	mtk_pce_netsys_rmw(GLO_MEM_CTRL,
++	__mtk_pce_netsys_rmw(GLO_MEM_CTRL,
+ 		   GLO_MEM_CTRL_CMD_MASK,
+ 		   FIELD_PREP(GLO_MEM_CTRL_CMD_MASK, cmd));
+ }
