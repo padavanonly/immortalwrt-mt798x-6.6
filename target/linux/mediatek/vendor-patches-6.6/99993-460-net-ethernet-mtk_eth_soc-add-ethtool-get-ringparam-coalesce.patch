@@ -1,0 +1,99 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk_eth_soc: add read-only ethtool get_ringparam and get_coalesce
+
+Expose configured and maximum RX/TX descriptor ring counts and read
+PDMA/QDMA delay-interrupt timer/packet coalescence parameters plus adaptive
+DIM state via read-only ethtool getters across NETSYS v1/v2/v3 SoCs.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -7938,7 +7938,78 @@
+ 	return queue;
+ }
+ 
++static void mtk_get_ringparam(struct net_device *dev,
++			      struct ethtool_ringparam *ring,
++			      struct kernel_ethtool_ringparam *kernel_ring,
++			      struct netlink_ext_ack *extack)
++{
++	struct mtk_mac *mac = netdev_priv(dev);
++	struct mtk_eth *eth = mac->hw;
++
++	ring->rx_max_pending = eth->soc->rx.dma_size;
++	ring->tx_max_pending = eth->soc->tx.dma_size;
++	ring->rx_pending = eth->rx_ring[0].dma_size ? : eth->soc->rx.dma_size;
++	ring->tx_pending = eth->tx_ring.dma_size ? : eth->soc->tx.dma_size;
++}
++
++static void mtk_decode_delay_irq(u16 dly, u32 *usecs, u32 *max_frames)
++{
++	if (!(dly & MTK_PDMA_DELAY_RX_EN)) {
++		*usecs = 0;
++		*max_frames = 0;
++		return;
++	}
++
++	*usecs = ((dly >> MTK_PDMA_DELAY_RX_PTIME_SHIFT) &
++		  MTK_PDMA_DELAY_PTIME_MASK) * 20;
++	*max_frames = (dly >> MTK_PDMA_DELAY_RX_PINT_SHIFT) &
++		      MTK_PDMA_DELAY_PINT_MASK;
++}
++
++static int mtk_get_coalesce(struct net_device *dev,
++			    struct ethtool_coalesce *ec,
++			    struct kernel_ethtool_coalesce *kernel_ec,
++			    struct netlink_ext_ack *extack)
++{
++	struct mtk_mac *mac = netdev_priv(dev);
++	struct mtk_eth *eth = mac->hw;
++	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
++	u16 rx_dly, tx_dly;
++
++	spin_lock_bh(&eth->dim_lock);
++
++	if (eth->soc->rx.desc_size == sizeof(struct mtk_rx_dma))
++		rx_dly = mtk_r32(eth, reg_map->pdma.delay_irq) & MTK_PDMA_DELAY_RX_MASK;
++	else
++		rx_dly = mtk_r32(eth, reg_map->pdma.rx_delay_irq) & MTK_PDMA_DELAY_RX_MASK;
++
++	if (MTK_HAS_CAPS(eth->soc->caps, MTK_QDMA))
++		tx_dly = mtk_r32(eth, reg_map->qdma.delay_irq) & MTK_PDMA_DELAY_RX_MASK;
++	else if (eth->soc->rx.desc_size == sizeof(struct mtk_rx_dma))
++		tx_dly = (mtk_r32(eth, reg_map->pdma.delay_irq) &
++			  MTK_PDMA_DELAY_TX_MASK) >> MTK_PDMA_DELAY_TX_PTIME_SHIFT;
++	else
++		tx_dly = mtk_r32(eth, reg_map->pdma.tx_delay_irq) & MTK_PDMA_DELAY_RX_MASK;
++
++	spin_unlock_bh(&eth->dim_lock);
++
++	mtk_decode_delay_irq(rx_dly, &ec->rx_coalesce_usecs,
++			     &ec->rx_max_coalesced_frames);
++	mtk_decode_delay_irq(tx_dly, &ec->tx_coalesce_usecs,
++			     &ec->tx_max_coalesced_frames);
++	ec->use_adaptive_rx_coalesce = 1;
++	ec->use_adaptive_tx_coalesce = 1;
++
++	return 0;
++}
++
+ static const struct ethtool_ops mtk_ethtool_ops = {
++	.supported_coalesce_params = ETHTOOL_COALESCE_RX_USECS |
++				     ETHTOOL_COALESCE_RX_MAX_FRAMES |
++				     ETHTOOL_COALESCE_TX_USECS |
++				     ETHTOOL_COALESCE_TX_MAX_FRAMES |
++				     ETHTOOL_COALESCE_USE_ADAPTIVE_RX |
++				     ETHTOOL_COALESCE_USE_ADAPTIVE_TX,
+ 	.get_link_ksettings	= mtk_get_link_ksettings,
+ 	.set_link_ksettings	= mtk_set_link_ksettings,
+ 	.get_drvinfo		= mtk_get_drvinfo,
+@@ -7957,6 +8028,8 @@
+ 	.get_rxfh_indir_size	= mtk_get_rxfh_indir_size,
+ 	.get_rxfh		= mtk_get_rxfh,
+ 	.set_rxfh		= mtk_set_rxfh,
++	.get_ringparam		= mtk_get_ringparam,
++	.get_coalesce		= mtk_get_coalesce,
+ 	.get_eee		= mtk_get_eee,
+ 	.set_eee		= mtk_set_eee,
+ };
