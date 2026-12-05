@@ -1,0 +1,750 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] rtl837x-gsw: add unknown IPv4 MC action, dyn-router allow, report-fwd, and IGMPv3/MLDv2 policy controls
+
+1. Enable RTL8373 hardware local reserved multicast bypass (224.0.0.x,
+   224.0.1.x, 239.255.255.x, ff00::/8) on initialization and expose
+   igmp_bypass_local to protect link-local discovery protocols.
+2. Expose global igmp_unknown_v4_action and per-port unkn_v4mc_action
+   (flood/drop/trap/router, automatically forced to flood when IGMP snooping
+   is disabled), igmp_dyn_router_ports (dynamic router port allow mask),
+   igmp_report_fwd (router/all/router_adv), igmp_v3_action, and
+   mld_v2_action in swconfig, status_all, ext_status, and igmp_groups.
+3. Preserve dyn_routers line format in igmp_groups and emit separate
+   dyn_allow and dyn_timers lines for diagnostics.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff -ruN --no-dereference a/src/rtl837x_common.h b/src/rtl837x_common.h
+--- a/src/rtl837x_common.h	2026-12-04 14:12:49.725403532 +0800
++++ b/src/rtl837x_common.h	2026-12-04 18:05:37.192545642 +0800
+@@ -43,6 +43,7 @@
+ #include "./rtk-api/rate.h"
+ #include "./rtk-api/sharemeter.h"
+ #include "./rtk-api/dos.h"
++#include "./rtk-api/dal/rtl8373/dal_rtl8373_lut.h"
+ #include "./rtk-api/dal/rtl8373/dal_rtl8373_rate.h"
+ #include "./rtk-api/dal/rtl8373/rtl8373_asicdrv.h"
+ #include "./rtk-api/dal/dal_mapper.h"
+@@ -154,6 +155,11 @@
+ 	uint8_t port_admin_down[10];
+ 	bool igmp_v4_en;
+ 	bool mld_v6_en;
++	bool igmp_bypass_local;
++	uint8_t igmp_v3_action;
++	uint8_t mld_v2_action;
++	uint8_t igmp_unkn_v4_global;
++	uint8_t port_unkn_v4_action[10];
+ 	bool mirror_enable;
+ 	uint8_t mirror_dest;
+ 	uint16_t mirror_rx_mask;
+@@ -177,6 +183,7 @@
+ extern int rtl837x_sds1_apply_locked(struct rtk_gsw *gsw, bool force_reinit,
+ 				     bool sync_upstream_now);
+ extern int rtl837x_tm_read_mc(struct rtk_gsw *gsw, long *temp_mc);
++extern int rtl837x_set_igmp_bypass_local(bool enable);
+ 
+ extern int rtl837x_debug_proc_init(struct rtk_gsw *gsw);
+ extern int rtl837x_debug_proc_deinit(struct rtk_gsw *gsw);
+diff -ruN --no-dereference a/src/rtl837x_mdio.c b/src/rtl837x_mdio.c
+--- a/src/rtl837x_mdio.c	2026-12-04 14:12:49.725625823 +0800
++++ b/src/rtl837x_mdio.c	2026-12-04 18:05:37.360546110 +0800
+@@ -526,6 +526,26 @@
+ 	return -1;
+ }
+ 
++static const rtk_igmp_bypassGroup_t rtl837x_local_bypass_groups[] = {
++	IGMP_BYPASS_224_0_0_X,
++	IGMP_BYPASS_224_0_1_X,
++	IGMP_BYPASS_239_255_255_X,
++	IGMP_BYPASS_IPV6_00XX,
++};
++
++int rtl837x_set_igmp_bypass_local(bool enable)
++{
++	rtk_enable_t en = enable ? ENABLED : DISABLED;
++	int i;
++
++	for (i = 0; i < (int)ARRAY_SIZE(rtl837x_local_bypass_groups); i++) {
++		if (rtk_igmp_bypassGroupRange_set(rtl837x_local_bypass_groups[i], en) != RT_ERR_OK)
++			return -EIO;
++	}
++
++	return 0;
++}
++
+ static int rtl8372n_igmp_init(struct rtk_gsw *gsw)
+ {
+ 
+@@ -552,7 +572,21 @@
+ 		}
+ 		
+ 	}
+-	return rtk_igmp_suppressionEnable_set(TRUE, TRUE);
++	ret = rtk_igmp_suppressionEnable_set(TRUE, TRUE);
++	if (ret) return ret;
++
++	gsw->igmp_v4_en = true;
++	gsw->mld_v6_en = true;
++	gsw->igmp_bypass_local = true;
++	gsw->igmp_v3_action = IGMP_ACTION_FORWARD;
++	gsw->mld_v2_action = IGMP_ACTION_FORWARD;
++	gsw->igmp_unkn_v4_global = 0;
++	memset(gsw->port_unkn_v4_action, 0, sizeof(gsw->port_unkn_v4_action));
++
++	if (rtl837x_set_igmp_bypass_local(true) != 0)
++		return RT_ERR_FAILED;
++
++	return RT_ERR_OK;
+ }
+ 
+ static int of_extra_init(struct rtk_gsw *gsw)
+diff -ruN --no-dereference a/src/rtl837x_swconfig.c b/src/rtl837x_swconfig.c
+--- a/src/rtl837x_swconfig.c	2026-12-04 14:12:49.725988154 +0800
++++ b/src/rtl837x_swconfig.c	2026-12-04 18:06:28.920689365 +0800
+@@ -1305,26 +1305,174 @@
+ 	return 0;
+ }
+ 
++static const struct {
++	uint8_t val;
++	const char *name;
++	const char *alt;
++} rtl837x_unkn_v4_act_map[] = {
++	{ 0, "flood",  "0" },
++	{ 1, "drop",   "1" },
++	{ 2, "trap",   "2" },
++	{ 3, "router", "3" },
++};
++
++static const char *rtl837x_unkn_v4_act_to_str(uint8_t act)
++{
++	int i;
++
++	for (i = 0; i < (int)ARRAY_SIZE(rtl837x_unkn_v4_act_map); i++) {
++		if (rtl837x_unkn_v4_act_map[i].val == act)
++			return rtl837x_unkn_v4_act_map[i].name;
++	}
++	return "flood";
++}
++
++static int rtl837x_str_to_unkn_v4_act(const char *s, uint8_t *act)
++{
++	int i;
++
++	if (!s)
++		return -EINVAL;
++	s = skip_spaces(s);
++	for (i = 0; i < (int)ARRAY_SIZE(rtl837x_unkn_v4_act_map); i++) {
++		if (!strcmp(s, rtl837x_unkn_v4_act_map[i].name) ||
++		    !strcmp(s, rtl837x_unkn_v4_act_map[i].alt)) {
++			*act = rtl837x_unkn_v4_act_map[i].val;
++			return 0;
++		}
++	}
++	return -EINVAL;
++}
++
++static const struct {
++	rtk_igmp_action_t act;
++	const char *name;
++} rtl837x_igmp_proto_act_map[] = {
++	{ IGMP_ACTION_FORWARD,  "flood" },
++	{ IGMP_ACTION_ASIC,     "asic"  },
++	{ IGMP_ACTION_TRAP2CPU, "trap"  },
++	{ IGMP_ACTION_DROP,     "drop"  },
++};
++
++static const char *rtl837x_igmp_proto_act_to_str(rtk_igmp_action_t act)
++{
++	int i;
++
++	for (i = 0; i < (int)ARRAY_SIZE(rtl837x_igmp_proto_act_map); i++) {
++		if (rtl837x_igmp_proto_act_map[i].act == act)
++			return rtl837x_igmp_proto_act_map[i].name;
++	}
++	return "flood";
++}
++
++static int rtl837x_str_to_igmp_proto_act(const char *s, rtk_igmp_action_t *act)
++{
++	int i;
++
++	if (!s)
++		return -EINVAL;
++	s = skip_spaces(s);
++	for (i = 0; i < (int)ARRAY_SIZE(rtl837x_igmp_proto_act_map); i++) {
++		if (!strcmp(s, rtl837x_igmp_proto_act_map[i].name)) {
++			*act = rtl837x_igmp_proto_act_map[i].act;
++			return 0;
++		}
++	}
++	return -EINVAL;
++}
++
++static const struct {
++	rtk_igmp_ReportLeaveFwdAct_t act;
++	const char *name;
++} rtl837x_report_fwd_map[] = {
++	{ IGMP_REPORT_LEAVE_TO_ROUTER,          "router"     },
++	{ IGMP_REPORT_LEAVE_TO_ALLPORT,         "all"        },
++	{ IGMP_REPORT_LEAVE_TO_ROUTER_PORT_ADV, "router_adv" },
++};
++
++static const char *rtl837x_report_fwd_to_str(rtk_igmp_ReportLeaveFwdAct_t act)
++{
++	int i;
++
++	for (i = 0; i < (int)ARRAY_SIZE(rtl837x_report_fwd_map); i++) {
++		if (rtl837x_report_fwd_map[i].act == act)
++			return rtl837x_report_fwd_map[i].name;
++	}
++	return "router";
++}
++
++static int rtl837x_str_to_report_fwd(const char *s, rtk_igmp_ReportLeaveFwdAct_t *act)
++{
++	int i;
++
++	if (!s)
++		return -EINVAL;
++	s = skip_spaces(s);
++	for (i = 0; i < (int)ARRAY_SIZE(rtl837x_report_fwd_map); i++) {
++		if (!strcmp(s, rtl837x_report_fwd_map[i].name)) {
++			*act = rtl837x_report_fwd_map[i].act;
++			return 0;
++		}
++	}
++	return -EINVAL;
++}
++
++static int rtl837x_format_dyn_allow(struct rtk_gsw *gsw, char *dst, size_t sz, bool comma)
++{
++	rtk_portmask_t pmask;
++	u16 lmask = 0, full_mask;
++	int p, len = 0;
++
++	memset(&pmask, 0, sizeof(pmask));
++	if (rtk_igmp_dynamicRouterPortAllow_get(&pmask) != RT_ERR_OK)
++		return -EIO;
++
++	for (p = 0; p < (int)gsw->num_ports && p < 16; p++) {
++		if (pmask.bits[0] & BIT(PORT_MAPPED(p)))
++			lmask |= BIT(p);
++	}
++
++	full_mask = (gsw->num_ports >= 16) ? 0xFFFF : (u16)(BIT(gsw->num_ports) - 1);
++	if (lmask == full_mask)
++		return scnprintf(dst, sz, "all");
++	if (!lmask)
++		return scnprintf(dst, sz, "none");
++
++	for (p = 0; p < (int)gsw->num_ports && p < 16; p++) {
++		if (lmask & BIT(p))
++			len += scnprintf(dst + len, sz - len, "%s%d",
++					 len ? (comma ? "," : " ") : "", p);
++	}
++	return len;
++}
++
+ static int rtl837x_apply_igmp_mld(struct rtk_gsw *gsw)
+ {
+ 	rtk_igmp_action_t v4_act = gsw->igmp_v4_en ? IGMP_ACTION_ASIC : IGMP_ACTION_FORWARD;
++	rtk_igmp_action_t v3_act = gsw->igmp_v4_en ?
++		(rtk_igmp_action_t)gsw->igmp_v3_action : IGMP_ACTION_FORWARD;
+ 	rtk_igmp_action_t v6_act = gsw->mld_v6_en ? IGMP_ACTION_ASIC : IGMP_ACTION_FORWARD;
++	rtk_igmp_action_t mld2_act = gsw->mld_v6_en ?
++		(rtk_igmp_action_t)gsw->mld_v2_action : IGMP_ACTION_FORWARD;
+ 	rtk_enable_t global_en = (gsw->igmp_v4_en || gsw->mld_v6_en) ? ENABLED : DISABLED;
+ 	rtk_api_ret_t ret;
+ 	int p;
+ 
+-	for (p = 0; p < (int)gsw->num_ports; p++) {
++	for (p = 0; p < (int)gsw->num_ports && p < 10; p++) {
+ 		rtk_uint32 phy = PORT_MAPPED(p);
++		rtk_uint32 unkn_act = gsw->igmp_v4_en ? gsw->port_unkn_v4_action[p] : 0;
+ 
+ 		if (rtk_igmp_protocol_set(phy, PROTOCOL_IGMPv1, v4_act) != RT_ERR_OK)
+ 			return -EIO;
+ 		if (rtk_igmp_protocol_set(phy, PROTOCOL_IGMPv2, v4_act) != RT_ERR_OK)
+ 			return -EIO;
+-		if (rtk_igmp_protocol_set(phy, PROTOCOL_IGMPv3, IGMP_ACTION_FORWARD) != RT_ERR_OK)
++		if (rtk_igmp_protocol_set(phy, PROTOCOL_IGMPv3, v3_act) != RT_ERR_OK)
+ 			return -EIO;
+ 		if (rtk_igmp_protocol_set(phy, PROTOCOL_MLDv1, v6_act) != RT_ERR_OK)
+ 			return -EIO;
+-		if (rtk_igmp_protocol_set(phy, PROTOCOL_MLDv2, IGMP_ACTION_FORWARD) != RT_ERR_OK)
++		if (rtk_igmp_protocol_set(phy, PROTOCOL_MLDv2, mld2_act) != RT_ERR_OK)
++			return -EIO;
++		if (dal_rtl8373_l2_unknV4Mc_action_set(phy, unkn_act) != RT_ERR_OK)
+ 			return -EIO;
+ 	}
+ 
+@@ -1332,6 +1480,222 @@
+ 	return (ret == RT_ERR_OK) ? 0 : -EIO;
+ }
+ 
++static int rtl837x_sw_set_igmp_unknown_v4_action(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
++{
++	struct rtk_gsw *gsw = container_of(dev, struct rtk_gsw, sw_dev);
++	uint8_t act = 0;
++	int p;
++
++	if (rtl837x_str_to_unkn_v4_act(val->value.s, &act))
++		return -EINVAL;
++
++	gsw->igmp_unkn_v4_global = act;
++	for (p = 0; p < (int)gsw->num_ports && p < 10; p++) {
++		gsw->port_unkn_v4_action[p] = act;
++		if (gsw->igmp_v4_en &&
++		    dal_rtl8373_l2_unknV4Mc_action_set(PORT_MAPPED(p), act) != RT_ERR_OK)
++			return -EIO;
++	}
++	return 0;
++}
++
++static int rtl837x_sw_get_igmp_unknown_v4_action(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
++{
++	struct rtk_gsw *gsw = container_of(dev, struct rtk_gsw, sw_dev);
++
++	strscpy(gsw->buf, rtl837x_unkn_v4_act_to_str(gsw->igmp_unkn_v4_global), sizeof(gsw->buf));
++	val->value.s = gsw->buf;
++	val->len = strlen(gsw->buf);
++	return 0;
++}
++
++static int rtl837x_sw_set_igmp_bypass_local(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
++{
++	struct rtk_gsw *gsw = container_of(dev, struct rtk_gsw, sw_dev);
++	bool enable = !!val->value.i;
++	int ret;
++
++	ret = rtl837x_set_igmp_bypass_local(enable);
++	if (ret)
++		return ret;
++	gsw->igmp_bypass_local = enable;
++	return 0;
++}
++
++static int rtl837x_sw_get_igmp_bypass_local(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
++{
++	struct rtk_gsw *gsw = container_of(dev, struct rtk_gsw, sw_dev);
++	static const rtk_igmp_bypassGroup_t groups[] = {
++		IGMP_BYPASS_224_0_0_X,
++		IGMP_BYPASS_224_0_1_X,
++		IGMP_BYPASS_239_255_255_X,
++		IGMP_BYPASS_IPV6_00XX,
++	};
++	bool all_en = true;
++	int i;
++
++	for (i = 0; i < (int)ARRAY_SIZE(groups); i++) {
++		rtk_enable_t en = DISABLED;
++
++		if (rtk_igmp_bypassGroupRange_get(groups[i], &en) != RT_ERR_OK)
++			return -EIO;
++		if (en != ENABLED)
++			all_en = false;
++	}
++
++	gsw->igmp_bypass_local = all_en;
++	val->value.i = all_en ? 1 : 0;
++	return 0;
++}
++
++static int rtl837x_sw_set_igmp_dyn_router_ports(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
++{
++	struct rtk_gsw *gsw = container_of(dev, struct rtk_gsw, sw_dev);
++	rtk_portmask_t pmask;
++	const char *s;
++	u16 lmask = 0;
++	int ret, p;
++
++	s = val->value.s ? skip_spaces(val->value.s) : "";
++	if (!strcmp(s, "all")) {
++		lmask = (gsw->num_ports >= 16) ? 0xFFFF : (u16)(BIT(gsw->num_ports) - 1);
++	} else {
++		ret = rtl837x_parse_port_list_mask(gsw, s, &lmask);
++		if (ret)
++			return ret;
++	}
++
++	memset(&pmask, 0, sizeof(pmask));
++	for (p = 0; p < (int)gsw->num_ports; p++) {
++		if (lmask & BIT(p))
++			pmask.bits[0] |= BIT(PORT_MAPPED(p));
++	}
++
++	return (rtk_igmp_dynamicRouterPortAllow_set(&pmask) == RT_ERR_OK) ? 0 : -EIO;
++}
++
++static int rtl837x_sw_get_igmp_dyn_router_ports(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
++{
++	struct rtk_gsw *gsw = container_of(dev, struct rtk_gsw, sw_dev);
++	int len;
++
++	len = rtl837x_format_dyn_allow(gsw, gsw->buf, sizeof(gsw->buf), false);
++	if (len < 0)
++		return len;
++	val->value.s = gsw->buf;
++	val->len = len;
++	return 0;
++}
++
++static int rtl837x_sw_set_igmp_report_fwd(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
++{
++	rtk_igmp_ReportLeaveFwdAct_t act = IGMP_REPORT_LEAVE_TO_ROUTER;
++
++	if (rtl837x_str_to_report_fwd(val->value.s, &act))
++		return -EINVAL;
++
++	return (rtk_igmp_ReportLeaveFwdAction_set(act) == RT_ERR_OK) ? 0 : -EIO;
++}
++
++static int rtl837x_sw_get_igmp_report_fwd(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
++{
++	struct rtk_gsw *gsw = container_of(dev, struct rtk_gsw, sw_dev);
++	rtk_igmp_ReportLeaveFwdAct_t act = IGMP_REPORT_LEAVE_TO_ROUTER;
++
++	if (rtk_igmp_ReportLeaveFwdAction_get(&act) != RT_ERR_OK)
++		return -EIO;
++
++	strscpy(gsw->buf, rtl837x_report_fwd_to_str(act), sizeof(gsw->buf));
++	val->value.s = gsw->buf;
++	val->len = strlen(gsw->buf);
++	return 0;
++}
++
++static int rtl837x_sw_set_igmp_v3_action(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
++{
++	struct rtk_gsw *gsw = container_of(dev, struct rtk_gsw, sw_dev);
++	rtk_igmp_action_t act = IGMP_ACTION_FORWARD;
++
++	if (rtl837x_str_to_igmp_proto_act(val->value.s, &act))
++		return -EINVAL;
++
++	gsw->igmp_v3_action = (uint8_t)act;
++	return rtl837x_apply_igmp_mld(gsw);
++}
++
++static int rtl837x_sw_get_igmp_v3_action(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
++{
++	struct rtk_gsw *gsw = container_of(dev, struct rtk_gsw, sw_dev);
++
++	strscpy(gsw->buf, rtl837x_igmp_proto_act_to_str((rtk_igmp_action_t)gsw->igmp_v3_action), sizeof(gsw->buf));
++	val->value.s = gsw->buf;
++	val->len = strlen(gsw->buf);
++	return 0;
++}
++
++static int rtl837x_sw_set_mld_v2_action(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
++{
++	struct rtk_gsw *gsw = container_of(dev, struct rtk_gsw, sw_dev);
++	rtk_igmp_action_t act = IGMP_ACTION_FORWARD;
++
++	if (rtl837x_str_to_igmp_proto_act(val->value.s, &act))
++		return -EINVAL;
++
++	gsw->mld_v2_action = (uint8_t)act;
++	return rtl837x_apply_igmp_mld(gsw);
++}
++
++static int rtl837x_sw_get_mld_v2_action(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
++{
++	struct rtk_gsw *gsw = container_of(dev, struct rtk_gsw, sw_dev);
++
++	strscpy(gsw->buf, rtl837x_igmp_proto_act_to_str((rtk_igmp_action_t)gsw->mld_v2_action), sizeof(gsw->buf));
++	val->value.s = gsw->buf;
++	val->len = strlen(gsw->buf);
++	return 0;
++}
++
++static int rtl837x_sw_set_port_unkn_v4mc_action(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
++{
++	struct rtk_gsw *gsw = container_of(dev, struct rtk_gsw, sw_dev);
++	int port = val->port_vlan;
++	const char *s;
++	uint8_t act = 0;
++
++	if (port < 0 || port >= (int)gsw->num_ports || port >= 10)
++		return -EINVAL;
++
++	s = val->value.s ? skip_spaces(val->value.s) : "";
++	if (!*s || !strcmp(s, "default"))
++		act = gsw->igmp_unkn_v4_global;
++	else if (rtl837x_str_to_unkn_v4_act(s, &act))
++		return -EINVAL;
++
++	gsw->port_unkn_v4_action[port] = act;
++	if (gsw->igmp_v4_en &&
++	    dal_rtl8373_l2_unknV4Mc_action_set(PORT_MAPPED(port), act) != RT_ERR_OK)
++		return -EIO;
++	return 0;
++}
++
++static int rtl837x_sw_get_port_unkn_v4mc_action(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
++{
++	struct rtk_gsw *gsw = container_of(dev, struct rtk_gsw, sw_dev);
++	int port = val->port_vlan;
++	rtk_uint32 act = 0;
++
++	if (port < 0 || port >= (int)gsw->num_ports || port >= 10)
++		return -EINVAL;
++
++	if (dal_rtl8373_l2_unknV4Mc_action_get(PORT_MAPPED(port), &act) != RT_ERR_OK)
++		return -EIO;
++
++	strscpy(gsw->buf, rtl837x_unkn_v4_act_to_str((uint8_t)act), sizeof(gsw->buf));
++	val->value.s = gsw->buf;
++	val->len = strlen(gsw->buf);
++	return 0;
++}
++
+ static int rtl837x_sw_set_igmp_snooping(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
+ {
+ 	struct rtk_gsw *gsw = container_of(dev, struct rtk_gsw, sw_dev);
+@@ -1420,21 +1784,31 @@
+ 	rtk_api_ret_t ret;
+ 	int len = 0, count = 0;
+ 	char dyn_buf[64] = "none";
++	char allow_buf[64] = "none";
++	char timer_buf[64] = "none";
+ 
+ 	memset(&dyn, 0, sizeof(dyn));
+ 	if (rtk_igmp_dynamicRouterPort_get(&dyn) == RT_ERR_OK) {
+ 		u16 dmask = 0;
+-		int lp;
++		int lp, tn = 0;
+ 
+ 		if (dyn.dynamicRouterPort0Valid == ENABLED) {
+ 			lp = rtl837x_phy_to_logical_port(gsw, dyn.dynamicRouterPort0);
+-			if (lp >= 0)
++			if (lp >= 0) {
+ 				dmask |= BIT(lp);
++				tn += scnprintf(timer_buf + tn, sizeof(timer_buf) - tn,
++						"%s%d:%u", tn ? "," : "", lp,
++						(unsigned int)dyn.dynamicRouterPort0Timer);
++			}
+ 		}
+ 		if (dyn.dynamicRouterPort1Valid == ENABLED) {
+ 			lp = rtl837x_phy_to_logical_port(gsw, dyn.dynamicRouterPort1);
+-			if (lp >= 0)
++			if (lp >= 0) {
+ 				dmask |= BIT(lp);
++				tn += scnprintf(timer_buf + tn, sizeof(timer_buf) - tn,
++						"%s%d:%u", tn ? "," : "", lp,
++						(unsigned int)dyn.dynamicRouterPort1Timer);
++			}
+ 		}
+ 		if (dmask) {
+ 			int n = 0, p;
+@@ -1445,7 +1819,14 @@
+ 		}
+ 	}
+ 
+-	len += scnprintf(gsw->buf + len, sizeof(gsw->buf) - len, "dyn_routers=%s\n", dyn_buf);
++	if (rtl837x_format_dyn_allow(gsw, allow_buf, sizeof(allow_buf), true) < 0)
++		strscpy(allow_buf, "unknown", sizeof(allow_buf));
++
++	len += scnprintf(gsw->buf + len, sizeof(gsw->buf) - len,
++			 "dyn_routers=%s\n"
++			 "dyn_allow=%s\n"
++			 "dyn_timers=%s\n",
++			 dyn_buf, allow_buf, timer_buf);
+ 
+ 	while (addr <= RTK_MAX_LUT_ADDR_ID && count < 256 && len < (int)sizeof(gsw->buf) - 128) {
+ 		u32 dip, sip;
+@@ -3127,6 +3508,7 @@
+ 	char eadv[32];
+ 	char elp[32];
+ 	unsigned int eee_active;
++	char unkn_v4mc[16];
+ };
+ 
+ static void rtl837x_read_port_ext_info(struct rtk_gsw *gsw, int port,
+@@ -3135,10 +3517,19 @@
+ 	rtk_uint32 phy = PORT_MAPPED(port);
+ 	rtk_enable_t igr_en = DISABLED, igr_fc = DISABLED, egr_en = DISABLED, egr_ipg = DISABLED;
+ 	rtk_rate_t igr_rate = 0, egr_rate = 0;
++	rtk_uint32 unkn_act = 0;
+ 	uint8_t mode;
+ 
+ 	memset(info, 0, sizeof(*info));
+ 
++	if (dal_rtl8373_l2_unknV4Mc_action_get(phy, &unkn_act) == RT_ERR_OK)
++		strscpy(info->unkn_v4mc, rtl837x_unkn_v4_act_to_str((uint8_t)unkn_act),
++			sizeof(info->unkn_v4mc));
++	else
++		strscpy(info->unkn_v4mc,
++			rtl837x_unkn_v4_act_to_str(gsw->port_unkn_v4_action[port]),
++			sizeof(info->unkn_v4mc));
++
+ 	if (phy <= INBW_CTRL_MAX_PORT_ID) {
+ 		if (rtk_rate_igrBwCtrlPortEn_get(phy, &igr_en) != RT_ERR_OK || igr_en != ENABLED)
+ 			igr_rate = 0;
+@@ -3248,9 +3639,11 @@
+ 			 "storm_bcast=%s\n"
+ 			 "storm_mcast=%s\n"
+ 			 "storm_ucast=%s\n"
+-			 "storm_umcast=%s\n",
++			 "storm_umcast=%s\n"
++			 "unkn_v4mc_action=%s\n",
+ 			 info.admin, info.speed_mode, info.igr_rate, info.igr_fc,
+-			 info.egr_rate, info.sb, info.sm, info.su, info.sum);
++			 info.egr_rate, info.sb, info.sm, info.su, info.sum,
++			 info.unkn_v4mc);
+ 
+ 	if (info.is_copper) {
+ 		len += scnprintf(gsw->buf + len, sizeof(gsw->buf) - len,
+@@ -3609,9 +4002,10 @@
+ 	struct rtk_gsw *gsw = container_of(dev, struct rtk_gsw, sw_dev);
+ 	struct switch_val v;
+ 	rtk_portmask_t igmp_rtr, trk0, trk1;
+-	char irp[64] = "", t0[64] = "", t1[64] = "", mrx[64] = "", mtx[64] = "";
++	char irp[64] = "", dyn_allow[64] = "all", t0[64] = "", t1[64] = "", mrx[64] = "", mtx[64] = "";
+ 	char sds_str[64] = "", rldp_str[192] = "", vlan_str[512] = "";
+-	int igmp_en = 0, mld_en = 0, fast_leave = 0, trk_hash = 0;
++	int igmp_en = 0, mld_en = 0, fast_leave = 0, bypass_local = 1, trk_hash = 0;
++	rtk_igmp_ReportLeaveFwdAct_t rep_fwd = IGMP_REPORT_LEAVE_TO_ROUTER;
+ 	int l2_aging = 300, dos = 0, rldp_en = 0;
+ 	u16 loop_mask = 0;
+ 	int len = 0, p;
+@@ -3622,6 +4016,10 @@
+ 	if (rtl837x_sw_get_igmp_snooping(dev, NULL, &v) == 0) igmp_en = v.value.i;
+ 	if (rtl837x_sw_get_mld_snooping(dev, NULL, &v) == 0) mld_en = v.value.i;
+ 	if (rtl837x_sw_get_igmp_fast_leave(dev, NULL, &v) == 0) fast_leave = v.value.i;
++	if (rtl837x_sw_get_igmp_bypass_local(dev, NULL, &v) == 0) bypass_local = v.value.i;
++	if (rtk_igmp_ReportLeaveFwdAction_get(&rep_fwd) != RT_ERR_OK) rep_fwd = IGMP_REPORT_LEAVE_TO_ROUTER;
++	if (rtl837x_format_dyn_allow(gsw, dyn_allow, sizeof(dyn_allow), false) < 0)
++		strscpy(dyn_allow, "all", sizeof(dyn_allow));
+ 	if (rtl837x_sw_get_trunk_hash(dev, NULL, &v) == 0) trk_hash = v.value.i;
+ 	if (rtl837x_sw_get_l2_aging(dev, NULL, &v) == 0) l2_aging = v.value.i;
+ 	if (rtl837x_sw_get_dos_protect(dev, NULL, &v) == 0) dos = v.value.i;
+@@ -3651,6 +4049,12 @@
+ 			 "G\tigmp_snooping\t%d\n"
+ 			 "G\tmld_snooping\t%d\n"
+ 			 "G\tigmp_fast_leave\t%d\n"
++			 "G\tigmp_bypass_local\t%d\n"
++			 "G\tigmp_unknown_v4_action\t%s\n"
++			 "G\tigmp_dyn_router_ports\t%s\n"
++			 "G\tigmp_report_fwd\t%s\n"
++			 "G\tigmp_v3_action\t%s\n"
++			 "G\tmld_v2_action\t%s\n"
+ 			 "G\tigmp_router_ports\t%s\n"
+ 			 "G\ttrunk0_ports\t%s\n"
+ 			 "G\ttrunk1_ports\t%s\n"
+@@ -3667,7 +4071,12 @@
+ 			 "G\trldp_status\t%s\n"
+ 			 "G\tled_mode\t%u\n"
+ 			 "G\tvlan_summary\t%s\n",
+-			 igmp_en, mld_en, fast_leave, irp, t0, t1, trk_hash,
++			 igmp_en, mld_en, fast_leave, bypass_local,
++			 rtl837x_unkn_v4_act_to_str(gsw->igmp_unkn_v4_global),
++			 dyn_allow, rtl837x_report_fwd_to_str(rep_fwd),
++			 rtl837x_igmp_proto_act_to_str((rtk_igmp_action_t)gsw->igmp_v3_action),
++			 rtl837x_igmp_proto_act_to_str((rtk_igmp_action_t)gsw->mld_v2_action),
++			 irp, t0, t1, trk_hash,
+ 			 sds_str, l2_aging, dos,
+ 			 gsw->mirror_enable ? 1 : 0, (unsigned int)gsw->mirror_dest,
+ 			 mrx, mtx, gsw->mirror_iso ? 1 : 0,
+@@ -3763,14 +4172,14 @@
+ 				       RTL8373_L2_LRN_PORT_CONSTRT_CNT_LRN_CNT_MASK;
+ 
+ 		len += scnprintf(gsw->buf + len, sizeof(gsw->buf) - len,
+-				 "P\t%d\t%s\t%s\t%s\t%d\t%s\t%d\t%u\t%s\t%s\t%s\t%s\t%d\t%d\t%u\t%u\t%u\t%d\t%s\t%s\t%s\t%s\t%d\t%d\t%u\t%d\t%u\n",
++				 "P\t%d\t%s\t%s\t%s\t%d\t%s\t%d\t%u\t%s\t%s\t%s\t%s\t%d\t%d\t%u\t%u\t%u\t%d\t%s\t%s\t%s\t%s\t%d\t%d\t%u\t%d\t%u\t%s\n",
+ 				 p, lnk.link ? "up" : "down", spd, dup,
+ 				 ext.admin, ext.speed_mode, eee, ext.eee_active,
+ 				 ext.eadv, ext.elp, ext.adv, ext.lpadv,
+ 				 fc, stp, ext.igr_rate, ext.igr_fc, ext.egr_rate,
+ 				 sb_en, ext.sb, ext.sm, ext.su, ext.sum,
+ 				 iso, mtu, mac_limit, (loop_mask & BIT(p)) ? 1 : 0,
+-				 learned_macs);
++				 learned_macs, ext.unkn_v4mc);
+ 	}
+ 
+ 	val->value.s = gsw->buf;
+@@ -3859,6 +4268,43 @@
+ 		.get = rtl837x_sw_get_igmp_fast_leave,
+ 		.max = 1,
+ 	}, {
++		.type = SWITCH_TYPE_INT,
++		.name = "igmp_bypass_local",
++		.description = "Bypass IGMP snooping for local reserved multicast (1:on, 0:off)",
++		.set = rtl837x_sw_set_igmp_bypass_local,
++		.get = rtl837x_sw_get_igmp_bypass_local,
++		.max = 1,
++	}, {
++		.type = SWITCH_TYPE_STRING,
++		.name = "igmp_unknown_v4_action",
++		.description = "Global unknown IPv4 multicast lookup-miss action ('flood', 'drop', 'trap', 'router')",
++		.set = rtl837x_sw_set_igmp_unknown_v4_action,
++		.get = rtl837x_sw_get_igmp_unknown_v4_action,
++	}, {
++		.type = SWITCH_TYPE_STRING,
++		.name = "igmp_dyn_router_ports",
++		.description = "Ports allowed to dynamically learn multicast router role ('all', 'none', or e.g. '0 4')",
++		.set = rtl837x_sw_set_igmp_dyn_router_ports,
++		.get = rtl837x_sw_get_igmp_dyn_router_ports,
++	}, {
++		.type = SWITCH_TYPE_STRING,
++		.name = "igmp_report_fwd",
++		.description = "IGMP Report/Leave forwarding target ('router', 'all', 'router_adv')",
++		.set = rtl837x_sw_set_igmp_report_fwd,
++		.get = rtl837x_sw_get_igmp_report_fwd,
++	}, {
++		.type = SWITCH_TYPE_STRING,
++		.name = "igmp_v3_action",
++		.description = "IPv4 IGMPv3 control packet action ('flood', 'asic', 'trap', 'drop')",
++		.set = rtl837x_sw_set_igmp_v3_action,
++		.get = rtl837x_sw_get_igmp_v3_action,
++	}, {
++		.type = SWITCH_TYPE_STRING,
++		.name = "mld_v2_action",
++		.description = "IPv6 MLDv2 control packet action ('flood', 'asic', 'trap', 'drop')",
++		.set = rtl837x_sw_set_mld_v2_action,
++		.get = rtl837x_sw_get_mld_v2_action,
++	}, {
+ 		.type = SWITCH_TYPE_STRING,
+ 		.name = "igmp_router_ports",
+ 		.description = "Static multicast router logical ports (e.g. '0 5')",
+@@ -4171,6 +4617,13 @@
+ 		.get = rtl837x_sw_get_port_mac_limit,
+ 		.max = 4160,
+ 	},
++	{
++		.type = SWITCH_TYPE_STRING,
++		.name = "unkn_v4mc_action",
++		.description = "Per-port unknown IPv4 multicast lookup-miss action ('flood', 'drop', 'trap', 'router', 'default')",
++		.set = rtl837x_sw_set_port_unkn_v4mc_action,
++		.get = rtl837x_sw_get_port_unkn_v4mc_action,
++	},
+ };
+ 
+ static const struct switch_dev_ops rtl8372n_sw_ops = {
+@@ -4206,16 +4659,21 @@
+ 	dev->ops = &rtl8372n_sw_ops;
+ 	dev->alias = dev_name(gsw->dev);
+ 
+-	err = register_switch(dev, NULL);
+-	if (err)
+-		dev_err(gsw->dev, "switch registration failed\n");
+-
+-	gsw->global_vlan_enable = true; 
++	gsw->global_vlan_enable = true;
+ 	gsw->flow_control_map = 0xF0; //启用所有端口的autoNegoAbility
+ 	gsw->igmp_v4_en = true;
+ 	gsw->mld_v6_en = true;
++	gsw->igmp_bypass_local = true;
++	gsw->igmp_v3_action = IGMP_ACTION_FORWARD;
++	gsw->mld_v2_action = IGMP_ACTION_FORWARD;
++	gsw->igmp_unkn_v4_global = 0;
++	memset(gsw->port_unkn_v4_action, 0, sizeof(gsw->port_unkn_v4_action));
+ 	gsw->mirror_dest = (gsw->num_ports > 1) ? 1 : 0;
+ 
++	err = register_switch(dev, NULL);
++	if (err)
++		dev_err(gsw->dev, "switch registration failed\n");
++
+ 	rtl837x_sw_apply_config(dev);
+ 	return err;
+ }

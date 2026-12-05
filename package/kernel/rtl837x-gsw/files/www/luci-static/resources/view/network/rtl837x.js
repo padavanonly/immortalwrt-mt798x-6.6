@@ -152,6 +152,17 @@ function validatePortList(numPorts, section_id, value) {
 	return true;
 }
 
+function validateDynRouterPorts(numPorts, section_id, value) {
+	if (!value || !String(value).trim())
+		return true;
+
+	var clean = String(value).trim().toLowerCase();
+	if (clean === 'all' || clean === 'none')
+		return true;
+
+	return validatePortList(numPorts, section_id, value);
+}
+
 function validateTrunkPorts(numPorts, otherOptionName, section_id, value) {
 	var valid = validatePortList(numPorts, section_id, value);
 	if (valid !== true)
@@ -300,6 +311,36 @@ function updateMibTable(tableEl, mibData, statusMap, onResetPort) {
 	cbi_update_table(tableEl, rows, E('em', {}, _('Unable to read MIB counters')));
 }
 
+function formatSdsModeShort(mode) {
+	switch (mode) {
+	case '10gbase-r':
+	case '10g-kr':
+		return '10GBASE-R';
+	case '2500base-x':
+		return '2500BASE-X';
+	case 'hsgmii':
+		return 'HiSGMII';
+	case '1000base-x':
+		return '1000BASE-X';
+	case 'sgmii':
+		return 'SGMII';
+	case '100base-fx':
+		return '100BASE-FX';
+	case 'off':
+		return 'OFF';
+	case '10g-usxg':
+		return '10G-USXGMII';
+	case '10g-qxg':
+		return '10G-QXGMII';
+	case '8221b':
+		return '8221B';
+	case 'on':
+		return 'ON';
+	default:
+		return mode ? String(mode) : '-';
+	}
+}
+
 function updateSfpTables(sfpIdTableEl, sfpDdmTableEl, sfpNoteEl, sfp) {
 	if (!sfp || !sfp.present) {
 		sfpIdTableEl.style.display = 'none';
@@ -309,8 +350,21 @@ function updateSfpTables(sfpIdTableEl, sfpDdmTableEl, sfpNoteEl, sfp) {
 		return;
 	}
 
+	if (sfp.readable === false) {
+		sfpIdTableEl.style.display = 'none';
+		sfpDdmTableEl.style.display = 'none';
+		sfpNoteEl.textContent = '';
+		sfpNoteEl.appendChild(E('span', { 'style': 'color: #d9534f;' },
+			sfp.error || _('SFP+ module present, but EEPROM is unreadable')));
+		return;
+	}
+
 	sfpNoteEl.textContent = '';
 	sfpIdTableEl.style.display = '';
+
+	var vendorText = sfp.vendor || '-';
+	if (sfp.oui)
+		vendorText += ' (' + sfp.oui + ')';
 
 	var revDate = (sfp.rev && sfp.rev !== '-') ? sfp.rev : '';
 	if (sfp.date && sfp.date !== '-')
@@ -318,16 +372,20 @@ function updateSfpTables(sfpIdTableEl, sfpDdmTableEl, sfpNoteEl, sfp) {
 	if (!revDate)
 		revDate = '-';
 
+	var connText = sfp.connector || '-';
+	if (sfp.media)
+		connText += ' · ' + sfp.media;
+
 	var brWl = sfp.bitrate || '-';
 	if (sfp.wavelength && sfp.wavelength !== '0 nm')
 		brWl += ' / ' + sfp.wavelength;
 
 	cbi_update_table(sfpIdTableEl, [[
-		sfp.vendor || '-',
+		vendorText,
 		sfp.part || '-',
 		revDate,
 		sfp.serial || '-',
-		sfp.connector || '-',
+		connText,
 		sfp.transceiver || '-',
 		brWl,
 		sfp.reach || '-'
@@ -397,12 +455,22 @@ function formatPortCsv(csv, statusMap) {
 	}).filter(Boolean).join(', ') || _('None');
 }
 
-function updateL2Tables(fdbTblEl, igmpTblEl, l2CountEl, dynRouterEl, l2Data, statusMap, portFilter, queryText) {
+function formatDynAllowCsv(val, statusMap) {
+	if (!val || String(val).trim() === '' || val === 'all')
+		return _('All Ports');
+	if (val === 'none')
+		return _('None');
+	return formatPortCsv(val, statusMap);
+}
+
+function updateL2Tables(fdbTblEl, igmpTblEl, l2CountEl, dynRouterEl, dynAllowEl, l2Data, statusMap, portFilter, queryText) {
 	if (!l2Data || l2Data.error) {
 		cbi_update_table(fdbTblEl, [], E('em', {}, (l2Data && l2Data.error) ? l2Data.error : _('Unable to read L2 MAC table')));
 		cbi_update_table(igmpTblEl, [], E('em', {}, _('No active multicast groups')));
 		l2CountEl.textContent = '-';
 		dynRouterEl.textContent = '-';
+		if (dynAllowEl)
+			dynAllowEl.textContent = '-';
 		return;
 	}
 
@@ -440,7 +508,12 @@ function updateL2Tables(fdbTblEl, igmpTblEl, l2CountEl, dynRouterEl, l2Data, sta
 
 	cbi_update_table(fdbTblEl, fdbRows, E('em', {}, _('No matching MAC entries')));
 
-	dynRouterEl.textContent = formatPortCsv(l2Data.dyn_routers, statusMap);
+	var dynText = formatPortCsv(l2Data.dyn_routers, statusMap);
+	if (l2Data.dyn_routers && l2Data.dyn_routers !== 'none' && l2Data.dyn_timers && l2Data.dyn_timers !== 'none')
+		dynText += ' (' + _('Timers') + ': ' + l2Data.dyn_timers + ')';
+	dynRouterEl.textContent = dynText;
+	if (dynAllowEl)
+		dynAllowEl.textContent = formatDynAllowCsv(l2Data.dyn_allow, statusMap);
 	var groups = Array.isArray(l2Data.igmp_groups) ? l2Data.igmp_groups : [];
 	var igmpRows = groups.map(function(g) {
 		return [
@@ -459,7 +532,8 @@ return view.extend({
 			L.resolveDefault(callRtl837xStatus(), {}),
 			L.resolveDefault(callRtl837xSfp(), {}),
 			L.resolveDefault(callRtl837xMibs(), {}),
-			L.resolveDefault(callRtl837xL2Table(), {})
+			L.resolveDefault(callRtl837xL2Table(), {}),
+			L.resolveDefault(rpc.list('luci.sfp-info'), {})
 		]);
 	},
 
@@ -468,6 +542,7 @@ return view.extend({
 		var sfpData = data[1] || {};
 		var mibData = data[2] || {};
 		var l2Data = data[3] || {};
+		var hasSfpInfoApp = Boolean(data[4] && data[4]['luci.sfp-info']);
 		var numPorts = (statusData && statusData.num_ports) ? Number(statusData.num_ports) : 6;
 		var cpuPort = (statusData && statusData.cpu_port != null) ? Number(statusData.cpu_port) : 0;
 		var maxIsoMask = (1 << numPorts) - 1;
@@ -489,6 +564,23 @@ return view.extend({
 			'100h': _('100M Half'),
 			'10': _('10M Full'),
 			'10h': _('10M Half')
+		};
+
+		var sfpModeLabels = {
+			'auto': _('Auto (By Module EEPROM)'),
+			'10gbase-r': _('Forced 10GBASE-R (10G)'),
+			'2500base-x': _('Forced 2500BASE-X (2.5G Fiber / Stick)'),
+			'hsgmii': _('Forced HiSGMII (2.5G Copper / GPON)'),
+			'1000base-x': _('Forced 1000BASE-X (1G Fiber / DAC)'),
+			'sgmii': _('Forced SGMII (1G/100M/10M Copper SFP)'),
+			'100base-fx': _('Forced 100BASE-FX (100M Fiber)'),
+			'off': _('Disabled (SerDes Off & Laser Off)')
+		};
+
+		var sfpNwayLabels = {
+			'default': _('Default (SDK Standard)'),
+			'on': _('Enabled (Clause 37 AN)'),
+			'off': _('Disabled (No In-Band AN)')
 		};
 
 		var m = new form.Map('rtl837x', _('RTL837x Switch'),
@@ -519,8 +611,11 @@ return view.extend({
 			return _('Port') + ' ' + pNum + ' (' + pName + ')';
 		};
 
+		var baseDummyRender = form.DummyValue.prototype.render;
+		var baseFlagRender = form.Flag.prototype.render;
 		var baseFlagRenderWidget = form.Flag.prototype.renderWidget;
 		var baseFlagParse = form.Flag.prototype.parse;
+		var baseListRender = form.ListValue.prototype.render;
 		var baseListRenderWidget = form.ListValue.prototype.renderWidget;
 		var baseListParse = form.ListValue.prototype.parse;
 		var baseValueRenderWidget = form.Value.prototype.renderWidget;
@@ -579,6 +674,8 @@ return view.extend({
 				tipParts.push(_('Max Frame Size (MTU)') + ': ' + st.max_frame_size + ' B');
 			if (st.rldp_loop === 1)
 				tipParts.push(_('RLDP Loop') + ': ' + _('Yes'));
+			if (st.unkn_v4mc_action && st.unkn_v4mc_action !== 'flood')
+				tipParts.push(_('Unknown IPv4 Multicast') + ': ' + st.unkn_v4mc_action);
 
 			if (st.admin_enable === 0) {
 				return E('span', { 'style': 'white-space: nowrap;', 'title': tipParts.join('\n') || null }, [
@@ -615,10 +712,42 @@ return view.extend({
 		o.rmempty = false;
 		o.textvalue = function(section_id) {
 			var pNum = parseInt(uci.get('rtl837x', section_id, 'port'), 10);
+			if (isSfpPortNum(pNum, numPorts)) {
+				var cfgMode = uci.get('rtl837x', section_id, 'sfp_mode') || statusData.sds1_cfg_mode || 'auto';
+				var nwayCfg = uci.get('rtl837x', section_id, 'sfp_nway') || statusData.sds1_nway || 'default';
+				var label;
+
+				if (cfgMode === 'off') {
+					label = _('Disabled (Off)');
+				} else if (cfgMode === 'auto') {
+					if (statusData.sds1_auto_mode === 'unsupported')
+						label = _('Auto (Unsupported: %s)').format(statusData.sds1_auto_iface || 'na');
+					else if (statusData.sds1_active_mode && statusData.sds1_active_mode !== 'off')
+						label = _('Auto (%s)').format(formatSdsModeShort(statusData.sds1_active_mode));
+					else
+						label = _('Auto (Idle)');
+				} else {
+					label = _('Forced %s').format(formatSdsModeShort(cfgMode));
+				}
+
+				if (cfgMode !== 'off' && cfgMode !== '10gbase-r' && cfgMode !== '100base-fx') {
+					if (nwayCfg === 'off')
+						label += ' · ' + _('AN Off');
+					else if (nwayCfg === 'on')
+						label += ' · ' + _('AN On');
+				}
+				return label;
+			}
 			if (!isCopperPortNum(pNum, cpuPort, numPorts))
 				return _('SerDes');
 			var cval = uci.get('rtl837x', section_id, 'speed_mode') || (statusMap[pNum] && statusMap[pNum].speed_mode) || 'auto';
 			return speedModeLabels[cval] || cval;
+		};
+		o.render = function(option_index, section_id, in_table) {
+			var pNum = parseInt(uci.get('rtl837x', section_id, 'port'), 10);
+			if (!in_table && isSfpPortNum(pNum, numPorts))
+				return E([]);
+			return baseListRender.apply(this, arguments);
 		};
 		o.renderWidget = function(section_id, option_index, cfgvalue) {
 			var pNum = parseInt(uci.get('rtl837x', section_id, 'port'), 10);
@@ -706,6 +835,15 @@ return view.extend({
 			if (storms.length > 0)
 				parts.push(storms.join(' '));
 
+			var u4act = uci.get('rtl837x', section_id, 'unkn_v4mc_action');
+			if (u4act === 'default')
+				u4act = '';
+			if (!u4act && st.unkn_v4mc_action &&
+			    st.unkn_v4mc_action !== (statusData.igmp_unknown_v4_action || 'flood'))
+				u4act = st.unkn_v4mc_action;
+			if (u4act)
+				parts.push('UnknV4:' + u4act);
+
 			return parts.length ? parts.join(' | ') : _('Unlimited');
 		};
 
@@ -722,11 +860,98 @@ return view.extend({
 		o.modalonly = true;
 		o.rmempty = false;
 
+		o = psec.taboption('general', form.DummyValue, '_sfp_serdes_live', _('Current SerDes1 Hardware State'));
+		o.modalonly = true;
+		o.render = function(option_index, section_id, in_table) {
+			var pNum = parseInt(uci.get('rtl837x', section_id, 'port'), 10);
+			if (!isSfpPortNum(pNum, numPorts))
+				return E([]);
+			return baseDummyRender.apply(this, arguments);
+		};
+		o.renderWidget = function() {
+			var actStr = formatSdsModeShort(statusData.sds1_active_mode || 'off');
+			var autoStr;
+			if (statusData.sds1_auto_mode === 'unsupported')
+				autoStr = _('Unsupported (%s)').format(statusData.sds1_auto_iface || 'na');
+			else if (!statusData.sds1_auto_mode || statusData.sds1_auto_mode === 'none')
+				autoStr = _('Empty / Not Present');
+			else
+				autoStr = formatSdsModeShort(statusData.sds1_auto_mode) + (statusData.sds1_auto_iface ? ' (' + statusData.sds1_auto_iface + ')' : '');
+
+			var nwayAct = (statusData.sds1_nway_active === 1) ? _('Enabled') :
+				((statusData.sds1_nway_active === 0) ? _('Disabled') : _('N/A'));
+
+			var children = [
+				E('span', {}, [
+					E('strong', {}, _('Active') + ': '), actStr, ' · ',
+					E('strong', {}, _('Auto Detected') + ': '), autoStr, ' · ',
+					E('strong', {}, _('In-Band AN') + ': '), nwayAct
+				])
+			];
+			if (hasSfpInfoApp) {
+				children.push(' · ', E('a', { 'href': L.url('admin/status/sfp-info') }, _('SFP Info Details')));
+			}
+			return E('div', {}, children);
+		};
+
+		o = psec.taboption('general', form.ListValue, 'sfp_mode', _('SFP+ Speed / SerDes Mode'),
+			_('Force SFP+ SerDes1 rate/protocol regardless of module EEPROM advertisement. Use 2500BASE-X or HiSGMII for 2.5G sticks/modules; Off shuts down SerDes1 and asserts TX_DISABLE.'));
+		o.modalonly = true;
+		Object.keys(sfpModeLabels).forEach(function(k) {
+			o.value(k, sfpModeLabels[k]);
+		});
+		o.default = 'auto';
+		o.rmempty = false;
+		o.render = function(option_index, section_id, in_table) {
+			var pNum = parseInt(uci.get('rtl837x', section_id, 'port'), 10);
+			if (!isSfpPortNum(pNum, numPorts))
+				return E([]);
+			return baseListRender.apply(this, arguments);
+		};
+		o.parse = function(section_id) {
+			var pNum = parseInt(uci.get('rtl837x', section_id, 'port'), 10);
+			if (!isSfpPortNum(pNum, numPorts))
+				return Promise.resolve();
+			return baseListParse.apply(this, arguments);
+		};
+
+		o = psec.taboption('general', form.ListValue, 'sfp_nway', _('SFP+ In-Band Auto-Negotiation'),
+			_('Control Clause 37 SerDes auto-negotiation for 1000BASE-X, 2500BASE-X, SGMII, and HiSGMII modes. Set to Disabled if a 2.5G GPON stick or forced fiber link fails to come up.'));
+		o.modalonly = true;
+		Object.keys(sfpNwayLabels).forEach(function(k) {
+			o.value(k, sfpNwayLabels[k]);
+		});
+		o.default = 'default';
+		o.rmempty = false;
+		o.depends('sfp_mode', 'auto');
+		o.depends('sfp_mode', '2500base-x');
+		o.depends('sfp_mode', 'hsgmii');
+		o.depends('sfp_mode', '1000base-x');
+		o.depends('sfp_mode', 'sgmii');
+		o.render = function(option_index, section_id, in_table) {
+			var pNum = parseInt(uci.get('rtl837x', section_id, 'port'), 10);
+			if (!isSfpPortNum(pNum, numPorts))
+				return E([]);
+			return baseListRender.apply(this, arguments);
+		};
+		o.parse = function(section_id) {
+			var pNum = parseInt(uci.get('rtl837x', section_id, 'port'), 10);
+			if (!isSfpPortNum(pNum, numPorts))
+				return Promise.resolve();
+			return baseListParse.apply(this, arguments);
+		};
+
 		o = psec.taboption('general', form.Flag, 'admin_enable', _('Port Enable'),
 			_('Administratively enable or power down this copper PHY port.'));
 		o.modalonly = true;
 		o.default = '1';
 		o.rmempty = false;
+		o.render = function(option_index, section_id, in_table) {
+			var pNum = parseInt(uci.get('rtl837x', section_id, 'port'), 10);
+			if (isSfpPortNum(pNum, numPorts))
+				return E([]);
+			return baseFlagRender.apply(this, arguments);
+		};
 		o.renderWidget = function(section_id, option_index, cfgvalue) {
 			var pNum = parseInt(uci.get('rtl837x', section_id, 'port'), 10);
 			if (!isCopperPortNum(pNum, cpuPort, numPorts)) {
@@ -874,6 +1099,26 @@ return view.extend({
 		makeStormOption('storm_umcast_rate', _('Unknown Multicast Storm Control'),
 			_('Suppress unregistered multicast flooding ("off" or "<rate> [kbps|pps]").'), false);
 
+		o = psec.taboption('qos_storm', form.ListValue, 'unkn_v4mc_action', _('Unknown IPv4 Multicast Action'),
+			_('Per-port lookup-miss behavior for unknown IPv4 multicast traffic when IGMP snooping is enabled.'));
+		o.value('', _('Inherit Global'));
+		o.value('flood', _('Flood'));
+		o.value('drop', _('Drop (Recommended for IPTV WAN port)'));
+		o.value('router', _('Forward to Router Ports only'));
+		o.value('trap', _('Trap to CPU'));
+		o.default = '';
+		o.modalonly = true;
+		o.rmempty = true;
+		o.write = function(section_id, formvalue) {
+			if (!formvalue || formvalue === 'default')
+				uci.unset('rtl837x', section_id, 'unkn_v4mc_action');
+			else
+				uci.set('rtl837x', section_id, 'unkn_v4mc_action', formvalue);
+		};
+		o.remove = function(section_id) {
+			uci.unset('rtl837x', section_id, 'unkn_v4mc_action');
+		};
+
 		/* Modal-only options — Tab: STP & Isolation */
 		o = psec.taboption('stp_iso', form.Value, 'isolation', _('Port Isolation Mask'),
 			_('Logical port bitmask permitted to receive traffic from this port (0 = unrestricted, 1 = CPU Port 0, 2 = Port 1, 4 = Port 2, etc.).'));
@@ -921,7 +1166,20 @@ return view.extend({
 
 		o = s.option(form.DummyValue, '_serdes', _('SerDes Mode'));
 		o.cfgvalue = function() {
-			return statusData.serdes_mode || '-';
+			var raw = statusData.serdes_mode || '-';
+			if (!statusData.sds1_active_mode)
+				return raw;
+			var sds1Desc = formatSdsModeShort(statusData.sds1_active_mode);
+			var tags = [];
+			if (statusData.sds1_cfg_mode && statusData.sds1_cfg_mode !== 'auto')
+				tags.push(_('Forced') + ': ' + formatSdsModeShort(statusData.sds1_cfg_mode));
+			else
+				tags.push(_('Auto'));
+			if (statusData.sds1_nway_active === 1)
+				tags.push(_('AN On'));
+			else if (statusData.sds1_nway_active === 0)
+				tags.push(_('AN Off'));
+			return raw + ' (SFP+: ' + sds1Desc + ' [' + tags.join(', ') + '])';
 		};
 
 		o = s.option(form.DummyValue, '_vlan_summary', _('Active VLANs'));
@@ -981,6 +1239,29 @@ return view.extend({
 		o = s.option(form.Flag, 'igmp_fast_leave', _('IGMP Fast Leave'));
 		o.rmempty = false;
 
+		o = s.option(form.Flag, 'igmp_bypass_local', _('Bypass Local Reserved Multicast'),
+			_('Always flood link-local and service discovery groups (224.0.0.x, 224.0.1.x, 239.255.255.x, ff00::/8) such as mDNS, SSDP, and IPv6 NDP even when unknown multicast suppression is active.'));
+		o.default = '1';
+		o.rmempty = false;
+
+		o = s.option(form.ListValue, 'igmp_unknown_v4_action', _('Unknown IPv4 Multicast Action (Global)'),
+			_('Default lookup-miss action applied to all ports when IGMP snooping is enabled (can be overridden per port; forced to Flood when IGMP snooping is off).'));
+		o.value('flood', _('Flood (Default)'));
+		o.value('drop', _('Drop'));
+		o.value('router', _('Forward to Router Ports only'));
+		o.value('trap', _('Trap to CPU'));
+		o.default = 'flood';
+		o.rmempty = false;
+
+		o = s.option(form.Value, 'igmp_dyn_router_ports', _('Allowed Dynamic Multicast Router Ports'),
+			_('Logical ports permitted to dynamically learn multicast router role ("all", "none", or space-separated indices e.g. "0 4"). Already learned slots expire via hardware timer or on toggling IGMP snooping.'));
+		o.placeholder = 'all';
+		o.default = 'all';
+		o.rmempty = false;
+		o.validate = function(section_id, value) {
+			return validateDynRouterPorts(numPorts, section_id, value);
+		};
+
 		o = s.option(form.Value, 'igmp_router_ports', _('Static Multicast Router Ports'),
 			_('Space-separated logical port indices (e.g. "0 5") permanently treated as upstream multicast router ports.'));
 		o.placeholder = _('empty (dynamic discovery)');
@@ -988,6 +1269,32 @@ return view.extend({
 		o.validate = function(section_id, value) {
 			return validatePortList(numPorts, section_id, value);
 		};
+
+		o = s.option(form.ListValue, 'igmp_report_fwd', _('IGMP Report/Leave Forwarding'),
+			_('Where hardware forwards snooped IGMP Report/Leave control packets.'));
+		o.value('router', _('Router Ports Only (Standard)'));
+		o.value('router_adv', _('Router Ports (Advanced / Auto-Flood if None)'));
+		o.value('all', _('All Ports'));
+		o.default = 'router';
+		o.rmempty = false;
+
+		o = s.option(form.ListValue, 'igmp_v3_action', _('IGMPv3 Control Packet Handling'),
+			_('Hardware action for IGMPv3 packets. RTL837x ASIC has limited IGMPv3 source-filter parsing; if using ASIC mode for IPTV, setting Force IGMP version = 2 on the upstream IPTV VLAN device (e.g. eth2.999) is recommended.'));
+		o.value('flood', _('Flood (Default)'));
+		o.value('asic', _('Hardware ASIC Snooping'));
+		o.value('trap', _('Trap to CPU'));
+		o.value('drop', _('Drop'));
+		o.default = 'flood';
+		o.rmempty = false;
+
+		o = s.option(form.ListValue, 'mld_v2_action', _('MLDv2 Control Packet Handling'),
+			_('Hardware action for IPv6 MLDv2 packets.'));
+		o.value('flood', _('Flood (Default)'));
+		o.value('asic', _('Hardware ASIC Snooping'));
+		o.value('trap', _('Trap to CPU'));
+		o.value('drop', _('Drop'));
+		o.default = 'flood';
+		o.rmempty = false;
 
 		o = s.option(form.MultiValue, 'trunk_hash_mode', _('Link Aggregation Hash Mode'),
 			_('Select packet header fields combined into the hardware LACP/trunk hash (leave empty for hardware fallback).'));
@@ -1157,6 +1464,7 @@ return view.extend({
 
 			var l2CountEl = E('span', { 'style': 'margin-left: 0.5rem;' });
 			var dynRouterEl = E('span', {}, '-');
+			var dynAllowEl = E('span', {}, '-');
 
 			var fdbTbl = E('table', { 'class': 'table cbi-section-table' }, [
 				E('tr', { 'class': 'tr table-titles' }, [
@@ -1180,7 +1488,7 @@ return view.extend({
 			]);
 
 			var applyFilter = function() {
-				updateL2Tables(fdbTbl, igmpTbl, l2CountEl, dynRouterEl, l2Data, statusMap, portFilterEl.value, searchInputEl.value);
+				updateL2Tables(fdbTbl, igmpTbl, l2CountEl, dynRouterEl, dynAllowEl, l2Data, statusMap, portFilterEl.value, searchInputEl.value);
 			};
 
 			portFilterEl.addEventListener('change', applyFilter);
@@ -1248,10 +1556,16 @@ return view.extend({
 				fdbTbl,
 				E('h3', { 'style': 'margin-top: 1.5rem;' }, _('IPv4 Multicast Groups & Router Ports')),
 				E('div', { 'class': 'cbi-section-node' }, [
-					E('div', { 'class': 'cbi-value cbi-value-last' }, [
+					E('div', { 'class': 'cbi-value' }, [
 						E('label', { 'class': 'cbi-value-title' }, _('Dynamic Router Ports')),
 						E('div', { 'class': 'cbi-value-field' }, [
 							E('strong', {}, dynRouterEl)
+						])
+					]),
+					E('div', { 'class': 'cbi-value cbi-value-last' }, [
+						E('label', { 'class': 'cbi-value-title' }, _('Allowed Dynamic Router Ports')),
+						E('div', { 'class': 'cbi-value-field' }, [
+							E('strong', {}, dynAllowEl)
 						])
 					])
 				]),
@@ -1352,6 +1666,41 @@ return view.extend({
 		diagSec.parse = function() { return Promise.resolve(); };
 		diagSec.render = function() {
 			var sfpNoteEl = E('span', { 'style': 'margin-left: 0.75rem;' });
+			var sfpSerdesEl = E('div', { 'class': 'cbi-value-description', 'style': 'margin-top: 0.35rem;' });
+
+			var updateSdsSummary = function(st) {
+				sfpSerdesEl.textContent = '';
+				if (!st || !st.sds1_active_mode)
+					return;
+				var cfgText = (!st.sds1_cfg_mode || st.sds1_cfg_mode === 'auto') ?
+					_('Auto') : (_('Forced') + ': ' + formatSdsModeShort(st.sds1_cfg_mode));
+				var actText = formatSdsModeShort(st.sds1_active_mode);
+				var autoText;
+				if (st.sds1_auto_mode === 'unsupported')
+					autoText = _('Unsupported (%s)').format(st.sds1_auto_iface || 'na');
+				else if (!st.sds1_auto_mode || st.sds1_auto_mode === 'none')
+					autoText = _('Empty / Not Present');
+				else
+					autoText = formatSdsModeShort(st.sds1_auto_mode);
+				var nwayText = (st.sds1_nway_active === 1) ? _('On') :
+					((st.sds1_nway_active === 0) ? _('Off') : _('N/A'));
+				var nodes = [
+					E('strong', {}, _('SerDes1 Mode') + ': '),
+					_('Configured') + ': ' + cfgText + ' · ' +
+					_('Active') + ': ' + actText + ' · ' +
+					_('Auto Detected') + ': ' + autoText + ' · ' +
+					_('In-Band AN') + ': ' + nwayText
+				];
+				if (hasSfpInfoApp) {
+					nodes.push(' · ', E('a', { 'href': L.url('admin/status/sfp-info') }, _('Full SFP Details')));
+				}
+				if (st.sds1_auto_mode === 'unsupported' && (!st.sds1_cfg_mode || st.sds1_cfg_mode === 'auto')) {
+					nodes.push(E('div', { 'style': 'color: #d9534f; margin-top: 0.25rem;' },
+						_('This module interface is unsupported in Auto mode (SerDes1 and TX laser remain off). You can select a forced SFP+ speed in Port Configuration.')));
+				}
+				sfpSerdesEl.appendChild(E('div', {}, nodes));
+			};
+			updateSdsSummary(statusData);
 			var sfpIdTbl = E('table', { 'class': 'table', 'style': 'display: none;' }, [
 				E('tr', { 'class': 'tr table-titles' }, [
 					E('th', { 'class': 'th' }, _('Vendor')),
@@ -1397,8 +1746,15 @@ return view.extend({
 				'class': 'cbi-button cbi-button-action',
 				'click': function() {
 					refreshSfpBtn.disabled = true;
-					L.resolveDefault(callRtl837xSfp(), {}).then(function(res) {
-						sfpData = res || {};
+					Promise.all([
+						L.resolveDefault(callRtl837xSfp(), {}),
+						L.resolveDefault(callRtl837xStatus(), {})
+					]).then(function(pair) {
+						sfpData = pair[0] || {};
+						if (pair[1] && pair[1].sds1_active_mode) {
+							statusData = pair[1];
+							updateSdsSummary(statusData);
+						}
 						updateSfpTables(sfpIdTbl, sfpDdmTbl, sfpNoteEl, sfpData);
 					}).finally(function() {
 						refreshSfpBtn.disabled = false;
@@ -1473,7 +1829,8 @@ return view.extend({
 							E('div', { 'style': 'display: flex; align-items: center; flex-wrap: wrap; gap: 0.5rem;' }, [
 								refreshSfpBtn,
 								sfpNoteEl
-							])
+							]),
+							sfpSerdesEl
 						])
 					]),
 					E('div', { 'class': 'cbi-value cbi-value-last' }, [

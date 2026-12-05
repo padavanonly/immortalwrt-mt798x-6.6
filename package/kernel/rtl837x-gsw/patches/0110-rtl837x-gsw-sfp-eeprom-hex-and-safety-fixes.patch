@@ -1,0 +1,411 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] rtl837x-gsw: add raw SFP EEPROM hex dump, A0h field/safety fixes
+
+1. Track actual sfp_bus attachment in struct rtk_gsw->sfp_attached, guard
+   sfp_get_module_eeprom() with rtnl_lock() + !stopping && sfp_attached, and
+   unregister_switch() before sfp_bus_del_upstream() on module removal.
+2. Allow A0h EEPROM reads when an incompatible module is physically present,
+   guard A2h probes and DDM decoding to SFF-8472 identifiers (01/02/03/0b), and
+   use signed 64-bit math in rtl837x_format_temp_q8().
+3. Add OUI, Media, SMF 100m, and OM1 fields to sfp_info and expose global/port
+   sfp_eeprom hex dump attributes for unified userspace SFF-8472 parsing.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff -ruN --no-dereference a/src/rtl837x_common.h b/src/rtl837x_common.h
+--- a/src/rtl837x_common.h	2026-12-04 13:58:04.178858600 +0800
++++ b/src/rtl837x_common.h	2026-12-04 14:07:01.824877675 +0800
+@@ -115,6 +115,7 @@
+ 	struct sfp_bus *sfp_bus;
+ 	struct delayed_work sfp_start_work;
+ 	bool sfp_present;
++	bool sfp_attached;
+ 	int retry_cnt;
+ 
+ 	struct rtl837x_mib_counter *mib_counters;
+diff -ruN --no-dereference a/src/rtl837x_mdio.c b/src/rtl837x_mdio.c
+--- a/src/rtl837x_mdio.c	2026-12-04 13:58:04.179120751 +0800
++++ b/src/rtl837x_mdio.c	2026-12-04 14:07:01.825613229 +0800
+@@ -771,12 +771,16 @@
+ static void rtl837x_sfp_attach(void *upstream, struct sfp_bus *bus)
+ {
+ 	struct rtk_gsw *gsw = upstream;
++	(void)bus;
++	WRITE_ONCE(gsw->sfp_attached, true);
+ 	dev_dbg(gsw->dev, "SFP module attach\n");
+ }
+ 
+ static void rtl837x_sfp_detach(void *upstream, struct sfp_bus *bus)
+ {
+ 	struct rtk_gsw *gsw = upstream;
++	(void)bus;
++	WRITE_ONCE(gsw->sfp_attached, false);
+ 	dev_dbg(gsw->dev, "SFP module detach\n");
+ }
+ 
+@@ -912,11 +916,14 @@
+ 
+ 	gsw->sfp_bus = bus;
+ 	gsw->sfp_present = false;
++	gsw->sfp_attached = false;
+ 
+ 	INIT_DELAYED_WORK(&gsw->sfp_start_work, rtl837x_sfp_auto_start_work_func);
+ 
+ 	ret = sfp_bus_add_upstream(bus, gsw, &sfp_ops);
+ 	sfp_bus_put(bus);
++	if (ret < 0)
++		gsw->sfp_bus = NULL;
+ 
+ 	return ret;
+ }
+@@ -1080,12 +1087,12 @@
+ 	WRITE_ONCE(gsw->stopping, true);
+ 	rtl837x_hwmon_exit(gsw);
+ 	cancel_delayed_work_sync(&gsw->status_check_work);
++	unregister_switch(&gsw->sw_dev);
+ 	if (gsw->sfp_bus) {
+ 		cancel_delayed_work_sync(&gsw->sfp_start_work);
+ 		sfp_bus_del_upstream(gsw->sfp_bus);
++		gsw->sfp_bus = NULL;
+ 	}
+-
+-	unregister_switch(&gsw->sw_dev);
+ 	rtl837x_debug_proc_deinit(gsw);
+ }
+ 
+diff -ruN --no-dereference a/src/rtl837x_swconfig.c b/src/rtl837x_swconfig.c
+--- a/src/rtl837x_swconfig.c	2026-12-04 13:58:04.179463313 +0800
++++ b/src/rtl837x_swconfig.c	2026-12-04 14:07:01.828510132 +0800
+@@ -11,6 +11,7 @@
+ #include <linux/ctype.h>
+ #include <linux/mdio.h>
+ #include <linux/skbuff.h>
++#include <linux/rtnetlink.h>
+ #include <linux/switch.h>
+ #include "./rtl837x_common.h"
+ 
+@@ -2193,22 +2194,92 @@
+ 	*pos += scnprintf(buf + *pos, sz - *pos, "%s%s", (*pos > 0) ? ", " : "", flag);
+ }
+ 
+-static int rtl837x_sw_get_sfp_info_common(struct rtk_gsw *gsw, struct switch_val *val)
++static inline bool rtl837x_sfp_is_sff8472_id(u8 id)
++{
++	return id == 0x01 || id == 0x02 || id == 0x03 || id == 0x0b;
++}
++
++static const char *rtl837x_sfp_media_str(const u8 *a0, unsigned int wl_nm)
++{
++	if (a0[8] & BIT(2))
++		return "Passive Copper";
++	if (a0[8] & BIT(3))
++		return "Active Cable";
++	if (a0[36] == 0x16 || a0[36] == 0x1c || a0[36] == 0x1d ||
++	    a0[36] == 0x1e || (a0[6] & BIT(3)) || a0[2] == 0x22)
++		return "Copper (RJ45)";
++	if ((a0[3] & 0xf0) || (a0[6] & 0xf7) || wl_nm > 0)
++		return "Fiber";
++	if (a0[2] == 0x21)
++		return "Copper Pigtail";
++	return "Unknown";
++}
++
++static void rtl837x_format_temp_q8(char *buf, size_t sz, s32 cal_t)
++{
++	u64 mag = (cal_t < 0) ? (u64)(-(s64)cal_t) : (u64)cal_t;
++	unsigned long long whole = mag >> 8;
++	unsigned int frac = (unsigned int)(((mag & 0xffULL) * 100ULL) >> 8);
++
++	scnprintf(buf, sz, "%s%llu.%02u C",
++		  (cal_t < 0 && mag != 0) ? "-" : "",
++		  whole, frac);
++}
++
++static int rtl837x_sfp_read_eeprom(struct rtk_gsw *gsw, u8 *a0, u8 *a2,
++				   bool *has_a2, int *a2_err)
+ {
+ 	struct ethtool_eeprom ee;
+-	u8 *a0, *a2;
+-	char vendor[17], part[17], serial[17], rev[5], date_str[16], trans[48], reach[96];
+-	char tx_pwr_str[32], rx_pwr_str[32], status_str[96], alarm_str[192];
+-	unsigned int bitrate_mbps, wl_nm;
+-	bool is_copper_dac;
+-	int i, len = 0, rlen = 0, ret = 0;
++	int ret;
+ 
+-	if (!gsw->sfp_bus || !gsw->sfp_present) {
+-		snprintf(gsw->buf, sizeof(gsw->buf), "Module: Not present\n");
+-		val->value.s = gsw->buf;
+-		return 0;
++	if (has_a2)
++		*has_a2 = false;
++	if (a2_err)
++		*a2_err = 0;
++
++	rtnl_lock();
++	if (READ_ONCE(gsw->stopping) || !gsw->sfp_bus ||
++	    !READ_ONCE(gsw->sfp_attached)) {
++		rtnl_unlock();
++		return -ENODEV;
++	}
++
++	memset(&ee, 0, sizeof(ee));
++	ee.offset = 0;
++	ee.len = 256;
++	ret = sfp_get_module_eeprom(gsw->sfp_bus, &ee, a0);
++	if (ret < 0) {
++		rtnl_unlock();
++		return ret;
+ 	}
+ 
++	if (a2 && rtl837x_sfp_is_sff8472_id(a0[0]) && (a0[92] & 0x40)) {
++		int r2;
++
++		memset(&ee, 0, sizeof(ee));
++		ee.offset = 256;
++		ee.len = 256;
++		r2 = sfp_get_module_eeprom(gsw->sfp_bus, &ee, a2);
++		if (r2 == 0) {
++			if (has_a2)
++				*has_a2 = true;
++		} else if (a2_err) {
++			*a2_err = r2;
++		}
++	}
++	rtnl_unlock();
++	return 0;
++}
++
++static int rtl837x_sw_get_sfp_info_common(struct rtk_gsw *gsw, struct switch_val *val)
++{
++	u8 *a0, *a2;
++	char vendor[17], part[17], serial[17], rev[5], date_str[16], trans[48], reach[128];
++	char temp_str[32], tx_pwr_str[32], rx_pwr_str[32], status_str[96], alarm_str[192];
++	unsigned int bitrate_mbps, wl_nm;
++	bool is_copper_dac, has_a2 = false;
++	int i, len = 0, rlen = 0, ret = 0, a2_err = 0;
++
+ 	a0 = kzalloc(256, GFP_KERNEL);
+ 	a2 = kzalloc(256, GFP_KERNEL);
+ 	if (!a0 || !a2) {
+@@ -2217,13 +2288,19 @@
+ 		return -ENOMEM;
+ 	}
+ 
+-	ee.cmd = 0;
+-	ee.offset = 0;
+-	ee.len = 256;
+-	ret = sfp_get_module_eeprom(gsw->sfp_bus, &ee, a0);
++	ret = rtl837x_sfp_read_eeprom(gsw, a0, a2, &has_a2, &a2_err);
++	if (ret == -ENODEV) {
++		len = scnprintf(gsw->buf, sizeof(gsw->buf), "Module: Not present\n");
++		val->value.s = gsw->buf;
++		val->len = len;
++		kfree(a0);
++		kfree(a2);
++		return 0;
++	}
+ 	if (ret < 0) {
+-		snprintf(gsw->buf, sizeof(gsw->buf), "Module: Failed to read A0h EEPROM (%d)\n", ret);
++		len = scnprintf(gsw->buf, sizeof(gsw->buf), "Module: Failed to read A0h EEPROM (%d)\n", ret);
+ 		val->value.s = gsw->buf;
++		val->len = len;
+ 		kfree(a0);
+ 		kfree(a2);
+ 		return 0;
+@@ -2264,35 +2341,42 @@
+ 	reach[0] = '\0';
+ 	if (a0[14] > 0)
+ 		rlen += scnprintf(reach + rlen, sizeof(reach) - rlen, "%u km (SMF)", a0[14]);
++	else if (a0[15] > 0)
++		rlen += scnprintf(reach + rlen, sizeof(reach) - rlen, "%u m (SMF)", a0[15] * 100U);
+ 	if (a0[19] > 0)
+ 		rlen += scnprintf(reach + rlen, sizeof(reach) - rlen, "%s%u m (OM3)", rlen ? ", " : "", a0[19] * 10U);
+ 	if (a0[16] > 0)
+ 		rlen += scnprintf(reach + rlen, sizeof(reach) - rlen, "%s%u m (OM2)", rlen ? ", " : "", a0[16] * 10U);
++	if (a0[17] > 0)
++		rlen += scnprintf(reach + rlen, sizeof(reach) - rlen, "%s%u m (OM1)", rlen ? ", " : "", a0[17] * 10U);
+ 	if (a0[18] > 0)
+ 		rlen += scnprintf(reach + rlen, sizeof(reach) - rlen, "%s%u m (Cu)", rlen ? ", " : "", a0[18]);
+ 	if (!reach[0])
+ 		strscpy(reach, "-", sizeof(reach));
+ 
+ 	len += scnprintf(gsw->buf + len, sizeof(gsw->buf) - len,
+-			 "Vendor: %s\nPart: %s\nSerial: %s\nRev: %s\nDate: %s\n"
+-			 "Connector: %s\nTransceiver: %s\nBitrate: %u Mbps\n"
++			 "Vendor: %s\nOUI: %02x:%02x:%02x\nPart: %s\nSerial: %s\nRev: %s\nDate: %s\n"
++			 "Connector: %s\nMedia: %s\nTransceiver: %s\nBitrate: %u Mbps\n"
+ 			 "Wavelength: %u nm\nReach: %s\n",
+ 			 vendor[0] ? vendor : "Unknown",
++			 a0[37], a0[38], a0[39],
+ 			 part[0] ? part : "Unknown",
+ 			 serial[0] ? serial : "Unknown",
+ 			 rev[0] ? rev : "-",
+ 			 date_str,
+ 			 rtl837x_sfp_connector_str(a0[2]),
++			 rtl837x_sfp_media_str(a0, wl_nm),
+ 			 trans,
+ 			 bitrate_mbps,
+ 			 wl_nm,
+ 			 reach);
+ 
+-	if (a0[92] & 0x40) {
+-		ee.offset = 256;
+-		ee.len = 256;
+-		ret = sfp_get_module_eeprom(gsw->sfp_bus, &ee, a2);
+-		if (ret == 0) {
++	if (!rtl837x_sfp_is_sff8472_id(a0[0])) {
++		len += scnprintf(gsw->buf + len, sizeof(gsw->buf) - len,
++				 "DDM: Not supported (unsupported identifier 0x%02x)\n",
++				 a0[0]);
++	} else if (a0[92] & 0x40) {
++		if (has_a2) {
+ 			bool ext_cal = !!(a0[92] & 0x10) && !(a0[92] & 0x20);
+ 			s16 raw_t = (s16)((a2[96] << 8) | a2[97]);
+ 			u16 raw_v = (u16)((a2[98] << 8) | a2[99]);
+@@ -2348,10 +2432,11 @@
+ 			}
+ 			if (!alarm_str[0]) strscpy(alarm_str, "None", sizeof(alarm_str));
+ 
++			rtl837x_format_temp_q8(temp_str, sizeof(temp_str), cal_t);
+ 			len += scnprintf(gsw->buf + len, sizeof(gsw->buf) - len,
+ 					 "DDM: Supported\n"
+ 					 "Calibration: %s\n"
+-					 "Temperature: %s%d.%02d C\n"
++					 "Temperature: %s\n"
+ 					 "Voltage: %u.%02u V\n"
+ 					 "TX Bias: %u.%02u mA\n"
+ 					 "TX Power: %s\n"
+@@ -2359,13 +2444,13 @@
+ 					 "Status: %s\n"
+ 					 "Alarms: %s\n",
+ 					 ext_cal ? "External" : "Internal",
+-					 (cal_t < 0 ? "-" : ""), (int)(abs(cal_t) / 256), (int)((abs(cal_t) % 256) * 100 / 256),
++					 temp_str,
+ 					 (unsigned int)(cal_v / 10000), (unsigned int)((cal_v % 10000) / 100),
+ 					 (unsigned int)((cal_b * 2) / 1000), (unsigned int)(((cal_b * 2) % 1000) / 10),
+ 					 tx_pwr_str, rx_pwr_str, status_str, alarm_str);
+ 		} else {
+ 			len += scnprintf(gsw->buf + len, sizeof(gsw->buf) - len,
+-					 "DDM: Read failed (%d)\n", ret);
++					 "DDM: Read failed (%d)\n", a2_err);
+ 		}
+ 	} else {
+ 		len += scnprintf(gsw->buf + len, sizeof(gsw->buf) - len,
+@@ -2373,6 +2458,7 @@
+ 	}
+ 
+ 	val->value.s = gsw->buf;
++	val->len = len;
+ 	kfree(a0);
+ 	kfree(a2);
+ 	return 0;
+@@ -2381,10 +2467,10 @@
+ static int rtl837x_sw_get_sfp_info_port(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
+ {
+ 	struct rtk_gsw *gsw = container_of(dev, struct rtk_gsw, sw_dev);
+-	if (val->port_vlan >= gsw->num_ports)
++	if (val->port_vlan < 0 || val->port_vlan >= (int)gsw->num_ports)
+ 		return -EINVAL;
+-	if (PORT_MAPPED(val->port_vlan) != UTP_PORT8) {
+-		snprintf(gsw->buf, sizeof(gsw->buf), "Port %d is not an SFP slot\n", val->port_vlan);
++	if (val->port_vlan == (int)dev->cpu_port || PORT_MAPPED(val->port_vlan) != UTP_PORT8) {
++		val->len = scnprintf(gsw->buf, sizeof(gsw->buf), "Port %d is not an SFP slot\n", val->port_vlan);
+ 		val->value.s = gsw->buf;
+ 		return 0;
+ 	}
+@@ -2397,6 +2483,69 @@
+ 	return rtl837x_sw_get_sfp_info_common(gsw, val);
+ }
+ 
++static int rtl837x_sw_get_sfp_eeprom_common(struct rtk_gsw *gsw, struct switch_val *val)
++{
++	u8 *a0, *a2;
++	bool has_a2 = false;
++	int i, len = 0, ret;
++
++	a0 = kzalloc(256, GFP_KERNEL);
++	a2 = kzalloc(256, GFP_KERNEL);
++	if (!a0 || !a2) {
++		kfree(a0);
++		kfree(a2);
++		return -ENOMEM;
++	}
++
++	ret = rtl837x_sfp_read_eeprom(gsw, a0, a2, &has_a2, NULL);
++	if (ret == -ENODEV) {
++		len = scnprintf(gsw->buf, sizeof(gsw->buf), "Not present\n");
++		goto out;
++	}
++	if (ret < 0) {
++		len = scnprintf(gsw->buf, sizeof(gsw->buf), "Error: %d\n", ret);
++		goto out;
++	}
++
++	for (i = 0; i < 256 && len < (int)sizeof(gsw->buf) - 4; i++)
++		len += scnprintf(gsw->buf + len, sizeof(gsw->buf) - len, "%02x", a0[i]);
++	if (has_a2) {
++		for (i = 0; i < 256 && len < (int)sizeof(gsw->buf) - 4; i++)
++			len += scnprintf(gsw->buf + len, sizeof(gsw->buf) - len, "%02x", a2[i]);
++	}
++	len += scnprintf(gsw->buf + len, sizeof(gsw->buf) - len, "\n");
++
++out:
++	val->value.s = gsw->buf;
++	val->len = len;
++	kfree(a0);
++	kfree(a2);
++	return 0;
++}
++
++static int rtl837x_sw_get_sfp_eeprom_port(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
++{
++	struct rtk_gsw *gsw = container_of(dev, struct rtk_gsw, sw_dev);
++
++	(void)attr;
++	if (val->port_vlan < 0 || val->port_vlan >= (int)gsw->num_ports)
++		return -EINVAL;
++	if (val->port_vlan == (int)dev->cpu_port || PORT_MAPPED(val->port_vlan) != UTP_PORT8) {
++		val->len = scnprintf(gsw->buf, sizeof(gsw->buf), "Port %d is not an SFP slot\n", val->port_vlan);
++		val->value.s = gsw->buf;
++		return 0;
++	}
++	return rtl837x_sw_get_sfp_eeprom_common(gsw, val);
++}
++
++static int rtl837x_sw_get_sfp_eeprom_global(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
++{
++	struct rtk_gsw *gsw = container_of(dev, struct rtk_gsw, sw_dev);
++
++	(void)attr;
++	return rtl837x_sw_get_sfp_eeprom_common(gsw, val);
++}
++
+ static int rtl837x_apply_mirror(struct rtk_gsw *gsw)
+ {
+ 	rtk_port_mir_set_t mir;
+@@ -3419,6 +3568,11 @@
+ 		.description = "Show SFP module and DDM sensor status",
+ 		.get = rtl837x_sw_get_sfp_info_global,
+ 	}, {
++		.type = SWITCH_TYPE_STRING,
++		.name = "sfp_eeprom",
++		.description = "Dump raw SFP A0h/A2h EEPROM bytes as hex",
++		.get = rtl837x_sw_get_sfp_eeprom_global,
++	}, {
+ 		.type = SWITCH_TYPE_INT,
+ 		.name = "mirror_enable",
+ 		.description = "Enable port mirroring (1:on, 0:off)",
+@@ -3623,6 +3777,12 @@
+ 		.get = rtl837x_sw_get_sfp_info_port,
+ 	},
+ 	{
++		.type = SWITCH_TYPE_STRING,
++		.name = "sfp_eeprom",
++		.description = "Dump raw SFP A0h/A2h EEPROM bytes as hex",
++		.get = rtl837x_sw_get_sfp_eeprom_port,
++	},
++	{
+ 		.type = SWITCH_TYPE_INT,
+ 		.name = "storm_bcast",
+ 		.description = "Enable broadcast storm control on port (1:on, 0:off)",
