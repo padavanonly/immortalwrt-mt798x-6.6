@@ -33,7 +33,7 @@ diff -uNrp a/net/netfilter/nf_nat_masquerade.c b/net/netfilter/nf_nat_masquerade
  #include <linux/atomic.h>
  #include <linux/inetdevice.h>
  #include <linux/netfilter.h>
-@@ -28,134 +29,263 @@ static unsigned int masq_refcnt __read_m
+@@ -28,134 +29,265 @@ static unsigned int masq_refcnt __read_m
  static atomic_t masq_worker_count __read_mostly;
  
  static void bcm_nat_expect(struct nf_conn *ct,
@@ -69,8 +69,9 @@ diff -uNrp a/net/netfilter/nf_nat_masquerade.c b/net/netfilter/nf_nat_masquerade
 +		return;
 +
 +	spin_lock_bh(&nf_conntrack_expect_lock);
-+	if (timer_pending(&exp->timeout))
-+		mod_timer(&exp->timeout, jiffies + bcm_nat_exp_policy.timeout * HZ);
++	if (!nf_ct_exp_is_expired(exp))
++		WRITE_ONCE(exp->timeout,
++			   nfct_time_stamp + READ_ONCE(bcm_nat_exp_policy.timeout) * HZ);
 +	spin_unlock_bh(&nf_conntrack_expect_lock);
 +
 +	/* Change src to where new ct comes from */
@@ -276,9 +277,10 @@ diff -uNrp a/net/netfilter/nf_nat_masquerade.c b/net/netfilter/nf_nat_masquerade
 +			    i->saved_proto.all == tp->src.u.all &&
 +			    nf_inet_addr_cmp(&i->tuple.src.u3, &zero_addr) &&
 +			    i->tuple.src.u.udp.port == 0) {
-+				if (timer_pending(&i->timeout))
-+					mod_timer(&i->timeout,
-+						  jiffies + bcm_nat_exp_policy.timeout * HZ);
++				if (nf_ct_exp_is_expired(i))
++					continue;
++				WRITE_ONCE(i->timeout,
++					   nfct_time_stamp + READ_ONCE(bcm_nat_exp_policy.timeout) * HZ);
 +				return i;
 +			}
 +		}
