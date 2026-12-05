@@ -58,22 +58,40 @@ function buildSfpCell(sfp) {
 	if (!sfp || !sfp.present)
 		return E('em', {}, _('Empty / Not Present'));
 
+	if (sfp.readable === false) {
+		var errText = sfp.error || _('EEPROM Unreadable');
+		return E('span', {
+			'class': 'cbi-tooltip-container',
+			'title': errText,
+			'style': 'color: #d9534f; cursor: help;'
+		}, [
+			E('strong', {}, _('Module Present (EEPROM Unreadable)')),
+			E('span', { 'class': 'cbi-tooltip' }, errText)
+		]);
+	}
+
 	var vendor = sfp.vendor || _('Generic');
 	var part = sfp.part || '';
 	var serial = sfp.serial || '';
 	var hasDdm = sfp.ddm_supported;
 
 	var tooltipLines = [
-		_('Vendor') + ': ' + vendor,
+		_('Vendor') + ': ' + vendor
+	];
+	if (sfp.oui)
+		tooltipLines.push(_('Vendor OUI') + ': ' + sfp.oui);
+	tooltipLines.push(
 		_('Part Number') + ': ' + (part || '-'),
 		_('Serial') + ': ' + (serial || '-')
-	];
+	);
 	if (sfp.rev && sfp.rev !== '-')
 		tooltipLines.push(_('Revision') + ': ' + sfp.rev);
 	if (sfp.date && sfp.date !== '-')
 		tooltipLines.push(_('Date Code') + ': ' + sfp.date);
 	if (sfp.connector && sfp.connector !== '-')
 		tooltipLines.push(_('Connector') + ': ' + sfp.connector);
+	if (sfp.media)
+		tooltipLines.push(_('Media') + ': ' + sfp.media);
 	if (sfp.transceiver && sfp.transceiver !== '-')
 		tooltipLines.push(_('Transceiver') + ': ' + sfp.transceiver);
 	if (sfp.bitrate)
@@ -82,6 +100,10 @@ function buildSfpCell(sfp) {
 		tooltipLines.push(_('Wavelength') + ': ' + sfp.wavelength);
 	if (sfp.reach && sfp.reach !== '-')
 		tooltipLines.push(_('Reach') + ': ' + sfp.reach);
+	if (sfp.serdes1_mode)
+		tooltipLines.push(_('SerDes1 Mode') + ': ' + sfp.serdes1_mode);
+	if (sfp.auto_interface && sfp.auto_interface !== 'none')
+		tooltipLines.push(_('Auto Interface') + ': ' + sfp.auto_interface);
 
 	if (hasDdm) {
 		tooltipLines.push('--- ' + _('DDM Optical Diagnostics') + ' ---');
@@ -136,13 +158,15 @@ return baseclass.extend({
 	load: function() {
 		return Promise.all([
 			L.resolveDefault(callRtl837xStatus(), {}),
-			L.resolveDefault(callRtl837xSfp(), {})
+			L.resolveDefault(callRtl837xSfp(), {}),
+			L.resolveDefault(rpc.list('luci.sfp-info'), {})
 		]);
 	},
 
 	render: function(data) {
 		var status = data[0] || {};
 		var globalSfp = data[1] || {};
+		var hasSfpInfoApp = Boolean(data[2] && data[2]['luci.sfp-info']);
 
 		if (!status || status.error || !Array.isArray(status.ports))
 			return null;
@@ -217,9 +241,18 @@ return baseclass.extend({
 
 			var detailNode;
 			if (p.is_sfp) {
-				detailNode = buildSfpCell(p.sfp || globalSfp);
+				var sfpChildren = [ buildSfpCell(p.sfp || globalSfp) ];
+				if (status.sds1_cfg_mode && status.sds1_cfg_mode !== 'auto') {
+					var badge = (status.sds1_cfg_mode === 'off') ?
+						_('Disabled') :
+						_('Forced: %s').format(status.sds1_cfg_mode);
+					sfpChildren.push(' · [' + badge + ']');
+				}
 				if (customMtu)
-					detailNode = E('span', {}, [ detailNode, ' | ' + _('MTU') + ': ' + customMtu + ' B' ]);
+					sfpChildren.push(' | ' + _('MTU') + ': ' + customMtu + ' B');
+				if (hasSfpInfoApp)
+					sfpChildren.push(' · ', E('a', { 'href': L.url('admin/status/sfp-info') }, _('SFP Details')));
+				detailNode = E('span', {}, sfpChildren);
 			} else if (p.port === status.cpu_port) {
 				detailNode = E('em', {}, _('Internal CPU SerDes Interconnect'));
 				if (customMtu)

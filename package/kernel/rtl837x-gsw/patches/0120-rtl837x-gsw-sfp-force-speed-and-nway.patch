@@ -1,0 +1,810 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] rtl837x-gsw: add per-port SFP+ forced SerDes1 mode and in-band AN
+
+1. Keep unsupported SFP interfaces (e.g. usxgmii/na) out of permanent
+   SFP_MOD_ERROR by returning 0 in module_insert() while leaving SerDes1 OFF
+   and TX_DISABLE asserted until a forced mode is configured.
+2. Synchronize sfp_upstream_start/stop via delayed work under rtnl_lock(),
+   avoiding sm_mutex self-deadlock and enabling live switch between auto,
+   forced modes, and off without physical replug.
+3. Add per-port sfp_mode (auto, 10gbase-r, 2500base-x, hsgmii, 1000base-x,
+   sgmii, 100base-fx, off) and sfp_nway (default, on, off) swconfig attrs
+   with idempotent hardware application, SFF admin state, and status_all
+   / sfp_info telemetry; constrain legacy serdes1_force_mode when SFP bus is
+   present.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff -ruN --no-dereference a/src/rtl837x_common.h b/src/rtl837x_common.h
+--- a/src/rtl837x_common.h	2026-12-04 14:07:01.824877675 +0800
++++ b/src/rtl837x_common.h	2026-12-04 14:07:01.864548947 +0800
+@@ -27,6 +27,7 @@
+ #include "./rtk-api/isolation.h"
+ #include "./rtk-api/igmp.h"
+ #include "./rtk-api/gpio.h"
++#include <linux/phy.h>
+ #include <linux/sfp.h>
+ #include <linux/ethtool.h>
+ #include "./rtk-api/trunk.h"
+@@ -63,6 +64,12 @@
+ 			gsw->sds1mode = (_mode);                        \
+ 	} while (0)
+ 
++enum rtl837x_sds_nway {
++	RTL837X_SDS_NWAY_DEFAULT = 0,
++	RTL837X_SDS_NWAY_ON,
++	RTL837X_SDS_NWAY_OFF,
++};
++
+ struct rtl837x_mib_counter {
+ 	uint16_t	base;
+ 	const char	*name;
+@@ -107,6 +114,9 @@
+ 	bool force_set_serdes1_mode;
+ 	rtk_sds_mode_t sds0mode;
+ 	rtk_sds_mode_t sds1mode;
++	rtk_sds_mode_t sds1_auto_mode;
++	phy_interface_t sfp_auto_iface;
++	uint8_t sds1_nway;
+ 	rtl837x_pnswap_cfg_t swap_cfg;
+ 
+ 	struct switch_dev sw_dev;
+@@ -116,6 +126,8 @@
+ 	struct delayed_work sfp_start_work;
+ 	bool sfp_present;
+ 	bool sfp_attached;
++	bool sfp_auto_valid;
++	bool sfp_upstream_up;
+ 	int retry_cnt;
+ 
+ 	struct rtl837x_mib_counter *mib_counters;
+@@ -159,6 +171,11 @@
+ };
+ 
+ extern int rtl8372n_hw_init(struct rtk_gsw *gsw, rtl837x_pnswap_cfg_t swap_cfg);
++extern bool rtl837x_sds1_mode_has_nway(rtk_sds_mode_t mode);
++extern void rtl837x_sds1_apply_nway(struct rtk_gsw *gsw, rtk_sds_mode_t mode,
++				    uint8_t nway_cfg, bool restart_an);
++extern int rtl837x_sds1_apply_locked(struct rtk_gsw *gsw, bool force_reinit,
++				     bool sync_upstream_now);
+ extern int rtl837x_tm_read_mc(struct rtk_gsw *gsw, long *temp_mc);
+ 
+ extern int rtl837x_debug_proc_init(struct rtk_gsw *gsw);
+diff -ruN --no-dereference a/src/rtl837x_mdio.c b/src/rtl837x_mdio.c
+--- a/src/rtl837x_mdio.c	2026-12-04 14:07:01.825613229 +0800
++++ b/src/rtl837x_mdio.c	2026-12-04 14:07:01.865365771 +0800
+@@ -693,6 +693,8 @@
+ 	if (ret) return -EPERM;
+ 	ret = rtk_sdsMode_set(1, gsw->sds1mode);
+ 	if (ret) return -EPERM;
++	if (gsw->sds1_nway != RTL837X_SDS_NWAY_DEFAULT)
++		rtl837x_sds1_apply_nway(gsw, gsw->sds1mode, gsw->sds1_nway, false);
+ 
+ 	ret = rtk_cpu_externalCpuPort_set(PORT_MAPPED(gsw->cpu_port));
+ 	if (ret)
+@@ -824,10 +826,120 @@
+ }
+ */
+ 
++bool rtl837x_sds1_mode_has_nway(rtk_sds_mode_t mode)
++{
++	return mode == SERDES_1000BASEX || mode == SERDES_2500BASEX ||
++	       mode == SERDES_SG || mode == SERDES_HSG;
++}
++
++void rtl837x_sds1_apply_nway(struct rtk_gsw *gsw, rtk_sds_mode_t mode,
++			     uint8_t nway_cfg, bool restart_an)
++{
++	rtk_uint32 an_en;
++
++	if (!rtl837x_sds1_mode_has_nway(mode))
++		return;
++
++	an_en = (nway_cfg == RTL837X_SDS_NWAY_OFF) ? 0U : 1U;
++	sds_nway_set(1, mode, an_en);
++	if (restart_an && an_en && gsw->pMapper &&
++	    gsw->pMapper->rtl8373_sds_regbits_write)
++		gsw->pMapper->rtl8373_sds_regbits_write(1, 2, 0, BIT(9), 1);
++}
++
++static bool rtl837x_sds1_want_upstream(const struct rtk_gsw *gsw)
++{
++	if (!gsw->sfp_present)
++		return false;
++	if (gsw->force_set_serdes1_mode)
++		return gsw->sds1mode != SERDES_OFF;
++	return gsw->sfp_auto_valid;
++}
++
++static void rtl837x_sds1_sync_upstream_locked(struct rtk_gsw *gsw)
++{
++	bool want_up;
++
++	ASSERT_RTNL();
++	if (READ_ONCE(gsw->stopping) || !gsw->sfp_bus ||
++	    !READ_ONCE(gsw->sfp_attached))
++		return;
++
++	want_up = rtl837x_sds1_want_upstream(gsw);
++	if (want_up && !gsw->sfp_upstream_up) {
++		sfp_upstream_start(gsw->sfp_bus);
++		gsw->sfp_upstream_up = true;
++	} else if (!want_up && gsw->sfp_upstream_up) {
++		sfp_upstream_stop(gsw->sfp_bus);
++		gsw->sfp_upstream_up = false;
++	}
++}
++
++int rtl837x_sds1_apply_locked(struct rtk_gsw *gsw, bool force_reinit,
++			      bool sync_upstream_now)
++{
++	rtk_sds_mode_t target, hw_mode = SERDES_END;
++	bool mode_diff;
++	int ret;
++
++	ASSERT_RTNL();
++	if (gsw->force_set_serdes1_mode)
++		target = gsw->sds1mode;
++	else if (gsw->sfp_present && gsw->sfp_auto_valid)
++		target = gsw->sds1_auto_mode;
++	else
++		target = SERDES_OFF;
++
++	mode_diff = force_reinit ||
++		    (rtk_sdsMode_get(1, &hw_mode) != RT_ERR_OK) ||
++		    (hw_mode != target);
++
++	if (mode_diff) {
++		if (target == SERDES_OFF) {
++			ret = rtk_sdsMode_set(1, SERDES_OFF);
++			if (ret)
++				return -EPERM;
++			msleep(20);
++		} else {
++			ret = rtk_sdsMode_set(1, SERDES_OFF);
++			if (ret)
++				return -EPERM;
++			msleep(20);
++			ret = rtk_sdsMode_set(1, target);
++			if (ret)
++				return -EPERM;
++			msleep(20);
++			if (rtl837x_sds1_mode_has_nway(target) &&
++			    gsw->sds1_nway != RTL837X_SDS_NWAY_DEFAULT)
++				rtl837x_sds1_apply_nway(gsw, target,
++							gsw->sds1_nway, false);
++		}
++	} else if (rtl837x_sds1_mode_has_nway(target)) {
++		rtk_enable_t cur = ENABLED;
++		rtk_enable_t want = (gsw->sds1_nway == RTL837X_SDS_NWAY_OFF) ?
++				    DISABLED : ENABLED;
++
++		if (rtk_port_sdsNway_get(1, target, &cur) != RT_ERR_OK ||
++		    cur != want)
++			rtl837x_sds1_apply_nway(gsw, target, gsw->sds1_nway,
++						want == ENABLED);
++	}
++
++	WRITE_ONCE(gsw->sds1mode, target);
++
++	if (sync_upstream_now)
++		rtl837x_sds1_sync_upstream_locked(gsw);
++
++	return 0;
++}
++
+ static int rtl837x_sfp_module_insert(void *upstream, const struct sfp_eeprom_id *id)
+ {
+ 	struct rtk_gsw *gsw = upstream;
+ 	phy_interface_t iface;
++	rtk_sds_mode_t auto_mode = SERDES_OFF;
++	bool auto_valid = true;
++	int ret;
+ 
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(6,18,0)
+ 	const struct sfp_module_caps *caps;
+@@ -840,46 +952,67 @@
+ 	iface = sfp_select_interface(gsw->sfp_bus, support);
+ #endif
+ 
+-	dev_info(gsw->dev, "%s SFP module inserted\n", phy_modes(iface));
++	dev_info(gsw->dev, "%s SFP module inserted\n",
++		 phy_modes(iface)[0] ? phy_modes(iface) : "unknown");
+ 
+ 	switch (iface) {
+ 	case PHY_INTERFACE_MODE_10GBASER:
+-		USE_SERDESMODE(1, SERDES_10GR);
++		auto_mode = SERDES_10GR;
+ 		break;
+ 	case PHY_INTERFACE_MODE_2500BASEX:
+-		USE_SERDESMODE(1, SERDES_2500BASEX);
++		auto_mode = SERDES_2500BASEX;
+ 		break;
+ 	case PHY_INTERFACE_MODE_1000BASEX:
+ 	case PHY_INTERFACE_MODE_SGMII:
+-		USE_SERDESMODE(1, SERDES_1000BASEX);
++		auto_mode = SERDES_1000BASEX;
+ 		break;
+ 	case PHY_INTERFACE_MODE_100BASEX:
+-		USE_SERDESMODE(1, SERDES_100FX);
++		auto_mode = SERDES_100FX;
+ 		break;
+ 	default:
+-		dev_err(gsw->dev, "Incompatible SFP module inserted\n");
+-		return -EINVAL;
++		auto_mode = SERDES_OFF;
++		auto_valid = false;
++		break;
+ 	}
+ 
+ 	gsw->sfp_present = true;
+-	rtk_sdsMode_set(1, gsw->sds1mode);
+-	
+-	queue_delayed_work_on(smp_processor_id(), 
+-					system_wq, 
+-					&gsw->sfp_start_work, 
+-					msecs_to_jiffies(250)
+-				);
++	gsw->sfp_auto_iface = iface;
++	gsw->sds1_auto_mode = auto_mode;
++	gsw->sfp_auto_valid = auto_valid;
++
++	if (!auto_valid) {
++		if (gsw->force_set_serdes1_mode && gsw->sds1mode != SERDES_OFF)
++			dev_warn(gsw->dev,
++				 "SFP interface %s unsupported in auto mode, using forced SerDes1 mode 0x%x\n",
++				 phy_modes(iface)[0] ? phy_modes(iface) : "na",
++				 gsw->sds1mode);
++		else
++			dev_warn(gsw->dev,
++				 "Unsupported SFP interface %s in auto mode; keeping SerDes1 OFF and TX disabled until forced mode is configured\n",
++				 phy_modes(iface)[0] ? phy_modes(iface) : "na");
++	}
++
++	ret = rtl837x_sds1_apply_locked(gsw, false, false);
++	if (ret < 0)
++		return ret;
++
++	mod_delayed_work(system_wq, &gsw->sfp_start_work,
++			 rtl837x_sds1_want_upstream(gsw) ? msecs_to_jiffies(250) : 0);
+ 	return 0;
+ }
+ 
+ static void rtl837x_sfp_module_remove(void *upstream)
+ {
+ 	struct rtk_gsw *gsw = upstream;
++
+ 	gsw->sfp_present = false;
++	gsw->sfp_auto_valid = false;
++	gsw->sds1_auto_mode = SERDES_OFF;
++	gsw->sfp_auto_iface = PHY_INTERFACE_MODE_NA;
+ 	dev_info(gsw->dev, "SFP module remove\n");
+ 
+-	USE_SERDESMODE(1, SERDES_OFF);
+-	rtk_sdsMode_set(1, gsw->sds1mode);
++	rtl837x_sds1_apply_locked(gsw, false, false);
++	mod_delayed_work(system_wq, &gsw->sfp_start_work, 0);
+ }
+ 
+ static const struct sfp_upstream_ops sfp_ops = {
+@@ -898,9 +1031,15 @@
+ static void rtl837x_sfp_auto_start_work_func(struct work_struct *work)
+ {
+ 	struct rtk_gsw *gsw = container_of(work, struct rtk_gsw, sfp_start_work.work);
+-	dev_info(gsw->dev, "SFP module auto start\n");
+-	if (gsw->sfp_bus && gsw->sfp_present)
+-		sfp_upstream_start(gsw->sfp_bus);
++
++	rtnl_lock();
++	if (!READ_ONCE(gsw->stopping) && gsw->sfp_bus &&
++	    READ_ONCE(gsw->sfp_attached)) {
++		dev_dbg(gsw->dev, "SFP upstream state sync (want_up=%d)\n",
++			rtl837x_sds1_want_upstream(gsw));
++		rtl837x_sds1_sync_upstream_locked(gsw);
++	}
++	rtnl_unlock();
+ }
+ 
+ static int rtl837x_sfp_probe(struct rtk_gsw *gsw)
+@@ -1003,6 +1142,11 @@
+ 	gsw->ethernet_master = master;
+ 	gsw->sds0mode = SERDES_OFF;
+ 	gsw->sds1mode = SERDES_OFF;
++	gsw->sds1_auto_mode = SERDES_OFF;
++	gsw->sfp_auto_iface = PHY_INTERFACE_MODE_NA;
++	gsw->sfp_auto_valid = false;
++	gsw->sfp_upstream_up = false;
++	gsw->sds1_nway = RTL837X_SDS_NWAY_DEFAULT;
+ 
+ 	gsw->reset_pin = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_LOW);
+ 	if (IS_ERR(gsw->reset_pin)) {
+diff -ruN --no-dereference a/src/rtl837x_swconfig.c b/src/rtl837x_swconfig.c
+--- a/src/rtl837x_swconfig.c	2026-12-04 14:07:01.828510132 +0800
++++ b/src/rtl837x_swconfig.c	2026-12-04 14:07:01.870095013 +0800
+@@ -55,6 +55,81 @@
+ 	return phy_port >= 4 && phy_port <= 7;
+ }
+ 
++static inline bool rtl837x_is_sfp_port(struct rtk_gsw *gsw, int port)
++{
++	return port >= 0 && port < (int)gsw->num_ports &&
++	       port != (int)gsw->cpu_port && PORT_MAPPED(port) == UTP_PORT8;
++}
++
++static const struct {
++	rtk_sds_mode_t mode;
++	const char *name;
++} rtl837x_sfp_mode_map[] = {
++	{ SERDES_10GR,      "10gbase-r"  },
++	{ SERDES_2500BASEX, "2500base-x" },
++	{ SERDES_HSG,       "hsgmii"     },
++	{ SERDES_1000BASEX, "1000base-x" },
++	{ SERDES_SG,        "sgmii"      },
++	{ SERDES_100FX,     "100base-fx" },
++	{ SERDES_OFF,       "off"        },
++};
++
++static const char *rtl837x_sfp_mode_to_str(rtk_sds_mode_t mode)
++{
++	int i;
++
++	for (i = 0; i < (int)ARRAY_SIZE(rtl837x_sfp_mode_map); i++) {
++		if (rtl837x_sfp_mode_map[i].mode == mode)
++			return rtl837x_sfp_mode_map[i].name;
++	}
++	switch (mode) {
++	case SERDES_10GUSXG: return "10g-usxg";
++	case SERDES_10GQXG:  return "10g-qxg";
++	case SERDES_8221B:   return "8221b";
++	case SERDES_ON:      return "on";
++	default:             return "unknown";
++	}
++}
++
++static int rtl837x_str_to_sfp_mode(const char *s, rtk_sds_mode_t *mode)
++{
++	int i;
++
++	if (!s)
++		return -EINVAL;
++	for (i = 0; i < (int)ARRAY_SIZE(rtl837x_sfp_mode_map); i++) {
++		if (!strcmp(s, rtl837x_sfp_mode_map[i].name)) {
++			*mode = rtl837x_sfp_mode_map[i].mode;
++			return 0;
++		}
++	}
++	return -EINVAL;
++}
++
++static const char *rtl837x_sds_nway_to_str(uint8_t nway)
++{
++	switch (nway) {
++	case RTL837X_SDS_NWAY_ON:  return "on";
++	case RTL837X_SDS_NWAY_OFF: return "off";
++	default:                   return "default";
++	}
++}
++
++static int rtl837x_str_to_sds_nway(const char *s, uint8_t *nway)
++{
++	if (!s)
++		return -EINVAL;
++	if (!strcmp(s, "default"))
++		*nway = RTL837X_SDS_NWAY_DEFAULT;
++	else if (!strcmp(s, "on"))
++		*nway = RTL837X_SDS_NWAY_ON;
++	else if (!strcmp(s, "off"))
++		*nway = RTL837X_SDS_NWAY_OFF;
++	else
++		return -EINVAL;
++	return 0;
++}
++
+ static int rtl837x_phy_to_logical_port(struct rtk_gsw *gsw, rtk_uint32 phy_port)
+ {
+ 	int i;
+@@ -592,6 +667,12 @@
+ 
+ 	if (port < 0 || port >= (int)gsw->num_ports)
+ 		return -EINVAL;
++	if (rtl837x_is_sfp_port(gsw, port)) {
++		bool off = READ_ONCE(gsw->force_set_serdes1_mode) &&
++			   READ_ONCE(gsw->sds1mode) == SERDES_OFF;
++		val->value.i = off ? 0 : 1;
++		return 0;
++	}
+ 	if (!rtl837x_is_copper_phy(PORT_MAPPED(port))) {
+ 		val->value.i = 1;
+ 		return 0;
+@@ -670,6 +751,107 @@
+ 	return 0;
+ }
+ 
++static int rtl837x_sw_set_port_sfp_mode(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
++{
++	struct rtk_gsw *gsw = container_of(dev, struct rtk_gsw, sw_dev);
++	int port = val->port_vlan;
++	const char *s = val->value.s;
++	rtk_sds_mode_t new_mode = SERDES_OFF, old_mode;
++	bool old_force, new_force;
++	int ret;
++
++	(void)attr;
++	if (!rtl837x_is_sfp_port(gsw, port) || !s)
++		return -EINVAL;
++
++	if (!strcmp(s, "auto")) {
++		new_force = false;
++	} else {
++		ret = rtl837x_str_to_sfp_mode(s, &new_mode);
++		if (ret)
++			return ret;
++		new_force = true;
++	}
++
++	rtnl_lock();
++	old_force = gsw->force_set_serdes1_mode;
++	old_mode = gsw->sds1mode;
++
++	WRITE_ONCE(gsw->force_set_serdes1_mode, new_force);
++	if (new_force)
++		WRITE_ONCE(gsw->sds1mode, new_mode);
++
++	ret = rtl837x_sds1_apply_locked(gsw, false, true);
++	if (ret) {
++		WRITE_ONCE(gsw->force_set_serdes1_mode, old_force);
++		WRITE_ONCE(gsw->sds1mode, old_mode);
++	}
++	rtnl_unlock();
++	return ret;
++}
++
++static int rtl837x_sw_get_port_sfp_mode(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
++{
++	struct rtk_gsw *gsw = container_of(dev, struct rtk_gsw, sw_dev);
++	int port = val->port_vlan;
++
++	(void)attr;
++	if (!rtl837x_is_sfp_port(gsw, port))
++		return -EINVAL;
++
++	rtnl_lock();
++	if (!gsw->force_set_serdes1_mode)
++		val->len = scnprintf(gsw->buf, sizeof(gsw->buf), "auto");
++	else
++		val->len = scnprintf(gsw->buf, sizeof(gsw->buf), "%s",
++				     rtl837x_sfp_mode_to_str(gsw->sds1mode));
++	rtnl_unlock();
++	val->value.s = gsw->buf;
++	return 0;
++}
++
++static int rtl837x_sw_set_port_sfp_nway(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
++{
++	struct rtk_gsw *gsw = container_of(dev, struct rtk_gsw, sw_dev);
++	int port = val->port_vlan;
++	uint8_t old_nway, new_nway = RTL837X_SDS_NWAY_DEFAULT;
++	int ret;
++
++	(void)attr;
++	if (!rtl837x_is_sfp_port(gsw, port))
++		return -EINVAL;
++
++	ret = rtl837x_str_to_sds_nway(val->value.s, &new_nway);
++	if (ret)
++		return ret;
++
++	rtnl_lock();
++	old_nway = gsw->sds1_nway;
++	gsw->sds1_nway = new_nway;
++	ret = rtl837x_sds1_apply_locked(gsw, false, false);
++	if (ret)
++		gsw->sds1_nway = old_nway;
++	rtnl_unlock();
++	return ret;
++}
++
++static int rtl837x_sw_get_port_sfp_nway(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
++{
++	struct rtk_gsw *gsw = container_of(dev, struct rtk_gsw, sw_dev);
++	int port = val->port_vlan;
++
++	(void)attr;
++	if (!rtl837x_is_sfp_port(gsw, port))
++		return -EINVAL;
++
++	rtnl_lock();
++	val->len = scnprintf(gsw->buf, sizeof(gsw->buf), "%s",
++			     rtl837x_sds_nway_to_str(gsw->sds1_nway));
++	rtnl_unlock();
++	val->value.s = gsw->buf;
++	return 0;
++}
++
+ static int rtl837x_sw_reset_switch(struct switch_dev *dev)
+ {
+ 	return 0;
+@@ -779,19 +961,32 @@
+ static int rtl837x_sw_reset_sdsx(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
+ {
+ 	struct rtk_gsw *gsw = container_of(dev, struct rtk_gsw, sw_dev);
+-	if (val->value.i != 0 && val->value.i != 1)
++	rtk_sds_mode_t mode;
++	int ret;
++
++	if (val->value.i == 1) {
++		rtnl_lock();
++		dev_info(gsw->dev, "Reset Serdes1, mode: 0x%x\n", gsw->sds1mode);
++		ret = rtl837x_sds1_apply_locked(gsw, true, true);
++		rtnl_unlock();
++		return ret;
++	}
++
++	if (val->value.i != 0)
+ 		return -EINVAL;
+ 
+-	rtk_sds_mode_t mode = (val->value.i != 0) ? gsw->sds1mode : gsw->sds0mode;
+-	dev_info(gsw->dev, "Reset Serdes%d, mode: %x\n", val->value.i, mode);
++	mode = gsw->sds0mode;
++	dev_info(gsw->dev, "Reset Serdes0, mode: %x\n", mode);
+ 
+-	if (rtk_sdsMode_set(val->value.i, SERDES_OFF))
++	if (rtk_sdsMode_set(0, SERDES_OFF))
+ 		return -EPERM;
+-	mdelay(20);
++	msleep(20);
+ 
+-	if (rtk_sdsMode_set(val->value.i, mode))
+-		return -EPERM;
+-	mdelay(20);
++	if (mode != SERDES_OFF) {
++		if (rtk_sdsMode_set(0, mode))
++			return -EPERM;
++		msleep(20);
++	}
+ 
+ 	return 0;
+ }
+@@ -799,10 +994,13 @@
+ static int rtl837x_sw_reset_hw(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
+ {
+ 	struct rtk_gsw *gsw = container_of(dev, struct rtk_gsw, sw_dev);
++	int ret;
+ 
+ 	cancel_delayed_work_sync(&gsw->status_check_work);
+ 
+-	int ret = rtl8372n_hw_init(gsw, gsw->swap_cfg);
++	rtnl_lock();
++	ret = rtl8372n_hw_init(gsw, gsw->swap_cfg);
++	rtnl_unlock();
+ 	if (ret)
+ 	{
+ 		dev_err(gsw->dev, "rtl8372n_hw_init failed, ret=%d\n",ret);
+@@ -823,13 +1021,57 @@
+ 
+ static int _rtl837x_sw_force_set_serdes_mode(struct rtk_gsw *gsw, uint8_t sds_index, rtk_sds_mode_t mode)
+ {
++	if (sds_index == 1) {
++		int ret;
++		bool old_force;
++		rtk_sds_mode_t old_mode;
++
++		if ((int)mode != 1) {
++			switch (mode) {
++			case SERDES_10GR:
++			case SERDES_HSG:
++			case SERDES_2500BASEX:
++			case SERDES_SG:
++			case SERDES_1000BASEX:
++			case SERDES_100FX:
++			case SERDES_OFF:
++				break;
++			case SERDES_10GUSXG:
++			case SERDES_10GQXG:
++			case SERDES_8221B:
++			case SERDES_ON:
++				if (gsw->sfp_bus != NULL)
++					return -EINVAL;
++				break;
++			default:
++				return -EINVAL;
++			}
++		}
++
++		rtnl_lock();
++		old_force = gsw->force_set_serdes1_mode;
++		old_mode = gsw->sds1mode;
++		if ((int)mode == 1) {
++			dev_info(gsw->dev, "Unset Serdes1, previous mode: 0x%x\n", old_mode);
++			WRITE_ONCE(gsw->force_set_serdes1_mode, false);
++		} else {
++			dev_info(gsw->dev, "Force set Serdes1, mode: 0x%x\n", mode);
++			WRITE_ONCE(gsw->force_set_serdes1_mode, true);
++			WRITE_ONCE(gsw->sds1mode, mode);
++		}
++		ret = rtl837x_sds1_apply_locked(gsw, false, true);
++		if (ret) {
++			WRITE_ONCE(gsw->force_set_serdes1_mode, old_force);
++			WRITE_ONCE(gsw->sds1mode, old_mode);
++		}
++		rtnl_unlock();
++		return ret;
++	}
++
+ 	if ((int)mode == 1)
+ 	{
+ 		dev_info(gsw->dev, "Unset Serdes%d, force mode: 0x%x\n", sds_index, gsw->sds0mode);
+-		if (sds_index == 0)
+-			gsw->force_set_serdes0_mode = false;
+-		else
+-			gsw->force_set_serdes1_mode = false;
++		gsw->force_set_serdes0_mode = false;
+ 		return 0;
+ 	}
+ 
+@@ -847,16 +1089,8 @@
+ 		case SERDES_8221B:
+ 		case SERDES_ON:
+ 			dev_info(gsw->dev, "Force set Serdes%d, mode: 0x%x\n", sds_index, mode);
+-			if (sds_index == 0)
+-			{
+-				gsw->force_set_serdes0_mode = true;
+-				gsw->sds0mode = mode;
+-			}
+-			else
+-			{
+-				gsw->force_set_serdes1_mode = true;
+-				gsw->sds1mode = mode;
+-			}
++			gsw->force_set_serdes0_mode = true;
++			gsw->sds0mode = mode;
+ 			break;
+ 		default:
+ 			return -EINVAL;
+@@ -864,11 +1098,13 @@
+ 
+ 	if (rtk_sdsMode_set(sds_index, SERDES_OFF))
+ 		return -EPERM;
+-	mdelay(20);
++	msleep(20);
+ 
+-	if (rtk_sdsMode_set(sds_index, mode))
+-		return -EPERM;
+-	mdelay(20);
++	if (mode != SERDES_OFF) {
++		if (rtk_sdsMode_set(sds_index, mode))
++			return -EPERM;
++		msleep(20);
++	}
+ 	return 0;
+ }
+ 
+@@ -2271,6 +2507,33 @@
+ 	return 0;
+ }
+ 
++static int rtl837x_append_sds1_sfp_summary(struct rtk_gsw *gsw, int len)
++{
++	const char *cfg_s, *act_s, *nway_s, *iface_s;
++	bool sfp_pres, auto_val;
++
++	rtnl_lock();
++	cfg_s = gsw->force_set_serdes1_mode ?
++		rtl837x_sfp_mode_to_str(gsw->sds1mode) : "auto";
++	act_s = rtl837x_sfp_mode_to_str(gsw->sds1mode);
++	nway_s = rtl837x_sds_nway_to_str(gsw->sds1_nway);
++	sfp_pres = gsw->sfp_present;
++	auto_val = gsw->sfp_auto_valid;
++	iface_s = (!sfp_pres || gsw->sfp_auto_iface == PHY_INTERFACE_MODE_NA ||
++		   !phy_modes(gsw->sfp_auto_iface)[0]) ?
++		  (sfp_pres ? "na" : "none") :
++		  phy_modes(gsw->sfp_auto_iface);
++	rtnl_unlock();
++
++	len += scnprintf(gsw->buf + len, sizeof(gsw->buf) - len,
++			 "SerDes1 Mode: %s (cfg: %s, nway: %s)\n"
++			 "Auto Interface: %s%s\n",
++			 act_s, cfg_s, nway_s,
++			 iface_s,
++			 (sfp_pres && !auto_val) ? " (unsupported)" : "");
++	return len;
++}
++
+ static int rtl837x_sw_get_sfp_info_common(struct rtk_gsw *gsw, struct switch_val *val)
+ {
+ 	u8 *a0, *a2;
+@@ -2299,6 +2562,7 @@
+ 	}
+ 	if (ret < 0) {
+ 		len = scnprintf(gsw->buf, sizeof(gsw->buf), "Module: Failed to read A0h EEPROM (%d)\n", ret);
++		len = rtl837x_append_sds1_sfp_summary(gsw, len);
+ 		val->value.s = gsw->buf;
+ 		val->len = len;
+ 		kfree(a0);
+@@ -2457,6 +2721,7 @@
+ 				 "DDM: Not supported (Passive DAC or non-DDM module)\n");
+ 	}
+ 
++	len = rtl837x_append_sds1_sfp_summary(gsw, len);
+ 	val->value.s = gsw->buf;
+ 	val->len = len;
+ 	kfree(a0);
+@@ -2897,7 +3162,11 @@
+ 		mode = RTL837X_SPD_AUTO;
+ 
+ 	info->is_copper = rtl837x_is_copper_phy(phy);
+-	info->admin = info->is_copper ? (gsw->port_admin_down[port] ? 0 : 1) : 1;
++	if (rtl837x_is_sfp_port(gsw, port))
++		info->admin = (READ_ONCE(gsw->force_set_serdes1_mode) &&
++			       READ_ONCE(gsw->sds1mode) == SERDES_OFF) ? 0 : 1;
++	else
++		info->admin = info->is_copper ? (gsw->port_admin_down[port] ? 0 : 1) : 1;
+ 	info->speed_mode = info->is_copper ? rtl837x_speed_mode_names[mode] : "serdes";
+ 	info->igr_rate = (unsigned int)igr_rate;
+ 	info->igr_fc = (igr_fc == ENABLED) ? 1U : 0U;
+@@ -3412,6 +3681,44 @@
+ 					 "G\tchip_temp_mc\t%ld\n", temp_mc);
+ 	}
+ 
++	{
++		const char *cfg_s, *act_s, *auto_s, *iface_s, *nway_s;
++		rtk_sds_mode_t act_mode;
++		int nway_act = -1;
++
++		rtnl_lock();
++		cfg_s = gsw->force_set_serdes1_mode ?
++			rtl837x_sfp_mode_to_str(gsw->sds1mode) : "auto";
++		act_mode = gsw->sds1mode;
++		act_s = rtl837x_sfp_mode_to_str(act_mode);
++		if (!gsw->sfp_present) {
++			auto_s = "none";
++			iface_s = "none";
++		} else {
++			auto_s = gsw->sfp_auto_valid ?
++				 rtl837x_sfp_mode_to_str(gsw->sds1_auto_mode) : "unsupported";
++			iface_s = (gsw->sfp_auto_iface == PHY_INTERFACE_MODE_NA ||
++				   !phy_modes(gsw->sfp_auto_iface)[0]) ?
++				  "na" : phy_modes(gsw->sfp_auto_iface);
++		}
++		nway_s = rtl837x_sds_nway_to_str(gsw->sds1_nway);
++		if (rtl837x_sds1_mode_has_nway(act_mode)) {
++			rtk_enable_t en = DISABLED;
++			if (rtk_port_sdsNway_get(1, act_mode, &en) == RT_ERR_OK)
++				nway_act = (en == ENABLED) ? 1 : 0;
++		}
++		rtnl_unlock();
++
++		len += scnprintf(gsw->buf + len, sizeof(gsw->buf) - len,
++				 "G\tsds1_cfg_mode\t%s\n"
++				 "G\tsds1_active_mode\t%s\n"
++				 "G\tsds1_auto_mode\t%s\n"
++				 "G\tsds1_auto_iface\t%s\n"
++				 "G\tsds1_nway\t%s\n"
++				 "G\tsds1_nway_active\t%d\n",
++				 cfg_s, act_s, auto_s, iface_s, nway_s, nway_act);
++	}
++
+ 	for (p = 0; p < (int)gsw->num_ports && len < (int)sizeof(gsw->buf) - 256; p++) {
+ 		struct switch_port_link lnk;
+ 		struct rtl837x_port_ext_info ext;
+@@ -3699,6 +4006,20 @@
+ 		.get = rtl837x_sw_get_port_speed_mode,
+ 	},
+ 	{
++		.type = SWITCH_TYPE_STRING,
++		.name = "sfp_mode",
++		.description = "SFP+ SerDes1 mode (auto, 10gbase-r, 2500base-x, hsgmii, 1000base-x, sgmii, 100base-fx, off)",
++		.set = rtl837x_sw_set_port_sfp_mode,
++		.get = rtl837x_sw_get_port_sfp_mode,
++	},
++	{
++		.type = SWITCH_TYPE_STRING,
++		.name = "sfp_nway",
++		.description = "SFP+ SerDes1 in-band auto-negotiation (default, on, off)",
++		.set = rtl837x_sw_set_port_sfp_nway,
++		.get = rtl837x_sw_get_port_sfp_nway,
++	},
++	{
+ 		.type = SWITCH_TYPE_INT,
+ 		.name = "flowcontrol",
+ 		.description = "set hw flow control",

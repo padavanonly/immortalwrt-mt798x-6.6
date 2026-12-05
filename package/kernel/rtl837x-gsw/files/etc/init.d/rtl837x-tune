@@ -23,8 +23,10 @@ find_rtl837x_switch() {
 apply_port_config() {
 	local cfg="$1"
 	local dev="$2"
-	local port admin_enable speed_mode eee max_frame_size isolation stp_state flowcontrol
+	local num_ports="$3"
+	local port admin_enable speed_mode sfp_mode sfp_nway eee max_frame_size isolation stp_state flowcontrol
 	local igr_rate igr_fc egr_rate storm_bcast storm_bcast_rate storm_mcast_rate storm_ucast_rate storm_umcast_rate
+	local unkn_v4mc_action
 
 	config_get port "$cfg" port
 	[ -z "$port" ] && return 0
@@ -43,6 +45,16 @@ apply_port_config() {
 		fi
 		;;
 	esac
+
+	# SFP+ SerDes1 port (P5 on 6-port RTL8372N, P8 on 9-port RTL8373N)
+	# Apply sfp_nway before sfp_mode so changing both triggers at most one SerDes switch.
+	if { [ "$num_ports" = "6" ] && [ "$port" = "5" ]; } || { [ "$num_ports" = "9" ] && [ "$port" = "8" ]; }; then
+		config_get sfp_nway "$cfg" sfp_nway "default"
+		swconfig dev "$dev" port "$port" set sfp_nway "$sfp_nway" 2>/dev/null || err=1
+
+		config_get sfp_mode "$cfg" sfp_mode "auto"
+		swconfig dev "$dev" port "$port" set sfp_mode "$sfp_mode" 2>/dev/null || err=1
+	fi
 
 	config_get eee "$cfg" eee
 	if [ -n "$eee" ]; then
@@ -119,6 +131,11 @@ apply_port_config() {
 	if [ -n "$storm_umcast_rate" ]; then
 		swconfig dev "$dev" port "$port" set storm_umcast_rate "$storm_umcast_rate" 2>/dev/null || err=1
 	fi
+
+	config_get unkn_v4mc_action "$cfg" unkn_v4mc_action
+	if [ -n "$unkn_v4mc_action" ] && [ "$unkn_v4mc_action" != "default" ]; then
+		swconfig dev "$dev" port "$port" set unkn_v4mc_action "$unkn_v4mc_action" 2>/dev/null || err=1
+	fi
 }
 
 collect_static_mac_key() {
@@ -191,6 +208,8 @@ start_service() {
 
 	# Global switch attributes
 	local igmp_snooping mld_snooping igmp_fast_leave igmp_router_ports
+	local igmp_bypass_local igmp_unknown_v4_action igmp_dyn_router_ports
+	local igmp_report_fwd igmp_v3_action mld_v2_action
 	local trunk_hash_mode trunk0_ports trunk1_ports
 	local l2_aging dos_protect
 	local mirror_enable mirror_dest mirror_rx_ports mirror_tx_ports mirror_iso
@@ -206,6 +225,18 @@ start_service() {
 		swconfig dev "$dev" set led_mode "$led_mode" 2>/dev/null || err=1
 	fi
 
+	config_get igmp_bypass_local global igmp_bypass_local "1"
+	swconfig dev "$dev" set igmp_bypass_local "$igmp_bypass_local" 2>/dev/null || err=1
+
+	config_get igmp_v3_action global igmp_v3_action "flood"
+	swconfig dev "$dev" set igmp_v3_action "$igmp_v3_action" 2>/dev/null || err=1
+
+	config_get mld_v2_action global mld_v2_action "flood"
+	swconfig dev "$dev" set mld_v2_action "$mld_v2_action" 2>/dev/null || err=1
+
+	config_get igmp_report_fwd global igmp_report_fwd "router"
+	swconfig dev "$dev" set igmp_report_fwd "$igmp_report_fwd" 2>/dev/null || err=1
+
 	config_get igmp_snooping global igmp_snooping
 	if [ -n "$igmp_snooping" ]; then
 		swconfig dev "$dev" set igmp_snooping "$igmp_snooping" 2>/dev/null || err=1
@@ -220,6 +251,13 @@ start_service() {
 	if [ -n "$igmp_fast_leave" ]; then
 		swconfig dev "$dev" set igmp_fast_leave "$igmp_fast_leave" 2>/dev/null || err=1
 	fi
+
+	config_get igmp_unknown_v4_action global igmp_unknown_v4_action "flood"
+	swconfig dev "$dev" set igmp_unknown_v4_action "$igmp_unknown_v4_action" 2>/dev/null || err=1
+
+	config_get igmp_dyn_router_ports global igmp_dyn_router_ports "all"
+	[ -z "$igmp_dyn_router_ports" ] && igmp_dyn_router_ports="all"
+	swconfig dev "$dev" set igmp_dyn_router_ports "$igmp_dyn_router_ports" 2>/dev/null || err=1
 
 	config_get igmp_router_ports global igmp_router_ports ""
 	swconfig dev "$dev" set igmp_router_ports "$igmp_router_ports" 2>/dev/null || err=1
@@ -267,7 +305,12 @@ start_service() {
 	fi
 
 	# Port specific configurations
-	config_foreach apply_port_config port "$dev"
+	local num_ports
+	num_ports=$(swconfig dev "$dev" help 2>&1 | grep -o 'ports: [0-9]*' | head -n 1 | awk '{print $2}')
+	case "$num_ports" in
+		''|*[!0-9]*) num_ports=6 ;;
+	esac
+	config_foreach apply_port_config port "$dev" "$num_ports"
 
 	# Static MAC bindings
 	sync_static_macs "$dev"
