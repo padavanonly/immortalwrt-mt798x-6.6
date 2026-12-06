@@ -1,0 +1,206 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk: add non-DSA PPPQ speed check and QID fix
+
+Preserve the dual-DSA PPPQ queue layout (pppq_ofs/dsa_user_idx, 32 QDMA
+queues) while adding cached per-DSA-port link speeds (mac->dsa_port_speed),
+clearing mac->speed to SPEED_UNKNOWN on link down, and enabling NETSYS v3
+link-speed PPPQ selection via mtk_ppe_check_pppq_path() and
+hnat_is_dev_speed_under() without regressing NETSYS v1/v2 builds.
+
+In skb_to_hnat_info(), assign non-DSA GMAC PPPQ flows to qid = mac->id
+(0..2) instead of masking negative port_id (-ENODEV) with MTK_QDMA_TX_MASK or
+adding gmac (e.g. NR_GMAC3_PORT = 15), and bound
+dual-DSA TCP ACK offsets to MTK_QDMA_NUM_QUEUES.
+
+Origin: mtk-openwrt-feeds:da4e3560a3e
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -1055,6 +1055,7 @@
+ 					   phylink_config);
+ 	struct mtk_eth *eth = mac->hw;
+ 
++	WRITE_ONCE(mac->speed, SPEED_UNKNOWN);
+ 	mtk_pse_gdm_enable(mac->hw, mac->id, false);
+ 	mtk_poll_mac123_idle(mac);
+ 
+@@ -5277,10 +5278,12 @@
+ 		mtk_eth_set_dsa_user_idx(eth, dev);
+ 
+ 		dp = dsa_port_from_netdev(dev);
+-		if (dp->index < ARRAY_SIZE(mac->dsa_user_idx))
++		if (dp->index < ARRAY_SIZE(mac->dsa_user_idx)) {
++			WRITE_ONCE(mac->dsa_port_speed[dp->index], s.base.speed);
+ 			queue = MTK_MAX_DEVS + pppq_ofs + mac->dsa_user_idx[dp->index];
+-		else
++		} else {
+ 			return NOTIFY_DONE;
++		}
+ 	} else
+ 		queue = mac->id;
+ 
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -1936,6 +1936,7 @@
+ 	u32				tx_lpi_timer;
+ 	struct notifier_block		device_notifier;
+ 	u8				dsa_user_idx[16];
++	int				dsa_port_speed[16];
+ };
+ 
+ #define MTK_MUX_CHANNELS_MAX	2
+@@ -2100,11 +2101,28 @@
+ {
+ 	bool wifi_rx = mtk_dev_is_wireless(idev);
+ 
+-	if (mac && dsa_port >= 0 && dsa_port < ARRAY_SIZE(mac->dsa_user_idx))
+-		return 1;
++	if (!mac || !mac->hw)
++		return 0;
+ 
+ 	if (mtk_is_netsys_v3_or_greater(mac->hw)) {
+-		if (mac->hw->qos_toggle == 3 && mac->speed <= SPEED_2500 && wifi_rx)
++		if (dsa_port >= 0 && dsa_port < ARRAY_SIZE(mac->dsa_user_idx)) {
++			int spd = READ_ONCE(mac->dsa_port_speed[dsa_port]);
++
++			if (spd <= 0)
++				return 1;
++
++			return (spd <= SPEED_1000 ||
++				(spd <= SPEED_2500 && wifi_rx)) ? 1 : 0;
++		} else {
++			int spd = READ_ONCE(mac->speed);
++
++			if (spd > 0 &&
++			    (spd <= SPEED_1000 ||
++			     (spd <= SPEED_2500 && wifi_rx)))
++				return 1;
++		}
++	} else {
++		if (dsa_port >= 0 && dsa_port < ARRAY_SIZE(mac->dsa_user_idx))
+ 			return 1;
+ 	}
+ 
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+@@ -26,6 +26,7 @@
+ #include "hnat_mcast.h"
+ #include "nf_hnat_mtk.h"
+ #include <net/dsa.h>
++#include <linux/phy.h>
+ /*--------------------------------------------------------------------------*/
+ /* Register Offset*/
+ /*--------------------------------------------------------------------------*/
+@@ -1314,9 +1315,16 @@
+ #define IS_GMAC1_MODE ((hnat_priv->gmac_num == 1) ? 1 : 0)
+ #define IS_HQOS_MODE (qos_toggle == 1)
+ #define IS_PPPQ_MODE (qos_toggle == 2)		/* Per Port Per Queue */
+-#define IS_PPPQ_PATH(dev, skb) \
+-	((IS_DSA_1G_LAN(dev) || IS_DSA_WAN(dev)) || \
++bool hnat_is_dev_speed_under(const struct net_device *dev, u32 speed);
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++#define IS_PPPQ_PATH(dev, skb)						\
++	(hnat_is_dev_speed_under(dev, SPEED_1000) ||			\
++	 (FROM_WED(skb) && hnat_is_dev_speed_under(dev, SPEED_2500)))
++#else
++#define IS_PPPQ_PATH(dev, skb)						\
++	((IS_DSA_1G_LAN(dev) || IS_DSA_WAN(dev)) ||			\
+ 	 (FROM_WED(skb) && IS_DSA_LAN(dev)))
++#endif
+ #define IS_HQOS_DL_MODE (IS_HQOS_MODE && qos_dl_toggle)
+ #define IS_HQOS_UL_MODE (IS_HQOS_MODE && qos_ul_toggle)
+ #define MAX_PPPQ_PORT_NUM	6
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -36,6 +36,7 @@
+ #include <asm/unaligned.h>
+ #include <linux/jhash.h>
+ #include <linux/atomic.h>
++#include <linux/phy.h>
+ 
+ #include "nf_hnat_mtk.h"
+ #include "hnat.h"
+@@ -1347,6 +1348,36 @@
+ 	return skb && (FROM_GE_WAN(skb) || FROM_GE_VIRTUAL(skb) || FROM_EXT(skb));
+ }
+ 
++bool hnat_is_dev_speed_under(const struct net_device *dev, u32 speed)
++{
++	struct mtk_mac *mac;
++	int link_speed = 0;
++
++	if (!dev || IS_EXT(dev) || IS_BOND(dev) || IS_BR(dev))
++		return false;
++
++	if (dev->phydev) {
++		link_speed = READ_ONCE(dev->phydev->speed);
++#if IS_ENABLED(CONFIG_NET_DSA)
++	} else if (dsa_slave_dev_check(dev)) {
++		const struct dsa_port *dp = dsa_port_from_netdev((struct net_device *)dev);
++
++		if (!IS_ERR_OR_NULL(dp) && dp->cpu_dp && dp->cpu_dp->master &&
++		    mtk_eth_is_gmac_dev(dp->cpu_dp->master)) {
++			mac = netdev_priv(dp->cpu_dp->master);
++			if (dp->index < ARRAY_SIZE(mac->dsa_port_speed))
++				link_speed = READ_ONCE(mac->dsa_port_speed[dp->index]);
++		}
++#endif
++	} else if (mtk_eth_is_gmac_dev(dev) &&
++		   !netdev_uses_dsa((struct net_device *)dev)) {
++		mac = netdev_priv(dev);
++		link_speed = READ_ONCE(mac->speed);
++	}
++
++	return link_speed > 0 && link_speed <= (int)speed;
++}
++
+ static inline bool hnat_qos_want_hqos(const struct net_device *dev,
+ 				      const struct sk_buff *skb, u32 qid,
+ 				      const struct flow_offload_hw_path *hw_path)
+@@ -4104,6 +4135,7 @@
+ 	struct mtk_mac *mac = NULL;
+ 	int whnat = IS_WHNAT(dev);
+ 	bool is_dsa_pppq = false;
++	bool is_gmac_pppq = false;
+ 	struct ethhdr _rawip_eth;
+ 	struct ethhdr *eth;
+ 	struct iphdr *iph;
+@@ -4791,7 +4823,11 @@
+ 				       mac->dsa_user_idx[port_id]) &
+ 				      MTK_QDMA_TX_MASK;
+ 				is_dsa_pppq = true;
+-			} else {
++			} else if (port_id < 0 && mac &&
++				   mac->id >= 0 && mac->id < MTK_MAX_DEVS) {
++				qid = mac->id;
++				is_gmac_pppq = true;
++			} else if (port_id >= 0) {
+ 				qid = port_id & MTK_QDMA_TX_MASK;
+ 			}
+ 		} else if (sqm_toggle && IS_HQOS_MODE) {
+@@ -4818,17 +4854,19 @@
+ 	      qid == 0 && gmac == NR_PDMA_PORT && IS_EXT(dev) &&
+ 	      !whnat &&
+ 	      !IS_PPPQ_PATH(dev, skb))) {
+-		if (!is_dsa_pppq) {
++		if (!is_dsa_pppq && !is_gmac_pppq) {
+ 			qid += gmac;
+ 			if (gmac == 0)
+ 				qid += 12;
+ 		}
+ 		if (hnat_skb_is_tcp_ack(skb, eth)) {
+-			if (is_dsa_pppq)
+-				qid = (qid + mac->hw->pppq_ofs[MTK_MAX_DEVS]) &
+-				      MTK_QDMA_TX_MASK;
+-			else
++			if (is_dsa_pppq) {
++				if (qid + mac->hw->pppq_ofs[MTK_MAX_DEVS] <
++				    MTK_QDMA_NUM_QUEUES)
++					qid += mac->hw->pppq_ofs[MTK_MAX_DEVS];
++			} else if (!is_gmac_pppq) {
+ 				qid += MAX_PPPQ_PORT_NUM;
++			}
+ 		}
+ 	}
+ 
