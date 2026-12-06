@@ -1,0 +1,108 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk_eth_soc: split PPE start/stop from mtk_open/stop
+
+Decouple OSS PPE start/stop lifecycle from Ethernet netdev mtk_open() and
+mtk_stop() so PPE instances remain active across port down transitions
+whenever CONFIG_NET_MEDIATEK_HNAT is disabled. Move start/stop to
+mtk_probe(), mtk_probe_cleanup(), mtk_remove(), and mtk_pending_work()
+reset recovery.
+
+Keep the #if !defined(CONFIG_NET_MEDIATEK_HNAT) &&
+!defined(CONFIG_NET_MEDIATEK_HNAT_MODULE) guards so mtkhnat continues
+owning the PPE engines when HNAT is enabled, and only restart PPE in
+mtk_pending_work() when mtk_hw_init() succeeds and the driver is not
+being removed.
+
+Origin: mtk-openwrt-feeds:4da8f23cdf7
+Refs: WAVE_4D-3, MTK-ACT-123
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -5380,11 +5380,6 @@
+ 			return err;
+ 		}
+ 
+-#if !defined(CONFIG_NET_MEDIATEK_HNAT) && !defined(CONFIG_NET_MEDIATEK_HNAT_MODULE)
+-		for (i = 0; i < ARRAY_SIZE(eth->ppe); i++)
+-			mtk_ppe_start(eth->ppe[i]);
+-#endif
+-
+ 		err = 0;
+ 		if (err)
+ 			netdev_err(dev, "%s: could not start ppe roaming work: %d\n",
+@@ -5562,11 +5557,6 @@
+ 
+ 	// mtk_ppe_roaming_stop(eth);
+ 
+-#if !defined(CONFIG_NET_MEDIATEK_HNAT) && !defined(CONFIG_NET_MEDIATEK_HNAT_MODULE)
+-	for (i = 0; i < ARRAY_SIZE(eth->ppe); i++)
+-		mtk_ppe_stop(eth->ppe[i]);
+-#endif
+-
+ 	return 0;
+ }
+ 
+@@ -7980,15 +7970,25 @@
+ 	/* stop all devices to make sure that dma is properly shut down */
+ 	mtk_dma_stop_running(eth, &restart);
+ 
++#if !defined(CONFIG_NET_MEDIATEK_HNAT) && !defined(CONFIG_NET_MEDIATEK_HNAT_MODULE)
++	for (i = 0; i < ARRAY_SIZE(eth->ppe); i++)
++		mtk_ppe_stop(eth->ppe[i]);
++#endif
++
+ 	usleep_range(15000, 16000);
+ 
+ 	if (eth->dev->pins)
+ 		pinctrl_select_state(eth->dev->pins->p,
+ 				     eth->dev->pins->default_state);
+ 	mtk_eth_sync_faulted_policies_locked(eth, eth->ppe_registry);
+-	if (!mtk_hw_init(eth, true) && !test_bit(MTK_REMOVING, &eth->state))
++	if (!mtk_hw_init(eth, true) && !test_bit(MTK_REMOVING, &eth->state)) {
+ 		mtk_eth_recover_faulted_ppes_after_hw_reset_locked(
+ 			eth, eth->ppe_registry);
++#if !defined(CONFIG_NET_MEDIATEK_HNAT) && !defined(CONFIG_NET_MEDIATEK_HNAT_MODULE)
++		for (i = 0; i < ARRAY_SIZE(eth->ppe); i++)
++			mtk_ppe_start(eth->ppe[i]);
++#endif
++	}
+ 
+ 	/* restart DMA and enable IRQs */
+ 	mtk_dma_restart_running(eth, restart, true);
+@@ -9349,8 +9349,13 @@
+ 		eth->dummy_dev = NULL;
+ 	}
+ 
+-	if (ppe_initialized)
++	if (ppe_initialized) {
++#if !defined(CONFIG_NET_MEDIATEK_HNAT) && !defined(CONFIG_NET_MEDIATEK_HNAT_MODULE)
++		for (i = 0; i < ARRAY_SIZE(eth->ppe); i++)
++			mtk_ppe_stop(eth->ppe[i]);
++#endif
+ 		mtk_ppe_deinit(eth);
++	}
+ 
+ 	/* The poll worker holds pointers into each MAC slot. */
+ 	mtk_release_all_muxes(eth);
+@@ -9731,6 +9736,9 @@
+ 			goto err_deinit_ppe;
+ 
+ 		mtk_ppe_internal_debugfs_init(eth);
++
++		for (i = 0; i < ppe_num; i++)
++			mtk_ppe_start(eth->ppe[i]);
+ 	}
+ #endif
+ 
+@@ -9855,6 +9863,10 @@
+ 	unregister_netdevice_notifier(&eth->reset.netdevice_notifier);
+ 
+ 	mtk_unreg_dev(eth);
++#if !defined(CONFIG_NET_MEDIATEK_HNAT) && !defined(CONFIG_NET_MEDIATEK_HNAT_MODULE)
++	for (i = 0; i < ARRAY_SIZE(eth->ppe); i++)
++		mtk_ppe_stop(eth->ppe[i]);
++#endif
+ 	mtk_wed_exit();
+ 	mtk_hw_deinit(eth);
+ 
