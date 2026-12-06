@@ -1,0 +1,55 @@
+From: developer <developer@mediatek.com>
+Subject: [PATCH] spi: spi-mt65xx: fix dual & quad mode of transfer_one op
+
+Fix dual & quad mode for transfer_one op, mostly used by generic SPI
+devices except for SPI flashes. Adjusted helper linkage to static inline
+to avoid non-static inline linkage warnings/errors under -Werror.
+
+Origin: mtk-openwrt-feeds commit 2b3d04d8e1bd52bc90ad1a55f67efa8d8998586c
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/spi/spi-mt65xx.c
++++ b/drivers/spi/spi-mt65xx.c
+@@ -529,6 +529,22 @@ static void mtk_spi_setup_packet(struct
+ 	writel(reg_val, mdata->base + SPI_CFG1_REG);
+ }
+ 
++static inline u32 mtk_spi_set_nbit(u32 nbit)
++{
++	switch (nbit) {
++	default:
++		pr_warn_once("unknown nbit mode %u. Falling back to single mode\n",
++			     nbit);
++		fallthrough;
++	case SPI_NBITS_SINGLE:
++		return 0x0;
++	case SPI_NBITS_DUAL:
++		return 0x1;
++	case SPI_NBITS_QUAD:
++		return 0x2;
++	}
++}
++
+ static void mtk_spi_enable_transfer(struct spi_master *master)
+ {
+ 	u32 cmd;
+@@ -695,10 +711,16 @@ static int mtk_spi_transfer_one(struct s
+ 
+ 	/* prepare xfer direction and duplex mode */
+ 	if (mdata->dev_comp->ipm_design) {
+-		if (!xfer->tx_buf || !xfer->rx_buf) {
++		if (xfer->tx_buf && xfer->rx_buf) {
++			reg_val &= ~SPI_CFG3_IPM_HALF_DUPLEX_EN;
++		} else if (xfer->tx_buf) {
++			reg_val |= SPI_CFG3_IPM_HALF_DUPLEX_EN;
++			reg_val &= ~SPI_CFG3_IPM_HALF_DUPLEX_DIR;
++			reg_val |= mtk_spi_set_nbit(xfer->tx_nbits);
++		} else {
+ 			reg_val |= SPI_CFG3_IPM_HALF_DUPLEX_EN;
+-			if (xfer->rx_buf)
+-				reg_val |= SPI_CFG3_IPM_HALF_DUPLEX_DIR;
++			reg_val |= SPI_CFG3_IPM_HALF_DUPLEX_DIR;
++			reg_val |= mtk_spi_set_nbit(xfer->rx_nbits);
+ 		}
+ 		writel(reg_val, mdata->base + SPI_CFG3_IPM_REG);
+ 	}
