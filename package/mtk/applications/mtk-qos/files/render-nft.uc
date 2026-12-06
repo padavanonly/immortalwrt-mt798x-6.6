@@ -45,8 +45,8 @@ for (let i = 0; i < length(ARGV); i++) {
 
 if (opts.eqos_min_slot < 1)
 	opts.eqos_min_slot = 1;
-else if (opts.eqos_min_slot > 15)
-	opts.eqos_min_slot = 15;
+else if (opts.eqos_min_slot > 13)
+	opts.eqos_min_slot = 13;
 
 function split_csv(s) {
 	let seen = {};
@@ -158,7 +158,7 @@ let slot_id = opts.eqos_min_slot;
 
 if (global_enabled && eqos_enabled) {
 	ctx.foreach('mtk_qos', 'device', function(s) {
-		if (slot_id > 15)
+		if (slot_id > 13)
 			return;
 		if (s.enabled == '0')
 			return;

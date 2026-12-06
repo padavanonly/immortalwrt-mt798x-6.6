@@ -111,7 +111,7 @@ function updateStatusDOM(st) {
 
 	if (elUl) {
 		elUl.textContent = fmtSch(st.sch2) +
-			' | EQoS Q1-15 [' + fmtPair(q.ul_eqos) + ']' +
+			' | EQoS Q1-13 [' + fmtPair(q.ul_eqos) + ']' +
 			' | RT Q16 [' + fmtPair(q.ul_rt) + ']' +
 			' | Fair Q17-29 [' + fmtPair(q.ul_fair) + ']' +
 			' | Video Q30 [' + fmtPair(q.ul_video) + ']' +
@@ -298,7 +298,7 @@ return view.extend({
 		o.default = '1';
 		o.rmempty = false;
 
-		s = m.section(form.TableSection, 'device', _('Per-Host Hardware EQoS Rules (Up to 15 Concurrent Hosts: UL Q1-15 / DL Q33-47)'));
+		s = m.section(form.TableSection, 'device', _('Per-Host Hardware EQoS Rules (Up to 13 Concurrent Hosts: UL Q1-13 / DL Q33-45; Q14-15 reserved for HNAT/TOPS)'));
 		s.addremove = true;
 		s.anonymous = true;
 		s.sortable = true;
