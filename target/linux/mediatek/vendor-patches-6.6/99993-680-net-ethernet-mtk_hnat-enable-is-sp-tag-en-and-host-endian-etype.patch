@@ -1,0 +1,305 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk_hnat: enable IS_SP_TAG_EN and host-endian etype
+
+Enable PPE_TB_CFG.IS_SP_TAG_EN (bit 26) on MTK_HNAT_V3 so info1.vpm
+controls the output PSE INFO IS_SP_TAG flag instead of VLAN 0x8100 TPID
+mode, preventing CDM parser mis-setting WDMA TXD ethertype on DSA-to-WiFi
+PPPoE passthrough and serving as the hardware prerequisite for two-layer
+QinQ VLAN offload.
+
+Convert all VLAN-tagged entry paths to vpm = 0 with host-endian
+ETH_P_8021Q in etype, set vpm = 1 only for MTK DSA special tags on
+MTK_HNAT_V3, and update debugfs all_entry to avoid byte-swapping
+host-endian etype values on tagged entries.
+
+Origin: mtk-openwrt-feeds:cf515ca60d5
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+@@ -160,6 +160,7 @@
+ #define XMODE (0x3 << 18) /* RW */
+ #define TICK_SEL (0x1 << 24) /* RW */
+ #define DSCP_TRFC_ECN_EN (0x1 << 25) /* RW */
++#define IS_SP_TAG_EN (0x1 << 26) /* RW */
+ 
+ 
+ /*PPE_CAH_CTRL mask*/
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+@@ -720,6 +720,8 @@
+ 			     SB_MED_FULL_DRP_EN, 1);
+ 		cr_set_bits(hnat_priv->ppe_base[ppe_id] + PPE_GLO_CFG,
+ 			    NEW_IPV4_ID_INC_EN | TSID_EN);
++		cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_TB_CFG,
++			     IS_SP_TAG_EN, 1);
+ 	}
+ 
+ 	/*enable ppe mib counter*/
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_stag.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_stag.c
+@@ -103,6 +103,8 @@
+ 	if (IS_WAN(ndev) && mape)
+ 		return port_index;
+ 
++	entry->bfib1.vpm = 0;
++
+ 	if (dp->cpu_dp && dp->cpu_dp->tag_ops) {
+ 		if (dp->cpu_dp->tag_ops->proto == DSA_TAG_PROTO_RTL837X_8021Q ||
+ 		    dp->cpu_dp->tag_ops->proto == DSA_TAG_PROTO_MXL862_8021Q) {
+@@ -111,19 +113,18 @@
+ 			if (entry->bfib1.vlan_layer >= 2)
+ 				return -EOPNOTSUPP;
+ 
+-			entry->bfib1.vpm = 1;
+ 			if (IS_IPV4_GRP(entry)) {
+ 				if (entry->bfib1.vlan_layer == 1)
+ 					entry->ipv4_hnapt.vlan2 =
+ 						entry->ipv4_hnapt.vlan1;
+ 				entry->ipv4_hnapt.vlan1 = svid;
+-				entry->ipv4_hnapt.etype = htons(ETH_P_8021Q);
++				entry->ipv4_hnapt.etype = ETH_P_8021Q;
+ 			} else {
+ 				if (entry->bfib1.vlan_layer == 1)
+ 					entry->ipv6_5t_route.vlan2 =
+ 						entry->ipv6_5t_route.vlan1;
+ 				entry->ipv6_5t_route.vlan1 = svid;
+-				entry->ipv6_5t_route.etype = htons(ETH_P_8021Q);
++				entry->ipv6_5t_route.etype = ETH_P_8021Q;
+ 			}
+ 			entry->bfib1.vlan_layer += 1;
+ 			return port_index;
+@@ -144,7 +145,9 @@
+ 		entry->ipv4_hnapt.etype = dsa_tag;
+ 	else
+ 		entry->ipv6_5t_route.etype = dsa_tag;
+-	entry->bfib1.vpm = 0;
++	/* vpm is changed to is_sp_tag after IS_SP_TAG_EN enabled */
++	if (hnat_priv->data->version == MTK_HNAT_V3)
++		entry->bfib1.vpm = 1;
+ 	return port_index;
+ #else
+ 	return -EINVAL;
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -3497,7 +3497,8 @@
+ {
+ 	entry->bfib1.psn = (hw_path->flags & BIT(DEV_PATH_PPPOE)) ? 1 : 0;
+ 	entry->bfib1.vlan_layer += (hw_path->flags & BIT(DEV_PATH_VLAN)) ? 1 : 0;
+-	entry->bfib1.vpm = (entry->bfib1.vlan_layer) ? 1 : 0;
++	/* after enabled IS_SP_TAG_EN in NETSYS_V3, info1.vpm becomes IS_SP_TAG flag control */
++	entry->bfib1.vpm = 0;
+ 	entry->bfib1.cah = 1;
+ 	/* TTL should not be decremented in bridge layer forward */
+ 	entry->bfib1.ttl = hnat_is_hw_path_bridging(hw_path) ? 0 : 1;
+@@ -3523,6 +3524,8 @@
+ 		entry->ipv4_hnapt.iblk2.port_ag =
+ 			(hnat_priv->data->version == MTK_HNAT_V2 ||
+ 			 hnat_priv->data->version == MTK_HNAT_V3) ? 0xf : 0x3f;
++		if (entry->bfib1.vlan_layer)
++			entry->ipv4_hnapt.etype = ETH_P_8021Q;
+ 		break;
+ 	case IPV4_DSLITE:
+ 	case IPV4_MAP_E:
+@@ -3545,6 +3548,8 @@
+ 		entry->ipv6_5t_route.iblk2.port_ag =
+ 			(hnat_priv->data->version == MTK_HNAT_V2 ||
+ 			 hnat_priv->data->version == MTK_HNAT_V3) ? 0xf : 0x3f;
++		if (entry->bfib1.vlan_layer)
++			entry->ipv6_5t_route.etype = ETH_P_8021Q;
+ 		break;
+ 	}
+ }
+@@ -4814,13 +4819,25 @@
+ 			return 0;
+ 
+ 		if (!hnat_priv->data->whnat && IS_GMAC1_MODE) {
+-			entry.bfib1.vpm = 1;
++			u16 gmac1_vid = 0;
++
++			entry.bfib1.vpm = 0;
+ 			entry.bfib1.vlan_layer = 1;
+ 
+ 			if (FROM_GE_LAN(skb))
+-				entry.ipv4_hnapt.vlan1 = 1;
++				gmac1_vid = 1;
+ 			else if (FROM_GE_WAN(skb) || FROM_GE_VIRTUAL(skb))
+-				entry.ipv4_hnapt.vlan1 = 2;
++				gmac1_vid = 2;
++
++			if (IS_IPV4_GRP(&entry)) {
++				entry.ipv4_hnapt.etype = ETH_P_8021Q;
++				if (gmac1_vid)
++					entry.ipv4_hnapt.vlan1 = gmac1_vid;
++			} else {
++				entry.ipv6_5t_route.etype = ETH_P_8021Q;
++				if (gmac1_vid)
++					entry.ipv6_5t_route.vlan1 = gmac1_vid;
++			}
+ 		}
+ 
+ 		pr_debug("learn of lan or wan(iif=%x) --> %s(ext)\n",
+@@ -5181,19 +5198,24 @@
+ 		break;
+ 	}
+ 
++	entry.bfib1.vpm = 0;
+ 	if (skb_vlan_tagged(skb)) {
+ 		entry.bfib1.vlan_layer = 1;
+-		entry.bfib1.vpm = 1;
+ 		if (IS_IPV4_GRP(&entry)) {
+-			entry.ipv4_hnapt.etype = htons(ETH_P_8021Q);
++			entry.ipv4_hnapt.etype = ETH_P_8021Q;
+ 			entry.ipv4_hnapt.vlan1 = skb->vlan_tci;
+ 		} else if (IS_IPV6_GRP(&entry)) {
+-			entry.ipv6_5t_route.etype = htons(ETH_P_8021Q);
++			entry.ipv6_5t_route.etype = ETH_P_8021Q;
+ 			entry.ipv6_5t_route.vlan1 = skb->vlan_tci;
+ 		}
+ 	} else {
+-		entry.bfib1.vpm = 0;
+ 		entry.bfib1.vlan_layer = 0;
++		if (IS_IPV4_GRP(&entry) &&
++		    entry.ipv4_hnapt.etype == ETH_P_8021Q)
++			entry.ipv4_hnapt.etype = htons(ETH_P_IP);
++		else if (IS_IPV6_GRP(&entry) &&
++			 entry.ipv6_5t_route.etype == ETH_P_8021Q)
++			entry.ipv6_5t_route.etype = htons(ETH_P_IPV6);
+ 	}
+ 
+ 	{
+@@ -5269,8 +5291,9 @@
+ #endif
+ 			} else {
+ 				if (IS_GMAC1_MODE && !hnat_dsa_is_enable(hnat_priv)) {
+-					entry.bfib1.vpm = 1;
++					entry.bfib1.vpm = 0;
+ 					entry.bfib1.vlan_layer = 1;
++					entry.ipv4_hnapt.etype = ETH_P_8021Q;
+ 
+ 					if (FROM_GE_LAN_GRP(skb))
+ 						entry.ipv4_hnapt.vlan1 = 1;
+@@ -5381,8 +5404,9 @@
+ #endif
+ 		} else {
+ 			if (IS_GMAC1_MODE && !hnat_dsa_is_enable(hnat_priv)) {
+-				entry.bfib1.vpm = 1;
++				entry.bfib1.vpm = 0;
+ 				entry.bfib1.vlan_layer = 1;
++				entry.ipv6_5t_route.etype = ETH_P_8021Q;
+ 
+ 				if (FROM_GE_LAN_GRP(skb))
+ 					entry.ipv6_5t_route.vlan1 = 1;
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
+@@ -1350,6 +1350,11 @@
+ #define PRINT_COUNT(m, acct) {if (acct) \
+ 		seq_printf(m, "bytes=%llu|packets=%llu|", \
+ 			   acct->bytes, acct->packets); }
++static inline u16 hnat_dbg_etype(const struct foe_entry *entry, u16 raw)
++{
++	return entry->bfib1.vlan_layer ? raw : ntohs(raw);
++}
++
+ static int __hnat_debug_show(struct seq_file *m, void *private, u32 ppe_id)
+ {
+ 	struct mtk_hnat *h = hnat_priv;
+@@ -1396,7 +1401,7 @@
+ 				   entry->ipv4_hnapt.dport, &nsaddr,
+ 				   entry->ipv4_hnapt.new_sport, &ndaddr,
+ 				   entry->ipv4_hnapt.new_dport, h_source, h_dest,
+-				   ntohs(entry->ipv4_hnapt.etype),
++				   hnat_dbg_etype(entry, entry->ipv4_hnapt.etype),
+ 				   entry->ipv4_hnapt.info_blk1,
+ 				   entry->ipv4_hnapt.info_blk2,
+ 				   entry->ipv4_hnapt.vlan1,
+@@ -1419,7 +1424,7 @@
+ 				   entry, ppe_id, ei(entry, end),
+ 				   es(entry), pt(entry), &saddr,
+ 				   &daddr, &nsaddr, &ndaddr, h_source, h_dest,
+-				   ntohs(entry->ipv4_hnapt.etype),
++				   hnat_dbg_etype(entry, entry->ipv4_hnapt.etype),
+ 				   entry->ipv4_hnapt.info_blk1,
+ 				   entry->ipv4_hnapt.info_blk2,
+ 				   entry->ipv4_hnapt.vlan1,
+@@ -1449,7 +1454,7 @@
+ 				   entry->ipv6_5t_route.sport, ipv6_dip0,
+ 				   ipv6_dip1, ipv6_dip2, ipv6_dip3,
+ 				   entry->ipv6_5t_route.dport, h_source, h_dest,
+-				   ntohs(entry->ipv6_5t_route.etype),
++				   hnat_dbg_etype(entry, entry->ipv6_5t_route.etype),
+ 				   entry->ipv6_5t_route.info_blk1,
+ 				   entry->ipv6_5t_route.info_blk2);
+ 		} else if (IS_IPV6_3T_ROUTE(entry)) {
+@@ -1476,7 +1481,7 @@
+ 				   es(entry), pt(entry), ipv6_sip0,
+ 				   ipv6_sip1, ipv6_sip2, ipv6_sip3, ipv6_dip0,
+ 				   ipv6_dip1, ipv6_dip2, ipv6_dip3, h_source,
+-				   h_dest, ntohs(entry->ipv6_5t_route.etype),
++				   h_dest, hnat_dbg_etype(entry, entry->ipv6_5t_route.etype),
+ 				   entry->ipv6_5t_route.info_blk1,
+ 				   entry->ipv6_5t_route.info_blk2);
+ 		} else if (IS_IPV6_6RD(entry)) {
+@@ -1508,7 +1513,7 @@
+ 				   ipv6_dip1, ipv6_dip2, ipv6_dip3,
+ 				   entry->ipv6_5t_route.dport, &tsaddr, &tdaddr,
+ 				   h_source, h_dest,
+-				   ntohs(entry->ipv6_5t_route.etype),
++				   hnat_dbg_etype(entry, entry->ipv6_5t_route.etype),
+ 				   entry->ipv6_5t_route.info_blk1,
+ 				   entry->ipv6_5t_route.info_blk2);
+ #if defined(CONFIG_MEDIATEK_NETSYS_V3)
+@@ -1552,7 +1557,7 @@
+ 					   ipv6_dip2, ipv6_dip3,
+ 					   entry->ipv6_hnapt.new_dport,
+ 					   h_source, h_dest,
+-					   ntohs(entry->ipv6_hnapt.etype),
++					   hnat_dbg_etype(entry, entry->ipv6_hnapt.etype),
+ 					   entry->ipv6_hnapt.info_blk1,
+ 					   entry->ipv6_hnapt.info_blk2,
+ 					   entry->ipv6_hnapt.vlan1,
+@@ -1575,7 +1580,7 @@
+ 					   new_ipv6_ip2, new_ipv6_ip3,
+ 					   entry->ipv6_hnapt.new_dport,
+ 					   h_source, h_dest,
+-					   ntohs(entry->ipv6_hnapt.etype),
++					   hnat_dbg_etype(entry, entry->ipv6_hnapt.etype),
+ 					   entry->ipv6_hnapt.info_blk1,
+ 					   entry->ipv6_hnapt.info_blk2,
+ 					   entry->ipv6_hnapt.vlan1,
+@@ -1617,7 +1622,7 @@
+ 					   ipv6_dip0, ipv6_dip1,
+ 					   ipv6_dip2, ipv6_dip3,
+ 					   h_source, h_dest,
+-					   ntohs(entry->ipv6_hnapt.etype),
++					   hnat_dbg_etype(entry, entry->ipv6_hnapt.etype),
+ 					   entry->ipv6_hnapt.info_blk1,
+ 					   entry->ipv6_hnapt.info_blk2,
+ 					   entry->ipv6_hnapt.vlan1,
+@@ -1636,7 +1641,7 @@
+ 					   new_ipv6_ip0, new_ipv6_ip1,
+ 					   new_ipv6_ip2, new_ipv6_ip3,
+ 					   h_source, h_dest,
+-					   ntohs(entry->ipv6_hnapt.etype),
++					   hnat_dbg_etype(entry, entry->ipv6_hnapt.etype),
+ 					   entry->ipv6_hnapt.info_blk1,
+ 					   entry->ipv6_hnapt.info_blk2,
+ 					   entry->ipv6_hnapt.vlan1,
+@@ -1669,7 +1674,7 @@
+ 				   &daddr, ipv6_tsip0, ipv6_tsip1, ipv6_tsip2,
+ 				   ipv6_tsip3, ipv6_tdip0, ipv6_tdip1, ipv6_tdip2,
+ 				   ipv6_tdip3, h_source, h_dest,
+-				   ntohs(entry->ipv6_5t_route.etype),
++				   hnat_dbg_etype(entry, entry->ipv6_5t_route.etype),
+ 				   entry->ipv6_5t_route.info_blk1,
+ 				   entry->ipv6_5t_route.info_blk2);
+ #if defined(CONFIG_MEDIATEK_NETSYS_V2) || defined(CONFIG_MEDIATEK_NETSYS_V3)
+@@ -1705,7 +1710,7 @@
+ 				   ipv6_tsip0, ipv6_tsip1, ipv6_tsip2,
+ 				   ipv6_tsip3, ipv6_tdip0, ipv6_tdip1,
+ 				   ipv6_tdip2, ipv6_tdip3, h_source, h_dest,
+-				   ntohs(entry->ipv6_5t_route.etype),
++				   hnat_dbg_etype(entry, entry->ipv6_5t_route.etype),
+ 				   entry->ipv6_5t_route.info_blk1,
+ 				   entry->ipv6_5t_route.info_blk2);
+ #endif
