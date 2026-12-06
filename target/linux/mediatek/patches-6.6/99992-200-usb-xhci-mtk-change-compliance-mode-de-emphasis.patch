@@ -1,0 +1,77 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] usb: xhci-mtk: configure compliance mode de-emphasis via mediatek,p0_speed_fixup
+
+Parse the mediatek,p0_speed_fixup DT property and configure
+COMPLIANCE_CP5_CP7_TXDEEMPH_10G for Gen1 de-emphasis during
+xhci_mtk_setup() (matches MT7988A/Filogic DT enablement).
+
+Adapted from mtk/main 999-xHCI-01 to stack cleanly after
+99992-100-usb-xhci-mtk-add-shutdown-and-clean-port-reset.patch.
+
+Origin: mtk/main fed7034f0330ac62f9777396f0dd14e4bbca7ce8 (24.10/999-xHCI-01, f9eeb450dab)
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/usb/host/xhci-mtk.c
++++ b/drivers/usb/host/xhci-mtk.c
+@@ -26,6 +26,11 @@
+ #include "xhci-mtk.h"
+ #include "../core/phy.h"
+ 
++/* COMPLIANCE_CP5_CP7_TXDEEMPH_10G register */
++#define COMPLIANCE_CP5_CP7_TXDEEMPH_10G  0x2428
++#define CP5_CP7_TXDEEMPH_10G		 GENMASK(17, 0)
++#define CP5_CP7_TXDEEMPH_10G_VAL(val)	((val) & 0x03FFFF)
++
+ /* ip_pw_ctrl0 register */
+ #define CTRL0_IP_SW_RST	BIT(0)
+ 
+@@ -490,6 +495,7 @@
+ {
+ 	struct xhci_hcd_mtk *mtk = hcd_to_mtk(hcd);
+ 	int ret;
++	u32 val;
+ 
+ 	if (usb_hcd_is_primary_hcd(hcd)) {
+ 		ret = xhci_mtk_ssusb_config(mtk);
+@@ -503,8 +509,20 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	if (usb_hcd_is_primary_hcd(hcd))
++	if (usb_hcd_is_primary_hcd(hcd)) {
+ 		ret = xhci_mtk_sch_init(mtk);
++		if (ret)
++			return ret;
++	}
++
++	/* change COMPLIANCE_CP5_CP7_TXDEEMPH_10G  as Gen1 instead Gen2 */
++	if (mtk->p0_speed_fixup) {
++		val  = readl(mtk->hcd->regs + COMPLIANCE_CP5_CP7_TXDEEMPH_10G);
++		val &= ~CP5_CP7_TXDEEMPH_10G;
++		val |= 0x00001;
++		val = CP5_CP7_TXDEEMPH_10G_VAL(val);
++		writel(val, mtk->hcd->regs + COMPLIANCE_CP5_CP7_TXDEEMPH_10G);
++	}
+ 
+ 	return ret;
+ }
+@@ -576,6 +594,9 @@
+ 
+ 	of_property_read_u32(node, "rx-fifo-depth", &mtk->rxfifo_depth);
+ 
++	mtk->p0_speed_fixup = of_property_read_bool(node,
++						    "mediatek,p0_speed_fixup");
++
+ 	ret = usb_wakeup_of_property_parse(mtk, node);
+ 	if (ret) {
+ 		dev_err(dev, "failed to parse uwk property\n");
+--- a/drivers/usb/host/xhci-mtk.h
++++ b/drivers/usb/host/xhci-mtk.h
+@@ -162,6 +162,7 @@
+ 	u32 uwk_vers;
+ 	/* quirk */
+ 	u32 rxfifo_depth;
++	bool p0_speed_fixup;
+ };
+ 
+ static inline struct xhci_hcd_mtk *hcd_to_mtk(struct usb_hcd *hcd)
