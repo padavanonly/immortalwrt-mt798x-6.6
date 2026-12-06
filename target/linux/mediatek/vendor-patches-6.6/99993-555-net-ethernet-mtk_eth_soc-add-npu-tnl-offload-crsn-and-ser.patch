@@ -1,0 +1,233 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 23:30:00 +0800
+Subject: [PATCH] net: ethernet: mtk_eth_soc: add NPU tunnel offload CRSN, reason recovery, and SER gate
+
+Add mtk_eth_soc and mtk_eth_reset support for MT7988 NPU (TOPS) tunnel offload
+(999-eth-46, 2ca498c795e, cf9e9f21975):
+- mtk_eth_soc.h: add TPORT_NPU_QDMA (5), TPORT_NPU_EIP197_QDMA (9),
+  RX_DMA_GET_TOPS_ENTRY / TOPS_ENTRY_PPE_UN_HIT (25), tnl_desc is_pppoe,
+  and extern mtk_get_tnl_dev. Keep TPORT_EIP197_QDMA (3) (is
+  superseded by 6c13290118a).
+- mtk_eth_soc.c: export mtk_get_tnl_dev and invoke via READ_ONCE() on
+  NETSYSv3 RX packets with TOPS_CRSN; clear is_pppoe; recover PPE CPU
+  reasons for MT7988 slow-path/keepalive packets; reinit wait_tops_done on
+  stop_fail retry and replace try_wait_for_completion() with bounded
+  wait_for_completion_timeout() gated by mtk_eth_tops_active().
+- mtk_eth_reset.c / .h: track MTK_TOPS_ONLINE (0x3002) and
+  MTK_TOPS_OFFLINE (0x3003) and export mtk_eth_tops_active().
+
+---
+--- a/drivers/net/ethernet/mediatek/mtk_eth_reset.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_reset.c
+@@ -14,6 +14,7 @@
+ static DEFINE_SPINLOCK(mtk_ser_lock);
+ static int mtk_rest_cnt;
+ static int mtk_ack_cnt;
++static int mtk_tops_num;
+ int mtk_wifi_num;
+ u32 mtk_reset_flag = MTK_FE_START_RESET;
+ bool mtk_stop_fail;
+@@ -55,6 +56,18 @@
+ 	return stop_fail;
+ }
+ 
++bool mtk_eth_tops_active(void)
++{
++	unsigned long flags;
++	bool active;
++
++	spin_lock_irqsave(&mtk_ser_lock, flags);
++	active = mtk_tops_num > 0;
++	spin_unlock_irqrestore(&mtk_ser_lock, flags);
++
++	return active;
++}
++
+ bool (*mtk_check_wifi_busy)(u32 wdma_idx) = NULL;
+ EXPORT_SYMBOL(mtk_check_wifi_busy);
+ 
+@@ -85,6 +98,19 @@
+ 	case MTK_TOPS_DUMP_DONE:
+ 		complete(&wait_tops_done);
+ 		break;
++	case MTK_TOPS_ONLINE:
++		spin_lock_irqsave(&mtk_ser_lock, flags);
++		mtk_tops_num++;
++		spin_unlock_irqrestore(&mtk_ser_lock, flags);
++		break;
++	case MTK_TOPS_OFFLINE:
++		spin_lock_irqsave(&mtk_ser_lock, flags);
++		if (mtk_tops_num > 0)
++			mtk_tops_num--;
++		if (mtk_tops_num == 0)
++			complete(&wait_tops_done);
++		spin_unlock_irqrestore(&mtk_ser_lock, flags);
++		break;
+ 	case MTK_WIFI_RESET_DONE:
+ 	case MTK_FE_STOP_TRAFFIC_DONE:
+ 		pr_info("%s rcv done event:%lx\n", __func__, event);
+--- a/drivers/net/ethernet/mediatek/mtk_eth_reset.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_reset.h
+@@ -26,6 +26,8 @@
+ #define MTK_FE_START_RESET_INIT		(0x2009)
+ #define MTK_WIFI_L1SER_DONE		(0x200a)
+ #define MTK_TOPS_DUMP_DONE		(0x3001)
++#define MTK_TOPS_ONLINE			(0x3002)
++#define MTK_TOPS_OFFLINE		(0x3003)
+ #define MTK_FE_RESET_NAT_DONE		(0x4001)
+ #define MTK_SER_WAIT_TIMEOUT		msecs_to_jiffies(5000)
+ 
+@@ -41,6 +43,7 @@
+ bool mtk_eth_queue_reset(struct mtk_eth *eth, u32 event);
+ int mtk_eth_ser_prepare_wait(bool clear_stop_fail);
+ bool mtk_eth_ser_take_stop_fail(void);
++bool mtk_eth_tops_active(void);
+ 
+ #define MTK_PPE_OWNER_MAX 3
+ 
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -428,6 +428,9 @@
+ 	[MTK_EVENT_RFIFO_UF]	= "RFIFO UF",
+ };
+ 
++struct net_device *(*mtk_get_tnl_dev)(u8 tops_crsn) = NULL;
++EXPORT_SYMBOL(mtk_get_tnl_dev);
++
+ void mtk_w32(struct mtk_eth *eth, u32 val, unsigned reg)
+ {
+ 	__raw_writel(val, eth->base + reg);
+@@ -2833,7 +2836,7 @@
+ 	while (done < budget) {
+ 		dma_addr_t dma_addr = DMA_MAPPING_ERROR;
+ 		unsigned int pktlen, *rxdcsum;
+-		struct net_device *netdev;
++		struct net_device *netdev = NULL;
+ 		u32 hash, reason;
+ 		u64 addr64 = 0;
+ 		int mac = 0;
+@@ -2907,7 +2910,20 @@
+ 			     !eth->netdev[mac]))
+ 			goto release_desc;
+ 
+-		netdev = eth->netdev[mac];
++		if (mtk_is_netsys_v3_or_greater(eth)) {
++			struct net_device *(*get_tnl_dev)(u8 tops_crsn) =
++				READ_ONCE(mtk_get_tnl_dev);
++			u8 tops_crsn = RX_DMA_GET_TOPS_CRSN(trxd.rxd6);
++
++			if (get_tnl_dev && tops_crsn) {
++				netdev = get_tnl_dev(tops_crsn);
++				if (IS_ERR(netdev))
++					netdev = NULL;
++			}
++		}
++
++		if (!netdev)
++			netdev = eth->netdev[mac];
+ 		ppe_idx = eth->mac[mac]->ppe_idx;
+ 
+ 		if (unlikely(test_bit(MTK_RESETTING, &eth->state)))
+@@ -3064,6 +3080,7 @@
+ 			skb_hnat_set_tops(skb, 0);
+ 			skb_hnat_set_is_decap(skb, 0);
+ 			skb_hnat_set_is_decrypt(skb, (skb_hnat_cdrt(skb) ? 1 : 0));
++			skb_hnat_set_is_pppoe(skb, 0);
+ 		}
+ 		
+ 	
+@@ -3095,6 +3112,22 @@
+ 			skb->pkt_type = PACKET_HOST;
+ 		}
+ 
++		/* With slow path rate limit enabled, packets take
++		 * PPE->NPU->QDMA->ADMA, where QDMA overwrites the PPE CPU
++		 * reason with 0x1E, so the NPU re-encodes the original one.
++		 * Keep-alive uses MODEM_TO_CPU to avoid hanging the CDM.
++		 */
++		if (eth->soc->caps == MT7988_CAPS) {
++			if (skb_hnat_reason(skb) == PKT_FWD_WITHOUT_PPE) {
++				if (RX_DMA_GET_TOPS_ENTRY(trxd.rxd7) == TOPS_ENTRY_PPE_UN_HIT)
++					skb_hnat_reason(skb) = UN_HIT;
++				else if (skb_hnat_entry(skb) != 0x7FFF)
++					skb_hnat_reason(skb) = HIT_UNBIND_RATE_REACH;
++			} else if (skb_hnat_reason(skb) == MODEM_TO_CPU) {
++				skb_hnat_reason(skb) = HIT_BIND_KEEPALIVE_DUP_OLD_HDR;
++			}
++		}
++
+ 		pr_debug("[%s] rxd:(entry=%x,sport=%x,reason=%x,alg=%x\n",
+ 			 __func__, skb_hnat_entry(skb), skb_hnat_sport(skb),
+ 			 skb_hnat_reason(skb), skb_hnat_alg(skb));
+@@ -7427,6 +7460,7 @@
+ 				eth->reset.event = MTK_FE_START_RESET;
+ 				spin_unlock_irqrestore(&eth->reset.lock, flags);
+ 				wifi_num = mtk_eth_ser_prepare_wait(true);
++				reinit_completion(&wait_tops_done);
+ 				call_netdevice_notifiers(MTK_FE_START_RESET,
+ 							 eth->netdev[i]);
+ 				rtnl_unlock();
+@@ -7438,8 +7472,12 @@
+ 				}
+ 			}
+ 		}
+-		if (!try_wait_for_completion(&wait_tops_done))
+-			pr_warn("wait for TOPS response timeout !\n");
++		if (mtk_eth_tops_active()) {
++			if (!wait_for_completion_timeout(&wait_tops_done,
++							 MTK_SER_WAIT_TIMEOUT))
++				dev_warn(eth->dev, "timeout waiting for TOPS SER event (0x%x)\n",
++					 cur_event);
++		}
+ 		rtnl_lock();
+ 		if (test_bit(MTK_REMOVING, &eth->state)) {
+ 			clear_bit(MTK_RESETTING, &eth->state);
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -470,6 +470,8 @@
+ #define TPORT_QDMA		1
+ #define TPORT_EIP197		2
+ #define TPORT_EIP197_QDMA	3
++#define TPORT_NPU_QDMA		5
++#define TPORT_NPU_EIP197_QDMA	9
+ #define TX_DMA_TPORT_MASK	GENMASK(3, 0)
+ #define TX_DMA_FPORT_SHIFT_V2	8
+ #define TX_DMA_FPORT_MASK_V2	0xf
+@@ -557,6 +559,8 @@
+ 
+ /* PDMA V2 descriptor rxd7 */
+ #define RX_DMA_GET_CDRT(x)	(((x) >> 8) & 0xff)
++#define RX_DMA_GET_TOPS_ENTRY(x)	((x) & 0x3f)
++#define TOPS_ENTRY_PPE_UN_HIT		25
+ 
+ /* PHY Polling and SMI Master Control registers */
+ #define MTK_PPSC		0x10000
+@@ -862,7 +866,9 @@
+ 	u32 tops : 6;
+ 	u32 is_decap : 1;
+ 	u32 cdrt : 8;
+-	u32 resv3 : 4;
++	u32 is_decrypt : 1;
++	u32 is_pppoe : 1;
++	u32 resv3 : 2;
+ 	u32 magic_tag_protect : 16;
+ } __packed;
+ 
+@@ -873,6 +879,7 @@
+ #define skb_tnl_set_cdrt(skb, cdrt) ((skb_tnl_cdrt(skb)) = (cdrt))
+ #define skb_tnl_magic_tag(skb) (((struct tnl_desc *)((skb)->head))->magic_tag_protect)
+ #define is_tnl_tag_valid(skb) (skb_tnl_magic_tag(skb) == TNL_MAGIC_TAG)
++#define skb_tnl_is_pppoe(skb) (((struct tnl_desc *)((skb)->head))->is_pppoe)
+ 
+ static inline int mtk_hnat_skb_headroom_copy(struct sk_buff *new,
+ 					     struct sk_buff *old)
+@@ -2065,6 +2072,9 @@
+ 	}
+ }
+ 
++/* tunnel offload related */
++extern struct net_device *(*mtk_get_tnl_dev)(u8 tops_crsn);
++
+ /* read the hardware status register */
+ void mtk_stats_update_mac(struct mtk_mac *mac);
+ 
