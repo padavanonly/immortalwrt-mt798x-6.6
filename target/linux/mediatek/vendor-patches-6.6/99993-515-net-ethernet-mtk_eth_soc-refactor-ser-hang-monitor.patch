@@ -1,0 +1,239 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk_eth_soc: refactor SER hang monitor conditions
+
+Consolidate upstream NETSYS SER monitor fixes from mtk/main:
+- mtk/main c311b5ccae2: guard GMAC Tx hang check with
+  (rxfc_cnt == eth->reset.gdm_rxfc_cnt[i]) to prevent false alarms on pause
+  frames, and defer gdm_txgp_cnt[i] update until after GDM Tx check.
+- mtk/main 2901338fc31: move QDMA Tx hang check after GDM loop
+  and gate it on !gdm_rxfc instead of transient PSE_FC interrupt status.
+- mtk/main 5d3decc51a7: guard ADMA Rx hang check with
+  adma_en && !adma_full (pcrx_ptr == pdrx_ptr) and check reg_map->pdma.pdrx_ptr.
+- mtk/main 659cd4be658: split MTK_FE_GDM_FSM(i) into
+  gdm_txfsm (bits 19:16 == 3) and gdm_txpar (bits 23:20 != 0) to detect
+  additional TXPAR hang states.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -6485,15 +6485,15 @@
+ {
+ 	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
+ 	struct mtk_hw_stats *hw_stats;
+-	bool gmac_tx, gmac_rx;
+-	bool iq_hang, oq_hang, adma_hang = true;
++	bool gmac_tx, gmac_rx, gdm_rxfc = false;
++	bool iq_hang, oq_hang, adma_en, adma_full = false, adma_hang = true;
+ 	bool wtx_busy, cdm_busy, oq_free;
+ 	static DEFINE_RATELIMIT_STATE(qdma_hang_dump_rs, 60 * HZ, 1);
+ 	u32 adidx, wdidx, val;
+ 	u32 qfsm_val, qfwd_val, fe_int_val;
+-	u32 cdma_rxfsm, gdm_txfsm, gdm_rxfsm;
++	u32 cdma_rxfsm, gdm_txfsm, gdm_rxfsm, gdm_txpar;
+ 	u32 txgp_cnt, rxgp_cnt, rxfc_cnt;
+-	bool qfsm_hang, qfwd_hang, qpse_fc;
++	bool qfsm_hang, qfwd_hang;
+ 	bool ret = false;
+ 	int i;
+ 
+@@ -6544,36 +6544,6 @@
+ 		eth->reset.wdidx[i] = wdidx;
+ 	}
+ 
+-	/* QDMA sanity checks */
+-	qfsm_val = mtk_r32(eth, reg_map->qdma.qtx_cfg + 0x234);
+-	qfsm_hang = !!FIELD_GET(GENMASK(12,8), qfsm_val);
+-
+-	qfwd_val = mtk_r32(eth, reg_map->qdma.qtx_cfg + 0x308);
+-	qfwd_hang = !qfwd_val;
+-
+-	fe_int_val = mtk_r32(eth, MTK_FE_INT_STATUS);
+-	qpse_fc = !!(FIELD_GET(BIT(PSE_QDMA_TX_PORT), fe_int_val));
+-	if (qpse_fc)
+-		mtk_w32(eth, BIT(PSE_QDMA_TX_PORT), MTK_FE_INT_STATUS);
+-
+-	if (!qpse_fc && qfsm_hang && qfwd_hang) {
+-		if (++eth->reset.qdma_hang_count > 2) {
+-			dev_warn(eth->dev, "detect QDMA Tx hang !\n");
+-			mtk_stats_update(eth);
+-			mtk_hw_dump_qdma_summary(eth, qfsm_val, qfwd_val, fe_int_val);
+-			if (READ_ONCE(mtk_ser_dump_regs) &&
+-			    !atomic_read(&eth->reset.force) &&
+-			    __ratelimit(&qdma_hang_dump_rs))
+-				mtk_hw_dump_partial(eth);
+-			if (event)
+-				*event = MTK_FE_STOP_TRAFFIC;
+-			eth->reset.qdma_hang_count = 0;
+-			ret = true;
+-		}
+-		goto out;
+-	}
+-	eth->reset.qdma_hang_count = 0;
+-
+ 	mtk_stats_update(eth);
+ 
+ 	/* GDM sanity checks */
+@@ -6587,6 +6557,7 @@
+ 		rxgp_cnt = hw_stats->rx_packets;
+ 		rxfc_cnt = hw_stats->rx_flow_control_packets;
+ 
++		gdm_rxfc |= !!(rxfc_cnt - eth->reset.gdm_rxfc_cnt[i]);
+ 		iq_hang = !!(mtk_get_iq_sta(eth, PSE_GDM_PORT(i)));
+ 		oq_hang = !!(mtk_get_oq_sta(eth, PSE_GDM_PORT(i)));
+ 
+@@ -6595,7 +6566,8 @@
+ 
+ 		/* GMAC Tx */
+ 		gmac_tx = FIELD_GET(GENMASK(31, 24), mtk_r32(eth, MTK_MAC_FSM(i))) != 1;
+-		if (oq_hang && gmac_tx && (txgp_cnt == eth->reset.gdm_txgp_cnt[i])) {
++		if (oq_hang && gmac_tx && (txgp_cnt == eth->reset.gdm_txgp_cnt[i]) &&
++		    (rxfc_cnt == eth->reset.gdm_rxfc_cnt[i])) {
+ 			if (++eth->reset.mac_tx_hang_count[i] > 2) {
+ 				dev_warn(eth->dev, "detect GMAC%d Tx hang!\n", i + 1);
+ 				if (event)
+@@ -6603,11 +6575,9 @@
+ 				eth->reset.mac_tx_hang_count[i] = 0;
+ 				ret = true;
+ 			}
+-			eth->reset.gdm_txgp_cnt[i] = txgp_cnt;
+ 			goto out;
+ 		}
+ 		eth->reset.mac_tx_hang_count[i] = 0;
+-		eth->reset.gdm_txgp_cnt[i] = txgp_cnt;
+ 
+ 		/* GMAC Rx */
+ 		gmac_rx = FIELD_GET(GENMASK(23, 16), mtk_r32(eth, MTK_MAC_FSM(i))) != 1;
+@@ -6619,18 +6589,21 @@
+ 				eth->reset.mac_rx_hang_count[i] = 0;
+ 				ret = true;
+ 			}
+-			eth->reset.gdm_rxgp_cnt[i] = rxgp_cnt;
++			eth->reset.gdm_txgp_cnt[i] = txgp_cnt;
++			eth->reset.gdm_rxfc_cnt[i] = rxfc_cnt;
+ 			goto out;
+ 		}
+ 		eth->reset.mac_rx_hang_count[i] = 0;
+-		eth->reset.gdm_rxgp_cnt[i] = rxgp_cnt;
+ 
+ skip_gmac:
+ 		/* GDM Tx */
+-		gdm_txfsm = FIELD_GET(GENMASK(28, 16), mtk_r32(eth, MTK_FE_GDM_FSM(i)));
++		val = mtk_r32(eth, MTK_FE_GDM_FSM(i));
++		gdm_txfsm = FIELD_GET(GENMASK(19, 16), val);
++		gdm_txpar = FIELD_GET(GENMASK(23, 20), val);
+ 		if (oq_hang && (txgp_cnt == eth->reset.gdm_txgp_cnt[i]) &&
+ 		    (rxfc_cnt == eth->reset.gdm_rxfc_cnt[i]) &&
+-		    ((gdm_txfsm == eth->reset.gdm_txfsm[i]) && (gdm_txfsm == 0x1033))) {
++		    (gdm_txfsm == eth->reset.gdm_txfsm[i] && gdm_txfsm == 3) &&
++		    (gdm_txpar == eth->reset.gdm_txpar[i] && gdm_txpar != 0)) {
+ 			if (++eth->reset.gdm_tx_hang_count[i] > 2) {
+ 				dev_warn(eth->dev, "detect GDM%d Tx hang!\n", i + 1);
+ 				if (event)
+@@ -6638,18 +6611,19 @@
+ 				eth->reset.gdm_tx_hang_count[i] = 0;
+ 				ret = true;
+ 			}
+-			eth->reset.gdm_txfsm[i] = gdm_txfsm;
+-			eth->reset.gdm_txgp_cnt[i] = txgp_cnt;
+-			eth->reset.gdm_rxfc_cnt[i] = rxfc_cnt;
++			eth->reset.gdm_rxgp_cnt[i] = rxgp_cnt;
+ 			goto out;
+ 		}
+ 		eth->reset.gdm_tx_hang_count[i] = 0;
+ 		eth->reset.gdm_txfsm[i] = gdm_txfsm;
++		eth->reset.gdm_txpar[i] = gdm_txpar;
+ 		eth->reset.gdm_txgp_cnt[i] = txgp_cnt;
+ 		eth->reset.gdm_rxfc_cnt[i] = rxfc_cnt;
+ 
+-		if (!mtk_interface_mode_is_xgmii(eth->mac[i]->interface))
++		if (!mtk_interface_mode_is_xgmii(eth->mac[i]->interface)) {
++			eth->reset.gdm_rxgp_cnt[i] = rxgp_cnt;
+ 			continue;
++		}
+ 
+ 		/* GDM Rx */
+ 		gdm_rxfsm = FIELD_GET(GENMASK(7, 0), mtk_r32(eth, MTK_FE_GDM_FSM(i)));
+@@ -6663,8 +6637,6 @@
+ 				eth->reset.gdm_rx_hang_count[i] = 0;
+ 				ret = true;
+ 			}
+-			eth->reset.gdm_rxfsm[i] = gdm_rxfsm;
+-			eth->reset.gdm_rxgp_cnt[i] = rxgp_cnt;
+ 			goto out;
+ 		}
+ 		eth->reset.gdm_rx_hang_count[i] = 0;
+@@ -6673,11 +6645,17 @@
+ 	}
+ 
+ 	/* ADMA sanity checks */
++	adma_en = FIELD_GET(MTK_RX_DMA_EN, mtk_r32(eth, reg_map->pdma.glo_cfg));
++
+ 	for (i = 0; i < 4; i++) {
+ 		if (!mtk_r32(eth, reg_map->pdma.rx_ptr + (i * MTK_QRX_OFFSET)))
+ 			continue;
+ 
+-		adidx = mtk_r32(eth, reg_map->pdma.rx_ptr + (i * MTK_QRX_OFFSET) + 0xc);
++		if (mtk_r32(eth, reg_map->pdma.pcrx_ptr + (i * MTK_QRX_OFFSET)) ==
++		    mtk_r32(eth, reg_map->pdma.pdrx_ptr + (i * MTK_QRX_OFFSET)))
++			adma_full = true;
++
++		adidx = mtk_r32(eth, reg_map->pdma.pdrx_ptr + (i * MTK_QRX_OFFSET));
+ 		if (adidx != eth->reset.adidx[i])
+ 			adma_hang = false;
+ 
+@@ -6686,7 +6664,7 @@
+ 
+ 	oq_hang = !!(mtk_get_oq_sta(eth, PSE_ADMA_PORT));
+ 	cdma_rxfsm = FIELD_GET(GENMASK(27, 16), mtk_r32(eth, MTK_FE_CDM1_FSM));
+-	if (oq_hang && adma_hang &&
++	if (oq_hang && adma_en && !adma_full && adma_hang &&
+ 	    ((cdma_rxfsm != 0) && (cdma_rxfsm == eth->reset.cdma_rxfsm))) {
+ 		if (++eth->reset.adma_hang_count > 2) {
+ 			dev_warn(eth->dev, "detect ADMA Rx hang!\n");
+@@ -6697,10 +6675,34 @@
+ 		}
+ 		goto out;
+ 	}
++	eth->reset.adma_hang_count = 0;
+ 	eth->reset.cdma_rxfsm = cdma_rxfsm;
+ 
++	/* QDMA sanity checks */
++	qfsm_val = mtk_r32(eth, reg_map->qdma.qtx_cfg + 0x234);
++	qfsm_hang = !!FIELD_GET(GENMASK(12, 8), qfsm_val);
++
++	qfwd_val = mtk_r32(eth, reg_map->qdma.qtx_cfg + 0x308);
++	qfwd_hang = !qfwd_val;
++
++	if (!gdm_rxfc && qfsm_hang && qfwd_hang) {
++		if (++eth->reset.qdma_hang_count > 2) {
++			dev_warn(eth->dev, "detect QDMA Tx hang !\n");
++			fe_int_val = mtk_r32(eth, MTK_FE_INT_STATUS);
++			mtk_hw_dump_qdma_summary(eth, qfsm_val, qfwd_val, fe_int_val);
++			if (READ_ONCE(mtk_ser_dump_regs) &&
++			    !atomic_read(&eth->reset.force) &&
++			    __ratelimit(&qdma_hang_dump_rs))
++				mtk_hw_dump_partial(eth);
++			if (event)
++				*event = MTK_FE_STOP_TRAFFIC;
++			eth->reset.qdma_hang_count = 0;
++			ret = true;
++		}
++		goto out;
++	}
+ 	eth->reset.qdma_hang_count = 0;
+-	eth->reset.adma_hang_count = 0;
++
+ out:
+ 
+ 	return ret;
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -1812,6 +1812,7 @@
+ 		u32 gdm_txgp_cnt[3];
+ 		u32 gdm_rxgp_cnt[3];
+ 		u32 gdm_rxfc_cnt[3];
++		u32 gdm_txpar[3];
+ 		u32 gdm_txfsm[3];
+ 		u32 gdm_rxfsm[3];
+ 		u32 cdma_rxfsm;
