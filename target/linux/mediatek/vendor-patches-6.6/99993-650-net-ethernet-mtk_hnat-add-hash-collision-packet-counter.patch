@@ -1,0 +1,123 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk_hnat: add hash collision packet counter
+
+Add a runtime-toggleable 4-way PPE hash collision packet counter under
+/sys/kernel/debug/hnat/hnat_entry (command 11: 0=disable, 1=clear and
+enable, 2=clear) so operators can diagnose bucket exhaustion (reason
+UN_HIT on way 3) with zero overhead when disabled.
+
+Origin: mtk-openwrt-feeds:a50e2e2c455
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+@@ -1080,6 +1080,8 @@
+ 	struct hnat_foe_nh_meta *nh_meta[MAX_PPE_NUM];
+ 	struct hnat_mib_ppe mib[MAX_PPE_NUM];
+ 	struct mtk_ppe_registry *ppe_owner;
++	atomic64_t hash_collision_cnt[MAX_PPE_NUM];
++	bool hash_collision_en;
+ };
+ 
+ struct extdev_entry {
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
+@@ -326,10 +326,41 @@
+ 	pr_info("              6   <entry_idx>  Show PPE2 specific foe entry info. of assigned <entry_idx>\n");
+ 	pr_info("              7   <entry_idx>  Delete PPE2 specific foe entry of assigned <entry_idx>\n");
+ 	pr_info("                               When entry_idx is -1, clear all entries\n");
++	pr_info("              11      0~2      Hash collision packet counter (0:disable; 1:enable; 2:clear), current=%d\n",
++		READ_ONCE(hnat_priv->hash_collision_en));
+ 
+ 	return 0;
+ }
+ 
++/* op: 0 = disable (keep counts), 1 = clear counts and enable,
++ *     2 = clear counts only (keep current enable state)
++ */
++static int entry_set_hash_collision(int op)
++{
++	int i;
++
++	if (!hnat_priv)
++		return -ENODEV;
++
++	if (op < 0 || op > 2) {
++		pr_info("hash collision: invalid option %d\n", op);
++		return -EINVAL;
++	}
++
++	/* reset all hash collision counters */
++	if (op == 1 || op == 2)
++		for (i = 0; i < MAX_PPE_NUM; i++)
++			atomic64_set(&hnat_priv->hash_collision_cnt[i], 0);
++
++	/* update enable state */
++	if (op == 0 || op == 1)
++		WRITE_ONCE(hnat_priv->hash_collision_en, op != 0);
++
++	pr_info("hash collision packet counter %s\n",
++		READ_ONCE(hnat_priv->hash_collision_en) ? "enabled" : "disabled");
++	return 0;
++}
++
+ int entry_set_state(int state)
+ {
+ 	dbg_entry_state = state;
+@@ -983,6 +1014,7 @@
+ 	[5] = wrapped_ppe1_entry_delete,
+ 	[6] = wrapped_ppe2_entry_detail,
+ 	[7] = wrapped_ppe2_entry_delete,
++	[11] = entry_set_hash_collision,
+ };
+ 
+ static const debugfs_write_func cr_set_func[] = {
+@@ -2089,6 +2121,10 @@
+ 		   "BIND" : dbg_entry_state == 3 ?
+ 		   "FIN" : "Unknown", cnt);
+ 
++	if (READ_ONCE(h->hash_collision_en))
++		seq_printf(m, "Hash collision packet cnt = %lld\n",
++			   (long long)atomic64_read(&h->hash_collision_cnt[ppe_id]));
++
+ 	return 0;
+ }
+ 
+@@ -2139,6 +2175,7 @@
+ 	case 5:
+ 	case 6:
+ 	case 7:
++	case 11:
+ 		p_token = strsep(&p_buf, p_delimiter);
+ 		if (!p_token)
+ 			arg1 = 0;
+@@ -2152,7 +2189,8 @@
+ 		break;
+ 	}
+ 
+-	(*entry_set_func[arg0])(arg1);
++	if (entry_set_func[arg0])
++		(*entry_set_func[arg0])(arg1);
+ 
+ 	return len;
+ }
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -6567,6 +6567,17 @@
+ 			}
+ 		}
+ 		break;
++	case UN_HIT:
++		/* All 4 ways of the bucket are occupied, PPE reports the last way */
++		if (!READ_ONCE(hnat_priv->hash_collision_en) ||
++		    (skb_hnat_entry(skb) & 0x3) != 0x3)
++			break;
++
++		if (fn && !mtk_hnat_accel_type(skb))
++			break;
++
++		atomic64_inc(&hnat_priv->hash_collision_cnt[skb_hnat_ppe(skb)]);
++		break;
+ 	case HIT_BIND_KEEPALIVE_DUP_OLD_HDR:
+ 		/* update hnat count to nf_conntrack by keepalive */
+ 		if (hnat_priv->data->per_flow_accounting && hnat_priv->nf_stat_en) {
