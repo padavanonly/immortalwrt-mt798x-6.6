@@ -1,0 +1,178 @@
+--- a/inc/npu/ser.h
++++ b/inc/npu/ser.h
+@@ -38,5 +38,6 @@
+ 
+ int mtk_npu_ser(struct npu_ser_params *ser_params);
+ int mtk_npu_ser_init(struct platform_device *pdev);
++void mtk_npu_ser_cancel_type(enum npu_ser_type type);
+ int mtk_npu_ser_deinit(struct platform_device *pdev);
+ #endif /* _NPU_SER_H_ */
+--- a/npu-nf_hnat/net-event.c
++++ b/npu-nf_hnat/net-event.c
+@@ -6,12 +6,15 @@
+  */
+ 
+ #include <linux/completion.h>
++#include <linux/jiffies.h>
+ #include <linux/netdevice.h>
+ #include <linux/notifier.h>
++#include <net/net_namespace.h>
+ 
+ #include <mtk_eth_soc.h>
+ #include <mtk_eth_reset.h>
+ 
++#include "npu/netsys.h"
+ #include "npu/ser.h"
+ #include "npu/tunnel.h"
+ #include "npu/trm.h"
+@@ -20,8 +23,24 @@
+ #include "npu-nf_hnat/net-event.h"
+ #include "npu-nf_hnat/tnl-offload.h"
+ 
++#define MTK_NPU_SER_WAIT_TIMEOUT		msecs_to_jiffies(10000)
++
+ static struct completion wait_fe_reset_done;
+ 
++static void mtk_npu_nf_hnat_notify_eth(unsigned long event)
++{
++	struct mtk_eth *eth = mtk_npu_netsys_get_eth();
++	struct net_device *ndev;
++
++	ndev = (eth && eth->netdev[0]) ? eth->netdev[0] : init_net.loopback_dev;
++	if (unlikely(!ndev))
++		return;
++
++	rtnl_lock();
++	call_netdevice_notifiers(event, ndev);
++	rtnl_unlock();
++}
++
+ static void mtk_npu_nf_hnat_netdev_ser_callback(struct npu_ser_params *ser_param)
+ {
+ 	struct net_device *netdev = ser_param->data.net.ndev;
+@@ -36,8 +55,9 @@
+ 	rtnl_unlock();
+ 
+ 	/* wait for FE reset done notification */
+-	/* TODO : if not received FE reset done notification */
+-	wait_for_completion(&wait_fe_reset_done);
++	if (!wait_for_completion_timeout(&wait_fe_reset_done,
++					 MTK_NPU_SER_WAIT_TIMEOUT))
++		NPU_WARN("timeout waiting for FE reset done\n");
+ }
+ 
+ static void mtk_npu_nf_hnat_netdev_ser(struct net_device *dev)
+@@ -72,6 +92,7 @@
+ 		break;
+ 	case MTK_FE_START_RESET:
+ 	case MTK_FE_STOP_TRAFFIC:
++		reinit_completion(&wait_fe_reset_done);
+ 		mtk_npu_nf_hnat_netdev_ser(dev);
+ 		break;
+ 	case MTK_FE_RESET_DONE:
+@@ -93,13 +114,15 @@
+ {
+ 	int ret = 0;
+ 
++	init_completion(&wait_fe_reset_done);
++
+ 	ret = register_netdevice_notifier(&mtk_npu_netdev_notifier);
+ 	if (ret) {
+ 		NPU_NOTICE("NPU register netdev notifier failed: %d\n", ret);
+ 		return ret;
+ 	}
+ 
+-	init_completion(&wait_fe_reset_done);
++	mtk_npu_nf_hnat_notify_eth(MTK_TOPS_ONLINE);
+ 
+ 	return ret;
+ }
+@@ -107,4 +130,7 @@
+ void mtk_npu_nf_hnat_net_event_deinit(void)
+ {
+ 	unregister_netdevice_notifier(&mtk_npu_netdev_notifier);
++	complete_all(&wait_fe_reset_done);
++	mtk_npu_ser_cancel_type(NPU_SER_NETSYS_FE_RST);
++	mtk_npu_nf_hnat_notify_eth(MTK_TOPS_OFFLINE);
+ }
+--- a/ser.c
++++ b/ser.c
+@@ -26,6 +26,9 @@
+ 
+ static inline void __mtk_npu_ser_cmd_clear(void)
+ {
++	if (npu_ser.ser_params.type == NPU_SER_NETSYS_FE_RST &&
++	    npu_ser.ser_params.data.net.ndev)
++		dev_put(npu_ser.ser_params.data.net.ndev);
+ 	memset(&npu_ser.ser_params, 0, sizeof(struct npu_ser_params));
+ 	npu_ser.ser_params.type = __NPU_SER_TYPE_MAX;
+ }
+@@ -82,6 +85,9 @@
+ 		memcpy(&ser_params,
+ 		       &npu_ser.ser_params,
+ 		       sizeof(struct npu_ser_params));
++		if (ser_params.type == NPU_SER_NETSYS_FE_RST &&
++		    ser_params.data.net.ndev)
++			dev_hold(ser_params.data.net.ndev);
+ 
+ 		spin_unlock_irqrestore(&npu_ser.params_lock, flag);
+ 
+@@ -90,6 +96,9 @@
+ 		if (mtk_npu_mcu_reset(&mcmd,
+ 				       mtk_npu_ser_reset_callback,
+ 				       &ser_params)) {
++			if (ser_params.type == NPU_SER_NETSYS_FE_RST &&
++			    ser_params.data.net.ndev)
++				dev_put(ser_params.data.net.ndev);
+ 			NPU_INFO("SER type: %u failed to recover\n",
+ 				  ser_params.type);
+ 			/*
+@@ -101,6 +110,10 @@
+ 			return;
+ 		}
+ 
++		if (ser_params.type == NPU_SER_NETSYS_FE_RST &&
++		    ser_params.data.net.ndev)
++			dev_put(ser_params.data.net.ndev);
++
+ 		NPU_INFO("SER type: %u successfully recovered\n", ser_params.type);
+ 
+ 		spin_lock_irqsave(&npu_ser.params_lock, flag);
+@@ -132,7 +145,13 @@
+ 	    && npu_ser.ser_params.type < ser_params->type)
+ 		goto unlock;
+ 
++	if (npu_ser.ser_params.type != __NPU_SER_TYPE_MAX)
++		__mtk_npu_ser_cmd_clear();
++
+ 	memcpy(&npu_ser.ser_params, ser_params, sizeof(*ser_params));
++	if (npu_ser.ser_params.type == NPU_SER_NETSYS_FE_RST &&
++	    npu_ser.ser_params.data.net.ndev)
++		dev_hold(npu_ser.ser_params.data.net.ndev);
+ 
+ 	schedule_work(&npu_ser.work);
+ 
+@@ -154,7 +173,23 @@
+ 	return 0;
+ }
+ 
++void mtk_npu_ser_cancel_type(enum npu_ser_type type)
++{
++	unsigned long flag;
++
++	spin_lock_irqsave(&npu_ser.params_lock, flag);
++	if (npu_ser.ser_params.type == type)
++		__mtk_npu_ser_cmd_clear();
++	spin_unlock_irqrestore(&npu_ser.params_lock, flag);
++
++	flush_work(&npu_ser.work);
++}
++EXPORT_SYMBOL(mtk_npu_ser_cancel_type);
++
+ int mtk_npu_ser_deinit(struct platform_device *pdev)
+ {
++	cancel_work_sync(&npu_ser.work);
++	mtk_npu_ser_cmd_clear();
++
+ 	return 0;
+ }
