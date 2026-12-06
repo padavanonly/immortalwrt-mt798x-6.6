@@ -1,0 +1,137 @@
+From: MediaTek <developer@mediatek.com>
+Subject: [PATCH] net: l2tp, pptp: add flow_offload_check tunnel types and mtk_pptp_seq_next
+
+Absorbed and adapted from mtk-openwrt-feeds (8c7912f833e, 6ae791d51c4, 7b4fbf606b7; 999-tnl-06,
+logan_common/25.12 999-tnl-90, and 999-tnl-91):
+
+1. Set path->tnl_type = FLOW_OFFLOAD_TNL_L2TP_V2 in l2tp_ppp_flow_offload_check()
+   while preserving Linux 6.6 sock_put(sk) from 999-2742 (never 6.12
+   l2tp_session_put()), and call skb_reset_inner_headers(skb) in l2tp_xmit_core().
+2. Add pptp_flow_offload_check() (with !sk null guard) setting
+   FLOW_OFFLOAD_TNL_PPTP on pptp_chan_ops under CONFIG_NF_FLOW_TABLE.
+3. Export mtk_pptp_seq_next and synchronize PPTP TX sequence numbers in
+   pptp_xmit() via READ_ONCE(mtk_pptp_seq_next).
+
+Signed-off-by: MediaTek <developer@mediatek.com>
+---
+
+--- a/drivers/net/ppp/pptp.c	2026-12-05 23:50:46.092393040 +0800
++++ b/drivers/net/ppp/pptp.c	2026-12-06 23:07:19.523513433 +0800
+@@ -34,6 +34,9 @@
+ #include <net/route.h>
+ #include <net/gre.h>
+ #include <net/pptp.h>
++#if IS_ENABLED(CONFIG_NF_FLOW_TABLE)
++#include <net/netfilter/nf_flow_table.h>
++#endif
+ 
+ #include <linux/uaccess.h>
+ 
+@@ -41,6 +44,9 @@
+ 
+ #define MAX_CALLID 65535
+ 
++int (*mtk_pptp_seq_next)(u16 call_id, u32 *val);
++EXPORT_SYMBOL(mtk_pptp_seq_next);
++
+ static DECLARE_BITMAP(callid_bitmap, MAX_CALLID + 1);
+ static struct pppox_sock __rcu **callid_sock;
+ 
+@@ -146,6 +152,30 @@
+ 	return ip_route_output_flow(net, fl4, sk);
+ }
+ 
++#if IS_ENABLED(CONFIG_NF_FLOW_TABLE)
++static int pptp_flow_offload_check(struct ppp_channel *chan,
++				   struct flow_offload_hw_path *path)
++{
++	struct sock *sk = (struct sock *)chan->private;
++	struct pppox_sock *po;
++
++	if (path->flags & BIT(DEV_PATH_TNL))
++		return -EEXIST;
++
++	if (!sk)
++		return -EINVAL;
++
++	po = pppox_sk(sk);
++	if (sk_pppox(po)->sk_state & PPPOX_DEAD)
++		return -EINVAL;
++
++	path->flags |= BIT(DEV_PATH_TNL);
++	path->tnl_type = FLOW_OFFLOAD_TNL_PPTP;
++
++	return 0;
++}
++#endif /* CONFIG_NF_FLOW_TABLE */
++
+ static int pptp_xmit(struct ppp_channel *chan, struct sk_buff *skb)
+ {
+ 	struct sock *sk = chan->private;
+@@ -158,6 +188,8 @@
+ 	int islcp;
+ 	int len;
+ 	unsigned char *data;
++	int (*seq_next)(u16 call_id, u32 *val);
++	u32 seq_sent_hw;
+ 	__u32 seq_recv;
+ 	struct rtable *rt;
+ 	struct net_device *tdev;
+@@ -220,7 +252,13 @@
+ 	hdr->gre_hd.protocol = GRE_PROTO_PPP;
+ 	hdr->call_id = htons(opt->dst_addr.call_id);
+ 
+-	hdr->seq = htonl(++opt->seq_sent);
++	seq_next = READ_ONCE(mtk_pptp_seq_next);
++	if (seq_next && !seq_next(opt->dst_addr.call_id, &seq_sent_hw)) {
++		opt->seq_sent = seq_sent_hw;
++		hdr->seq = htonl(opt->seq_sent);
++	} else {
++		hdr->seq = htonl(++opt->seq_sent);
++	}
+ 	if (opt->ack_sent != seq_recv)	{
+ 		/* send ack with this message */
+ 		hdr->gre_hd.flags |= GRE_ACK;
+@@ -620,6 +658,9 @@
+ static const struct ppp_channel_ops pptp_chan_ops = {
+ 	.start_xmit = pptp_xmit,
+ 	.ioctl      = pptp_ppp_ioctl,
++#if IS_ENABLED(CONFIG_NF_FLOW_TABLE)
++	.flow_offload_check = pptp_flow_offload_check,
++#endif /* IS_ENABLED(CONFIG_NF_FLOW_TABLE) */
+ };
+ 
+ static struct proto pptp_sk_proto __read_mostly = {
+--- a/include/net/pptp.h	2026-11-23 15:27:08.000000000 +0800
++++ b/include/net/pptp.h	2026-12-06 23:07:19.523620844 +0800
+@@ -23,5 +23,7 @@
+ 	__be32 ack;
+ } __packed;
+ 
++/* symbol exported from linux kernel driver/net/ppp/pptp.c */
++extern int (*mtk_pptp_seq_next)(u16 call_id, u32 *val);
+ 
+ #endif
+--- a/net/l2tp/l2tp_core.c	2026-11-23 15:27:08.000000000 +0800
++++ b/net/l2tp/l2tp_core.c	2026-12-06 23:07:19.522083385 +0800
+@@ -1028,6 +1028,10 @@
+ 	struct inet_sock *inet;
+ 	struct udphdr *uh;
+ 
++#if IS_ENABLED(CONFIG_NF_FLOW_TABLE)
++	skb_reset_inner_headers(skb);
++#endif
++
+ 	if (tunnel->version == L2TP_HDR_VER_2 && !send_seq)
+ 		hdr_len -= 4;
+ 
+--- a/net/l2tp/l2tp_ppp.c	2026-12-06 23:07:19.521420091 +0800
++++ b/net/l2tp/l2tp_ppp.c	2026-12-06 23:07:19.521886264 +0800
+@@ -340,6 +340,7 @@
+ 		return -EINVAL;
+ 
+ 	path->flags |= BIT(DEV_PATH_TNL);
++	path->tnl_type = FLOW_OFFLOAD_TNL_L2TP_V2;
+ 
+ 	sock_put(sk);
+ 

@@ -1,0 +1,88 @@
+From: MediaTek <developer@mediatek.com>
+Subject: [PATCH] net: ppp: add refcounted ppp_netdev_get_sock() for tunnel offload
+
+Absorbed and hardened from mtk-openwrt-feeds (mtk/main
+25.12/files/target/linux/mediatek/patches-6.12/999-tnl-03-mtk-ppp-offload-support.patch):
+
+Export ppp_netdev_get_sock() to obtain the underlying tunnel socket from a
+PPP net_device. Unlike donor 999-tnl-03's unlocked walk of ppp->channels,
+this checks dev->type == ARPHRD_PPP, traverses ppp->channels under
+rcu_read_lock() + list_first_or_null_rcu(), serializes channel lookup under
+spin_lock_bh(&pch->downl), and takes a sock reference with
+refcount_inc_not_zero(&cand->sk_refcnt). Callers receive a held struct sock
+reference and must release it with sock_put(sk) (paired in mtk_npu
+l2tpv2.c/pptp.c patches).
+
+Signed-off-by: MediaTek <developer@mediatek.com>
+---
+
+--- a/drivers/net/ppp/ppp_generic.c	2026-12-05 23:50:46.960376530 +0800
++++ b/drivers/net/ppp/ppp_generic.c	2026-12-06 23:06:48.156873625 +0800
+@@ -53,6 +53,7 @@
+ #include <linux/nsproxy.h>
+ #include <net/net_namespace.h>
+ #include <net/netns/generic.h>
++#include <net/sock.h>
+ 
+ #if IS_ENABLED(CONFIG_NF_FLOW_TABLE)
+ #include <linux/netfilter.h>
+@@ -1915,6 +1916,39 @@
+ 	++ppp->dev->stats.tx_errors;
+ }
+ 
++struct sock *ppp_netdev_get_sock(struct net_device *dev)
++{
++	struct channel *pch;
++	struct ppp *ppp;
++	struct sock *sk = ERR_PTR(-EINVAL);
++
++	if (!dev || dev->type != ARPHRD_PPP)
++		return ERR_PTR(-EINVAL);
++
++	ppp = netdev_priv(dev);
++	if (ppp->flags & SC_MULTILINK)
++		return ERR_PTR(-EPERM);
++
++	rcu_read_lock();
++	pch = list_first_or_null_rcu(&ppp->channels, struct channel, clist);
++	if (!pch)
++		goto out_unlock;
++
++	spin_lock_bh(&pch->downl);
++	if (pch->chan && pch->chan->private) {
++		struct sock *cand = (struct sock *)pch->chan->private;
++
++		if (refcount_inc_not_zero(&cand->sk_refcnt))
++			sk = cand;
++	}
++	spin_unlock_bh(&pch->downl);
++
++out_unlock:
++	rcu_read_unlock();
++	return sk;
++}
++EXPORT_SYMBOL(ppp_netdev_get_sock);
++
+ /*
+  * Try to send the frame in xmit_pending.
+  * The caller should have the xmit path locked.
+--- a/include/linux/ppp_channel.h	2026-12-05 23:50:46.568434797 +0800
++++ b/include/linux/ppp_channel.h	2026-12-06 23:06:48.157520989 +0800
+@@ -23,6 +23,7 @@
+ struct net_device_path;
+ struct net_device_path_ctx;
+ struct ppp_channel;
++struct sock;
+ 
+ struct ppp_channel_ops {
+ 	/* Send a packet (or multilink fragment) on this channel.
+@@ -78,6 +79,9 @@
+ /* Get the device name associated with a channel, or NULL if none */
+ extern char *ppp_dev_name(struct ppp_channel *);
+ 
++/* Get the socket structure of a given ppp netdev (caller holds ref via sock_put) */
++extern struct sock *ppp_netdev_get_sock(struct net_device *dev);
++
+ /*
+  * SMP locking notes:
+  * The channel code must ensure that when it calls ppp_unregister_channel,
