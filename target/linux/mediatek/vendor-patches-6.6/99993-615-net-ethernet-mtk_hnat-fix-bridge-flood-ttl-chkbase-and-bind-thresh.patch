@@ -1,0 +1,294 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk_hnat: fix bridge flood bypass, TTL handling, 6to4 chkbase, and bind threshold
+
+Absorb five core mtk_hnat fixes onto the post-99993-550 vendor tree:
+1. Keepalive clone unsharing (1f00a0353d4): in mtk_hnat_nf_post_routing(),
+   unshare shared/cloned skb headroom with !skb_shared(skb) && !skb_cow_head()
+   before clearing struct hnat_desc so multicast flooding siblings keep
+   their HNAT descriptor.
+2. Bridge unknown-unicast flooding bypass (32de5c8d244): add
+   hnat_bridge_flood_check() in mtk_hnat_br_nf_local_in() to mark FDB-miss
+   unicast frames with skb_hnat_alg(skb) = 1 instead of pinning them in PPE.
+3. Bridge-forward TTL handling (efde37b3d6b): add
+   hnat_is_hw_path_bridging() in ppe_fill_info_blk() so bridged flows keep
+   bfib1.ttl = 0 while routed flows keep bfib1.ttl = 1, and drop the
+   redundant bfib1.ttl = 1 overwrites in skb_to_hnat_info() and
+   mtk_sw_nat_hook_tx() that clobbered LAN-to-WiFi bridged entries.
+4. 6to4/6RD software chkbase calculation (cad3f465b97): in
+   ppe_get_chkbase(), only subtract iph->tos for > MTK_HNAT_V2 hardware so
+   MT7981/MT7986 (MTK_HNAT_V2) matches hardware behavior.
+5. bind_threshold <= 1 support (739b12eefe2): add CFG_PPE_BIND_THRESHOLD and
+   skb_hnat_reason_ready_bind() in hnat.h and wire HIT_UNBIND binding when
+   bind_threshold <= 1 across all binding, 464XLAT, bridge flood, and
+   multitier admission paths.
+
+Origin: mtk-openwrt-feeds:1f00a0353d4, mtk-openwrt-feeds:efde37b3d6b, mtk-openwrt-feeds:32de5c8d244, mtk-openwrt-feeds:739b12eefe2, mtk-openwrt-feeds:cad3f465b97
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+@@ -906,6 +906,11 @@
+ #define MAX_PPE_NUM		1
+ #endif
+ #define CFG_PPE_NUM		(hnat_priv->ppe_num)
++#define CFG_PPE_BIND_THRESHOLD	(hnat_priv->bind_threshold)
++#define skb_hnat_reason_ready_bind(skb)						\
++	(skb_hnat_reason(skb) == HIT_UNBIND_RATE_REACH ||			\
++	 (hnat_priv && CFG_PPE_BIND_THRESHOLD <= 1 &&				\
++	  skb_hnat_reason(skb) == HIT_UNBIND))
+ /* If the user wants to set skb->mark to prevent hardware acceleration
+  * for the packet flow.
+  */
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -13,6 +13,7 @@
+ 
+ #include <linux/netfilter_bridge.h>
+ #include <linux/netfilter_ipv6.h>
++#include <linux/if_bridge.h>
+ #include <linux/of.h>
+ #include <net/arp.h>
+ #include <net/neighbour.h>
+@@ -2472,8 +2473,7 @@
+ 		return;
+ 
+ 	foe = &hnat_priv->foe_table_cpu[ppe_id][entry_idx];
+-	if (foe->bfib1.state != BIND &&
+-	    skb_hnat_reason(skb) == HIT_UNBIND_RATE_REACH)
++	if (foe->bfib1.state != BIND && skb_hnat_reason_ready_bind(skb))
+ 		memcpy(&headroom[skb_hnat_entry(skb)], skb->head,
+ 		       sizeof(struct hnat_desc));
+ 
+@@ -2954,6 +2954,56 @@
+ 	return NF_DROP;
+ }
+ 
++/* Don't bind unknown-unicast (FDB miss) flows to the PPE — that would
++ * pin them to one egress port and break bridge MAC learning.
++ */
++static int hnat_bridge_flood_check(struct sk_buff *skb,
++				   const struct net_device *in)
++{
++	struct flow_offload_hw_path hw_path = {};
++	struct net_device *br_dev;
++	u16 vid = 0;
++
++	if (!in || !netif_is_bridge_port(in))
++		return 0;
++
++	if (skb_hnat_alg(skb) || !skb_hnat_reason_ready_bind(skb))
++		return 0;
++
++	if (!skb_mac_header_was_set(skb) ||
++	    !is_unicast_ether_addr(eth_hdr(skb)->h_dest))
++		return 0;
++
++	br_dev = netdev_master_upper_dev_get_rcu((struct net_device *)in);
++	if (!br_dev || !br_dev->netdev_ops ||
++	    !br_dev->netdev_ops->ndo_flow_offload_check)
++		return 0;
++
++	if (br_vlan_enabled(br_dev)) {
++		if (skb_vlan_tag_present(skb))
++			vid = skb_vlan_tag_get_id(skb);
++		else
++			br_vlan_get_pvid_rcu(in, &vid);
++	}
++
++	hw_path.dev = br_dev;
++	hw_path.vlan_id = vid;
++	hw_path.flags |= BIT(DEV_PATH_ETHERNET);
++	ether_addr_copy(hw_path.eth_dest, eth_hdr(skb)->h_dest);
++
++	if (br_dev->netdev_ops->ndo_flow_offload_check(&hw_path) < 0) {
++		skb_hnat_alg(skb) = 1;
++
++		if (debug_level >= 7)
++			printk_ratelimited(KERN_WARNING
++					   "Bypass HNAT offload for %pM due to flooding check\n",
++					   eth_hdr(skb)->h_dest);
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
+ static unsigned int
+ mtk_hnat_br_nf_local_in(void *priv, struct sk_buff *skb,
+ 			const struct nf_hook_state *state)
+@@ -3004,6 +3054,9 @@
+ 		}
+ 	}
+ 
++	if (hnat_bridge_flood_check(skb, state->in) < 0)
++		return NF_ACCEPT;
++
+ 	pre_routing_print(skb, state->in, state->out, __func__);
+ 
+ 	if (unlikely(debug_level >= 7)) {
+@@ -3289,14 +3342,20 @@
+ 	u16 org_chksum = ntohs(iph->check);
+ 	u16 org_tot_len = ntohs(iph->tot_len);
+ 	u16 org_id = ntohs(iph->id);
+-	u16 chksum_tmp, tot_len_tmp, id_tmp;
++	u8 org_dscp_ecn = iph->tos;
++	u16 chksum_tmp, tot_len_tmp, id_tmp, dscp_ecn_tmp;
+ 	u32 tmp = 0;
+ 	u16 chksum_base = 0;
+ 
+ 	chksum_tmp = ~(org_chksum);
+ 	tot_len_tmp = ~(org_tot_len);
+ 	id_tmp = ~(org_id);
+-	tmp = chksum_tmp + tot_len_tmp + id_tmp;
++	if (hnat_priv->data->version > MTK_HNAT_V2) {
++		dscp_ecn_tmp = ~(org_dscp_ecn);
++		tmp = chksum_tmp + tot_len_tmp + id_tmp + dscp_ecn_tmp;
++	} else {
++		tmp = chksum_tmp + tot_len_tmp + id_tmp;
++	}
+ 	tmp = ((tmp >> 16) & 0x7) + (tmp & 0xFFFF);
+ 	tmp = ((tmp >> 16) & 0x7) + (tmp & 0xFFFF);
+ 	chksum_base = tmp & 0xFFFF;
+@@ -3333,6 +3392,29 @@
+ 	}
+ }
+ 
++static bool hnat_is_hw_path_bridging(struct flow_offload_hw_path *hw_path)
++{
++	struct net_device *dev = hw_path->virt_dev;
++	struct net_device *br_dev;
++	bool ret = false;
++
++	/* Only check for devices that are bridge slave ports */
++	if (dev && netif_is_bridge_port(dev)) {
++		rcu_read_lock_bh();
++		/* Verify the upper device is indeed a bridge master */
++		br_dev = netdev_master_upper_dev_get_rcu(dev);
++		if (br_dev && netif_is_bridge_master(br_dev)) {
++			/* Not from the bridge master nor the port itself -> bridged frame */
++			if (!ether_addr_equal(hw_path->eth_src, br_dev->dev_addr) &&
++			    !ether_addr_equal(hw_path->eth_src, dev->dev_addr))
++				ret = true;
++		}
++		rcu_read_unlock_bh();
++	}
++
++	return ret;
++}
++
+ static void ppe_fill_info_blk(struct ethhdr *eth, struct foe_entry *entry,
+ 			      struct flow_offload_hw_path *hw_path)
+ {
+@@ -3340,6 +3422,8 @@
+ 	entry->bfib1.vlan_layer += (hw_path->flags & BIT(DEV_PATH_VLAN)) ? 1 : 0;
+ 	entry->bfib1.vpm = (entry->bfib1.vlan_layer) ? 1 : 0;
+ 	entry->bfib1.cah = 1;
++	/* TTL should not be decremented in bridge layer forward */
++	entry->bfib1.ttl = hnat_is_hw_path_bridging(hw_path) ? 0 : 1;
+ 	entry->bfib1.time_stamp = (hnat_priv->data->version == MTK_HNAT_V2 ||
+ 				   hnat_priv->data->version == MTK_HNAT_V3) ?
+ 		readl(hnat_priv->fe_base + 0x0010) & (0xFF) :
+@@ -4877,7 +4961,6 @@
+ 					 skb_hnat_entry(skb), &guard))
+ 			return 0;
+ 
+-		entry.bfib1.ttl = 1;
+ 		entry.bfib1.state = BIND;
+ 	} else {
+ 		if (IS_IPV4_GRP(foe))
+@@ -4911,7 +4994,7 @@
+ 	struct nf_conn *ct;
+ 
+ 	if (!IS_SPACE_AVAILABLE_HEAD(skb) || !is_magic_tag_valid(skb) ||
+-	    skb_hnat_reason(skb) != HIT_UNBIND_RATE_REACH)
++	    !skb_hnat_reason_ready_bind(skb))
+ 		return;
+ 
+ 	ct = nf_ct_get(skb, &ctinfo);
+@@ -4960,7 +5043,7 @@
+ 	if (entry.bfib1.state == BIND)
+ 		return NF_ACCEPT;
+ 
+-	if (skb_hnat_reason(skb) != HIT_UNBIND_RATE_REACH)
++	if (!skb_hnat_reason_ready_bind(skb))
+ 		return NF_ACCEPT;
+ 
+ 	if (!is_hnat_pre_filled(&entry))
+@@ -5243,7 +5326,6 @@
+ 		return NF_ACCEPT;
+ 	}
+ 
+-	entry.bfib1.ttl = 1;
+ 	entry.bfib1.state = BIND;
+ 	if (IS_IPV4_GRP(&entry))
+ 		entry.ipv4_hnapt.act_dp &= ~UDF_HNAT_PRE_FILLED;
+@@ -5964,7 +6046,8 @@
+ 	    !hnat_priv->foe_table_cpu[ppe_id])
+ 		return MTK_464XLAT_SOFTWARE;
+ 
+-	if (desc.crsn != HIT_UNBIND_RATE_REACH)
++	if (desc.crsn != HIT_UNBIND_RATE_REACH &&
++	    !(CFG_PPE_BIND_THRESHOLD <= 1 && desc.crsn == HIT_UNBIND))
+ 		return MTK_464XLAT_DEFERRED;
+ 
+ 	foe = &hnat_priv->foe_table_cpu[ppe_id][hash];
+@@ -6120,6 +6203,10 @@
+ 		hnat_dpi_observe_skb(skb);
+ 
+ 	switch (skb_hnat_reason(skb)) {
++	case HIT_UNBIND:
++		if (!skb_hnat_reason_ready_bind(skb))
++			break;
++		fallthrough;
+ 	case HIT_UNBIND_RATE_REACH:
+ 		if (entry_hnat_is_bound(entry)) {
+ 			hnat_multitier_on_post_routing_skip(skb);
+@@ -6234,7 +6321,9 @@
+ 			entry->ipv4_hnapt.m_timestamp = foe_timestamp(hnat_priv);
+ 
+ 		if (entry_hnat_is_bound(entry)) {
+-			memset(skb_hnat_info(skb), 0, sizeof(struct hnat_desc));
++			/* unshare if head cloned so sibling clones keep their hnat info */
++			if (!skb_shared(skb) && !skb_cow_head(skb, 0))
++				memset(skb_hnat_info(skb), 0, sizeof(struct hnat_desc));
+ 
+ 			return -1;
+ 		}
+@@ -6282,7 +6371,7 @@
+ 		return NF_ACCEPT;
+ 
+ 	entry = &hnat_priv->foe_table_cpu[skb_hnat_ppe(skb)][skb_hnat_entry(skb)];
+-	if (skb_hnat_reason(skb) == HIT_UNBIND_RATE_REACH) {
++	if (skb_hnat_reason_ready_bind(skb)) {
+ 		if (ip6h->nexthdr == NEXTHDR_IPIP) {
+ 			/* Map-E LAN->WAN: need to record orig info before fn. */
+ 			if (mape_toggle) {
+@@ -6800,6 +6889,10 @@
+ 		case HIT_BIND_MULTICAST_TO_CPU:
+ 		case HIT_BIND_MULTICAST_TO_GMAC_CPU:
+ 			return true;
++		case HIT_UNBIND:
++			if (!skb_hnat_reason_ready_bind(skb))
++				break;
++			fallthrough;
+ 		case HIT_UNBIND_RATE_REACH:
+ 			if (hook_toggle && hnat_priv &&
+ 			    READ_ONCE(hnat_priv->fe_base) &&
+@@ -6862,7 +6955,7 @@
+ 
+ 	if (nf_flow_multitier_ppe_over_watermark()) {
+ 		if (!(IS_SPACE_AVAILABLE_HEAD(skb) && is_magic_tag_valid(skb) &&
+-		      skb_hnat_reason(skb) == HIT_UNBIND_RATE_REACH))
++		      skb_hnat_reason_ready_bind(skb)))
+ 			nf_flow_multitier_inc_watermark_defer();
+ 		return false;
+ 	}
+@@ -6912,7 +7005,7 @@
+ 			if (skb_hnat_reason(skb) == UN_HIT &&
+ 			    entry_hnat_is_bound(entry))
+ 				return false;
+-			if (skb_hnat_reason(skb) == HIT_UNBIND_RATE_REACH)
++			if (skb_hnat_reason_ready_bind(skb))
+ 				return false;
+ 			return true;
+ 		}

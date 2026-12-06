@@ -1,0 +1,95 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk_hnat: fix GMAC PPE forwarding and br_netfilter post-routing
+
+Absorb two upstream mtk_hnat forwarding fixes:
+1. set_gmac_ppe_fwd() enable path: replace cr_set_bits() with
+   cr_set_field(..., GDM_ALL_FRC_MASK, ...) so non-PPE destination bits are
+   cleared before programming the target PPE port.
+2. Bridge netfilter post-routing hooks: when
+   bridge-nf-call-iptables/ip6tables is enabled on bridged frames
+   (nf_bridge_info_exists(skb)), defer PPE binding from br_nf_local_out()
+   until ipv4/ipv6_nf_post_routing() runs after iptables POSTROUTING chains,
+   using skb->dev when br_nf_post_routing rewrites state->out to the bridge
+   master.
+
+Origin: mtk-openwrt-feeds:2a7bd6ebc81, mtk-openwrt-feeds:a0affa2f059
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+@@ -409,13 +409,16 @@
+ 	if (enable) {
+ #if defined(CONFIG_MEDIATEK_NETSYS_V2) || defined(CONFIG_MEDIATEK_NETSYS_V3)
+ 		if (CFG_PPE_NUM >= 3 && id == NR_GMAC3_PORT)
+-			cr_set_bits(reg, BITS_GDM_ALL_FRC_P_PPE2);
++			cr_set_field(reg, GDM_ALL_FRC_MASK,
++				     BITS_GDM_ALL_FRC_P_PPE2);
+ 		else if (CFG_PPE_NUM >= 2 && id == NR_GMAC2_PORT)
+-			cr_set_bits(reg, BITS_GDM_ALL_FRC_P_PPE1);
++			cr_set_field(reg, GDM_ALL_FRC_MASK,
++				     BITS_GDM_ALL_FRC_P_PPE1);
+ 		else
+-			cr_set_bits(reg, BITS_GDM_ALL_FRC_P_PPE);
++			cr_set_field(reg, GDM_ALL_FRC_MASK,
++				     BITS_GDM_ALL_FRC_P_PPE);
+ #else
+-		cr_set_bits(reg, BITS_GDM_ALL_FRC_P_PPE);
++		cr_set_field(reg, GDM_ALL_FRC_MASK, BITS_GDM_ALL_FRC_P_PPE);
+ #endif
+ 		return;
+ 	}
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -6345,9 +6345,17 @@
+ 
+ 	post_routing_print(skb, state->in, state->out, __func__);
+ 
+-	if (!mtk_hnat_nf_post_routing(skb, state->out, hnat_ipv6_get_nexthop,
+-				      __func__))
+-		return NF_ACCEPT;
++	/* if bridge-nf-call-iptables is enabled and the skb is forwarded in bridge-layer,
++	 * state->out would be changed to bridge dev in br_nf_post_routing.
++	 */
++	if (netif_is_bridge_master(state->out) && (state->out != skb->dev)) {
++		if (!mtk_hnat_nf_post_routing(skb, skb->dev, 0, __func__))
++			return NF_ACCEPT;
++	} else {
++		if (!mtk_hnat_nf_post_routing(skb, state->out,
++					      hnat_ipv6_get_nexthop, __func__))
++			return NF_ACCEPT;
++	}
+ 
+ drop:
+ 	if (skb)
+@@ -6371,9 +6379,17 @@
+ 
+ 	post_routing_print(skb, state->in, state->out, __func__);
+ 
+-	if (!mtk_hnat_nf_post_routing(skb, state->out, hnat_ipv4_get_nexthop,
+-				      __func__))
+-		return NF_ACCEPT;
++	/* if bridge-nf-call-iptables is enabled and the skb is forwarded in bridge-layer,
++	 * state->out would be changed to bridge dev in br_nf_post_routing.
++	 */
++	if (netif_is_bridge_master(state->out) && (state->out != skb->dev)) {
++		if (!mtk_hnat_nf_post_routing(skb, skb->dev, 0, __func__))
++			return NF_ACCEPT;
++	} else {
++		if (!mtk_hnat_nf_post_routing(skb, state->out,
++					      hnat_ipv4_get_nexthop, __func__))
++			return NF_ACCEPT;
++	}
+ 
+ drop:
+ 	if (skb)
+@@ -6484,6 +6500,10 @@
+ 
+ 	post_routing_print(skb, state->in, state->out, __func__);
+ 
++	/* process it in ipv4/ipv6 post-routing hook if enabled bridge-nf-call-iptables */
++	if (nf_bridge_info_exists(skb))
++		return NF_ACCEPT;
++
+ 	if (!mtk_hnat_nf_post_routing(skb, state->out, 0, __func__))
+ 		return NF_ACCEPT;
+ 
