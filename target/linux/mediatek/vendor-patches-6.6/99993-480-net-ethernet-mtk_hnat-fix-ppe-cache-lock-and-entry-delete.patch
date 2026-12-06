@@ -1,0 +1,815 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk_hnat: fix PPE cache line lock, quiesce wait, entry deletion, and hook toggle cleanup
+
+Consolidate upstream mtk-openwrt-feeds P0 fixes:
+- Keep hnat_get_wdma_{tx,rx}_port and hnat_set_wdma_pse_port_state intact when
+  hook_toggle disables hooks; only clear them on error/detach/remove.
+- Add __hnat_write_cache_line(), __hnat_cache_clr(), hnat_cache_clr(), and
+  __hnat_cache_ebl() with PPE_FLOW_CFG learning quiesce, udelay(100), 3x
+  PPE_CAH_DBG CAH_DBG_BUSY polling, preserved cache line 0 lock (0x7FFF V2/V3,
+  0x3FFF V1), bounded cache control timeout (10 ms), and IRQ-safe cah_lock.
+- Init per-PPE cache in hnat_hw_init() after PPE_FLOW_CFG and disable per-PPE
+  cache before FOE entry invalidation in hnat_stop_locked().
+- Introduce __entry_delete() and clear PPE cache once per PPE outside entry_lock
+  across entry_delete_by_mac(), hnat_disable_hook(), entry_delete(),
+  foe_clear_{ethdev_bind_entries,all_bind_entries,entry,crypto_entry}(), and
+  hnat_multitier_roam_flush(), plus ext-dev-down/MTU/DSCP hnat_cache_clr() paths.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+@@ -13,6 +13,7 @@
+  */
+ 
+ #include <linux/atomic.h>
++#include <linux/bitfield.h>
+ #include <linux/device.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/delay.h>
+@@ -93,24 +94,185 @@
+ 			     SMA, SMA_FWD_CPU_BUILD_ENTRY);
+ }
+ 
+-void hnat_cache_ebl(int enable)
++static int is_cah_ctrl_request_done(u32 ppe_id)
++{
++	int count = 1000;
++
++	if (!hnat_priv || ppe_id >= CFG_PPE_NUM || !hnat_priv->ppe_base[ppe_id])
++		return 0;
++
++	do {
++		if ((readl(hnat_priv->ppe_base[ppe_id] + PPE_CAH_CTRL) & CAH_REQ) == 0)
++			return 1;
++		udelay(10);
++	} while (--count);
++
++	return 0;
++}
++
++static void __hnat_write_cache_line(u32 ppe_id, u32 line, u32 tag, u32 state, u32 *data)
+ {
+-	unsigned long flags;
+ 	int i;
+ 
+-	if (!hnat_priv)
++	if (!hnat_priv || ppe_id >= CFG_PPE_NUM || line >= MAX_PPE_CACHE_NUM ||
++	    !hnat_priv->ppe_base[ppe_id]) {
++		pr_warn("%s: invalid ppe_id or line %d_%d\n", __func__, ppe_id, line);
+ 		return;
++	}
+ 
+-	spin_lock_irqsave(&hnat_priv->cah_lock, flags);
+-	for (i = 0; i < CFG_PPE_NUM; i++) {
+-		if (!hnat_priv->ppe_base[i])
+-			continue;
+-		cr_set_field(hnat_priv->ppe_base[i] + PPE_CAH_CTRL, CAH_X_MODE, 1);
+-		cr_set_field(hnat_priv->ppe_base[i] + PPE_CAH_CTRL, CAH_X_MODE, 0);
+-		cr_set_field(hnat_priv->ppe_base[i] + PPE_CAH_CTRL, CAH_EN, enable);
++	if (state > 3) {
++		pr_warn("%s: invalid cache line state %d\n", __func__, state);
++		return;
+ 	}
++
++	if (data == NULL)
++		goto skip_data_write;
++
++	/* write data field of the cache line */
++	for (i = 0; i < sizeof(struct foe_entry) / 4; i++) {
++		cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_LINE_RW, LINE_RW, line);
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++		cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_LINE_RW, OFFSET_RW, i / 4);
++		cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_CTRL, CAH_DATA_SEL, i % 4);
++#else
++		cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_LINE_RW, OFFSET_RW, i);
++#endif
++		writel(data[i], hnat_priv->ppe_base[ppe_id] + PPE_CAH_WDATA);
++		/* software access cache command = write */
++		cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_CTRL, CAH_CMD, 3);
++		/* trigger software access cache request */
++		cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_CTRL, CAH_REQ, 1);
++		if (!is_cah_ctrl_request_done(ppe_id))
++			pr_warn("%s write data timeout in line %d_%d\n",
++				__func__, ppe_id, line);
++	}
++
++skip_data_write:
++	/* write tag field of the cache line */
++	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_LINE_RW, LINE_RW, line);
++	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_LINE_RW, OFFSET_RW, 0x1F);
++	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_CTRL, CAH_DATA_SEL, 0);
++	writel((state << 16) | tag, hnat_priv->ppe_base[ppe_id] + PPE_CAH_WDATA);
++	/* software access cache command = write */
++	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_CTRL, CAH_CMD, 3);
++	/* trigger software access cache request */
++	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_CTRL, CAH_REQ, 1);
++	if (!is_cah_ctrl_request_done(ppe_id))
++		pr_warn("%s write tag timeout in line %d_%d\n",
++			__func__, ppe_id, line);
++}
++
++void __hnat_cache_clr(u32 ppe_id)
++{
++	static const u32 mask = BIT_ALERT_TCP_FIN_RST_SYN |
++				BIT_MD_TOAP_BYP_CRSN0 |
++				BIT_MD_TOAP_BYP_CRSN1 |
++				BIT_MD_TOAP_BYP_CRSN2 |
++				BIT_IP_PROT_CHK_BLIST |
++				BIT_IPV4_NAT_FRAG_EN |
++				BIT_IPV4_HASH_GREK |
++				BIT_IPV6_HASH_GREK |
++				BIT_CS0_RM_ALL_IP6_IP_EN |
++				BIT_L2_HASH_ETH |
++				BIT_L2_HASH_VID;
++	u32 cah_en, flow_cfg, scan_mode;
++	u32 i, idle, retry;
++
++	if (!hnat_priv || ppe_id >= CFG_PPE_NUM || !hnat_priv->ppe_base[ppe_id])
++		return;
++
++	/* disable table learning */
++	flow_cfg = readl(hnat_priv->ppe_base[ppe_id] + PPE_FLOW_CFG);
++	writel(flow_cfg & mask, hnat_priv->ppe_base[ppe_id] + PPE_FLOW_CFG);
++	/* wait PPE return to idle */
++	udelay(100);
++
++	for (retry = 0; retry < 10; retry++) {
++		for (i = 0, idle = 0; i < 3; i++) {
++			if ((readl(hnat_priv->ppe_base[ppe_id] + PPE_CAH_DBG) & CAH_DBG_BUSY) == 0)
++				idle++;
++		}
++
++		if (idle >= 3)
++			break;
++
++		udelay(10);
++	}
++
++	if (retry >= 10) {
++		pr_info("%s: ppe cache idle check timeout!\n", __func__);
++		goto out;
++	}
++
++	/* disable scan mode */
++	scan_mode = FIELD_GET(SCAN_MODE, readl(hnat_priv->ppe_base[ppe_id] + PPE_TB_CFG));
++	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_TB_CFG, SCAN_MODE, 0);
++	/* disable cache */
++	cah_en = readl(hnat_priv->ppe_base[ppe_id] + PPE_CAH_CTRL) & CAH_EN;
++	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_CTRL, CAH_EN, 0);
++
++	/* invalidate PPE cache lines */
++	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_CTRL, CAH_X_MODE, 1);
++	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_CTRL, CAH_X_MODE, 0);
++
++	/* lock the preserved cache line */
++	if (hnat_priv->data->version >= MTK_HNAT_V2)
++		__hnat_write_cache_line(ppe_id, 0, 0x7FFF, 3, NULL);
++	else
++		__hnat_write_cache_line(ppe_id, 0, 0x3FFF, 3, NULL);
++
++	/* restore cache enable */
++	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_CTRL, CAH_EN, cah_en);
++	/* restore scan mode */
++	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_TB_CFG, SCAN_MODE, scan_mode);
++out:
++	/* restore table learning */
++	writel(flow_cfg, hnat_priv->ppe_base[ppe_id] + PPE_FLOW_CFG);
++}
++
++void hnat_cache_clr(u32 ppe_id)
++{
++	unsigned long flags;
++
++	if (!hnat_priv || ppe_id >= CFG_PPE_NUM || !hnat_priv->ppe_base[ppe_id])
++		return;
++
++	spin_lock_irqsave(&hnat_priv->cah_lock, flags);
++	__hnat_cache_clr(ppe_id);
++	spin_unlock_irqrestore(&hnat_priv->cah_lock, flags);
++
++	if (debug_level >= 2)
++		pr_info("%s: Clear cache of PPE%d\n", __func__, ppe_id);
++}
++EXPORT_SYMBOL(hnat_cache_clr);
++
++void __hnat_cache_ebl(u32 ppe_id, int enable)
++{
++	unsigned long flags;
++
++	if (!hnat_priv || ppe_id >= CFG_PPE_NUM || !hnat_priv->ppe_base[ppe_id])
++		return;
++
++	spin_lock_irqsave(&hnat_priv->cah_lock, flags);
++	if (enable)
++		__hnat_cache_clr(ppe_id);
++	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_CTRL, CAH_EN, enable);
+ 	spin_unlock_irqrestore(&hnat_priv->cah_lock, flags);
+ }
++
++void hnat_cache_ebl(int enable)
++{
++	int i;
++
++	if (!hnat_priv)
++		return;
++
++	for (i = 0; i < CFG_PPE_NUM; i++)
++		__hnat_cache_ebl(i, enable);
++
++	if (debug_level >= 2)
++		pr_info("%s: %s cache of all PPE\n", __func__, (enable) ? "Enable" : "Disable");
++}
+ EXPORT_SYMBOL(hnat_cache_ebl);
+ 
+ static void hnat_reset_timestamp(struct timer_list *t)
+@@ -283,7 +445,7 @@
+ int entry_delete_by_mac(u8 *mac)
+ {
+ 	struct foe_entry *entry = NULL;
+-	int index, i, ret = 0;
++	int index, i, cnt, ret = 0;
+ 
+ 	if (!mac || !hnat_priv) {
+ 		if (debug_level >= 2)
+@@ -295,20 +457,26 @@
+ 		entry = hnat_priv->foe_table_cpu[i];
+ 		if (!entry)
+ 			continue;
++		cnt = 0;
++		spin_lock_bh(&hnat_priv->entry_lock);
+ 		for (index = 0; index < hnat_priv->foe_etry_num;
+ 		     entry++, index++) {
+-			if(entry->bfib1.state == BIND && entry_mac_cmp(entry, mac)) {
+-				memset(entry, 0, sizeof(*entry));
+-				hnat_cache_ebl(1);
++			if (entry->bfib1.state == BIND && entry_mac_cmp(entry, mac)) {
++				__entry_delete(entry);
+ 				if (debug_level >= 2)
+-					pr_info("delete entry idx = %d\n", index);
+-				ret++;
++					pr_info("[%s]: delete entry idx = %d_%d\n",
++						__func__, i, index);
++				cnt++;
+ 			}
+ 		}
++		spin_unlock_bh(&hnat_priv->entry_lock);
++		if (cnt > 0)
++			hnat_cache_clr(i);
++		ret += cnt;
+ 	}
+ 
+-	if(!ret && debug_level >= 2)
+-		pr_info("entry not found\n");
++	if (!ret && debug_level >= 2)
++		pr_info("%s: entry not found\n", __func__);
+ 
+ 	return ret;
+ }
+@@ -562,9 +730,6 @@
+ 	/* set ip proto */
+ 	writel(0xFFFFFFFF, hnat_priv->ppe_base[ppe_id] + PPE_IP_PROT_CHK);
+ 
+-	/* setup caching */
+-	hnat_cache_ebl(1);
+-
+ 	/* enable FOE */
+ 	cr_set_bits(hnat_priv->ppe_base[ppe_id] + PPE_FLOW_CFG,
+ 		    BIT_IPV4_NAT_EN | BIT_IPV4_NAPT_EN |
+@@ -632,6 +797,9 @@
+ 	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_GLO_CFG, MCAST_TB_EN,
+ 		     hnat_priv->data->mcast ? 1 : 0);
+ 
++	/* setup caching */
++	__hnat_cache_ebl(ppe_id, 1);
++
+ 	if (hnat_priv->data->version == MTK_HNAT_V2 ||
+ 	    hnat_priv->data->version == MTK_HNAT_V3) {
+ 		writel(0xcb777, hnat_priv->ppe_base[ppe_id] + PPE_DFT_CPORT1);
+@@ -1174,20 +1342,19 @@
+ 		spin_unlock_irqrestore(&h->mib[ppe_id].lock, flags);
+ 	}
+ 
++	/* Disable caching before invalidating FOE entries */
++	__hnat_cache_ebl(ppe_id, 0);
++
+ 	/* Invalidate all FOE entries */
+ 	if (h->foe_table_cpu[ppe_id]) {
+ 		entry = h->foe_table_cpu[ppe_id];
+ 		end = h->foe_table_cpu[ppe_id] + h->foe_etry_num;
+ 		while (entry < end) {
+-			entry->bfib1.state = INVALID;
++			__entry_delete(entry);
+ 			entry++;
+ 		}
+-		dma_wmb();
+ 	}
+ 
+-	/* Disable caching */
+-	hnat_cache_ebl(0);
+-
+ 	/* Disable PPE and clear scan mode / keep-alive */
+ 	cr_set_field(h->ppe_base[ppe_id] + PPE_GLO_CFG, PPE_EN, 0);
+ 	cr_set_field(h->ppe_base[ppe_id] + PPE_TB_CFG, SCAN_MODE, 0);
+@@ -1198,7 +1365,7 @@
+ 		    BIT_IPV4_NAPT_EN | BIT_IPV4_NAT_EN | BIT_IPV4_NAT_FRAG_EN |
+ 		    BIT_IPV6_HASH_GREK | BIT_IPV4_DSL_EN |
+ 		    BIT_IPV6_6RD_EN | BIT_IPV6_3T_ROUTE_EN |
+-		    BIT_IPV6_5T_ROUTE_EN | BIT_FUC_FOE | BIT_FMC_FOE);
++		    BIT_IPV6_5T_ROUTE_EN | BIT_MD_TOAP_BYP_CRSN1 | BIT_MD_TOAP_BYP_CRSN0);
+ 
+ 	if (h->data->version == MTK_HNAT_V2 ||
+ 	    h->data->version == MTK_HNAT_V3)
+@@ -1371,16 +1538,18 @@
+ 	.notifier_call = nf_hnat_netevent_handler,
+ };
+ 
+-static void hnat_clear_ext_hooks(void)
++static void hnat_clear_ext_hooks(bool clear_wdma_api)
+ {
+ 	ra_sw_nat_hook_tx = NULL;
+ 	ra_sw_nat_hook_rx = NULL;
+ 	ppe_dev_register_hook = NULL;
+ 	ppe_dev_unregister_hook = NULL;
+ 	ra_sw_nat_clear_bind_entries = NULL;
+-	hnat_get_wdma_tx_port = NULL;
+-	hnat_get_wdma_rx_port = NULL;
+-	hnat_set_wdma_pse_port_state = NULL;
++	if (clear_wdma_api) {
++		hnat_get_wdma_tx_port = NULL;
++		hnat_get_wdma_rx_port = NULL;
++		hnat_set_wdma_pse_port_state = NULL;
++	}
+ 	ppe_del_entry_by_mac = NULL;
+ #if defined(CONFIG_MEDIATEK_NETSYS_V3)
+ 	mtk_eth_hnat_unregister_hqos_ext_rx();
+@@ -1408,7 +1577,7 @@
+ 
+ 	err = hnat_register_nf_hooks();
+ 	if (err) {
+-		hnat_clear_ext_hooks();
++		hnat_clear_ext_hooks(false);
+ 		hook_toggle = 0;
+ 		return err;
+ 	}
+@@ -1447,28 +1616,30 @@
+ 
+ int hnat_disable_hook(void)
+ {
+-	int i, hash_index;
++	int i, hash_index, cnt;
+ 	struct foe_entry *entry;
+ 
+-	hnat_clear_ext_hooks();
++	hnat_clear_ext_hooks(false);
+ 	hnat_unregister_nf_hooks();
+ 
+ 	for (i = 0; i < CFG_PPE_NUM; i++) {
+ 		cr_set_field(hnat_priv->ppe_base[i] + PPE_TB_CFG,
+ 			     SMA, SMA_ONLY_FWD_CPU);
+ 
++		cnt = 0;
++		spin_lock_bh(&hnat_priv->entry_lock);
+ 		for (hash_index = 0; hash_index < hnat_priv->foe_etry_num; hash_index++) {
+ 			entry = hnat_priv->foe_table_cpu[i] + hash_index;
+ 			if (entry->bfib1.state == BIND) {
+-				entry->ipv4_hnapt.udib1.state = INVALID;
+-				entry->ipv4_hnapt.udib1.time_stamp =
+-					readl((hnat_priv->fe_base + 0x0010)) & 0xFF;
++				__entry_delete(entry);
++				cnt++;
+ 			}
+ 		}
+-	}
++		spin_unlock_bh(&hnat_priv->entry_lock);
+ 
+-	/* clear HWNAT cache */
+-	hnat_cache_ebl(1);
++		if (cnt > 0)
++			hnat_cache_clr(i);
++	}
+ 
+ 	WRITE_ONCE(hook_toggle, 0);
+ 	del_timer_sync(&hnat_priv->hnat_sma_build_entry_timer);
+@@ -1886,7 +2057,7 @@
+ 	hnat_deinit_debugfs(hnat_priv);
+ 	hnat_release_netdev();
+ err_priv:
+-	hnat_clear_ext_hooks();
++	hnat_clear_ext_hooks(true);
+ 	hook_toggle = 0;
+ 	hnat_priv = NULL;
+ 	return err;
+@@ -1894,7 +2065,7 @@
+ 
+ static void hnat_detach_hooks(void)
+ {
+-	hnat_clear_ext_hooks();
++	hnat_clear_ext_hooks(true);
+ 	hnat_unregister_nf_hooks();
+ 	hook_toggle = 0;
+ 	synchronize_net();
+@@ -1931,7 +2102,7 @@
+ 	}
+ 
+ 	hnat_release_netdev();
+-	hnat_clear_ext_hooks();
++	hnat_clear_ext_hooks(true);
+ 	spin_lock_bh(&hnat_priv->xlat.lock);
+ 	list_for_each_entry_safe(m, next, &hnat_priv->xlat.map_list, list) {
+ 		list_del(&m->list);
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+@@ -114,6 +114,7 @@
+ #define PPE_MIB_CAH_RDATA 0X160
+ #define PPE_SB_FIFO_DBG 0x170
+ #define PPE_SBW_CTRL 0x174
++#define PPE_CAH_DBG 0x190
+ 
+ #define GDMA1_FWD_CFG 0x500
+ #define GDMA2_FWD_CFG 0x1500
+@@ -175,6 +176,12 @@
+ #define SRH_LNUM (0x7fff << 16) /* RW */
+ #define SRH_HIT (0x1 << 31) /* RW */
+ 
++/*PPE_MIB_SER_CR mask*/
++#define BIT_MIB_BUSY (1 << 16) /* RW */
++
++/*PPE_CAH_DBG mask*/
++#define CAH_DBG_BUSY (0xf << 0)
++
+ /*PPE_UNB_AGE mask*/
+ #define UNB_DLTA (0xff << 0) /* RW */
+ #define UNB_MNP (0xffff << 16) /* RW */
+@@ -1125,9 +1132,10 @@
+ #define HASH_MODE_3 3
+ 
+ /*PPE_FLOW_CFG*/
+-#define BIT_FUC_FOE BIT(2)
+-#define BIT_FMC_FOE BIT(1)
+-#define BIT_FBC_FOE BIT(0)
++#define BIT_ALERT_TCP_FIN_RST_SYN BIT(0)
++#define BIT_MD_TOAP_BYP_CRSN0 BIT(1)
++#define BIT_MD_TOAP_BYP_CRSN1 BIT(2)
++#define BIT_MD_TOAP_BYP_CRSN2 BIT(3)
+ #define BIT_UDP_IP4F_NAT_EN BIT(7) /*Enable IPv4 fragment + UDP packet NAT*/
+ #define BIT_IPV6_3T_ROUTE_EN BIT(8)
+ #define BIT_IPV6_5T_ROUTE_EN BIT(9)
+@@ -1136,7 +1144,7 @@
+ #define BIT_IPV4_NAT_EN BIT(12)
+ #define BIT_IPV4_NAPT_EN BIT(13)
+ #define BIT_IPV4_DSL_EN BIT(14)
+-#define BIT_MIB_BUSY BIT(16)
++#define BIT_IP_PROT_CHK_BLIST BIT(16)
+ #define BIT_IPV4_NAT_FRAG_EN BIT(17)
+ #define BIT_IPV4_HASH_GREK BIT(19)
+ #define BIT_IPV6_HASH_GREK BIT(20)
+@@ -1145,6 +1153,8 @@
+ #define BIT_IPV6_NAT_EN BIT(23)
+ #define BIT_IPV6_NAPT_EN BIT(24)
+ #define BIT_CS0_RM_ALL_IP6_IP_EN BIT(25)
++#define BIT_L2_HASH_ETH BIT(29)
++#define BIT_L2_HASH_VID BIT(30)
+ 
+ /*GDMA_FWD_CFG value*/
+ #define BITS_GDM_UFRC_P_PPE (NR_PPE0_PORT << 12)
+@@ -1489,11 +1499,15 @@
+ int hnat_enable_hook(void);
+ int hnat_disable_hook(void);
+ void hnat_cache_ebl(int enable);
++void __hnat_cache_ebl(u32 ppe_id, int enable);
++void hnat_cache_clr(u32 ppe_id);
++void __hnat_cache_clr(u32 ppe_id);
+ void hnat_qos_shaper_ebl(u32 id, u32 enable);
+ void set_gmac_ppe_fwd(int gmac_no, int enable);
+ int entry_detail(u32 ppe_id, int index);
+ int entry_delete_by_mac(u8 *mac);
+ int entry_delete(u32 ppe_id, int index);
++void __entry_delete(struct foe_entry *entry);
+ int hnat_warm_init(void);
+ u32 hnat_get_ppe_hash(struct foe_entry *entry);
+ int mtk_ppe_get_xlat_v4_by_v6(struct in6_addr *ipv6, u32 *ipv4);
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
+@@ -680,12 +680,23 @@
+ 	return 0;
+ }
+ 
++void __entry_delete(struct foe_entry *entry)
++{
++	if (!entry || !hnat_priv || !READ_ONCE(hnat_priv->fe_base))
++		return;
++
++	entry->bfib1.state = INVALID;
++	entry->bfib1.time_stamp = foe_timestamp(hnat_priv) & 0xFF;
++	dma_wmb();
++}
++
+ int entry_delete(u32 ppe_id, int index)
+ {
+ 	struct foe_entry *entry;
+ 	struct mtk_hnat *h = hnat_priv;
++	int i;
+ 
+-	if (ppe_id >= CFG_PPE_NUM)
++	if (!h || ppe_id >= CFG_PPE_NUM || !h->foe_table_cpu[ppe_id])
+ 		return -EINVAL;
+ 
+ 	if (index < -1 || index >= (int)h->foe_etry_num) {
+@@ -693,27 +704,26 @@
+ 		return -EINVAL;
+ 	}
+ 
++	spin_lock_bh(&h->entry_lock);
+ 	if (index == -1) {
+-		spin_lock_bh(&h->entry_lock);
+-		hnat_invalidate_ppe_occupancy_locked(h);
+-		spin_unlock_bh(&h->entry_lock);
+-		memset(h->foe_table_cpu[ppe_id], 0, h->foe_etry_num * sizeof(struct foe_entry));
+-		spin_lock_bh(&h->entry_lock);
+ 		hnat_invalidate_ppe_occupancy_locked(h);
++		for (i = 0; i < h->foe_etry_num; i++) {
++			entry = h->foe_table_cpu[ppe_id] + i;
++			__entry_delete(entry);
++		}
+ 		if (h->ppe_occupancy_running && READ_ONCE(hook_toggle))
+ 			mod_delayed_work(system_unbound_wq,
+ 					 &h->ppe_occupancy_work, 0);
+-		spin_unlock_bh(&h->entry_lock);
+ 		pr_info("clear all foe entry\n");
+ 	} else {
+-
+ 		entry = h->foe_table_cpu[ppe_id] + index;
+-		memset(entry, 0, sizeof(struct foe_entry));
++		__entry_delete(entry);
+ 		pr_info("delete ppe id = %d, entry idx = %d\n", ppe_id, index);
+ 	}
++	spin_unlock_bh(&h->entry_lock);
+ 
+ 	/* clear HWNAT cache */
+-	hnat_cache_ebl(1);
++	hnat_cache_clr(ppe_id);
+ 
+ 	return 0;
+ }
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -356,9 +356,8 @@
+ 	bool match_dev = false;
+ 	bool use_svid = false;
+ 	int port_id, gmac;
+-	u32 i, hash_index;
++	u32 i, hash_index, cnt;
+ 	u32 dsa_tag = 0;
+-	u32 total = 0;
+ 	/* Get the master device if the device is slave device */
+ 	port_id = hnat_dsa_get_port(&master_dev);
+ 	if (!master_dev || IS_BOND(master_dev) || IS_EXT(master_dev) ||
+@@ -386,6 +385,10 @@
+ #endif
+ 	}
+ 	for (i = 0; i < CFG_PPE_NUM; i++) {
++		if (!hnat_priv->foe_table_cpu[i] || !hnat_priv->ppe_base[i])
++			continue;
++		cnt = 0;
++		spin_lock_bh(&hnat_priv->entry_lock);
+ 		for (hash_index = 0; hash_index < hnat_priv->foe_etry_num; hash_index++) {
+ 			entry = hnat_priv->foe_table_cpu[i] + hash_index;
+ 			if (!entry_hnat_is_bound(entry))
+@@ -404,16 +407,15 @@
+ 				}
+ 			}
+ 			if (match_dev) {
+-				entry->bfib1.state = INVALID;
+-				entry->bfib1.time_stamp =
+-					readl((hnat_priv->fe_base + 0x0010)) & 0xFF;
+-				total++;
++				__entry_delete(entry);
++				cnt++;
+ 			}
+ 		}
++		spin_unlock_bh(&hnat_priv->entry_lock);
++		/* clear HWNAT cache */
++		if (cnt > 0)
++			hnat_cache_clr(i);
+ 	}
+-	/* clear HWNAT cache */
+-	if (total > 0)
+-		hnat_cache_ebl(1);
+ }
+ 
+ int ext_if_del_locked(struct extdev_entry *ext_entry)
+@@ -445,7 +447,7 @@
+ 
+ void foe_clear_all_bind_entries(void)
+ {
+-	int i, hash_index;
++	int i, hash_index, cnt;
+ 	struct foe_entry *entry;
+ 
+ 	if (!hnat_priv || !READ_ONCE(hnat_priv->fe_base))
+@@ -457,19 +459,23 @@
+ 		cr_set_field(hnat_priv->ppe_base[i] + PPE_TB_CFG,
+ 			     SMA, SMA_ONLY_FWD_CPU);
+ 
++		cnt = 0;
++		spin_lock_bh(&hnat_priv->entry_lock);
+ 		for (hash_index = 0; hash_index < hnat_priv->foe_etry_num; hash_index++) {
+ 			entry = hnat_priv->foe_table_cpu[i] + hash_index;
+ 			if (entry->bfib1.state == BIND) {
+-				entry->ipv4_hnapt.udib1.state = INVALID;
+-				entry->ipv4_hnapt.udib1.time_stamp =
+-					readl((hnat_priv->fe_base + 0x0010)) & 0xFF;
++				__entry_delete(entry);
++				cnt++;
+ 			}
+ 		}
++		spin_unlock_bh(&hnat_priv->entry_lock);
++
++		if (cnt > 0)
++			hnat_cache_clr(i);
+ 	}
+ 
+-	/* clear HWNAT cache */
++	/* clear QDMA QoS caches */
+ 	hnat_qos_invalidate_caches();
+-	hnat_cache_ebl(1);
+ 
+ 	spin_lock_bh(&hnat_priv->entry_lock);
+ 	hnat_invalidate_ppe_occupancy_locked(hnat_priv);
+@@ -1001,7 +1007,7 @@
+ 	u8 nud_state;
+ 	u16 family;
+ 	int ifindex;
+-	bool invalidated = false;
++	u32 dirty_mask = 0;
+ 
+ 	if (!hnat_priv || !neigh || !neigh->tbl || !neigh->dev)
+ 		return;
+@@ -1087,13 +1093,11 @@
+ 				cr_set_field(hnat_priv->ppe_base[i] + PPE_TB_CFG,
+ 					     SMA, SMA_ONLY_FWD_CPU);
+ 
+-				entry->udib1.state = INVALID;
+-				entry->udib1.time_stamp =
+-					readl((hnat_priv->fe_base + 0x0010)) & 0xFF;
++				__entry_delete(entry);
+ 				foe_clear_pre_filled(entry);
+ 				if (meta)
+ 					meta->valid = 0;
+-				invalidated = true;
++				dirty_mask |= BIT(i);
+ 
+ 				if (debug_level >= 7) {
+ 					pr_info("%s: state=%d\n", __func__,
+@@ -1109,14 +1113,15 @@
+ 		}
+ 	}
+ 
+-	if (invalidated) {
+-		/* clear HWNAT cache */
+-		hnat_cache_ebl(1);
+-
++	if (dirty_mask)
+ 		mod_timer(&hnat_priv->hnat_sma_build_entry_timer,
+ 			  jiffies + 3 * HZ);
+-	}
+ 	spin_unlock_bh(&hnat_priv->entry_lock);
++
++	for (i = 0; i < CFG_PPE_NUM; i++) {
++		if (dirty_mask & BIT(i))
++			hnat_cache_clr(i);
++	}
+ }
+ 
+ void foe_clear_crypto_entry(u32 cdrt_idx)
+@@ -1124,7 +1129,7 @@
+ #if defined(CONFIG_MEDIATEK_NETSYS_V3)
+ 	struct foe_entry *entry;
+ 	int i, hash_index;
+-	bool invalidated = false;
++	u32 dirty_mask = 0;
+ 
+ 	if (!hnat_priv || !hnat_priv->fe_base || !cdrt_idx)
+ 		return;
+@@ -1178,25 +1183,26 @@
+ 
+ 			cr_set_field(hnat_priv->ppe_base[i] + PPE_TB_CFG,
+ 				     SMA, SMA_ONLY_FWD_CPU);
+-			entry->udib1.state = INVALID;
+-			entry->udib1.time_stamp =
+-				readl((hnat_priv->fe_base + 0x0010)) & 0xFF;
++			__entry_delete(entry);
+ 			foe_clear_pre_filled(entry);
+ 			if (hnat_priv->nh_meta[i])
+ 				hnat_priv->nh_meta[i][hash_index].valid = 0;
+-			invalidated = true;
++			dirty_mask |= BIT(i);
+ 
+ 			if (debug_level >= 2)
+ 				pr_info("[%s]: delete entry idx = %d_%d\n",
+ 					__func__, i, hash_index);
+ 		}
+ 	}
+-	if (invalidated) {
+-		hnat_cache_ebl(1);
++	if (dirty_mask)
+ 		mod_timer(&hnat_priv->hnat_sma_build_entry_timer,
+ 			  jiffies + 3 * HZ);
+-	}
+ 	spin_unlock_bh(&hnat_priv->entry_lock);
++
++	for (i = 0; i < CFG_PPE_NUM; i++) {
++		if (dirty_mask & BIT(i))
++			hnat_cache_clr(i);
++	}
+ #endif /* defined(CONFIG_MEDIATEK_NETSYS_V3) */
+ }
+ EXPORT_SYMBOL(foe_clear_crypto_entry);
+@@ -2151,7 +2157,7 @@
+ 				entry->ipv6_5t_route.act_dp &= ~UDF_PINGPONG_IFIDX;
+ 
+ 			/* clear HWNAT cache */
+-			hnat_cache_ebl(1);
++			hnat_cache_clr(skb_hnat_ppe(skb));
+ 		}
+ 		pr_debug("%s: called from %s fail, index=%x\n", __func__,
+ 			     func, index);
+@@ -2185,16 +2191,19 @@
+ 
+ 	mtu = READ_ONCE(dev->mtu);
+ 	if (unlikely(mtu && len > mtu)) {
++		bool invalidated = false;
++
+ 		/* PPE has already handled this packet. Invalidate the binding
+ 		 * so following packets can take the software forwarding path.
+ 		 */
+ 		spin_lock_bh(&hnat_priv->entry_lock);
+ 		if (entry_hnat_is_bound(entry)) {
+-			entry->bfib1.state = INVALID;
+-			dma_wmb();
+-			hnat_cache_ebl(1);
++			__entry_delete(entry);
++			invalidated = true;
+ 		}
+ 		spin_unlock_bh(&hnat_priv->entry_lock);
++		if (invalidated)
++			hnat_cache_clr(skb_hnat_ppe(skb));
+ 		return -EMSGSIZE;
+ 	}
+ 
+@@ -5369,7 +5378,7 @@
+ 		if (debug_level >= 7)
+ 			pr_info("%s %d update entry idx=%d\n", __func__, __LINE__,
+ 			skb_hnat_entry(skb));
+-		hnat_cache_ebl(1);
++		hnat_cache_clr(skb_hnat_ppe(skb));
+ 	}
+ }
+ 
+@@ -6499,7 +6508,7 @@
+ {
+ 	struct foe_entry *entry;
+ 	struct hnat_foe_nh_meta *meta;
+-	bool invalidated = false;
++	u32 dirty_mask = 0;
+ 	u32 i, hash_index;
+ 
+ 	(void)dev;
+@@ -6536,25 +6545,25 @@
+ 
+ 			cr_set_field(hnat_priv->ppe_base[i] + PPE_TB_CFG,
+ 				     SMA, SMA_ONLY_FWD_CPU);
+-			entry->udib1.state = INVALID;
+-			entry->udib1.time_stamp =
+-				readl(hnat_priv->fe_base + 0x0010) & 0xFF;
++			__entry_delete(entry);
+ 			foe_clear_pre_filled(entry);
+ 			if (meta)
+ 				meta->valid = 0;
+-			invalidated = true;
++			dirty_mask |= BIT(i);
+ 		}
+ 	}
+ 
+-	if (invalidated) {
+-		hnat_cache_ebl(1);
+-		if (READ_ONCE(hook_toggle))
+-			mod_timer(&hnat_priv->hnat_sma_build_entry_timer,
+-				  jiffies + 3 * HZ);
+-	}
++	if (dirty_mask && READ_ONCE(hook_toggle))
++		mod_timer(&hnat_priv->hnat_sma_build_entry_timer,
++			  jiffies + 3 * HZ);
+ 	spin_unlock_bh(&hnat_priv->entry_lock);
+ 
+-	return invalidated;
++	for (i = 0; i < CFG_PPE_NUM && i < MAX_PPE_NUM; i++) {
++		if (dirty_mask & BIT(i))
++			hnat_cache_clr(i);
++	}
++
++	return dirty_mask != 0;
+ }
+ 
+ static bool hnat_multitier_ingress_pass_to_hnat(const struct sk_buff *skb,
