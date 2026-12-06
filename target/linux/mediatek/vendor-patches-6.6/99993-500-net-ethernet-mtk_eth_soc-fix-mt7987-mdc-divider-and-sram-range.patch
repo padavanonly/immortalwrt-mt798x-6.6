@@ -1,0 +1,137 @@
+From: Bo-Cun Chen <bc-bocun.chen@mediatek.com>
+Subject: [PATCH] net: ethernet: mtk_eth_soc: fix NETSYSv3.1 MDC divider and physical SRAM range check
+
+Backport mtk/main 785335166bd and (mtk/main
+4fd93f9c47b):
+- Use the 2 * MDC_MAX_FREQ / (divider + 1) divider formula on non-MT7988
+  NETSYSv3+ (MT7987) in mtk_mdio_config().
+- Store the physical SRAM base in eth->phy_sram_base and validate
+  physical addresses rather than virtual __iomem pointers across
+  mtk_validate_sram_range(), mtk_init_fq_dma(), mtk_tx_alloc(), and
+  mtk_rx_alloc() to prevent MT7987 ADMA RX hang.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -1347,7 +1347,7 @@
+ 
+ static int mtk_mdio_config(struct mtk_eth *eth)
+ {
+-	unsigned int max_clk = 2500000, divider;
++	unsigned int max_clk = 2500000, min_clk, divider, output;
+ 	struct device_node *mii_np;
+ 	int ret = 0;
+ 	u32 val;
+@@ -1364,14 +1364,29 @@
+ 	}
+ 
+ 	if (!of_property_read_u32(mii_np, "clock-frequency", &val)) {
+-		if (val > MDC_MAX_FREQ || val < MDC_MAX_FREQ / MDC_MAX_DIVIDER) {
++		if (mtk_is_netsys_v3_or_greater(eth) &&
++		    (eth->soc->caps != MT7988_CAPS))
++			min_clk = (2 * MDC_MAX_FREQ) / (MDC_MAX_DIVIDER + 1);
++		else
++			min_clk = MDC_MAX_FREQ / MDC_MAX_DIVIDER;
++
++		if (val > MDC_MAX_FREQ || val < min_clk) {
+ 			dev_err(eth->dev, "MDIO clock frequency out of range");
+ 			ret = -EINVAL;
+ 			goto err_put_node;
+ 		}
+ 		max_clk = val;
+ 	}
+-	divider = min_t(unsigned int, DIV_ROUND_UP(MDC_MAX_FREQ, max_clk), 63);
++
++	if (mtk_is_netsys_v3_or_greater(eth) &&
++	    (eth->soc->caps != MT7988_CAPS)) {
++		divider = min_t(unsigned int,
++				DIV_ROUND_UP(2 * MDC_MAX_FREQ, max_clk) - 1, 63);
++		output = (2 * MDC_MAX_FREQ) / (divider + 1);
++	} else {
++		divider = min_t(unsigned int, DIV_ROUND_UP(MDC_MAX_FREQ, max_clk), 63);
++		output = MDC_MAX_FREQ / divider;
++	}
+ 
+ 	/* Configure MDC Turbo Mode */
+ 	if (mtk_is_netsys_v3_or_greater(eth))
+@@ -1383,7 +1398,7 @@
+ 		val |= PPSC_MDC_TURBO;
+ 	mtk_m32(eth, PPSC_MDC_CFG, val, MTK_PPSC);
+ 
+-	dev_dbg(eth->dev, "MDC is running on %d Hz\n", MDC_MAX_FREQ / divider);
++	dev_dbg(eth->dev, "MDC is running on %d Hz\n", output);
+ 
+ err_put_node:
+ 	of_node_put(mii_np);
+@@ -1684,9 +1699,12 @@
+ {
+ 	u64 start, end;
+ 
+-	start = (u64)eth->sram_base;
+-	end = (u64)eth->sram_base + eth->sram_size - 1;
+-	if ((offset >= start) && (offset + size - 1 <= end))
++	if (!eth->sram_size || !size || size > eth->sram_size)
++		return false;
++
++	start = (u64)eth->phy_sram_base;
++	end = (u64)eth->phy_sram_base + eth->sram_size - 1;
++	if (offset >= start && offset <= end && size - 1 <= end - offset)
+ 		return true;
+ 
+ 	return false;
+@@ -1702,8 +1720,9 @@
+ 	int i, j, len;
+ 
+ 	if (MTK_HAS_CAPS(eth->soc->caps, MTK_SRAM) &&
+-	    mtk_validate_sram_range(eth, (u64)eth->sram_base,
++	    mtk_validate_sram_range(eth, (u64)eth->phy_sram_base,
+ 				    cnt * soc->tx.desc_size)) {
++		eth->fq_ring.phy_scratch_ring = eth->phy_sram_base;
+ 		eth->fq_ring.scratch_ring = eth->sram_base;
+ 		eth->fq_ring.in_sram = true;
+ 	} else
+@@ -3421,10 +3440,10 @@
+ 		goto no_tx_mem;
+ 
+ 	if (MTK_HAS_CAPS(soc->caps, MTK_SRAM) &&
+-	    mtk_validate_sram_range(eth, (u64)eth->sram_base + soc->tx.fq_dma_size * sz,
++	    mtk_validate_sram_range(eth, (u64)eth->phy_sram_base + soc->tx.fq_dma_size * sz,
+ 				    ring_size * sz)) {
+ 		ring->dma = eth->sram_base + soc->tx.fq_dma_size * sz;
+-		ring->phys = eth->fq_ring.phy_scratch_ring + soc->tx.fq_dma_size * (dma_addr_t)sz;
++		ring->phys = eth->phy_sram_base + soc->tx.fq_dma_size * (dma_addr_t)sz;
+ 		ring->in_sram = true;
+ 	} else {
+ 		ring->dma = dma_alloc_coherent(eth->dma_dev, ring_size * sz,
+@@ -3616,7 +3635,7 @@
+ 
+ 	if (!MTK_HAS_CAPS(eth->soc->caps, MTK_SRAM) ||
+ 	    rx_flag != MTK_RX_FLAGS_NORMAL ||
+-	    !mtk_validate_sram_range(eth, (u64)tx_ring->dma + offset,
++	    !mtk_validate_sram_range(eth, (u64)tx_ring->phys + offset,
+ 				     rx_dma_size * eth->soc->rx.desc_size)) {
+ 		ring->dma = dma_alloc_coherent(eth->dma_dev,
+ 				rx_dma_size * eth->soc->rx.desc_size,
+@@ -8840,9 +8859,9 @@
+ 					err = -EINVAL;
+ 					goto err_destroy_sgmii;
+ 				}
+-				eth->fq_ring.phy_scratch_ring = res_sram->start;
++				eth->phy_sram_base = res_sram->start;
+ 			} else {
+-				eth->fq_ring.phy_scratch_ring = res->start + MTK_ETH_SRAM_OFFSET;
++				eth->phy_sram_base = res->start + MTK_ETH_SRAM_OFFSET;
+ 			}
+ 		}
+ 	}
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -1736,6 +1736,7 @@
+ 	void __iomem			*esw_base;
+ 	void				*sram_base;
+ 	u64				sram_size;
++	dma_addr_t			phy_sram_base;
+ 	spinlock_t			page_lock;
+ 	spinlock_t			tx_irq_lock;
+ 	spinlock_t			rx_irq_lock;
