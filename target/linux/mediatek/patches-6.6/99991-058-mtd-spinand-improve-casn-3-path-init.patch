@@ -1,0 +1,183 @@
+From: developer <developer@mediatek.com>
+Subject: [PATCH] mtd: spinand: improve CASN initialization with 3 probe paths and NULL guards
+
+Enable three distinct SPI-NAND initialization paths (CASN + ID probe to
+retain manufacturer init/cleanup hooks without overwriting CASN geometry
+or op_templates, pure CASN, and pure ID probe) while guarding
+spinand->manufacturer and spinand->manufacturer->ops against NULL.
+
+Origin: mtk-openwrt-feeds commit 82a15857f484d37d045c5435bd83b6f3dd174dd9
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/mtd/nand/spi/core.c
++++ b/drivers/mtd/nand/spi/core.c
+@@ -1352,10 +1352,9 @@
+ 	if (final_ret)
+ 		return final_ret;
+ 
+-	if (check_ret) {
+-		dev_err(dev, "CASN page check failed\n");
++	/* CASN page check failed, try other ways. */
++	if (check_ret)
+ 		return check_ret;
+-	}
+ 
+ 	if (ret)
+ 		dev_err(dev, "CASN page read failed\n");
+@@ -1394,7 +1393,8 @@
+ 
+ static int spinand_manufacturer_init(struct spinand_device *spinand)
+ {
+-	if (!spinand->use_casn && spinand->manufacturer->ops->init)
++	if (spinand->manufacturer && spinand->manufacturer->ops &&
++	    spinand->manufacturer->ops->init)
+ 		return spinand->manufacturer->ops->init(spinand);
+ 
+ 	return 0;
+@@ -1403,7 +1403,8 @@
+ static void spinand_manufacturer_cleanup(struct spinand_device *spinand)
+ {
+ 	/* Release manufacturer private data */
+-	if (!spinand->use_casn && spinand->manufacturer->ops->cleanup)
++	if (spinand->manufacturer && spinand->manufacturer->ops &&
++	    spinand->manufacturer->ops->cleanup)
+ 		return spinand->manufacturer->ops->cleanup(spinand);
+ }
+ 
+@@ -1477,30 +1478,32 @@
+ 		if (memcmp(id + 1, info->devid.id, info->devid.len))
+ 			continue;
+ 
+-		nand->memorg = table[i].memorg;
+-		nanddev_set_ecc_requirements(nand, &table[i].eccreq);
+-		spinand->eccinfo = table[i].eccinfo;
+-		spinand->flags = table[i].flags;
+-		spinand->id.len = 1 + table[i].devid.len;
+-		spinand->select_target = table[i].select_target;
+-
+-		op = spinand_select_op_variant(spinand,
+-					       info->op_variants.read_cache);
+-		if (!op)
+-			return -ENOTSUPP;
+-
+-		spinand->op_templates.read_cache = op;
+-
+-		op = spinand_select_op_variant(spinand,
+-					       info->op_variants.write_cache);
+-		if (!op)
+-			return -ENOTSUPP;
+-
+-		spinand->op_templates.write_cache = op;
+-
+-		op = spinand_select_op_variant(spinand,
+-					       info->op_variants.update_cache);
+-		spinand->op_templates.update_cache = op;
++		if (!spinand->use_casn) {
++			nand->memorg = table[i].memorg;
++			nanddev_set_ecc_requirements(nand, &table[i].eccreq);
++			spinand->eccinfo = table[i].eccinfo;
++			spinand->flags = table[i].flags;
++			spinand->id.len = 1 + table[i].devid.len;
++			spinand->select_target = table[i].select_target;
++
++			op = spinand_select_op_variant(spinand,
++						       info->op_variants.read_cache);
++			if (!op)
++				return -ENOTSUPP;
++
++			spinand->op_templates.read_cache = op;
++
++			op = spinand_select_op_variant(spinand,
++						       info->op_variants.write_cache);
++			if (!op)
++				return -ENOTSUPP;
++
++			spinand->op_templates.write_cache = op;
++
++			op = spinand_select_op_variant(spinand,
++						       info->op_variants.update_cache);
++			spinand->op_templates.update_cache = op;
++		}
+ 
+ 		return 0;
+ 	}
+@@ -1908,6 +1911,16 @@
+ 	if (!casn)
+ 		return -ENOMEM;
+ 
++	/*
++	 * Three initialization paths:
++	 * 1. CASN page + ID probe
++	 *    - CASN provides: memorg, eccreq, eccinfo, flags, select_target
++	 *    - ID probe adds: manufacturer ops, OTP, read_retries, continuous read
++	 * 2. Pure CASN page
++	 *    - Only CASN info, manufacturer-specific fields remain NULL/0
++	 * 3. Pure ID probe
++	 *    - Traditional detection, all fields from manufacturer table
++	 */
+ 	ret = spinand_casn_detect(spinand, casn, &sel);
+ 	if (!ret) {
+ 		spinand->use_casn = true;
+@@ -1919,24 +1932,25 @@
+ 		spinand_dump_casn(spinand, casn + sel);
+ 
+ 		ret = spinand_init_via_casn(spinand, casn + sel);
+-		if (ret)
+-			dev_err(dev, "Initilize spinand via CASN failed: %d\n", ret);
+-	}
+-
+-	if (ret < 0) {
+-		dev_warn(dev, "Fallback to read ID\n");
+-
+-		ret = spinand_reset_op(spinand);
+-		if (ret)
+-			goto free_casn;
+-		ret = spinand_id_detect(spinand);
+ 		if (ret) {
+-			dev_err(dev, "unknown raw ID %*phN\n", SPINAND_MAX_ID_LEN,
+-				spinand->id.data);
++			dev_err(dev, "Initialize spinand via CASN failed: %d\n", ret);
+ 			goto free_casn;
+ 		}
+ 	}
+ 
++	ret = spinand_reset_op(spinand);
++	if (ret)
++		goto free_casn;
++
++	ret = spinand_id_detect(spinand);
++	if (ret && !spinand->use_casn) {
++		dev_err(dev, "CASN page doesn't exist and unknown raw ID %*phN\n",
++			SPINAND_MAX_ID_LEN, spinand->id.data);
++		goto free_casn;
++	}
++
++	/* Since spinand_id_detect returns unsupported if ID probe fails, reset ret. */
++	ret = 0;
+ 	if (nand->memorg.ntargets > 1 && !spinand->select_target) {
+ 		dev_err(dev,
+ 			"SPI NANDs with more than one die must implement ->select_target()\n");
+@@ -1945,11 +1959,19 @@
+ 	}
+ 
+ 	if (spinand->use_casn) {
+-		dev_info(&spinand->spimem->spi->dev,
+-			 "%s %s SPI NAND was found.\n", manufacturer, model);
++		if (spinand->manufacturer) {
++			/* Path 1: CASN page + ID probe */
++			dev_info(dev, "%s %s SPI NAND was found by CASN page v%u.%02u and ID probe\n",
++				 manufacturer, model, casn[sel].version >> 4, casn[sel].version & 0xf);
++		} else {
++			/* Path 2: Pure CASN page */
++			dev_info(dev, "%s %s SPI NAND was found by pure CASN page v%u.%02u\n",
++				 manufacturer, model, casn[sel].version >> 4, casn[sel].version & 0xf);
++		}
+ 	} else {
+-		dev_info(&spinand->spimem->spi->dev,
+-			 "%s SPI NAND was found.\n", spinand->manufacturer->name);
++		/* Path 3: Pure ID probe */
++		dev_info(dev, "%s SPI NAND was found by ID probe.\n",
++			 spinand->manufacturer->name);
+ 	}
+ 
+ 	dev_info(&spinand->spimem->spi->dev,
