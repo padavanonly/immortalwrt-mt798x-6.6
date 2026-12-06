@@ -1,0 +1,89 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk_eth_soc: fix HW LRO VLAN/SP-tag, fdir retrieval, and uninit
+
+Backport three upstream HW LRO fixes onto NW's LRO stack (preserving
+per-SoC lro_alt_timer and MT7988-scoped MTK_LRO_L4_CTRL_PSH_EN):
+- Enable max 4-depth VLAN and switch special-tag comparison in
+  mtk_hwlro_rx_init() via MTK_LRO_VLAN_VID_CMP_DEPTH | MTK_LRO_VLAN_EN.
+- Check rule_cnt capacity only when emitting populated rules in
+  mtk_hwlro_get_fdir_all().
+- Guard MTK_LRO_RING_RELINQUISH_REQ/DONE polling with mtk_is_netsys_v1()
+  in mtk_hwlro_rx_uninit().
+
+Origin: mtk/main fed7034f0330ac62f9777396f0dd14e4bbca7ce8 (5166e66c9a7, 23d36f18b53, 6e7c32f3f46)
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -4007,6 +4007,9 @@
+ 		lro_ctrl_dw3 |= MTK_ADMA_MODE | (MTK_HW_LRO_MAX_AGG_CNT & 0xff);
+ 	}
+ 
++	/* enable max 4-depth VLAN support including switch special tag */
++	lro_ctrl_dw3 |= MTK_LRO_VLAN_VID_CMP_DEPTH | MTK_LRO_VLAN_EN;
++
+ 	/* the minimal remaining room of SDL0 in RXD for lro aggregation */
+ 	lro_ctrl_dw3 |= MTK_LRO_MIN_RXD_SDL;
+ 
+@@ -4041,17 +4044,19 @@
+ 	int i;
+ 	u32 val;
+ 
+-	/* relinquish lro rings, flush aggregated packets */
+-	mtk_w32(eth, MTK_LRO_RING_RELINQUISH_REQ, MTK_PDMA_LRO_CTRL_DW0);
+-
+-	/* wait for relinquishments done */
+-	for (i = 0; i < 10; i++) {
+-		val = mtk_r32(eth, MTK_PDMA_LRO_CTRL_DW0);
+-		if (val & MTK_LRO_RING_RELINQUISH_DONE) {
+-			msleep(20);
+-			continue;
++	if (mtk_is_netsys_v1(eth)) {
++		/* relinquish lro rings, flush aggregated packets */
++		mtk_w32(eth, MTK_LRO_RING_RELINQUISH_REQ, MTK_PDMA_LRO_CTRL_DW0);
++
++		/* wait for relinquishments done */
++		for (i = 0; i < 10; i++) {
++			val = mtk_r32(eth, MTK_PDMA_LRO_CTRL_DW0);
++			if (val & MTK_LRO_RING_RELINQUISH_DONE) {
++				msleep(20);
++				continue;
++			}
++			break;
+ 		}
+-		break;
+ 	}
+ 
+ 	/* invalidate lro rings */
+@@ -4339,16 +4344,13 @@
+ 				  u32 *rule_locs)
+ {
+ 	struct mtk_mac *mac = netdev_priv(dev);
+-	int cnt = 0;
+-	int i;
++	int i, cnt = 0;
+ 
+ 	for (i = 0; i < MTK_MAX_LRO_IP_CNT; i++) {
+-		if (cnt == cmd->rule_cnt)
+-			return -EMSGSIZE;
+-
+ 		if (mac->hwlro_ip[i]) {
+-			rule_locs[cnt] = i;
+-			cnt++;
++			if (cnt >= cmd->rule_cnt)
++				return -EMSGSIZE;
++			rule_locs[cnt++] = i;
+ 		}
+ 	}
+ 
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -262,6 +262,8 @@
+ #define MTK_PDMA_LRO_CTRL_DW1	(reg_map->pdma.lro_ctrl_dw0 + 0x04)
+ #define MTK_PDMA_LRO_CTRL_DW2	(reg_map->pdma.lro_ctrl_dw0 + 0x08)
+ #define MTK_PDMA_LRO_CTRL_DW3	(reg_map->pdma.lro_ctrl_dw0 + 0x0c)
++#define MTK_LRO_VLAN_EN			(0xf << 8)
++#define MTK_LRO_VLAN_VID_CMP_DEPTH	(0x3 << 12)
+ #define MTK_ADMA_MODE		BIT(15)
+ #define MTK_LRO_MIN_RXD_SDL	(MTK_HW_LRO_SDL_REMAIN_ROOM << 16)
+ 
