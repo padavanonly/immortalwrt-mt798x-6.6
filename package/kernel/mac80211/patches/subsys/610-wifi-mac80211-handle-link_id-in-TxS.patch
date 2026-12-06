@@ -1,0 +1,104 @@
+From: Michael-CY Lee <michael-cy.lee@mediatek.com>
+Subject: [PATCH] wifi: mac80211: handle link_id in TxS
+
+Backport MLO TxS link_id propagation from mtk/main (MTK-ACT-036,
+b02a878e4d9 / be74fa78187):
+- Add int link_id (-1 default) to struct cfg80211_tx_status and emit
+  NL80211_ATTR_MLO_LINK_ID in nl80211_frame_tx_status() when valid.
+- Repurpose ieee80211_tx_info.status.pad as link_id, add
+  IEEE80211_TX_STATUS_LINK_ID_VALID, and forward it in
+  ieee80211_report_ack_skb().
+
+Signed-off-by: Michael-CY Lee <michael-cy.lee@mediatek.com>
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/include/net/cfg80211.h
++++ b/include/net/cfg80211.h
+@@ -8701,6 +8701,7 @@
+  * @buf: Management frame (header + body)
+  * @len: length of the frame data
+  * @ack: Whether frame was acknowledged
++ * @link_id: On which link the frame was transmitted. -1 for invalid.
+  */
+ struct cfg80211_tx_status {
+ 	u64 cookie;
+@@ -8709,6 +8710,7 @@
+ 	const u8 *buf;
+ 	size_t len;
+ 	bool ack;
++	int link_id;
+ };
+ 
+ /**
+@@ -8745,7 +8747,8 @@
+ 		.cookie = cookie,
+ 		.buf = buf,
+ 		.len = len,
+-		.ack = ack
++		.ack = ack,
++		.link_id = -1
+ 	};
+ 
+ 	cfg80211_mgmt_tx_status_ext(wdev, &status, gfp);
+--- a/include/net/mac80211.h
++++ b/include/net/mac80211.h
+@@ -1035,6 +1035,7 @@
+  */
+ enum mac80211_tx_status_flags {
+ 	IEEE80211_TX_STATUS_ACK_SIGNAL_VALID = BIT(0),
++	IEEE80211_TX_STATUS_LINK_ID_VALID = BIT(1),
+ };
+ 
+ /*
+@@ -1261,7 +1262,7 @@
+ 			u8 ampdu_ack_len;
+ 			u8 ampdu_len;
+ 			u8 antenna;
+-			u8 pad;
++			u8 link_id;
+ 			u16 tx_time;
+ 			u8 flags;
+ 			u8 pad2;
+--- a/net/mac80211/status.c
++++ b/net/mac80211/status.c
+@@ -615,6 +615,7 @@
+ 			.buf = skb->data,
+ 			.len = skb->len,
+ 			.ack = acked,
++			.link_id = -1,
+ 		};
+ 
+ 		if (ieee80211_is_timing_measurement(orig_skb) ||
+@@ -624,6 +625,9 @@
+ 			status.ack_tstamp = ktime_to_ns(ack_hwtstamp);
+ 		}
+ 
++		if (info->status.flags & IEEE80211_TX_STATUS_LINK_ID_VALID)
++			status.link_id = info->status.link_id;
++
+ 		rcu_read_lock();
+ 		sdata = ieee80211_sdata_from_skb(local, skb);
+ 		if (sdata) {
+--- a/net/wireless/nl80211.c
++++ b/net/wireless/nl80211.c
+@@ -19180,7 +19180,9 @@
+ 			       status->tx_tstamp, NL80211_ATTR_PAD)) ||
+ 	    (status->ack_tstamp &&
+ 	     nla_put_u64_64bit(msg, NL80211_ATTR_RX_HW_TIMESTAMP,
+-			       status->ack_tstamp, NL80211_ATTR_PAD)))
++			       status->ack_tstamp, NL80211_ATTR_PAD)) ||
++	    (status->link_id >= 0 && status->link_id < IEEE80211_MLD_MAX_NUM_LINKS &&
++	     nla_put_u8(msg, NL80211_ATTR_MLO_LINK_ID, status->link_id)))
+ 		goto nla_put_failure;
+ 
+ 	genlmsg_end(msg, hdr);
+@@ -19201,7 +19203,8 @@
+ 		.cookie = cookie,
+ 		.buf = buf,
+ 		.len = len,
+-		.ack = ack
++		.ack = ack,
++		.link_id = -1
+ 	};
+ 
+ 	nl80211_frame_tx_status(wdev, &status, gfp,
