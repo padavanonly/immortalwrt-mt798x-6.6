@@ -1,0 +1,170 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 23:59:00 +0800
+Subject: [PATCH] crypto-eip: add RX decrypt CDRT secpath setup, IPv6 SA stats,
+
+Port mtk/main (b1a72ada35d / mirror bd10d128d31)
+(c58bfb6bc84 Hunk 1) as a Patch-Only layer after 001:
+- xfrm-offload.c / inc/crypto-eip/crypto-eip.h: implement
+  mtk_crypto_decrypt_sec_path_setup() with XFRM_MAX_OFFLOAD_DEPTH bounds
+  and NULL !xo secpath_reset() guard (c58bfb6bc84 Hunk 1; Hunks 2 & 3
+  are already present in 001-crypto-eip-linux66-safety-fixes.patch).
+- init.c: remove 001's unused mtk_crypto_pkt_is_hw_decrypted helper and
+  register/unregister mtk_crypto_set_dec_secpath with synchronize_net().
+- crypto_hook.c: extend RX SA byte/packet stats hook to NFPROTO_IPV6.
+
+---
+--- a/crypto_hook.c
++++ b/crypto_hook.c
+@@ -18,8 +18,8 @@
+ #endif // HNAT
+ 
+ static unsigned int
+-mtk_crypto_ipv4_nf_pre_routing(void *priv, struct sk_buff *skb,
+-			     const struct nf_hook_state *state)
++mtk_crypto_nf_pre_routing(void *priv, struct sk_buff *skb,
++			  const struct nf_hook_state *state)
+ {
+ #if IS_ENABLED(CONFIG_NET_MEDIATEK_HNAT)
+ 	struct xfrm_params_list *xfrm_params_list;
+@@ -49,11 +49,17 @@
+ 
+ static struct nf_hook_ops mtk_crypto_nf_ops[] __read_mostly = {
+ 	{
+-		.hook = mtk_crypto_ipv4_nf_pre_routing,
++		.hook = mtk_crypto_nf_pre_routing,
+ 		.pf = NFPROTO_IPV4,
+ 		.hooknum = NF_INET_PRE_ROUTING,
+ 		.priority = NF_IP_PRI_FIRST + 1,
+ 	},
++	{
++		.hook = mtk_crypto_nf_pre_routing,
++		.pf = NFPROTO_IPV6,
++		.hooknum = NF_INET_PRE_ROUTING,
++		.priority = NF_IP_PRI_FIRST + 1,
++	},
+ };
+ 
+ int mtk_crypto_register_nf_hooks(void)
+--- a/inc/crypto-eip/crypto-eip.h
++++ b/inc/crypto-eip/crypto-eip.h
+@@ -153,6 +153,7 @@
+ 
+ #if defined(CONFIG_CRYPTO_XFRM_OFFLOAD_MTK_PCE)
+ struct xfrm_params_list *mtk_xfrm_params_list_get(void);
++void mtk_crypto_decrypt_sec_path_setup(struct sk_buff *skb, u16 cdrt);
+ #else /* !defined(CONFIG_CRYPTO_XFRM_OFFLOAD_MTK_PCE) */
+ static inline struct xfrm_params_list *mtk_xfrm_params_list_get(void)
+ {
+--- a/init.c
++++ b/init.c
+@@ -331,27 +331,6 @@
+ 	rtnl_unlock();
+ }
+ 
+-#if IS_ENABLED(CONFIG_XFRM)
+-static bool mtk_crypto_pkt_is_hw_decrypted(struct sk_buff *skb)
+-{
+-	if (!skb || !skb->head)
+-		return false;
+-
+-#if IS_ENABLED(CONFIG_NET_MEDIATEK_HNAT)
+-	if (skb_headroom(skb) < sizeof(struct hnat_desc))
+-		return false;
+-
+-	return is_magic_tag_valid(skb) && skb_hnat_cdrt(skb) &&
+-	       skb_hnat_is_decrypt(skb);
+-#else
+-	if (skb_headroom(skb) < sizeof(struct tnl_desc))
+-		return false;
+-
+-	return is_tnl_tag_valid(skb) && skb_tnl_cdrt(skb);
+-#endif
+-}
+-#endif
+-
+ static void mtk_crypto_xfrm_offload_deinit(struct mtk_eth *eth)
+ {
+ 	struct net_device *dev;
+@@ -362,9 +341,10 @@
+ 	mtk_flow_offload_get_cdrt = NULL;
+ #endif // HNAT
+ 
+-#if IS_ENABLED(CONFIG_XFRM)
+-	mtk_xfrm_pkt_is_hw_decrypted = NULL;
+-	synchronize_rcu();
++#if defined(CONFIG_CRYPTO_XFRM_OFFLOAD_MTK_PCE)
++	WRITE_ONCE(mtk_crypto_set_dec_secpath, NULL);
++	/* wait for in-flight RX NAPI callers before module text goes away */
++	synchronize_net();
+ #endif
+ 
+ 	mtk_xfrm_offload_state_tear_down();
+@@ -390,8 +370,8 @@
+ 	mtk_flow_offload_get_cdrt = mtk_crypto_xfrm_get_cdrt;
+ #endif // HNAT
+ 
+-#if IS_ENABLED(CONFIG_XFRM)
+-	mtk_xfrm_pkt_is_hw_decrypted = mtk_crypto_pkt_is_hw_decrypted;
++#if defined(CONFIG_CRYPTO_XFRM_OFFLOAD_MTK_PCE)
++	WRITE_ONCE(mtk_crypto_set_dec_secpath, mtk_crypto_decrypt_sec_path_setup);
+ #endif
+ }
+ 
+--- a/xfrm-offload.c
++++ b/xfrm-offload.c
+@@ -76,6 +76,55 @@
+ }
+ #endif // Flow_Block
+ 
++void mtk_crypto_decrypt_sec_path_setup(struct sk_buff *skb, u16 cdrt)
++{
++	struct mtk_xfrm_params *xfrm_params;
++	struct xfrm_state *x = NULL;
++	struct xfrm_offload *xo;
++	struct sec_path *sp;
++
++	if (!cdrt)
++		return;
++
++	spin_lock_bh(&xfrm_params_list.lock);
++	list_for_each_entry(xfrm_params, &xfrm_params_list.list, node) {
++		if (xfrm_params->cdrt && cdrt == xfrm_params->cdrt->idx) {
++			if (xfrm_params->xs &&
++			    xfrm_params->xs->km.state == XFRM_STATE_VALID &&
++			    xfrm_params->xs->xso.type == XFRM_DEV_OFFLOAD_PACKET &&
++			    xfrm_params->xs->xso.dir == XFRM_DEV_OFFLOAD_IN) {
++				x = xfrm_params->xs;
++				xfrm_state_hold(x);
++			}
++			break;
++		}
++	}
++	spin_unlock_bh(&xfrm_params_list.lock);
++
++	if (!x)
++		return;
++
++	/* only attach secpath for resolved states, an empty secpath
++	 * (len == 0) makes xfrm_input_state() read xvec[-1]
++	 */
++	sp = secpath_set(skb);
++	if (!sp || sp->len >= XFRM_MAX_OFFLOAD_DEPTH ||
++	    sp->olen >= XFRM_MAX_OFFLOAD_DEPTH) {
++		xfrm_state_put(x);
++		return;
++	}
++
++	sp->xvec[sp->len++] = x;
++	sp->olen++;
++	xo = xfrm_offload(skb);
++	if (!xo) {
++		secpath_reset(skb);
++		return;
++	}
++	xo->flags = CRYPTO_DONE;
++	xo->status = CRYPTO_SUCCESS;
++}
++
+ struct xfrm_params_list *mtk_xfrm_params_list_get(void)
+ {
+ 	return &xfrm_params_list;
