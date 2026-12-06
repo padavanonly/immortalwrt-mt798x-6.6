@@ -2935,7 +2935,7 @@ static int mxl862xx_setup(struct dsa_switch *ds)
 		dev_err(ds->dev, "failed to reset switch\n");
 		return ret;
 	}
-	usleep_range(4000000, 6000000);
+	usleep_range(5000000, 6000000);
 
 	priv->port_info[priv->hw_info->cpu_port].tag_protocol = DSA_TAG_PROTO_MXL862_8021Q;
 
