@@ -3705,13 +3705,16 @@ static void sfp_monitor_work_func(struct work_struct *work)
 	if (IS_ERR(mux->mod_def0_gpio) || IS_ERR(mux->chan_sel_gpio))
 		goto reschedule;
 
-	if (!netif_running(dev))
+	if (!dev || !netif_running(dev))
 		goto reschedule;
 
 	sfp_present = gpiod_get_value_cansleep(mux->mod_def0_gpio);
 	new_channel = sfp_present ? mux->sfp_present_channel : !mux->sfp_present_channel;
 
 	if (mux->channel == new_channel)
+		goto reschedule;
+
+	if (!mux->data[new_channel])
 		goto reschedule;
 
 	rtnl_lock();
@@ -3795,7 +3798,7 @@ static int ds_add_mux(struct mxl862xx_priv *priv, struct device_node *np)
 	struct device_node *child;
 	struct combo_port_mux *mux;
 	unsigned int id;
-	int err;
+	int i, err;
 
 	if (!_id) {
 		dev_err(priv->dev, "missing attach dp id\n");
@@ -3808,7 +3811,7 @@ static int ds_add_mux(struct mxl862xx_priv *priv, struct device_node *np)
 		return -EINVAL;
 	}
 
-	mux = kmalloc(sizeof(struct combo_port_mux), GFP_KERNEL);
+	mux = kzalloc(sizeof(*mux), GFP_KERNEL);
 	if (unlikely(!mux)) {
 		dev_err(priv->dev, "failed to create mux structure\n");
 		return -ENOMEM;
@@ -3857,6 +3860,13 @@ static int ds_add_mux(struct mxl862xx_priv *priv, struct device_node *np)
 	return 0;
 
 err_put_chan_sel:
+	for (i = 0; i < 2; i++) {
+		if (mux->data[i]) {
+			if (mux->data[i]->phylink)
+				phylink_destroy(mux->data[i]->phylink);
+			kfree(mux->data[i]);
+		}
+	}
 	gpiod_put(mux->chan_sel_gpio);
 err_put_mod_def0:
 	gpiod_put(mux->mod_def0_gpio);
@@ -3976,9 +3986,8 @@ static int mxl862xx_probe(struct mdio_device *mdiodev)
 			ret = ds_add_mux(priv, child);
 			if (ret)
 				dev_err(dev, "failed to add mux\n");
-
-			of_node_put(mux_np);
-		};
+		}
+		of_node_put(mux_np);
 	}
 
 	return 0;
