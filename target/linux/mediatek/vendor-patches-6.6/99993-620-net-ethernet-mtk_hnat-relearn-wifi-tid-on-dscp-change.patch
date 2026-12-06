@@ -1,0 +1,338 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk_hnat: re-learn Wi-Fi entry on DSCP change and expand DSCP update
+
+Absorb upstream Wi-Fi TID / DSCP re-learning and keepalive DSCP updates:
+- Move mtk_hnat_dscp_update() into the entry_hnat_is_bound() path under
+  entry_lock so keepalive only updates or deletes still-bound entries.
+- Parse bridged VLAN / PPPoE (including br_netfilter pulled headers) and
+  raw-IP external interfaces via hnat_get_dscp_l3_proto() using bounds-safe
+  skb_header_pointer() accessors.
+- Delete bound Wi-Fi entries (winfoi) when DSCP changes (ignoring ECN-only
+  changes) so hardware TID is re-learned on rebind, and update NAT66,
+  DS-Lite, MAP-E (outer IPv6 + inner IPv4), 6RD (including hdr_chksum on
+  <= MTK_HNAT_V2), and 464XLAT DSCP fields in place for non-Wi-Fi flows.
+- Gate winfoi check cleanly via hnat_iblk2_is_wifi() for both V2/V3 and V1.
+
+Origin: mtk-openwrt-feeds:73c90fec010
+Refs: MTK-ACT-127
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -11,11 +11,14 @@
+  *   Copyright (C) 2016-2017 John Crispin <blogic@openwrt.org>
+  */
+ 
++#include <linux/bitfield.h>
+ #include <linux/netfilter_bridge.h>
+ #include <linux/netfilter_ipv6.h>
+ #include <linux/if_bridge.h>
+ #include <linux/of.h>
+ #include <net/arp.h>
++#include <net/dsfield.h>
++#include <net/inet_dscp.h>
+ #include <net/neighbour.h>
+ #include <net/rtnetlink.h>
+ #include <net/netfilter/nf_conntrack_helper.h>
+@@ -5564,49 +5567,255 @@
+ 	return 1;
+ }
+ 
++static bool hnat_dscp_brnf_pulled(const struct sk_buff *skb, __be16 proto,
++				  int hlen)
++{
++#if IS_ENABLED(CONFIG_BRIDGE_NETFILTER)
++	int brnf_proto;
++
++	if (proto == htons(ETH_P_8021Q))
++		brnf_proto = BRNF_PROTO_8021Q;
++	else if (proto == htons(ETH_P_PPP_SES))
++		brnf_proto = BRNF_PROTO_PPPOE;
++	else
++		return false;
++
++	return nf_bridge_info_exists(skb) &&
++	       nf_bridge_info_get(skb)->orig_proto == brnf_proto &&
++	       skb_mac_header_len(skb) == ETH_HLEN + hlen;
++#else
++	return false;
++#endif
++}
++
++static u16 hnat_get_dscp_l3_proto(const struct sk_buff *skb,
++				  const struct net_device *out,
++				  int *nh_offset)
++{
++	int parse_depth = VLAN_MAX_DEPTH;
++	__be16 proto = skb->protocol;
++	int offset = 0;
++	int pulled = 0;
++	int base;
++
++	if ((out && IS_EXT(out) && hnat_dev_is_rawip_ext(out)) ||
++	    !hnat_skb_has_eth_hdr(skb) || !skb_mac_header_was_set(skb) ||
++	    skb_mac_header_len(skb) < ETH_HLEN) {
++		proto = hnat_skb_l3_proto(skb);
++		if (!proto)
++			return 0;
++
++		*nh_offset = skb_network_offset(skb);
++		return ntohs(proto);
++	}
++
++	base = skb_mac_offset(skb) + ETH_HLEN;
++
++	if (hnat_dscp_brnf_pulled(skb, htons(ETH_P_8021Q), VLAN_HLEN)) {
++		proto = htons(ETH_P_8021Q);
++		pulled = VLAN_HLEN;
++	}
++
++	while (eth_type_vlan(proto)) {
++		struct vlan_hdr _vhdr, *vhdr;
++
++		if (!--parse_depth)
++			return 0;
++
++		vhdr = skb_header_pointer(skb, base + offset, sizeof(_vhdr),
++					  &_vhdr);
++		if (!vhdr)
++			return 0;
++
++		proto = vhdr->h_vlan_encapsulated_proto;
++		offset += VLAN_HLEN;
++	}
++
++	if (!pulled &&
++	    hnat_dscp_brnf_pulled(skb, htons(ETH_P_PPP_SES), PPPOE_SES_HLEN)) {
++		proto = htons(ETH_P_PPP_SES);
++		pulled = PPPOE_SES_HLEN;
++	}
++
++	if (proto == htons(ETH_P_PPP_SES)) {
++		struct {
++			struct pppoe_hdr hdr;
++			__be16 proto;
++		} _ph, *ph;
++
++		ph = skb_header_pointer(skb, base + offset, sizeof(_ph), &_ph);
++		if (!ph)
++			return 0;
++
++		proto = ph->proto;
++		offset += PPPOE_SES_HLEN;
++
++		if (proto == htons(PPP_IP))
++			proto = htons(ETH_P_IP);
++		else if (proto == htons(PPP_IPV6))
++			proto = htons(ETH_P_IPV6);
++		else
++			return 0;
++	}
++
++	*nh_offset = skb_network_offset(skb) + offset - pulled;
++	return ntohs(proto);
++}
++
++static inline bool hnat_iblk2_is_wifi(const struct hnat_info_blk2 *iblk2)
++{
++#if defined(CONFIG_MEDIATEK_NETSYS_V2) || defined(CONFIG_MEDIATEK_NETSYS_V3)
++	return iblk2->winfoi;
++#else
++	if (!hnat_priv->data->whnat)
++		return false;
++	return ((const struct hnat_info_blk2_whnat *)iblk2)->winfoi;
++#endif
++}
++
+ static void mtk_hnat_dscp_update(struct sk_buff *skb,
+ 				 const struct net_device *out,
+ 				 struct foe_entry *entry)
+ {
+-	struct iphdr *iph;
+-	struct ipv6hdr *ip6h;
+-	__be16 proto;
+-	bool flag = false;
++	u8 old_inner_dsfield = 0, new_inner_dsfield = 0;
++	struct iphdr _iph, *iph = NULL;
++	struct iphdr _inner_iph, *inner_iph;
++	struct ipv6hdr _ip6h, *ip6h = NULL;
++	u8 new_dsfield, old_dsfield;
++	u8 parsed_inner_dsfield = 0;
++	struct hnat_info_blk2 *iblk2;
++	bool has_inner_v4 = false;
++	bool relearn;
++	int nh_offset = 0;
++	u16 h_proto;
++
++	h_proto = hnat_get_dscp_l3_proto(skb, out, &nh_offset);
++	if (h_proto == ETH_P_IP) {
++		iph = skb_header_pointer(skb, nh_offset, sizeof(_iph), &_iph);
++		if (!iph || iph->version != 4 || iph->ihl < 5)
++			return;
++		new_dsfield = ipv4_get_dsfield(iph);
++	} else if (h_proto == ETH_P_IPV6) {
++		ip6h = skb_header_pointer(skb, nh_offset, sizeof(_ip6h), &_ip6h);
++		if (!ip6h || ip6h->version != 6)
++			return;
++		new_dsfield = ipv6_get_dsfield(ip6h);
++		if (ip6h->nexthdr == NEXTHDR_IPIP) {
++			inner_iph = skb_header_pointer(skb,
++						       nh_offset + sizeof(*ip6h),
++						       sizeof(_inner_iph),
++						       &_inner_iph);
++			if (inner_iph && inner_iph->version == 4 &&
++			    inner_iph->ihl >= 5) {
++				has_inner_v4 = true;
++				parsed_inner_dsfield = ipv4_get_dsfield(inner_iph);
++			}
++		}
++	} else {
++		return;
++	}
+ 
+-	if ((out && IS_EXT(out) && hnat_dev_is_rawip_ext(out)) ||
+-	    !hnat_skb_has_eth_hdr(skb))
+-		proto = hnat_skb_l3_proto(skb);
+-	else
+-		proto = eth_hdr(skb)->h_proto;
++	spin_lock_bh(&hnat_priv->entry_lock);
++
++	if (!entry_hnat_is_bound(entry))
++		goto unlock;
+ 
+-	switch (ntohs(proto)) {
++	/* follow skb_to_hnat_info() and mtk_464xlat_fill_l3() */
++	switch (h_proto) {
+ 	case ETH_P_IP:
+-		iph = ip_hdr(skb);
+-		if (IS_IPV4_GRP(entry) && entry->ipv4_hnapt.iblk2.dscp != iph->tos) {
+-			entry->ipv4_hnapt.iblk2.dscp = iph->tos;
+-			flag = true;
++		if (IS_IPV4_GRP(entry)) {
++			iblk2 = &entry->ipv4_hnapt.iblk2;
++			old_dsfield = iblk2->dscp;
++		} else if (IS_IPV4_DSLITE(entry) || IS_IPV4_MAPE(entry)) {
++			/* DS-Lite/MAP-E WAN->LAN */
++			iblk2 = &entry->ipv4_dslite.iblk2;
++			old_dsfield = iblk2->dscp;
++		} else if (IS_IPV6_6RD(entry)) {
++			/* 6RD LAN->WAN, 464XLAT WAN->LAN */
++			iblk2 = &entry->ipv6_6rd.iblk2;
++			old_dsfield = entry->ipv6_6rd.dscp;
++		} else {
++			goto unlock;
+ 		}
+ 		break;
+ 	case ETH_P_IPV6:
+-		ip6h = ipv6_hdr(skb);
+-		if ((IS_IPV6_3T_ROUTE(entry) || IS_IPV6_5T_ROUTE(entry)) &&
+-			(entry->ipv6_5t_route.iblk2.dscp !=
+-			(ip6h->priority << 4 | (ip6h->flow_lbl[0] >> 4)))) {
+-			entry->ipv6_5t_route.iblk2.dscp =
+-				(ip6h->priority << 4 | (ip6h->flow_lbl[0] >> 4));
+-			flag = true;
++		if (IS_IPV6_3T_ROUTE(entry) || IS_IPV6_5T_ROUTE(entry) ||
++		    IS_IPV6_HNAPT(entry) || IS_IPV6_HNAT(entry) ||
++		    IS_IPV6_6RD(entry)) {
++			/* 6RD here is WAN->LAN */
++			iblk2 = &entry->ipv6_5t_route.iblk2;
++			old_dsfield = iblk2->dscp;
++		} else if (IS_IPV4_DSLITE(entry) || IS_IPV4_MAPE(entry)) {
++			/* DS-Lite/MAP-E LAN->WAN, 464XLAT LAN->WAN */
++			iblk2 = &entry->ipv4_dslite.iblk2;
++			/* reverse of ppe_fill_flow_lbl() */
++			old_dsfield = entry->ipv4_dslite.priority << 4 |
++				      entry->ipv4_dslite.flow_lbl[2] >> 4;
++
++			/* MAP-E also records the inner IPv4 header */
++			if (IS_IPV4_MAPE(entry) && has_inner_v4) {
++				old_inner_dsfield = iblk2->dscp;
++				new_inner_dsfield = parsed_inner_dsfield;
++			}
++		} else {
++			goto unlock;
+ 		}
+ 		break;
+ 	default:
+-		return;
++		goto unlock;
+ 	}
+ 
+-	if (flag) {
+-		if (debug_level >= 7)
+-			pr_info("%s %d update entry idx=%d\n", __func__, __LINE__,
+-			skb_hnat_entry(skb));
+-		hnat_cache_clr(skb_hnat_ppe(skb));
++	if (new_dsfield == old_dsfield &&
++	    new_inner_dsfield == old_inner_dsfield)
++		goto unlock;
++
++	/* re-learn WiFi entry so that TID follows the new DSCP,
++	 * ECN alone doesn't matter
++	 */
++	relearn = hnat_iblk2_is_wifi(iblk2) &&
++		  inet_dsfield_to_dscp(new_dsfield) !=
++		  inet_dsfield_to_dscp(old_dsfield);
++	if (relearn) {
++		__entry_delete(entry);
++	} else {
++		if (h_proto == ETH_P_IP && IS_IPV6_6RD(entry)) {
++			/* 6RD LAN->WAN, 464XLAT WAN->LAN */
++			entry->ipv6_6rd.dscp = new_dsfield;
++			/* only V2 and older keep the TOS inside the checksum base */
++			if (hnat_priv->data->version <= MTK_HNAT_V2)
++				entry->ipv6_6rd.hdr_chksum = ppe_get_chkbase(iph);
++		} else if (h_proto == ETH_P_IPV6 &&
++			   (IS_IPV4_DSLITE(entry) || IS_IPV4_MAPE(entry))) {
++			/* DS-Lite/MAP-E LAN->WAN, 464XLAT LAN->WAN */
++			entry->ipv4_dslite.priority = ip6h->priority;
++			ppe_fill_flow_lbl(entry, ip6h);
++			/* MAP-E inner IPv4 header */
++			if (new_inner_dsfield != old_inner_dsfield)
++				iblk2->dscp = new_inner_dsfield;
++		} else {
++			iblk2->dscp = new_dsfield;
++		}
++		dma_wmb();
+ 	}
++
++	spin_unlock_bh(&hnat_priv->entry_lock);
++
++	if (debug_level >= 7)
++		pr_info("%s %d update entry idx=%d\n", __func__, __LINE__,
++			skb_hnat_entry(skb));
++
++	if (relearn && debug_level >= 2)
++		pr_info("[%s]: delete entry idx = %d_%d, dscp %d->%d, re-learn TID\n",
++			__func__, skb_hnat_ppe(skb), skb_hnat_entry(skb),
++			FIELD_GET(INET_DSCP_MASK, old_dsfield),
++			FIELD_GET(INET_DSCP_MASK, new_dsfield));
++
++	/* clear HWNAT cache */
++	hnat_cache_clr(skb_hnat_ppe(skb));
++	return;
++
++unlock:
++	spin_unlock_bh(&hnat_priv->entry_lock);
+ }
+ 
+ 
+@@ -6312,15 +6521,15 @@
+ 		if (fn && !mtk_hnat_accel_type(skb))
+ 			break;
+ 
+-		/* update dscp for qos */
+-		mtk_hnat_dscp_update(skb, out, entry);
+-
+ 		/* update mcast timestamp*/
+ 		if (hnat_priv->data->version == MTK_HNAT_V1_3 &&
+ 		    hnat_priv->data->mcast && entry->bfib1.sta == 1)
+ 			entry->ipv4_hnapt.m_timestamp = foe_timestamp(hnat_priv);
+ 
+ 		if (entry_hnat_is_bound(entry)) {
++			/* update dscp for qos */
++			mtk_hnat_dscp_update(skb, out, entry);
++
+ 			/* unshare if head cloned so sibling clones keep their hnat info */
+ 			if (!skb_shared(skb) && !skb_cow_head(skb, 0))
+ 				memset(skb_hnat_info(skb), 0, sizeof(struct hnat_desc));
