@@ -1,0 +1,133 @@
+From: developer <developer@mediatek.com>
+Subject: [PATCH] net: phy: aquantia: serialize MIB counters and fix u32 shift overflow
+
+Backport mtk/main fc14f9a9aea on top of 99991-070: add
+priv->mib_lock serialization across aqr107_mib_thread() and
+aqr107_mib_show(), cast ((u32)msw << 16) in aqr107_mib_read() to avoid
+signed-shift UB and sign-extension, and format u64 counters with %llu.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/phy/aquantia/aquantia.h
++++ b/drivers/net/phy/aquantia/aquantia.h
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include <linux/device.h>
++#include <linux/mutex.h>
+ #include <linux/phy.h>
+ 
+ /* Vendor specific 1, MDIO_MMD_VEND1 */
+@@ -186,6 +187,7 @@
+ 	struct aqr107_mib_stat mib;
+ 	struct task_struct *mib_thread;
+ 	struct dentry *mib_dentry;
++	struct mutex mib_lock;
+ };
+ 
+ #if IS_REACHABLE(CONFIG_HWMON)
+--- a/drivers/net/phy/aquantia/aquantia_mib.c
++++ b/drivers/net/phy/aquantia/aquantia_mib.c
+@@ -45,42 +45,45 @@
+ 	u16 lsw, msw;
+ 
+ 	if (!aqr107_mib_read_word(phydev, MDIO_PCS_CRC8_ERROR_COUNTER, &lsw, &msw))
+-		priv->mib.crc8_error_packets += ((msw << 16) | lsw);
++		priv->mib.crc8_error_packets += (((u32)msw << 16) | lsw);
+ 
+ 	if (!aqr107_mib_read_word(phydev, MDIO_PCS_LDPC_ERROR_COUNTER, &lsw, &msw))
+-		priv->mib.ldpc_error_packets += ((msw << 16) | lsw);
++		priv->mib.ldpc_error_packets += (((u32)msw << 16) | lsw);
+ 
+ 	if (!aqr107_mib_read_word(phydev, MDIO_PCS_LS_TX_GOOD_COUNTER, &lsw, &msw))
+-		priv->mib.ls_tx_good_packets += ((msw << 16) | lsw);
++		priv->mib.ls_tx_good_packets += (((u32)msw << 16) | lsw);
+ 
+ 	if (!aqr107_mib_read_word(phydev, MDIO_PCS_LS_TX_BAD_COUNTER, &lsw, &msw))
+-		priv->mib.ls_tx_bad_packets += ((msw << 16) | lsw);
++		priv->mib.ls_tx_bad_packets += (((u32)msw << 16) | lsw);
+ 
+ 	if (!aqr107_mib_read_word(phydev, MDIO_PCS_LS_RX_GOOD_COUNTER, &lsw, &msw))
+-		priv->mib.ls_rx_good_packets += ((msw << 16) | lsw);
++		priv->mib.ls_rx_good_packets += (((u32)msw << 16) | lsw);
+ 
+ 	if (!aqr107_mib_read_word(phydev, MDIO_PCS_LS_RX_BAD_COUNTER, &lsw, &msw))
+-		priv->mib.ls_rx_bad_packets += ((msw << 16) | lsw);
++		priv->mib.ls_rx_bad_packets += (((u32)msw << 16) | lsw);
+ 
+ 	if (!aqr107_mib_read_word(phydev, MDIO_PCS_SS_TX_GOOD_COUNTER, &lsw, &msw))
+-		priv->mib.ss_tx_good_packets += ((msw << 16) | lsw);
++		priv->mib.ss_tx_good_packets += (((u32)msw << 16) | lsw);
+ 
+ 	if (!aqr107_mib_read_word(phydev, MDIO_PCS_SS_TX_BAD_COUNTER, &lsw, &msw))
+-		priv->mib.ss_tx_bad_packets += ((msw << 16) | lsw);
++		priv->mib.ss_tx_bad_packets += (((u32)msw << 16) | lsw);
+ 
+ 	if (!aqr107_mib_read_word(phydev, MDIO_PCS_SS_RX_GOOD_COUNTER, &lsw, &msw))
+-		priv->mib.ss_rx_good_packets += ((msw << 16) | lsw);
++		priv->mib.ss_rx_good_packets += (((u32)msw << 16) | lsw);
+ 
+ 	if (!aqr107_mib_read_word(phydev, MDIO_PCS_SS_RX_BAD_COUNTER, &lsw, &msw))
+-		priv->mib.ss_rx_bad_packets += ((msw << 16) | lsw);
++		priv->mib.ss_rx_bad_packets += (((u32)msw << 16) | lsw);
+ }
+ 
+ static int aqr107_mib_thread(void *data)
+ {
+ 	struct phy_device *phydev = data;
++	struct aqr107_priv *priv = phydev->priv;
+ 
+ 	while (!kthread_should_stop()) {
++		mutex_lock(&priv->mib_lock);
+ 		aqr107_mib_read(phydev);
++		mutex_unlock(&priv->mib_lock);
+ 		schedule_timeout_interruptible(HZ);
+ 	}
+ 
+@@ -92,25 +95,27 @@
+ 	struct phy_device *phydev = m->private;
+ 	struct aqr107_priv *priv = phydev->priv;
+ 
++	mutex_lock(&priv->mib_lock);
+ 	aqr107_mib_read(phydev);
+ 
+ 	seq_printf(m, "+---------------------------------+\n");
+ 	seq_printf(m, "|         <<AQUANTIA MIB>>        |\n");
+-	seq_printf(m, "| CRC8 Error Packets=%012lld |\n", priv->mib.crc8_error_packets);
+-	seq_printf(m, "| LDPC Error Packets=%012lld |\n", priv->mib.ldpc_error_packets);
++	seq_printf(m, "| CRC8 Error Packets=%012llu |\n", priv->mib.crc8_error_packets);
++	seq_printf(m, "| LDPC Error Packets=%012llu |\n", priv->mib.ldpc_error_packets);
+ 	seq_printf(m, "|           [Line Side]\n");
+-	seq_printf(m, "| TX   Good  Packets=%012lld |\n", priv->mib.ls_tx_good_packets);
+-	seq_printf(m, "| TX   Bad   Packets=%012lld |\n", priv->mib.ls_tx_bad_packets);
+-	seq_printf(m, "| RX   Good  Packets=%012lld |\n", priv->mib.ls_rx_good_packets);
+-	seq_printf(m, "| RX   Bad   Packets=%012lld |\n", priv->mib.ls_rx_bad_packets);
++	seq_printf(m, "| TX   Good  Packets=%012llu |\n", priv->mib.ls_tx_good_packets);
++	seq_printf(m, "| TX   Bad   Packets=%012llu |\n", priv->mib.ls_tx_bad_packets);
++	seq_printf(m, "| RX   Good  Packets=%012llu |\n", priv->mib.ls_rx_good_packets);
++	seq_printf(m, "| RX   Bad   Packets=%012llu |\n", priv->mib.ls_rx_bad_packets);
+ 	seq_printf(m, "|          [System Side]\n");
+-	seq_printf(m, "| TX   Good  Packets=%012lld |\n", priv->mib.ss_tx_good_packets);
+-	seq_printf(m, "| TX   Bad   Packets=%012lld |\n", priv->mib.ss_tx_bad_packets);
+-	seq_printf(m, "| RX   Good  Packets=%012lld |\n", priv->mib.ss_rx_good_packets);
+-	seq_printf(m, "| RX   Bad   Packets=%012lld |\n", priv->mib.ss_rx_bad_packets);
++	seq_printf(m, "| TX   Good  Packets=%012llu |\n", priv->mib.ss_tx_good_packets);
++	seq_printf(m, "| TX   Bad   Packets=%012llu |\n", priv->mib.ss_tx_bad_packets);
++	seq_printf(m, "| RX   Good  Packets=%012llu |\n", priv->mib.ss_rx_good_packets);
++	seq_printf(m, "| RX   Bad   Packets=%012llu |\n", priv->mib.ss_rx_bad_packets);
+ 	seq_printf(m, "+---------------------------------+\n");
+ 
+ 	memset(&priv->mib, 0, sizeof(priv->mib));
++	mutex_unlock(&priv->mib_lock);
+ 
+ 	return 0;
+ }
+@@ -152,6 +157,8 @@
+ 	if (priv->mib_thread)
+ 		return 0;
+ 
++	mutex_init(&priv->mib_lock);
++
+ 	snprintf(dirname, sizeof(dirname), "phy%d", phydev->mdio.addr);
+ 
+ 	root = debugfs_lookup("aquantia", NULL);
