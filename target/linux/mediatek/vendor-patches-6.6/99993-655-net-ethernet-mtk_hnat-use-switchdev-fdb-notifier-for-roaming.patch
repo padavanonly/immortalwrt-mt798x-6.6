@@ -1,0 +1,381 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk_hnat: use switchdev FDB notifier for roaming
+
+Replace the netlink RTNLGRP_NEIGH socket and hnat_roam kthread with a
+switchdev notifier on SWITCHDEV_FDB_DEL_TO_DEVICE backed by an ordered
+workqueue ("hnat_roam") that calls entry_delete_by_mac(). This avoids
+shared ARP/ND netlink buffer overflows, hardcoded PID 65534 bind
+conflicts, and kthread shutdown races while preserving 99993-480's
+locked entry_delete_by_mac() and 99993-090's hnat_multitier_roam_flush().
+
+Origin: mtk-openwrt-feeds:6bfc95b742f
+Refs: MTK-ACT-125
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+@@ -17,10 +17,10 @@
+ #include <linux/device.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/delay.h>
++#include <linux/etherdevice.h>
+ #include <linux/if.h>
+ #include <linux/io.h>
+ #include <linux/jiffies.h>
+-#include <linux/kthread.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/netdevice.h>
+@@ -32,7 +32,7 @@
+ #include <linux/timer.h>
+ #include <linux/wait.h>
+ #include <net/netfilter/nf_flow_table.h>
+-#include <net/netlink.h>
++#include <net/switchdev.h>
+ 
+ #include "nf_hnat_mtk.h"
+ #include "hnat.h"
+@@ -41,21 +41,8 @@
+ 
+ struct mtk_hnat *hnat_priv;
+ 
+-#define HNAT_ROAM_BATCH_MAX 32
+-#define HNAT_ROAM_BACKOFF_MS 100
+-#define HNAT_ROAM_QUEUE_RETRY_MS 10
+-
+-struct hnat_roam_ctx {
+-	struct socket *sock;
+-	struct task_struct *task;
+-	wait_queue_head_t stop_wait;
+-	atomic_t stop;
+-	atomic_t failed;
+-	int error;
+-};
+-
+ static DEFINE_MUTEX(_hnat_roam_lock);
+-static struct hnat_roam_ctx *_hnat_roam;
++static struct workqueue_struct *_hnat_roam_wq;
+ 
+ int (*ra_sw_nat_hook_rx)(struct sk_buff *skb) = NULL;
+ EXPORT_SYMBOL(ra_sw_nat_hook_rx);
+@@ -502,233 +489,113 @@
+ 	return ret;
+ }
+ 
+-static bool hnat_roam_stopping(struct hnat_roam_ctx *ctx)
+-{
+-	return atomic_read_acquire(&ctx->stop) || kthread_should_stop();
+-}
+-
+-static int hnat_roam_fail(struct hnat_roam_ctx *ctx, int error)
++static void hnat_roam_work_handler(struct work_struct *work)
+ {
+-	ctx->error = error;
+-	atomic_set_release(&ctx->failed, 1);
+-	pr_err_ratelimited("hnat roaming worker failed: %d\n", error);
++	struct hnat_roam_work *roam =
++		container_of(work, struct hnat_roam_work, work);
+ 
+-	/* Keep task_struct alive until the owner stops and joins this thread. */
+-	wait_event(ctx->stop_wait, hnat_roam_stopping(ctx));
+-	return 0;
++	entry_delete_by_mac(roam->mac);
++	kfree(roam);
+ }
+ 
+-static void hnat_roam_process_msg(u8 *rcv_buf, int len)
++/* br_fdb_update() emits SWITCHDEV_FDB_DEL_TO_DEVICE with the stale port before
++ * it repoints fdb->dst, so this fires on every bridge FDB roam. Called in
++ * atomic context: the ordered workqueue serializes FOE table walks.
++ */
++static int hnat_roam_switchdev_event(struct notifier_block *nb,
++				     unsigned long event, void *ptr)
+ {
+-	struct nlmsghdr *nlh;
+-	struct ndmsg *ndm;
+-	struct nlattr *nla;
++	struct switchdev_notifier_fdb_info *fdb_info = ptr;
++	struct workqueue_struct *wq;
++	struct hnat_roam_work *roam;
++	struct net_device *dev;
+ 
+-	nlh = (struct nlmsghdr *)rcv_buf;
+-	if (!NLMSG_OK(nlh, len) || nlh->nlmsg_type != RTM_NEWNEIGH)
+-		return;
++	if (event != SWITCHDEV_FDB_DEL_TO_DEVICE)
++		return NOTIFY_DONE;
+ 
+-	if (nlh->nlmsg_len < NLMSG_LENGTH(sizeof(*ndm)))
+-		return;
+-	ndm = (struct ndmsg *)NLMSG_DATA(nlh);
+-	if (ndm->ndm_family != PF_BRIDGE)
+-		return;
++	dev = switchdev_notifier_info_to_dev(ptr);
++	if (!dev || !net_eq(dev_net(dev), &init_net) ||
++	    netif_is_bridge_master(dev))
++		return NOTIFY_DONE;
+ 
+-	nla = (struct nlattr *)((u8 *)ndm + sizeof(struct ndmsg));
+-	len = nlh->nlmsg_len - NLMSG_LENGTH(sizeof(*ndm));
+-	while (nla_ok(nla, len)) {
+-		if (nla_type(nla) == NDA_LLADDR && nla_len(nla) == ETH_ALEN)
+-			entry_delete_by_mac(nla_data(nla));
+-		nla = nla_next(nla, &len);
+-	}
+-}
++	if (fdb_info->is_local || !is_valid_ether_addr(fdb_info->addr))
++		return NOTIFY_DONE;
+ 
+-static int hnat_roam_wait_readable(struct hnat_roam_ctx *ctx)
+-{
+-	struct sock *sk = ctx->sock->sk;
+-	int ret;
+-
+-	ret = wait_event_interruptible(*sk_sleep(sk),
+-				       hnat_roam_stopping(ctx) ||
+-				       !skb_queue_empty_lockless(&sk->sk_receive_queue));
+-	return ret;
+-}
+-
+-static int hnat_roam_wait_backoff(struct hnat_roam_ctx *ctx,
+-				  unsigned int delay_ms)
+-{
+-	struct sock *sk = ctx->sock->sk;
+-	long ret;
++	wq = READ_ONCE(_hnat_roam_wq);
++	if (unlikely(!wq))
++		return NOTIFY_DONE;
+ 
+-	ret = wait_event_interruptible_timeout(*sk_sleep(sk),
+-					       hnat_roam_stopping(ctx),
+-					       msecs_to_jiffies(delay_ms));
+-	return ret < 0 ? (int)ret : 0;
+-}
+-
+-static int hnat_roam_thread(void *data)
+-{
+-	struct hnat_roam_ctx *ctx = data;
+-	struct socket *sock = ctx->sock;
+-	struct sock *sk = sock->sk;
+-	u8 rcv_buf[512];
+-	unsigned int batch;
+-	int len, ret;
+-
+-	while (!hnat_roam_stopping(ctx)) {
+-		for (batch = 0; batch < HNAT_ROAM_BATCH_MAX; batch++) {
+-			struct kvec iov = {
+-				.iov_base = rcv_buf,
+-				.iov_len = sizeof(rcv_buf),
+-			};
+-			struct msghdr msg = {
+-				.msg_namelen = sizeof(struct sockaddr_nl),
+-			};
+-
+-			if (hnat_roam_stopping(ctx))
+-				break;
+-
+-			len = kernel_recvmsg(sock, &msg, &iov, 1,
+-					    iov.iov_len, MSG_DONTWAIT);
+-			if (len > 0) {
+-				if (hnat_roam_stopping(ctx))
+-					break;
+-				hnat_roam_process_msg(rcv_buf, len);
+-				continue;
+-			}
+-
+-			if (len == -EAGAIN) {
+-				/* Back off if readability and queue state disagree. */
+-				if (!skb_queue_empty_lockless(&sk->sk_receive_queue))
+-					ret = hnat_roam_wait_backoff(ctx,
+-							    HNAT_ROAM_QUEUE_RETRY_MS);
+-				else
+-					ret = hnat_roam_wait_readable(ctx);
+-				if (ret && !hnat_roam_stopping(ctx))
+-					return hnat_roam_fail(ctx, ret);
+-				break;
+-			}
+-
+-			if (len == -ENOBUFS) {
+-				/* ENOBUFS may repeat with an empty queue; always back off. */
+-				pr_warn_ratelimited("hnat roaming receive overflow\n");
+-				ret = hnat_roam_wait_backoff(ctx,
+-						    HNAT_ROAM_BACKOFF_MS);
+-				if (ret && !hnat_roam_stopping(ctx))
+-					return hnat_roam_fail(ctx, ret);
+-				break;
+-			}
+-
+-			if (len == 0) {
+-				pr_warn_ratelimited("hnat roaming received empty message\n");
+-				ret = hnat_roam_wait_backoff(ctx,
+-						    HNAT_ROAM_BACKOFF_MS);
+-				if (ret && !hnat_roam_stopping(ctx))
+-					return hnat_roam_fail(ctx, ret);
+-				break;
+-			}
++	if (debug_level >= 2)
++		pr_info("[%s]: fdb del mac=%pM port=%s\n",
++			__func__, fdb_info->addr, dev->name);
+ 
+-			return hnat_roam_fail(ctx, len);
+-		}
++	roam = kmalloc(sizeof(*roam), GFP_ATOMIC);
++	if (!roam)
++		return NOTIFY_DONE;
+ 
+-		if (hnat_roam_stopping(ctx))
+-			break;
+-		if (batch == HNAT_ROAM_BATCH_MAX)
+-			cond_resched();
+-	}
++	ether_addr_copy(roam->mac, fdb_info->addr);
++	INIT_WORK(&roam->work, hnat_roam_work_handler);
++	queue_work(wq, &roam->work);
+ 
+-	return 0;
++	return NOTIFY_DONE;
+ }
+ 
++static struct notifier_block hnat_roam_switchdev_nb = {
++	.notifier_call = hnat_roam_switchdev_event,
++};
++
+ static int hnat_roaming_enable(void)
+ {
+-	struct hnat_roam_ctx *ctx = NULL;
+-	struct socket *sock = NULL;
+-	struct sockaddr_nl addr;
++	struct workqueue_struct *wq;
+ 	int ret;
+ 
+ 	mutex_lock(&_hnat_roam_lock);
+-	if (_hnat_roam) {
+-		ret = -EBUSY;
+-		goto out_unlock;
+-	}
+-
+-	ret = sock_create_kern(&init_net, AF_NETLINK, SOCK_RAW, NETLINK_ROUTE,
+-			       &sock);
+-	if (ret < 0)
+-		goto out_unlock;
+-
+-	addr.nl_family = AF_NETLINK;
+-	addr.nl_pad = 0;
+-	addr.nl_pid = 65534;
+-	addr.nl_groups = 1 << (RTNLGRP_NEIGH - 1);
+-	ret = kernel_bind(sock, (struct sockaddr *)&addr, sizeof(addr));
+-	if (ret < 0)
+-		goto out_sock;
+-
+-	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+-	if (!ctx) {
+-		ret = -ENOMEM;
+-		goto out_sock;
+-	}
+-
+-	ctx->sock = sock;
+-	sock = NULL;
+-	init_waitqueue_head(&ctx->stop_wait);
+-	atomic_set(&ctx->stop, 0);
+-	atomic_set(&ctx->failed, 0);
+-	ctx->task = kthread_create(hnat_roam_thread, ctx, "hnat_roam");
+-	if (IS_ERR(ctx->task)) {
+-		ret = PTR_ERR(ctx->task);
+-		ctx->task = NULL;
+-		goto out_ctx;
+-	}
+-
+-	/* Keep task_struct alive across stop/wake until kthread_stop_put(). */
+-	get_task_struct(ctx->task);
+-	_hnat_roam = ctx;
+-	wake_up_process(ctx->task);
++	if (_hnat_roam_wq) {
++		mutex_unlock(&_hnat_roam_lock);
++		return -EBUSY;
++	}
+ 
+-	mutex_unlock(&_hnat_roam_lock);
+-	pr_info("hnat roaming worker enable\n");
+-	return 0;
++	/* Serialize roaming work against FOE entry table walks. */
++	wq = alloc_ordered_workqueue("hnat_roam", 0);
++	if (!wq) {
++		mutex_unlock(&_hnat_roam_lock);
++		return -ENOMEM;
++	}
++
++	WRITE_ONCE(_hnat_roam_wq, wq);
++	ret = register_switchdev_notifier(&hnat_roam_switchdev_nb);
++	if (ret) {
++		WRITE_ONCE(_hnat_roam_wq, NULL);
++		mutex_unlock(&_hnat_roam_lock);
++		destroy_workqueue(wq);
++		return ret;
++	}
+ 
+-out_ctx:
+-	if (ctx->sock)
+-		sock_release(ctx->sock);
+-	kfree(ctx);
+-out_sock:
+-	if (sock)
+-		sock_release(sock);
+-out_unlock:
+ 	mutex_unlock(&_hnat_roam_lock);
+-	return ret;
++	pr_info("hnat roaming work enable\n");
++
++	return 0;
+ }
+ 
+ static void hnat_roaming_disable(void)
+ {
+-	struct hnat_roam_ctx *ctx;
++	struct workqueue_struct *wq;
+ 
+ 	mutex_lock(&_hnat_roam_lock);
+-	ctx = _hnat_roam;
+-	if (!ctx) {
++	wq = _hnat_roam_wq;
++	if (!wq) {
+ 		mutex_unlock(&_hnat_roam_lock);
+-		pr_info("hnat roaming worker disable\n");
++		pr_info("hnat roaming work disable\n");
+ 		return;
+ 	}
+ 
+-	atomic_set_release(&ctx->stop, 1);
+-	wake_up_interruptible(sk_sleep(ctx->sock->sk));
+-	wake_up_all(&ctx->stop_wait);
+-	kthread_stop_put(ctx->task);
+-	ctx->task = NULL;
+-	if (atomic_read_acquire(&ctx->failed))
+-		pr_warn("hnat roaming worker exited after error: %d\n", ctx->error);
+-	_hnat_roam = NULL;
+-	sock_release(ctx->sock);
+-	kfree(ctx);
++	unregister_switchdev_notifier(&hnat_roam_switchdev_nb);
++	WRITE_ONCE(_hnat_roam_wq, NULL);
+ 	mutex_unlock(&_hnat_roam_lock);
+-	pr_info("hnat roaming worker disable\n");
++
++	/* Flushes any work still queued after notifier callbacks finish. */
++	destroy_workqueue(wq);
++	pr_info("hnat roaming work disable\n");
+ }
+ 
+ static int hnat_hw_init(u32 ppe_id)
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+@@ -1007,6 +1007,11 @@
+ 	int prefix_len;
+ };
+ 
++struct hnat_roam_work {
++	struct work_struct work;
++	u8 mac[ETH_ALEN];
++};
++
+ struct mtk_hnat {
+ 	struct device *dev;
+ 	void __iomem *fe_base;
