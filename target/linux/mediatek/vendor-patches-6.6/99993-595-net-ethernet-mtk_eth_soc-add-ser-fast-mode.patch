@@ -1,0 +1,311 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk_eth_soc: add SER fast mode with hang-state and reset fixes
+
+Backport SER fast mode (skipping PHY power-down and RSTCTRL_ETH reset
+during FE SER when no GMAC hang occurred, then restoring MAC/mux config
+in mtk_mac_fe_reset_complete()), while fixing six upstream 999-eth-32
+defects:
+- Zero-initialize rst_mask and bitwise-OR PPE/ETH reset bits in
+  mtk_hw_warm_reset(), preserving conditional RSTCTRL_WDMA* resets.
+- Latch GMAC Tx/Rx hang state into eth->reset.pending_mac_hang / mac_hang
+  before zeroing mac_{tx,rx}_hang_count[i].
+- Pass mac->mode rather than mac->interface as the second argument to
+  mtk_mac_finish(), and guard unconfigured or down links.
+- Keep phylink_of_phy_connect/disconnect symmetric with mtk_phy_should_powerdown()
+  and mtk_start_dma() error unwinds without leaking eth->dma_refcnt.
+
+Origin: mtk/main fed7034f0330ac62f9777396f0dd14e4bbca7ce8 (25.12/999-eth-32, 24.10/999-2747)
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -996,6 +996,7 @@
+ 		}
+ 	}
+ 
++	mac->mode = mode;
+ 	mac->interface = state->interface;
+ 	mtk_set_mcr_max_rx(mac, eth->rx_buf_len);
+ 
+@@ -1369,6 +1370,9 @@
+ 					   phylink_config);
+ 
+ 	mac->speed = speed;
++	mac->duplex = duplex;
++	mac->tx_pause = tx_pause;
++	mac->rx_pause = rx_pause;
+ 	if (mtk_is_netsys_v3_or_greater(mac->hw) && mtk_interface_mode_is_xgmii(interface))
+ 		mtk_xgdm_mac_link_up(mac, phy, mode, interface, speed, duplex,
+ 				     tx_pause, rx_pause);
+@@ -5299,20 +5303,65 @@
+ 	return max_mtu;
+ }
+ 
++static bool mtk_phy_should_powerdown(struct mtk_eth *eth)
++{
++	/* In non-SER scenarios, always let phylink connect/disconnect normally. */
++	if (!test_bit(MTK_RESETTING, &eth->state))
++		return true;
++
++	/* During SER, power down/reset the PHY only when a MAC hang was latched. */
++	return READ_ONCE(eth->reset.mac_hang);
++}
++
++static void mtk_mac_fe_reset_complete(struct mtk_eth *eth, unsigned long restart)
++{
++	struct phylink_link_state state;
++	struct mtk_mac *mac;
++	int i;
++
++	if (mtk_phy_should_powerdown(eth))
++		return;
++
++	for (i = 0; i < MTK_MAX_DEVS; i++) {
++		if (!test_bit(i, &restart) || !eth->netdev[i])
++			continue;
++
++		mac = eth->mac[i];
++		if (!mac || mac->interface == PHY_INTERFACE_MODE_NA)
++			continue;
++
++		/* Restore MAC/mux configuration cleared by FE reset while PHY stayed up. */
++		memset(&state, 0, sizeof(state));
++		state.interface = mac->interface;
++		mac->interface = PHY_INTERFACE_MODE_NA;
++		mtk_mac_config(&mac->phylink_config, mac->mode, &state);
++		mtk_mac_finish(&mac->phylink_config, mac->mode,
++			       mac->interface);
++		if (netif_carrier_ok(eth->netdev[i]) &&
++		    mac->speed != SPEED_UNKNOWN)
++			mtk_mac_link_up(&mac->phylink_config, NULL, mac->mode,
++					mac->interface, mac->speed, mac->duplex,
++					mac->tx_pause, mac->rx_pause);
++	}
++}
++
+ static int mtk_open(struct net_device *dev)
+ {
+ 	struct mtk_mac *mac = netdev_priv(dev);
+ 	struct mtk_eth *eth = mac->hw;
+ 	struct mtk_mac *target_mac;
++	bool phy_pd = mtk_phy_should_powerdown(eth);
+ 	int i, err, ppe_num;
+ 
+ 	ppe_num = eth->soc->ppe_num;
+ 
+-	err = phylink_of_phy_connect(mac->phylink, mac->of_node, 0);
+-	if (err) {
+-		netdev_err(dev, "%s: could not attach PHY: %d\n", __func__,
+-			   err);
+-		return err;
++	if (phy_pd) {
++		err = phylink_of_phy_connect(mac->phylink, mac->of_node, 0);
++		if (err) {
++			netdev_err(dev, "%s: could not attach PHY: %d\n", __func__,
++				   err);
++			return err;
++		}
+ 	}
+ 
+ 	/* we run 2 netdevs on the same dma ring so we only bring it up once */
+@@ -5323,7 +5372,8 @@
+ 
+ 		err = mtk_start_dma(eth);
+ 		if (err) {
+-			phylink_disconnect_phy(mac->phylink);
++			if (phy_pd)
++				phylink_disconnect_phy(mac->phylink);
+ 			return err;
+ 		}
+ 
+@@ -5386,7 +5436,8 @@
+ 	if (mac->id < MTK_MAX_DEVS)
+ 		set_bit(mac->id, &eth->dma_active);
+ 
+-	phylink_start(mac->phylink);
++	if (phy_pd)
++		phylink_start(mac->phylink);
+ 	netif_tx_start_all_queues(dev);
+ 
+ 	eth->netdev[mac->id]->max_mtu = mtk_get_max_mtu(eth, mac->interface);
+@@ -5451,17 +5502,20 @@
+ {
+ 	struct mtk_mac *mac = netdev_priv(dev);
+ 	struct mtk_eth *eth = mac->hw;
++	bool phy_pd = mtk_phy_should_powerdown(eth);
+ 	int i;
+ 
+ 	if (mac->id >= MTK_MAX_DEVS ||
+ 	    !test_and_clear_bit(mac->id, &eth->dma_active))
+ 		return 0;
+ 
+-	phylink_stop(mac->phylink);
++	if (phy_pd)
++		phylink_stop(mac->phylink);
+ 
+ 	netif_tx_disable(dev);
+ 
+-	phylink_disconnect_phy(mac->phylink);
++	if (phy_pd)
++		phylink_disconnect_phy(mac->phylink);
+ 
+ 	if (WARN_ON_ONCE(!refcount_read(&eth->dma_refcnt)))
+ 		return 0;
+@@ -5903,7 +5957,7 @@
+ 
+ static void mtk_hw_warm_reset(struct mtk_eth *eth)
+ {
+-	u32 rst_mask, val;
++	u32 rst_mask = 0, val;
+ 
+ 	mtk_hw_dump_partial(eth);
+ 
+@@ -5919,22 +5973,25 @@
+ 		return;
+ 	}
+ 
++	if (mtk_phy_should_powerdown(eth))
++		rst_mask |= RSTCTRL_ETH;
++
+ 	if (mtk_is_netsys_v3_or_greater(eth)) {
+-		rst_mask = RSTCTRL_ETH | RSTCTRL_PPE0_V3;
++		rst_mask |= RSTCTRL_PPE0_V3;
+ 		if (MTK_HAS_CAPS(eth->soc->caps, MTK_RSTCTRL_PPE1))
+ 			rst_mask |= RSTCTRL_PPE1_V3;
+ 		if (MTK_HAS_CAPS(eth->soc->caps, MTK_RSTCTRL_PPE2))
+ 			rst_mask |= RSTCTRL_PPE2;
+ 		if (eth->reset.event == MTK_FE_START_RESET)
+-		rst_mask |= RSTCTRL_WDMA0 | RSTCTRL_WDMA1 | RSTCTRL_WDMA2;
++			rst_mask |= RSTCTRL_WDMA0 | RSTCTRL_WDMA1 | RSTCTRL_WDMA2;
+ 	} else if (mtk_is_netsys_v2_or_greater(eth)) {
+-		rst_mask = RSTCTRL_ETH | RSTCTRL_PPE0_V2;
++		rst_mask |= RSTCTRL_PPE0_V2;
+ 		if (MTK_HAS_CAPS(eth->soc->caps, MTK_RSTCTRL_PPE1))
+ 			rst_mask |= RSTCTRL_PPE1;
+ 		if (eth->reset.event == MTK_FE_START_RESET)
+ 			rst_mask |= RSTCTRL_WDMA0 | RSTCTRL_WDMA1;
+ 	} else {
+-		rst_mask = RSTCTRL_ETH | RSTCTRL_PPE0;
++		rst_mask |= RSTCTRL_PPE0;
+ 	}
+ 
+ 	regmap_update_bits(eth->ethsys, ETHSYS_RSTCTRL, rst_mask, rst_mask);
+@@ -6969,6 +7026,7 @@
+ 	u32 cdma_rxfsm, gdm_txfsm, gdm_rxfsm, gdm_txpar;
+ 	u32 txgp_cnt, rxgp_cnt, rxfc_cnt;
+ 	bool qfsm_hang, qfwd_hang;
++	unsigned long flags;
+ 	bool ret = false;
+ 	int i;
+ 
+@@ -7047,6 +7105,9 @@
+ 				dev_warn(eth->dev, "detect GMAC%d Tx hang!\n", i + 1);
+ 				if (event)
+ 					*event = MTK_FE_STOP_TRAFFIC;
++				spin_lock_irqsave(&eth->reset.lock, flags);
++				eth->reset.pending_mac_hang = true;
++				spin_unlock_irqrestore(&eth->reset.lock, flags);
+ 				eth->reset.mac_tx_hang_count[i] = 0;
+ 				ret = true;
+ 			}
+@@ -7061,6 +7122,9 @@
+ 				dev_warn(eth->dev, "detect GMAC%d Rx hang!\n", i + 1);
+ 				if (event)
+ 					*event = MTK_FE_STOP_TRAFFIC;
++				spin_lock_irqsave(&eth->reset.lock, flags);
++				eth->reset.pending_mac_hang = true;
++				spin_unlock_irqrestore(&eth->reset.lock, flags);
+ 				eth->reset.mac_rx_hang_count[i] = 0;
+ 				ret = true;
+ 			}
+@@ -7814,6 +7878,8 @@
+ 		    (eth->reset.event ? eth->reset.event : MTK_FE_START_RESET);
+ 	eth->reset.pending = false;
+ 	eth->reset.event = cur_event;
++	WRITE_ONCE(eth->reset.mac_hang, eth->reset.pending_mac_hang);
++	eth->reset.pending_mac_hang = false;
+ 	spin_unlock_irqrestore(&eth->reset.lock, flags);
+ 
+ 	mtk_hw_dump_all(eth);
+@@ -7821,6 +7887,7 @@
+ 	mutex_lock(&mtk_hnat_provider_lock);
+ 	if (test_bit(MTK_REMOVING, &eth->state)) {
+ 		mutex_unlock(&mtk_hnat_provider_lock);
++		WRITE_ONCE(eth->reset.mac_hang, false);
+ 		clear_bit(MTK_RESETTING, &eth->state);
+ 		rtnl_unlock();
+ 		return;
+@@ -7856,6 +7923,7 @@
+ 			if (stop_fail) {
+ 				rtnl_lock();
+ 				if (test_bit(MTK_REMOVING, &eth->state)) {
++					WRITE_ONCE(eth->reset.mac_hang, false);
+ 					clear_bit(MTK_RESETTING, &eth->state);
+ 					rtnl_unlock();
+ 					return;
+@@ -7885,6 +7953,7 @@
+ 		}
+ 		rtnl_lock();
+ 		if (test_bit(MTK_REMOVING, &eth->state)) {
++			WRITE_ONCE(eth->reset.mac_hang, false);
+ 			clear_bit(MTK_RESETTING, &eth->state);
+ 			rtnl_unlock();
+ 			return;
+@@ -7898,6 +7967,7 @@
+ 	mutex_lock(&mtk_hnat_provider_lock);
+ 	if (test_bit(MTK_REMOVING, &eth->state)) {
+ 		mutex_unlock(&mtk_hnat_provider_lock);
++		WRITE_ONCE(eth->reset.mac_hang, false);
+ 		clear_bit(MTK_RESETTING, &eth->state);
+ 		rtnl_unlock();
+ 		return;
+@@ -7930,6 +8000,7 @@
+ 		    eth->mac[i]->id == MTK_GMAC1_ID)
+ 			mt7988_esw_force_link(eth, true);
+ 	}
++	mtk_mac_fe_reset_complete(eth, restart);
+ 	mutex_unlock(&mtk_hnat_provider_lock);
+ 
+ 	for (i = 0; i < MTK_MAX_DEVS; i++) {
+@@ -7954,6 +8025,7 @@
+ 					dev_warn(eth->dev, "timeout waiting for wifi L1SER done ack\n");
+ 				rtnl_lock();
+ 				if (test_bit(MTK_REMOVING, &eth->state)) {
++					WRITE_ONCE(eth->reset.mac_hang, false);
+ 					clear_bit(MTK_RESETTING, &eth->state);
+ 					rtnl_unlock();
+ 					return;
+@@ -7964,6 +8036,7 @@
+ 					 eth->netdev[i]);
+ 		break;
+ 	}
++	WRITE_ONCE(eth->reset.mac_hang, false);
+ 	clear_bit(MTK_RESETTING, &eth->state);
+ 
+ 	mtk_wed_fe_reset_complete();
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -1894,6 +1894,8 @@
+ 		u8 mac_rx_hang_count[3];
+ 		u8 gdm_tx_hang_count[3];
+ 		u8 gdm_rx_hang_count[3];
++		bool pending_mac_hang;
++		bool mac_hang;
+ 	} reset;
+ 
+ 	spinlock_t			ppe_cfg_lock;
+@@ -1912,10 +1914,14 @@
+  */
+ struct mtk_mac {
+ 	int				id;
++	unsigned int			mode;
+ 	phy_interface_t			interface;
+ 	u8				ppe_idx;
+ 	bool				is_ppd_dev;
+ 	int				speed;
++	int				duplex;
++	bool				tx_pause;
++	bool				rx_pause;
+ 	struct device_node		*of_node;
+ 	struct phylink			*phylink;
+ 	struct phylink_config		phylink_config;
