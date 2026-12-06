@@ -1,0 +1,292 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] netfilter: flow_offload: fix IPv6 bridge offload without bridge master route
+
+In xt_FLOWOFFLOAD and nft_flow_offload bridging routes, replace the
+nf_route() lookup per direction with minimal dst_entry objects allocated
+against the bridge master device via rt_dst_alloc() and ip6_dst_alloc().
+This allows IPv4/IPv6 bridge flow offloading to supply xmit_type and MTU
+even when the bridge master has no IPv6 address or no matching route for the
+bridged prefix.
+
+Origin: mtk-openwrt-feeds:2e9e2160678
+Refs: MTK-ACT-111
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/net/netfilter/xt_FLOWOFFLOAD.c
++++ b/net/netfilter/xt_FLOWOFFLOAD.c
+@@ -11,6 +11,10 @@
+ #include <linux/netfilter/xt_FLOWOFFLOAD.h>
+ #include <linux/if_vlan.h>
+ #include <net/ip.h>
++#include <net/route.h>
++#if IS_ENABLED(CONFIG_IPV6)
++#include <net/ip6_route.h>
++#endif
+ #include <net/netfilter/nf_conntrack.h>
+ #include <net/netfilter/nf_conntrack_qos.h>
+ #include <net/netfilter/nf_conntrack_extend.h>
+@@ -594,72 +598,71 @@
+ }
+ 
+ static int
+-xt_flowoffload_route_dir(struct sk_buff *skb, struct nf_flow_route *route,
+-			 const struct nf_conn *ct, enum ip_conntrack_dir dir,
+-			 const struct xt_action_param *par, int ifindex,
+-			 struct net_device **devs)
+-{
+-	struct dst_entry *dst = NULL;
+-	struct flowi fl;
+-
+-	memset(&fl, 0, sizeof(fl));
+-	switch (xt_family(par)) {
+-	case NFPROTO_IPV4:
+-		fl.u.ip4.daddr = ct->tuplehash[!dir].tuple.src.u3.ip;
+-		fl.u.ip4.flowi4_oif = ifindex;
+-		break;
+-	case NFPROTO_IPV6:
+-		fl.u.ip6.saddr = ct->tuplehash[!dir].tuple.dst.u3.in6;
+-		fl.u.ip6.daddr = ct->tuplehash[!dir].tuple.src.u3.in6;
+-		fl.u.ip6.flowi6_oif = ifindex;
+-		break;
+-	}
+-
+-	nf_route(xt_net(par), &dst, &fl, false, xt_family(par));
+-	if (!dst)
+-		return -ENOENT;
+-
+-	nf_default_forward_path(route, dst, dir, devs);
+-
+-	return 0;
+-}
+-
+-static int
+ xt_flowoffload_route_bridging(struct sk_buff *skb, const struct nf_conn *ct,
+ 			      const struct xt_action_param *par,
+ 			      struct nf_flow_route *route, enum ip_conntrack_dir dir,
+ 			      struct net_device **devs)
+ {
+-	int ret;
++	struct dst_entry *dsts[IP_CT_DIR_MAX] = {};
++	struct net_bridge_port *port;
++	struct net_device *br_dev;
++	int i;
+ 
+-	ret = xt_flowoffload_route_dir(skb, route, ct, dir, par,
+-				       devs[dir]->ifindex,
+-				       devs);
+-	if (ret)
+-		return ret;
+-
+-	ret = xt_flowoffload_route_dir(skb, route, ct, !dir, par,
+-				       devs[!dir]->ifindex,
+-				       devs);
+-	if (ret)
+-		goto err_route_dir1;
++	/* Allocate minimal dsts anchored to the bridge master device to
++	 * supply xmit_type and MTU for bridge forwarding.
++	 */
++	rcu_read_lock();
++	port = br_port_get_rcu(skb->dev);
++	if (!port || !port->br) {
++		rcu_read_unlock();
++		return -ENOENT;
++	}
++	br_dev = port->br->dev;
++
++	for (i = 0; i < IP_CT_DIR_MAX; i++) {
++		switch (xt_family(par)) {
++		case NFPROTO_IPV4: {
++			struct rtable *rt;
++
++			rt = rt_dst_alloc(br_dev, 0, RTN_UNICAST, true);
++			if (rt)
++				dsts[i] = &rt->dst;
++			break;
++		}
++#if IS_ENABLED(CONFIG_IPV6)
++		case NFPROTO_IPV6: {
++			struct rt6_info *rt;
++
++			rt = ip6_dst_alloc(xt_net(par), br_dev, 0);
++			if (rt)
++				dsts[i] = &rt->dst;
++			break;
++		}
++#endif
++		}
++	}
++	rcu_read_unlock();
++
++	if (!dsts[dir] || !dsts[!dir]) {
++		dst_release(dsts[dir]);
++		dst_release(dsts[!dir]);
++		return -ENOENT;
++	}
++
++	nf_default_forward_path(route, dsts[dir], dir, devs);
++	nf_default_forward_path(route, dsts[!dir], !dir, devs);
+ 
+ 	if (route->tuple[dir].xmit_type == FLOW_OFFLOAD_XMIT_NEIGH &&
+ 	    route->tuple[!dir].xmit_type == FLOW_OFFLOAD_XMIT_NEIGH) {
+ 		if (nf_dev_forward_path(skb, route, ct, dir, devs) ||
+ 		    nf_dev_forward_path(skb, route, ct, !dir, devs)) {
+-			ret = -ENOENT;
+-			goto err_route_dir2;
++			dst_release(route->tuple[dir].dst);
++			dst_release(route->tuple[!dir].dst);
++			return -ENOENT;
+ 		}
+ 	}
+ 
+ 	return 0;
+-
+-err_route_dir2:
+-	dst_release(route->tuple[!dir].dst);
+-err_route_dir1:
+-	dst_release(route->tuple[dir].dst);
+-	return ret;
+ }
+ 
+ static unsigned int
+--- a/net/netfilter/nft_flow_offload.c
++++ b/net/netfilter/nft_flow_offload.c
+@@ -9,6 +9,10 @@
+ #include <linux/netfilter/nf_conntrack_common.h>
+ #include <linux/netfilter/nf_tables.h>
+ #include <net/ip.h> /* for ipv4 options. */
++#include <net/route.h>
++#if IS_ENABLED(CONFIG_IPV6)
++#include <net/ip6_route.h>
++#endif
+ #include <net/netfilter/nf_tables.h>
+ #include <net/netfilter/nf_tables_core.h>
+ #include <net/netfilter/nf_conntrack_qos.h>
+@@ -401,78 +405,72 @@
+ }
+ 
+ static int
+-nft_flow_route_dir(const struct nft_pktinfo *pkt,
+-		   const struct nf_conn *ct,
+-		   struct nf_flow_route *route,
+-		   enum ip_conntrack_dir dir,
+-		   int ifindex)
+-{
+-	struct dst_entry *other_dst = NULL;
+-	struct flowi fl;
+-
+-	memset(&fl, 0, sizeof(fl));
+-	switch (nft_pf(pkt)) {
+-	case NFPROTO_IPV4:
+-		fl.u.ip4.daddr = ct->tuplehash[!dir].tuple.src.u3.ip;
+-		fl.u.ip4.flowi4_oif = ifindex;
+-		fl.u.ip4.flowi4_tos = RT_TOS(ip_hdr(pkt->skb)->tos);
+-		fl.u.ip4.flowi4_mark = pkt->skb->mark;
+-		fl.u.ip4.flowi4_flags = FLOWI_FLAG_ANYSRC;
+-		break;
+-	case NFPROTO_IPV6:
+-		fl.u.ip6.saddr = ct->tuplehash[!dir].tuple.dst.u3.in6;
+-		fl.u.ip6.daddr = ct->tuplehash[!dir].tuple.src.u3.in6;
+-		fl.u.ip6.flowi6_oif = ifindex;
+-		fl.u.ip6.flowlabel = ip6_flowinfo(ipv6_hdr(pkt->skb));
+-		fl.u.ip6.flowi6_mark = pkt->skb->mark;
+-		fl.u.ip6.flowi6_flags = FLOWI_FLAG_ANYSRC;
+-		break;
+-	}
+-
+-	nf_route(nft_net(pkt), &other_dst, &fl, false, nft_pf(pkt));
+-	if (!other_dst)
+-		return -ENOENT;
+-
+-	nft_default_forward_path(route, other_dst, dir);
+-
+-	return 0;
+-}
+-
+-static int
+ nft_flow_route_bridging(const struct nft_pktinfo *pkt,
+ 			const struct nf_conn *ct,
+ 			struct nf_flow_route *route,
+ 			enum ip_conntrack_dir dir,
+ 			struct nft_flowtable *ft)
+ {
+-	int ret;
++	struct dst_entry *dsts[IP_CT_DIR_MAX] = {};
++	struct net_bridge_port *port;
++	struct net_device *br_dev;
++	int i;
++
++	/* Allocate minimal dsts anchored to the bridge master device to
++	 * supply xmit_type and MTU for bridge forwarding.
++	 */
++	rcu_read_lock();
++	port = br_port_get_rcu(pkt->skb->dev);
++	if (!port || !port->br) {
++		rcu_read_unlock();
++		return -ENOENT;
++	}
++	br_dev = port->br->dev;
++
++	for (i = 0; i < IP_CT_DIR_MAX; i++) {
++		switch (nft_pf(pkt)) {
++		case NFPROTO_IPV4: {
++			struct rtable *rt;
++
++			rt = rt_dst_alloc(br_dev, 0, RTN_UNICAST, true);
++			if (rt)
++				dsts[i] = &rt->dst;
++			break;
++		}
++#if IS_ENABLED(CONFIG_IPV6)
++		case NFPROTO_IPV6: {
++			struct rt6_info *rt;
++
++			rt = ip6_dst_alloc(nft_net(pkt), br_dev, 0);
++			if (rt)
++				dsts[i] = &rt->dst;
++			break;
++		}
++#endif
++		}
++	}
++	rcu_read_unlock();
++
++	if (!dsts[dir] || !dsts[!dir]) {
++		dst_release(dsts[dir]);
++		dst_release(dsts[!dir]);
++		return -ENOENT;
++	}
+ 
+-	ret = nft_flow_route_dir(pkt, ct, route, dir,
+-				 nft_out(pkt)->ifindex);
+-	if (ret)
+-		return ret;
+-
+-	ret = nft_flow_route_dir(pkt, ct, route, !dir,
+-				 nft_in(pkt)->ifindex);
+-	if (ret)
+-		goto err_route_dir1;
++	nft_default_forward_path(route, dsts[dir], dir);
++	nft_default_forward_path(route, dsts[!dir], !dir);
+ 
+ 	if (route->tuple[dir].xmit_type == FLOW_OFFLOAD_XMIT_NEIGH &&
+ 	    route->tuple[!dir].xmit_type == FLOW_OFFLOAD_XMIT_NEIGH) {
+ 		if (nft_dev_forward_path(pkt, route, ct, dir, ft) ||
+ 		    nft_dev_forward_path(pkt, route, ct, !dir, ft)) {
+-			ret = -ENOENT;
+-			goto err_route_dir2;
++			dst_release(route->tuple[dir].dst);
++			dst_release(route->tuple[!dir].dst);
++			return -ENOENT;
+ 		}
+ 	}
+ 
+ 	return 0;
+-
+-err_route_dir2:
+-	dst_release(route->tuple[!dir].dst);
+-err_route_dir1:
+-	dst_release(route->tuple[dir].dst);
+-	return ret;
+ }
+ 
+ static bool nft_flow_offload_skip(struct sk_buff *skb, int family)
