@@ -1,0 +1,228 @@
+From: Peter Chiu <chui-hao.chiu@mediatek.com>
+Subject: [PATCH] wifi: mt76: mt7996: fix MAC TXP length, MLD TXD WCID, and non-AP MLD iTWT checks
+
+Absorbed from mtk-openwrt-feeds (0145 ONLY from 0e1044f5d8f,
+6a7dc09dc65 / 9c3028c30a8, f3b6ee9e2f4):
+
+1. (0145 only) Size MAC TXP with sizeof(struct mt76_connac_hw_txp) and set
+   tx_info->buf[0].len = MT_TXD_SIZE + mac_txp_size for MT_TXD7_MAC_TXD frames.
+2. Add mt7996_get_txd_wcid() for TXD1_WLAN_IDX and HIF TXP rept_wds_wcid so
+   MLD TXD references only primary/secondary links, guard sta != NULL before
+   sta->mlo checks in mt7996_tx_prepare_skb(), adapt sec_link -> seclink_id, and
+   range-check link_id against ARRAY_SIZE(msta->link) (since seclink_id resets
+   to IEEE80211_LINK_UNSPECIFIED).
+3. Reject iTWT setup on sta->mlo and use msta->deflink_id / mt7996_vif_link()
+   in mt7996_mac_add_twt_setup() and mt7996_twt_teardown_request() instead of
+   hardcoded &msta->deflink / &msta->vif->deflink (omitting absent mt76_dbg()).
+
+Signed-off-by: Shayne Chen <shayne.chen@mediatek.com>
+Signed-off-by: Peter Chiu <chui-hao.chiu@mediatek.com>
+Signed-off-by: Howard Hsu <howard-yh.hsu@mediatek.com>
+---
+
+--- a/mt7996/mac.c	2026-12-06 22:53:26.305224008 +0800
++++ b/mt7996/mac.c	2026-12-06 22:53:26.395651962 +0800
+@@ -889,6 +889,33 @@
+ 		txwi[6] |= cpu_to_le32(MT_TXD6_DIS_MAT);
+ }
+ 
++static struct mt76_wcid *mt7996_get_txd_wcid(struct mt76_wcid *wcid, u8 tid)
++{
++	struct mt7996_sta_link *msta_link;
++	struct mt7996_sta *msta;
++	u8 link_id;
++
++	if (!wcid->sta)
++		return wcid;
++
++	msta_link = container_of(wcid, struct mt7996_sta_link, wcid);
++	msta = msta_link->sta;
++
++	if (!msta || wcid->link_id == msta->seclink_id ||
++	    wcid->link_id == msta->deflink_id)
++		return wcid;
++
++	link_id = (tid % 2) ? msta->seclink_id : msta->deflink_id;
++	if (link_id >= ARRAY_SIZE(msta->link))
++		return wcid;
++
++	msta_link = rcu_dereference(msta->link[link_id]);
++	if (msta_link)
++		return &msta_link->wcid;
++
++	return wcid;
++}
++
+ void mt7996_mac_write_txwi(struct mt7996_dev *dev, __le32 *txwi,
+ 			   struct sk_buff *skb, struct mt76_wcid *wcid,
+ 			   struct ieee80211_key_conf *key, int pid,
+@@ -909,6 +936,8 @@
+ 					 BSS_CHANGED_FILS_DISCOVERY));
+ 	bool beacon = !!(changed & (BSS_CHANGED_BEACON |
+ 				    BSS_CHANGED_BEACON_ENABLED)) && (!inband_disc);
++	u8 tid = skb->priority & IEEE80211_QOS_CTL_TID_MASK;
++	struct mt76_wcid *wcid_txd;
+ 
+ 	if (wcid != &dev->mt76.global_wcid)
+ 		link_id = wcid->link_id;
+@@ -950,7 +979,9 @@
+ 	      FIELD_PREP(MT_TXD0_Q_IDX, q_idx);
+ 	txwi[0] = cpu_to_le32(val);
+ 
+-	val = FIELD_PREP(MT_TXD1_WLAN_IDX, wcid->idx) |
++	/* WLAN_IDX can only be primary or secondary link */
++	wcid_txd = mt7996_get_txd_wcid(wcid, tid);
++	val = FIELD_PREP(MT_TXD1_WLAN_IDX, wcid_txd->idx) |
+ 	      FIELD_PREP(MT_TXD1_OWN_MAC, omac_idx);
+ 
+ 	if (band_idx)
+@@ -1051,6 +1082,7 @@
+ 	struct mt76_txwi_cache *t;
+ 	int id, i, pid, nbuf = tx_info->nbuf - 1;
+ 	bool is_8023 = info->flags & IEEE80211_TX_CTL_HW_80211_ENCAP;
++	u8 tid = tx_info->skb->priority & IEEE80211_QOS_CTL_TID_MASK;
+ 	__le32 *ptr = (__le32 *)txwi_ptr;
+ 	u8 *txwi = (u8 *)txwi_ptr;
+ 	u8 link_id;
+@@ -1061,10 +1093,9 @@
+ 	if (!wcid)
+ 		wcid = &dev->mt76.global_wcid;
+ 
+-	if ((is_8023 || ieee80211_is_data_qos(hdr->frame_control)) && sta->mlo &&
++	if ((is_8023 || ieee80211_is_data_qos(hdr->frame_control)) &&
++	    sta && sta->mlo &&
+ 	    likely(tx_info->skb->protocol != cpu_to_be16(ETH_P_PAE))) {
+-		u8 tid = tx_info->skb->priority & IEEE80211_QOS_CTL_TID_MASK;
+-
+ 		link_id = (tid % 2) ? msta->seclink_id : msta->deflink_id;
+ 	} else {
+ 		link_id = u32_get_bits(info->control.flags,
+@@ -1096,7 +1127,7 @@
+ 	 * compatible with 802.11 EAPOL frame, we do the translation by
+ 	 * software
+ 	 */
+-	if (tx_info->skb->protocol == cpu_to_be16(ETH_P_PAE) && sta->mlo) {
++	if (tx_info->skb->protocol == cpu_to_be16(ETH_P_PAE) && sta && sta->mlo) {
+ 		struct ieee80211_hdr *hdr = (void *)tx_info->skb->data;
+ 		struct ieee80211_bss_conf *link_conf;
+ 		struct ieee80211_link_sta *link_sta;
+@@ -1138,10 +1169,10 @@
+ 	 * req
+ 	 */
+ 	if (le32_to_cpu(ptr[7]) & MT_TXD7_MAC_TXD) {
+-		u32 val;
++		u32 val, mac_txp_size = sizeof(struct mt76_connac_hw_txp);
+ 
+ 		ptr = (__le32 *)(txwi + MT_TXD_SIZE);
+-		memset((void *)ptr, 0, sizeof(struct mt76_connac_fw_txp));
++		memset((void *)ptr, 0, mac_txp_size);
+ 
+ 		val = FIELD_PREP(MT_TXP0_TOKEN_ID0, id) |
+ 		      MT_TXP0_TOKEN_ID0_VALID_MASK;
+@@ -1160,8 +1191,11 @@
+ 				  tx_info->buf[1].addr >> 32);
+ #endif
+ 		ptr[3] = cpu_to_le32(val);
++
++		tx_info->buf[0].len = MT_TXD_SIZE + mac_txp_size;
+ 	} else {
+ 		struct mt76_connac_txp_common *txp;
++		struct mt76_wcid *wcid_txd;
+ 
+ 		txp = (struct mt76_connac_txp_common *)(txwi + MT_TXD_SIZE);
+ 		for (i = 0; i < nbuf; i++) {
+@@ -1199,7 +1233,9 @@
+ 		}
+ 
+ 		txp->fw.token = cpu_to_le16(id);
+-		txp->fw.rept_wds_wcid = cpu_to_le16(sta ? wcid->idx : 0xfff);
++		/* wcid in txp can only be primary or secondary link */
++		wcid_txd = mt7996_get_txd_wcid(wcid, tid);
++		txp->fw.rept_wds_wcid = cpu_to_le16(sta ? wcid_txd->idx : 0xfff);
+ 	}
+ 
+ 	tx_info->skb = NULL;
+@@ -3204,17 +3240,33 @@
+ 	enum ieee80211_twt_setup_cmd setup_cmd = TWT_SETUP_CMD_REJECT;
+ 	struct mt7996_sta *msta = (struct mt7996_sta *)sta->drv_priv;
+ 	struct ieee80211_twt_params *twt_agrt = (void *)twt->params;
+-	struct mt7996_sta_link *msta_link = &msta->deflink;
++	struct mt7996_sta_link *msta_link;
+ 	u16 req_type = le16_to_cpu(twt_agrt->req_type);
+ 	enum ieee80211_twt_setup_cmd sta_setup_cmd;
+ 	struct mt7996_dev *dev = mt7996_hw_dev(hw);
++	struct mt7996_vif_link *link;
+ 	struct mt7996_twt_flow *flow;
++	struct ieee80211_vif *vif;
+ 	u8 flowid, table_id, exp;
+ 
++	if (sta->mlo)
++		goto out;
++
+ 	if (mt7996_mac_check_twt_req(twt))
+ 		goto out;
+ 
+ 	mutex_lock(&dev->mt76.mutex);
++	if (msta->deflink_id >= ARRAY_SIZE(msta->link) || !msta->vif)
++		goto unlock;
++
++	msta_link = mt76_dereference(msta->link[msta->deflink_id], &dev->mt76);
++	if (!msta_link)
++		goto unlock;
++
++	vif = container_of((void *)msta->vif, struct ieee80211_vif, drv_priv);
++	link = mt7996_vif_link(dev, vif, msta->deflink_id);
++	if (!link)
++		goto unlock;
+ 
+ 	if (dev->twt.n_agrt == MT7996_MAX_TWT_AGRT)
+ 		goto unlock;
+@@ -3262,7 +3314,7 @@
+ 
+ 		flow->sched = true;
+ 		flow->start_tsf = mt7996_mac_twt_sched_list_add(dev, flow);
+-		curr_tsf = __mt7996_get_tsf(hw, &msta->vif->deflink);
++		curr_tsf = __mt7996_get_tsf(hw, link);
+ 		div_u64_rem(curr_tsf - flow->start_tsf, interval, &rem);
+ 		flow_tsf = curr_tsf + interval - rem;
+ 		twt_agrt->twt = cpu_to_le64(flow_tsf);
+@@ -3271,7 +3323,7 @@
+ 	}
+ 	flow->tsf = le64_to_cpu(twt_agrt->twt);
+ 
+-	if (mt7996_mcu_twt_agrt_update(dev, &msta->vif->deflink, flow,
++	if (mt7996_mcu_twt_agrt_update(dev, link, flow,
+ 				       MCU_TWT_AGRT_ADD))
+ 		goto unlock;
+ 
+--- a/mt7996/main.c	2026-12-06 22:53:26.305575400 +0800
++++ b/mt7996/main.c	2026-12-06 22:53:26.395915733 +0800
+@@ -2092,12 +2092,26 @@
+ 			    u8 flowid)
+ {
+ 	struct mt7996_sta *msta = (struct mt7996_sta *)sta->drv_priv;
+-	struct mt7996_sta_link *msta_link = &msta->deflink;
+-	struct mt7996_vif_link *link = &msta->vif->deflink;
++	struct mt7996_sta_link *msta_link;
++	struct mt7996_vif_link *link;
+ 	struct mt7996_dev *dev = mt7996_hw_dev(hw);
++	struct ieee80211_vif *vif;
+ 
+ 	mutex_lock(&dev->mt76.mutex);
++	if (msta->deflink_id >= ARRAY_SIZE(msta->link) || !msta->vif)
++		goto unlock;
++
++	msta_link = mt76_dereference(msta->link[msta->deflink_id], &dev->mt76);
++	if (!msta_link)
++		goto unlock;
++
++	vif = container_of((void *)msta->vif, struct ieee80211_vif, drv_priv);
++	link = mt7996_vif_link(dev, vif, msta->deflink_id);
++	if (!link)
++		goto unlock;
++
+ 	mt7996_mac_twt_teardown_flow(dev, link, msta_link, flowid);
++unlock:
+ 	mutex_unlock(&dev->mt76.mutex);
+ }
+ 

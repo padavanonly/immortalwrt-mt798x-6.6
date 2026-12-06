@@ -1,0 +1,85 @@
+From: Shayne Chen <shayne.chen@mediatek.com>
+Subject: [PATCH] wifi: mt76: mt7996: use spin_lock_irqsave for reg_lock in mmio
+
+Absorbed from mtk-openwrt-feeds (f9c77549ed7 / 4e825214dea):
+Convert reg_lock from spin_lock_bh()/spin_unlock_bh() to
+spin_lock_irqsave()/spin_unlock_irqrestore() across mt7996_memcpy_fromio(),
+mt7996_rr(), mt7996_wr(), and mt7996_rmw() to prevent interrupt-context races
+on remapped register accesses.
+
+Signed-off-by: Shayne Chen <shayne.chen@mediatek.com>
+---
+
+--- a/mt7996/mmio.c	2025-11-06 19:34:56.000000000 +0800
++++ b/mt7996/mmio.c	2026-12-06 22:53:26.475691724 +0800
+@@ -365,29 +365,31 @@
+ 			  size_t len)
+ {
+ 	u32 addr = __mt7996_reg_addr(dev, offset);
++	unsigned long flags;
+ 
+ 	if (addr) {
+ 		memcpy_fromio(buf, dev->mt76.mmio.regs + addr, len);
+ 		return;
+ 	}
+ 
+-	spin_lock_bh(&dev->reg_lock);
++	spin_lock_irqsave(&dev->reg_lock, flags);
+ 	memcpy_fromio(buf, dev->mt76.mmio.regs +
+ 			   __mt7996_reg_remap_addr(dev, offset), len);
+-	spin_unlock_bh(&dev->reg_lock);
++	spin_unlock_irqrestore(&dev->reg_lock, flags);
+ }
+ 
+ static u32 mt7996_rr(struct mt76_dev *mdev, u32 offset)
+ {
+ 	struct mt7996_dev *dev = container_of(mdev, struct mt7996_dev, mt76);
+ 	u32 addr = __mt7996_reg_addr(dev, offset), val;
++	unsigned long flags;
+ 
+ 	if (addr)
+ 		return dev->bus_ops->rr(mdev, addr);
+ 
+-	spin_lock_bh(&dev->reg_lock);
++	spin_lock_irqsave(&dev->reg_lock, flags);
+ 	val = dev->bus_ops->rr(mdev, __mt7996_reg_remap_addr(dev, offset));
+-	spin_unlock_bh(&dev->reg_lock);
++	spin_unlock_irqrestore(&dev->reg_lock, flags);
+ 
+ 	return val;
+ }
+@@ -396,28 +398,30 @@
+ {
+ 	struct mt7996_dev *dev = container_of(mdev, struct mt7996_dev, mt76);
+ 	u32 addr = __mt7996_reg_addr(dev, offset);
++	unsigned long flags;
+ 
+ 	if (addr) {
+ 		dev->bus_ops->wr(mdev, addr, val);
+ 		return;
+ 	}
+ 
+-	spin_lock_bh(&dev->reg_lock);
++	spin_lock_irqsave(&dev->reg_lock, flags);
+ 	dev->bus_ops->wr(mdev, __mt7996_reg_remap_addr(dev, offset), val);
+-	spin_unlock_bh(&dev->reg_lock);
++	spin_unlock_irqrestore(&dev->reg_lock, flags);
+ }
+ 
+ static u32 mt7996_rmw(struct mt76_dev *mdev, u32 offset, u32 mask, u32 val)
+ {
+ 	struct mt7996_dev *dev = container_of(mdev, struct mt7996_dev, mt76);
+ 	u32 addr = __mt7996_reg_addr(dev, offset);
++	unsigned long flags;
+ 
+ 	if (addr)
+ 		return dev->bus_ops->rmw(mdev, addr, mask, val);
+ 
+-	spin_lock_bh(&dev->reg_lock);
++	spin_lock_irqsave(&dev->reg_lock, flags);
+ 	val = dev->bus_ops->rmw(mdev, __mt7996_reg_remap_addr(dev, offset), mask, val);
+-	spin_unlock_bh(&dev->reg_lock);
++	spin_unlock_irqrestore(&dev->reg_lock, flags);
+ 
+ 	return val;
+ }

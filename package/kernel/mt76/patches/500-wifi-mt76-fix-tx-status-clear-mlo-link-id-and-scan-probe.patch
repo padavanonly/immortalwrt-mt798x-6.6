@@ -1,0 +1,74 @@
+From: Michael-CY Lee <michael-cy.lee@mediatek.com>
+Subject: [PATCH] wifi: mt76: clear ieee80211_tx_info->status, report TxS link_id, and set scan probe link_id
+
+Absorbed from mtk-openwrt-feeds (4b573a7e757 / aaf988643bc,
+4a495124fec / 4a57340bce9, f4404fbedaa):
+
+1. Clear ieee80211_tx_info->status before reuse in __mt76_tx_status_skb_done()
+   and non-TxS __mt76_tx_complete_skb() to avoid stale control union fields.
+   Adapted to use offsetof(typeof(info->status), status_driver_data) instead of
+   sizeof(*info->status.status_driver_data), which under-subtracts the
+   void *[16/sizeof(void *)] array on 64-bit targets and zeroes status_driver_data.
+2. Populate IEEE80211_TX_STATUS_LINK_ID_VALID and status.link_id from
+   wcid->link_id in mt76_tx_status_unlock() when wcid->link_valid is set.
+3. Encode IEEE80211_TX_CTRL_MLO_LINK in mt76_scan_send_probe() so MLO scan
+   probe requests select the proper link WCID instead of defaulting to link 0.
+
+Signed-off-by: Michael-CY Lee <michael-cy.lee@mediatek.com>
+---
+
+--- a/scan.c	2025-11-06 19:34:56.000000000 +0800
++++ b/scan.c	2026-12-06 22:53:26.218076485 +0800
+@@ -42,6 +42,7 @@
+ 	struct mt76_phy *phy = dev->scan.phy;
+ 	struct ieee80211_tx_info *info;
+ 	struct sk_buff *skb;
++	u8 link_id;
+ 
+ 	skb = ieee80211_probereq_get(phy->hw, vif->addr, ssid->ssid,
+ 				     ssid->ssid_len, req->ie_len);
+@@ -73,6 +74,9 @@
+ 		info->flags |= IEEE80211_TX_CTL_NO_CCK_RATE;
+ 	info->control.flags |= IEEE80211_TX_CTRL_DONT_USE_RATE_MASK;
+ 
++	link_id = mvif->wcid ? mvif->wcid->link_id : IEEE80211_LINK_UNSPECIFIED;
++	info->control.flags |= u32_encode_bits(link_id, IEEE80211_TX_CTRL_MLO_LINK);
++
+ 	mt76_tx(phy, NULL, mvif->wcid, skb);
+ 
+ out:
+--- a/tx.c	2025-11-06 19:34:56.000000000 +0800
++++ b/tx.c	2026-12-06 22:53:26.217746673 +0800
+@@ -74,6 +74,11 @@
+ 			} else {
+ 				status.n_rates = 0;
+ 			}
++
++			if (status.info && wcid->link_valid) {
++				status.info->status.flags |= IEEE80211_TX_STATUS_LINK_ID_VALID;
++				status.info->status.link_id = wcid->link_id;
++			}
+ 		}
+ 
+ 		hw = mt76_tx_status_get_hw(dev, skb);
+@@ -99,6 +104,9 @@
+ 	if ((flags & done) != done)
+ 		return;
+ 
++	memset(&info->status, 0,
++	       offsetof(typeof(info->status), status_driver_data));
++
+ 	/* Tx status can be unreliable. if it fails, mark the frame as ACKed */
+ 	if (flags & MT_TX_CB_TXS_FAILED &&
+ 	    (dev->drv->drv_flags & MT_DRV_IGNORE_TXS_FAILED)) {
+@@ -270,6 +278,10 @@
+ 
+ 	if (cb->pktid < MT_PACKET_ID_FIRST) {
+ 		struct ieee80211_rate_status rs = {};
++		struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
++
++		memset(&info->status, 0,
++		       offsetof(typeof(info->status), status_driver_data));
+ 
+ 		hw = mt76_tx_status_get_hw(dev, skb);
+ 		status.sta = wcid_to_sta(wcid);
