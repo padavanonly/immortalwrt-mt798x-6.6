@@ -1,0 +1,61 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk_eth_soc: drop dynamic PPE MTU update
+
+Drop runtime mtk_ppe_update_mtu() invocations from mtk_open() and
+mtk_change_mtu() while preserving mtk_get_max_mtu() probe/open bounds
+and dynamic eth->rx_buf_len adjustment.
+
+Origin: mtk/main fed7034f0330ac62f9777396f0dd14e4bbca7ce8 (25.12/999-eth-51, a1f57abf077)
+Refs: MTK-ACT-083
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -4957,7 +4957,7 @@
+ 	struct mtk_mac *mac = netdev_priv(dev);
+ 	struct mtk_eth *eth = mac->hw;
+ 	struct mtk_mac *target_mac;
+-	int i, err, mtu, ppe_num;
++	int i, err, ppe_num;
+ 
+ 	ppe_num = eth->soc->ppe_num;
+ 
+@@ -5011,10 +5011,6 @@
+ 			mtk_gdm_config(eth, target_mac->id, gdm_config);
+ 		}
+ 
+-		mtu = mtk_max_gmac_mtu(eth);
+-		for (i = 0; i < ARRAY_SIZE(eth->ppe); i++)
+-			mtk_ppe_update_mtu(eth->ppe[i], mtu);
+-
+ 		napi_enable(&eth->tx_napi);
+ 		napi_enable(&eth->rx_napi[0].napi);
+ 		mtk_tx_irq_enable(eth, MTK_TX_DONE_INT);
+@@ -7218,7 +7214,7 @@
+ 	struct mtk_eth *eth = mac->hw;
+ 	u32 old_rx_buf_len = eth->rx_buf_len;
+ 	int old_mtu = dev->mtu;
+-	int new_rx_buf_len, max_mtu, i;
++	int new_rx_buf_len, max_mtu;
+ 
+ 	new_rx_buf_len = mtk_mtu_to_rx_buf_len(new_mtu);
+ 	if (new_rx_buf_len < 0)
+@@ -7233,8 +7229,6 @@
+ 	dev->mtu = new_mtu;
+ 
+ 	max_mtu = mtk_max_gmac_mtu(eth);
+-	for (i = 0; i < ARRAY_SIZE(eth->ppe); i++)
+-		mtk_ppe_update_mtu(eth->ppe[i], max_mtu);
+ 
+ 	new_rx_buf_len = mtk_mtu_to_rx_buf_len(max_mtu);
+ 	if (new_rx_buf_len < 0)
+@@ -7255,9 +7249,6 @@
+ 
+ 			mtk_dma_stop_running(eth, &rb_restart);
+ 			dev->mtu = old_mtu;
+-			max_mtu = mtk_max_gmac_mtu(eth);
+-			for (i = 0; i < ARRAY_SIZE(eth->ppe); i++)
+-				mtk_ppe_update_mtu(eth->ppe[i], max_mtu);
+ 			eth->rx_buf_len = old_rx_buf_len;
+ 			if (restart)
+ 				mtk_dma_restart_running(eth, restart, true);
