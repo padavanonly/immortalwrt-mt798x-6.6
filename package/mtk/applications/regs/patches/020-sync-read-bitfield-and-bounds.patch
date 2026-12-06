@@ -1,0 +1,215 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] regs: sync single-reg/bitfield read mode, bounds checks, and u8 tolower
+
+Sync upstream feed/app/regs features onto 010-patched regs.c (Patch-Only):
+- Add print_binary(), reg_read_bits(), and the 'r' single-register and
+  bitfield read subcommands with updated usage help and exit(1).
+- Cast argv[1][0] to uint8_t before tolower() and reject invalid 'r'
+  argument count (argc == 4) before strtoul(argv[4], ...).
+- Check strtoul() results via unsigned long (with errno == ERANGE)
+  before narrowing to uint32_t/off_t so 32-bit overflow bounds hold
+  without -Wtype-limits truncation.
+- Preserve 010 unsigned mask (1U <<), volatile MMIO reads/writes,
+  2 * MAP_SIZE munmap, and stderr error reporting.
+
+Origin: mtk/main fed7034f0330ac62f9777396f0dd14e4bbca7ce8 (feed/app/regs/src/regs.c, 9f93308a9aa)
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/regs.c
++++ b/regs.c
+@@ -65,8 +65,9 @@
+ 	if ((start_bit < 0) || (start_bit > 31) ||
+ 	    (data_len < 1) || (data_len > 32) ||
+ 	    (start_bit + data_len > 32)) {
+-		fprintf(stderr, "Startbit range[0~31], and DataLen range[1~32], and Startbit + DataLen <= 32\n");
+-		return;
++		fprintf(stderr,
++			"Startbit range[0~31], and DataLen range[1~32], and Startbit + DataLen <= 32\n");
++		exit(1);
+ 	}
+ 
+ 	for (i = 0; i < data_len; i++) {
+@@ -85,18 +86,70 @@
+ 	printf("Modify 0x%X[%d:%d]; ", data, start_bit + data_len - 1, start_bit);
+ }
+ 
++void print_binary(uint32_t data)
++{
++	if (data > 1)
++		print_binary(data >> 1);
++
++	printf("%x", data % 2);
++}
++
++void reg_read_bits(uint32_t *virt_addr, uint32_t *virt_base, uint32_t *phy_base,
++		   int start_bit, int data_len)
++{
++	uint32_t mask = 0;
++	uint32_t value;
++	int i;
++
++	if ((start_bit < 0) || (start_bit > 31) ||
++	    (data_len < 1) || (data_len > 32) ||
++	    (start_bit + data_len > 32)) {
++		fprintf(stderr,
++			"Startbit range[0~31], and DataLen range[1~32], and Startbit + DataLen <= 32\n");
++		exit(1);
++	}
++
++	for (i = 0; i < data_len; i++) {
++		if (start_bit + i > 31)
++			break;
++
++		mask |= 1U << (start_bit + i);
++	}
++
++	value = *((volatile uint32_t *)virt_addr);
++	value &= mask;
++
++	if (start_bit == 0 && data_len == 32)
++		printf("%p: %08x\n",
++		       virt_addr - virt_base + phy_base, value);
++	else {
++		printf("%p[%2d:%2d] = %x (hex)\n",
++		       virt_addr - virt_base + phy_base,
++		       start_bit + data_len - 1, start_bit,
++		       value >> start_bit);
++		printf("%17s = %u (dec)\n", "", value >> start_bit);
++		printf("%17s = ", "");
++		print_binary(value >> start_bit);
++		printf(" (bin)\n");
++	}
++}
++
+ void usage(void)
+ {
+-		fprintf(stderr, "\nUsage:\tregs [Type] [ Offset:Hex ] [ Data:Hex ] [StartBit:Dec] [DataLen:Dec]\n"
+-			"\tType    : access operation type : [m]odify, [w]wite, [d]ump\n"
+-			"\tOffset  : offset into memory region to act upon\n"
+-			"\tData    : data to be written\n"
+-			"\tStartbit: Startbit of Addr that want to be modified. Range[0~31]\n"
+-			"\tDataLen : Data length of Data. Range[1~32], and Startbit + DataLen <= 32\n\n"
+-			"Example:\tRead/Write/Modify register \n"
+-			"\tRead    : regs d 0x1b100000           //dump 0x1b100000~0x1b1000f0 \n"
+-			"\tWrite   : regs w 0x1b100000 0x1234    //write 0x1b100000=0x1234\n"
+-			"\tModify  : regs m 0x1b100000 0x0 29 3  //modify 0x1b100000[29:31]=0\n");
++	fprintf(stderr,
++		"\nUsage:\tregs [Type] [ Offset:Hex ] [ Data:Hex ] [StartBit:Dec] [DataLen:Dec]\n"
++		"\tType    : access operation type : [m]odify, [w]rite, [r]ead, [d]ump\n"
++		"\tOffset  : offset into memory region to act upon\n"
++		"\tData    : data to be written\n"
++		"\tStartbit: Startbit of Addr that want to be modified. Range[0~31]\n"
++		"\tDataLen : Data length of Data. Range[1~32], and Startbit + DataLen <= 32\n\n"
++		"Example:\tRead/Write/Modify register\n"
++		"\tDump    : regs d 0x1b100000           //dump 0x1b100000~0x1b1000f0\n"
++		"\tRead    : regs r 0x1b100000           //read 0x1b100000\n"
++		"\tRead    : regs r 0x1b100000 29 3      //read 0x1b100000[29:31]\n"
++		"\tWrite   : regs w 0x1b100000 0x1234    //write 0x1b100000=0x1234\n"
++		"\tModify  : regs m 0x1b100000 0x0 29 3  //modify 0x1b100000[29:31]=0\n");
++	exit(1);
+ }
+ 
+ int main(int argc, char **argv) {
+@@ -107,6 +160,7 @@
+         uint32_t writeval = 0;
+ 	uint32_t startbit = 0;
+        	uint32_t datalen = 0;
++	unsigned long tmp_ul = 0;
+ 	char *filename = NULL;
+ 	off_t offset = 0;
+ 	int access_type = 0;
+@@ -116,8 +170,10 @@
+ 		exit(1);
+ 	}
+ 
+-	access_type = tolower(argv[1][0]);
+-	if ((access_type == 'w' && argc < 4) || (access_type == 'm' && argc < 6)) {
++	access_type = tolower((uint8_t)argv[1][0]);
++	if ((access_type == 'w' && argc < 4) ||
++	    (access_type == 'm' && argc < 6) ||
++	    (access_type == 'r' && argc == 4)) {
+ 		usage();
+ 		exit(1);
+ 	}
+@@ -127,7 +183,12 @@
+ 		PRINT_ERROR;
+ 
+ 	/* Map one page */
+-	offset = strtoul(argv[2], NULL, 16);
++	errno = 0;
++	tmp_ul = strtoul(argv[2], NULL, 16);
++	if (errno == ERANGE || tmp_ul > 0xFFFFFFFFFFFFUL)
++		PRINT_ERROR;
++	offset = (off_t)tmp_ul;
++
+ 	map_base = mmap(0, 2*MAP_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, offset & ~MAP_MASK);
+ 	if(map_base == (void *) -1)
+ 		PRINT_ERROR;
+@@ -139,19 +200,63 @@
+ 
+ 	switch(access_type) {
+ 		case 'm':
+-			writeval = strtoul(argv[3], 0, 16);
+-			startbit = strtoul(argv[4], 0, 10);
+-			datalen  = strtoul(argv[5], 0, 10);
++			errno = 0;
++			tmp_ul = strtoul(argv[3], 0, 16);
++			if (errno == ERANGE || tmp_ul > 0xFFFFFFFFUL)
++				PRINT_ERROR;
++			writeval = (uint32_t)tmp_ul;
++
++			errno = 0;
++			tmp_ul = strtoul(argv[4], 0, 10);
++			if (errno == ERANGE || tmp_ul > 32)
++				PRINT_ERROR;
++			startbit = (uint32_t)tmp_ul;
++
++			errno = 0;
++			tmp_ul = strtoul(argv[5], 0, 10);
++			if (errno == ERANGE || tmp_ul > 32)
++				PRINT_ERROR;
++			datalen = (uint32_t)tmp_ul;
++
+ 			reg_mod_bits((uint32_t *)virt_addr, writeval, startbit, datalen);
+ 			break;
+ 		case 'w':
+-			writeval = strtoul(argv[3], 0, 16);
++			errno = 0;
++			tmp_ul = strtoul(argv[3], 0, 16);
++			if (errno == ERANGE || tmp_ul > 0xFFFFFFFFUL)
++				PRINT_ERROR;
++			writeval = (uint32_t)tmp_ul;
+ 			*((volatile uint32_t *) virt_addr) = writeval;
+ 			printf("Written 0x%X; ", writeval);
+ 			break;
+ 		case 'd':
+ 			dump_page(virt_addr, map_base, (uint32_t *)(offset & ~MAP_MASK));
+ 			goto out;
++		case 'r':
++			if (argc == 3)
++				reg_read_bits((uint32_t *)virt_addr,
++					      (uint32_t *)map_base,
++					      (uint32_t *)(offset & ~MAP_MASK),
++					      0, 32);
++			else {
++				errno = 0;
++				tmp_ul = strtoul(argv[3], 0, 10);
++				if (errno == ERANGE || tmp_ul > 32)
++					PRINT_ERROR;
++				startbit = (uint32_t)tmp_ul;
++
++				errno = 0;
++				tmp_ul = strtoul(argv[4], 0, 10);
++				if (errno == ERANGE || tmp_ul > 32)
++					PRINT_ERROR;
++				datalen = (uint32_t)tmp_ul;
++
++				reg_read_bits((uint32_t *)virt_addr,
++					      (uint32_t *)map_base,
++					      (uint32_t *)(offset & ~MAP_MASK),
++					      startbit, datalen);
++			}
++			goto out;
+ 		default:
+ 			fprintf(stderr, "Illegal data type '%c'.\n", access_type);
+ 			goto out;
