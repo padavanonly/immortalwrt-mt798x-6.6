@@ -1,0 +1,99 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk_eth_soc: move XGMAC force link down to hw_init and fix bounds
+
+Consolidate upstream and internal fixes:
+- MTK-ACT-002 (mtk/main efbc09e13d0, 999-eth-03+14): move XGMAC/XGMACv2
+  force link down and TRX disable from mtk_mac_prepare() to mtk_hw_init()
+  to avoid 10G RX FIFO overflow during LOGIC_RESET.
+- MTK-ACT-006 (mtk/main 3bb1fc81b9c): fix MTK_FE_GLO_CFG(x) off-by-one
+  (> 8 -> >= 8) for PSE port 8 link-down during Wi-Fi L1 SER.
+- NW-DRIFT-07: fix shaper array OOB/negative-index checks in
+  mtk_shaper_is_available() and mtk_shaper_update_refcnt().
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -972,25 +972,6 @@
+ static int mtk_mac_prepare(struct phylink_config *config, unsigned int mode,
+ 			   phy_interface_t iface)
+ {
+-	struct mtk_mac *mac = container_of(config, struct mtk_mac,
+-					   phylink_config);
+-	struct mtk_eth *eth = mac->hw;
+-
+-	if (mtk_is_netsys_v3_or_greater(mac->hw) && mtk_interface_mode_is_xgmii(iface)) {
+-		if (mac->id != MTK_GMAC1_ID)
+-			mtk_m32(mac->hw, XMAC_MCR_TRX_DISABLE,
+-				XMAC_MCR_TRX_DISABLE, MTK_XMAC_MCR(mac->id));
+-
+-		if (MTK_HAS_CAPS(eth->soc->caps, MTK_XGMAC_V2))
+-			mtk_m32(mac->hw, XMAC_FORCE_RX_FC_MODE | XMAC_FORCE_TX_FC_MODE |
+-					 XMAC_FORCE_LINK_MODE | XMAC_FORCE_LINK,
+-					 XMAC_FORCE_RX_FC_MODE | XMAC_FORCE_TX_FC_MODE |
+-					 XMAC_FORCE_LINK_MODE, MTK_XMAC_STS_FRC(mac->id));
+-		else
+-			mtk_m32(mac->hw, MTK_XGMAC_FORCE_MODE(mac->id) | MTK_XGMAC_FORCE_LINK(mac->id),
+-				MTK_XGMAC_FORCE_MODE(mac->id), MTK_XGMAC_STS(mac->id));
+-	}
+-
+ 	return 0;
+ }
+ 
+@@ -1054,7 +1035,8 @@
+ 	int active = 0;
+ 	int i;
+ 
+-	if (!mtk_is_netsys_v3_or_greater(eth) || idx > MTK_QDMA_NUM_QUEUES)
++	if (!mtk_is_netsys_v3_or_greater(eth) ||
++	    idx < 0 || idx >= MTK_QDMA_NUM_QUEUES)
+ 		goto out;
+ 
+ 	for (i = 0; i < MTK_QDMA_NUM_QUEUES; i++) {
+@@ -1074,7 +1056,8 @@
+ 
+ void mtk_shaper_update_refcnt(struct mtk_eth *eth, int idx, bool add)
+ {
+-	if (!mtk_is_netsys_v3_or_greater(eth))
++	if (!mtk_is_netsys_v3_or_greater(eth) ||
++	    idx < 0 || idx >= MTK_QDMA_NUM_QUEUES)
+ 		return;
+ 
+ 	if (add)
+@@ -6818,6 +6801,25 @@
+ 			continue;
+ 
+ 		mtk_w32(eth, MAC_MCR_FORCE_LINK_DOWN, MTK_MAC_MCR(i));
++
++		if (mtk_is_netsys_v3_or_greater(eth) &&
++		    eth->soc->caps == MT7988_CAPS)
++			mtk_m32(eth, MTK_XGMAC_FORCE_MODE(i) | MTK_XGMAC_FORCE_LINK(i),
++				MTK_XGMAC_FORCE_MODE(i), MTK_XGMAC_STS(i));
++
++		if (mtk_is_netsys_v3_or_greater(eth) && i >= MTK_GMAC2_ID) {
++			if (eth->soc->caps == MT7987_CAPS && i == MTK_GMAC3_ID)
++				continue;
++
++			if (MTK_HAS_CAPS(eth->soc->caps, MTK_XGMAC_V2))
++				mtk_m32(eth, XMAC_FORCE_RX_FC_MODE | XMAC_FORCE_TX_FC_MODE |
++					     XMAC_FORCE_LINK_MODE | XMAC_FORCE_LINK,
++					     XMAC_FORCE_RX_FC_MODE | XMAC_FORCE_TX_FC_MODE |
++					     XMAC_FORCE_LINK_MODE, MTK_XMAC_STS_FRC(i));
++
++			mtk_m32(eth, XMAC_MCR_TRX_DISABLE, XMAC_MCR_TRX_DISABLE,
++				MTK_XMAC_MCR(i));
++		}
+ 	}
+ 
+ 	/* Indicates CDM to parse the MTK special tag from CPU
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -91,7 +91,7 @@
+ #define MTK_RSS_MAX_INDIRECTION_TABLE	128
+ 
+ /* Frame Engine Global Configuration */
+-#define MTK_FE_GLO_CFG(x)	(((x) > 8) ? 0x24 : 0x00)
++#define MTK_FE_GLO_CFG(x)	(((x) >= 8) ? 0x24 : 0x00)
+ #define MTK_FE_LINK_DOWN_P(x)	BIT(((x) + 8) % 16)
+ 
+ /* Frame Engine Global Reset Register */
