@@ -99,6 +99,11 @@ define KernelPackage/crypto-eip-inline/description
   EIP197 inline mode. HW offload for IPsec ESP Tunnel mode.
 endef
 
+define KernelPackage/crypto-eip-inline/install
+	$(INSTALL_DIR) $(1)/etc/uci-defaults
+	$(INSTALL_BIN) ./files/99-crypto-eip-strongswan-offload $(1)/etc/uci-defaults/99-crypto-eip-strongswan-offload
+endef
+
 define KernelPackage/crypto-eip-autoload
   CATEGORY:=MTK Properties
   SUBMENU:=Drivers
