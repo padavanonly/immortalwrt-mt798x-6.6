@@ -28,13 +28,13 @@ struct an8855_priv *an8855_sw_priv;
 
 static DEFINE_MUTEX(an8855_devs_lock);
 
-void
+static void
 an8855_put(void)
 {
 	mutex_unlock(&an8855_devs_lock);
 }
 
-void
+static void
 an8855_lock(void)
 {
 	mutex_lock(&an8855_devs_lock);
@@ -289,6 +289,8 @@ an8855_nl_response(struct sk_buff *skb, struct genl_info *info)
 			hdr->cmd);
 		return -EINVAL;
 	}
+
+	an8855_lock();
 
 	ret = cmditem->process(info);
 
