@@ -1,0 +1,677 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi7: fix SR event bounds, FT RSNXE bit order, and RRM preread
+
+Enforce length and DBDC band bounds in EventSrHandler, PrintSrEvent,
+PrintSrSrgBitmap, PrintSrCnt, PrintSrSd, PrintSharedStaRaInfo,
+PrintSharingStaRaInfo, UniEventSRHandler, and all 32 Uni* SR event handlers;
+clear unsupported peer rsnxe_ie_len before setting MICCtr.field.rsnxe_used;
+and validate Elem->MsgLen >= sizeof(HEADER_802_11) + 3 before reading RRM
+NeighborReq dialog token.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/mt_wifi/common/fsm/ap_mgmt_assoc.c
++++ b/mt_wifi/common/fsm/ap_mgmt_assoc.c
+@@ -2817,13 +2817,13 @@
+ 
+ 		rsnxe_ie_len = build_rsnxe_ie(wdev, &wdev->SecConfig, rsnxe_ie);
+ 
+-		if ((rsnxe_ie_len != 0 || wpa3_test_ctrl == 8) && FtInfoBuf->FtIeInfo.MICCtr.field.IECnt)
+-			FtInfoBuf->FtIeInfo.MICCtr.field.rsnxe_used = 1;
+-
+ 		/* for ft-sae rsnxe interop issue, we should not carry rsnxe if peer not support */
+ 		if (pEntry->SecConfig.rsnxe_len == 0)
+ 			rsnxe_ie_len = 0;
+ 
++		if ((rsnxe_ie_len != 0 || wpa3_test_ctrl == 8) && FtInfoBuf->FtIeInfo.MICCtr.field.IECnt)
++			FtInfoBuf->FtIeInfo.MICCtr.field.rsnxe_used = 1;
++
+ 		if (FtInfoBuf->FtIeInfo.MICCtr.field.IECnt) {
+ 			if (rsnxe_ie_len != 0)
+ 				FtInfoBuf->FtIeInfo.MICCtr.field.IECnt++;
+--- a/mt_wifi/feature/rrm/rrm.c
++++ b/mt_wifi/feature/rrm/rrm.c
+@@ -729,6 +729,12 @@
+ 			return;
+ 		}
+ 
++		if (Elem->MsgLen < (sizeof(HEADER_802_11) + 3)) {
++			MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_RRM, DBG_LVL_ERROR,
++				"Invalid NeighborReq length: %lu\n", Elem->MsgLen);
++			return;
++		}
++
+ 		/* skip Category and action code. */
+ 		pFramePtr += 2;
+ 		NdisMoveMemory(&NRReqToken, pFramePtr, 1);
+--- a/mt_wifi/hw_ctrl/sr_cmd.c
++++ b/mt_wifi/hw_ctrl/sr_cmd.c
+@@ -11184,6 +11184,9 @@
+ 	/* Event ID */
+ 	UINT8 u1EventSubId;
+ 
++	if (!Data || Length < 1)
++		return;
++
+ 	/* Get Event Category ID */
+ 	u1EventSubId = *Data;
+ 
+@@ -11216,86 +11219,146 @@
+ 	case SR_EVENT_GET_SR_CFG_SR_TX_ALIGN_ENABLE:
+ 	case SR_EVENT_GET_SR_CFG_SR_TX_ALIGN_RSSI_THR:
+ 	case SR_EVENT_GET_SR_CFG_SR_DABS_MODE:
++		if (Length < sizeof(struct SR_EVENT_T))
++			return;
+ 		PrintSrEvent((struct SR_EVENT_T *)Data);
+ 		break;
+ 	case SR_EVENT_GET_SR_SRG_BITMAP:
++		if (Length < sizeof(struct SR_EVENT_SR_SRG_BITMAP_T))
++			return;
+ 		PrintSrEventSrSrgBitmap((struct SR_EVENT_SR_SRG_BITMAP_T *)Data);
+ 		break;
+ 	case SR_EVENT_GET_SR_MESH_SRG_BITMAP:
++		if (Length < sizeof(struct SR_EVENT_SR_SRG_BITMAP_T))
++			return;
+ 		PrintSrEventSrSrgBitmap((struct SR_EVENT_SR_SRG_BITMAP_T *)Data);
+ 		break;
+ 	case SR_EVENT_GET_SR_CNT_ALL:
++		if (Length < sizeof(struct SR_EVENT_SR_CNT_T))
++			return;
+ 		PrintSrEventSrCnt((struct SR_EVENT_SR_CNT_T *)Data);
+ 		break;
+ 	case SR_EVENT_GET_SR_SD_ALL:
++		if (Length < sizeof(struct SR_EVENT_SR_SD_T))
++			return;
+ 		PrintSrEventSrSd((struct SR_EVENT_SR_SD_T *)Data);
+ 		break;
+ 	case SR_EVENT_GET_SR_GLO_VAR_SINGLE_DROP_TA_INFO:
++		if (Length < sizeof(struct SR_EVENT_SR_GLOBAL_VAR_SINGLE_DROP_TA_T))
++			return;
+ 		PrintSrEventSrGloVarSingleDropTa((struct SR_EVENT_SR_GLOBAL_VAR_SINGLE_DROP_TA_T *)Data);
+ 		break;
+ 	case SR_EVENT_GET_SR_CAP_ALL_INFO:
++		if ((IS_SR_V1(pAd) && Length < sizeof(struct SR_EVENT_SR_CAP_T_SR_V1)) ||
++		    (IS_SR_V2(pAd) && Length < sizeof(struct SR_EVENT_SR_CAP_T_SR_V2)))
++			return;
+ 		PrintSrEventSrCap(pAd, (VOID *)Data);
+ 		break;
+ 	case SR_EVENT_GET_SR_PARA_ALL_INFO:
++		if (Length < sizeof(struct SR_EVENT_SR_PARA_T))
++			return;
+ 		PrintSrEventSrPara((struct SR_EVENT_SR_PARA_T *)Data);
+ 		break;
+ 	case SR_EVENT_GET_SR_COND_ALL_INFO:
++		if ((IS_SR_V1(pAd) && Length < sizeof(struct SR_EVENT_SR_COND_T_SR_V1)) ||
++		    (IS_SR_V2(pAd) && Length < sizeof(struct SR_EVENT_SR_COND_T_SR_V2)))
++			return;
+ 		PrintSrEventSrCond(pAd, (VOID *)Data);
+ 		break;
+ 	case SR_EVENT_GET_SR_RCPI_TBL_ALL_INFO:
++		if (Length < sizeof(struct SR_EVENT_SR_RCPITBL_T))
++			return;
+ 		PrintSrEventSrRcpiTbl((struct SR_EVENT_SR_RCPITBL_T *)Data);
+ 		break;
+ 	case SR_EVENT_GET_SR_RCPI_TBL_OFST_ALL_INFO:
++		if ((IS_SR_V1(pAd) && Length < sizeof(struct SR_EVENT_SR_RCPITBL_OFST_T_SR_V1)) ||
++		    (IS_SR_V2(pAd) && Length < sizeof(struct SR_EVENT_SR_RCPITBL_OFST_T_SR_V2)))
++			return;
+ 		PrintSrEventSrRcpiTblOfst(pAd, (VOID *)Data);
+ 		break;
+ 	case SR_EVENT_GET_SR_Q_CTRL_ALL_INFO:
++		if ((IS_SR_V1(pAd) && Length < sizeof(struct SR_EVENT_SR_Q_CTRL_T_SR_V1)) ||
++		    (IS_SR_V2(pAd) && Length < sizeof(struct SR_EVENT_SR_Q_CTRL_T_SR_V2)))
++			return;
+ 		PrintSrEventSrQCtrl(pAd, (VOID *)Data);
+ 		break;
+ 	case SR_EVENT_GET_SR_IBPD_ALL_INFO:
++		if (Length < sizeof(struct SR_EVENT_SR_IBPD_T))
++			return;
+ 		PrintSrEventSrIBPD((struct SR_EVENT_SR_IBPD_T *)Data);
+ 		break;
+ 	case SR_EVENT_GET_SR_NRT_ALL_INFO:
++		if ((IS_SR_V1(pAd) && Length < sizeof(struct SR_EVENT_SR_NRT_T_SR_V1)) ||
++		    (IS_SR_V2(pAd) && Length < sizeof(struct SR_EVENT_SR_NRT_T_SR_V2)))
++			return;
+ 		PrintSrEventSrNRT(pAd, (VOID *)Data);
+ 		break;
+ 	case SR_EVENT_GET_SR_NRT_CTRL_ALL_INFO:
++		if ((IS_SR_V1(pAd) && Length < sizeof(struct SR_EVENT_SR_NRT_CTRL_T_SR_V1)) ||
++		    (IS_SR_V2(pAd) && Length < sizeof(struct SR_EVENT_SR_NRT_CTRL_T_SR_V2)))
++			return;
+ 		PrintSrEventSrNRTCtrl(pAd, (VOID *)Data);
+ 		break;
+ 	case SR_EVENT_GET_SR_IND_ALL_INFO:
++		if (Length < sizeof(struct SR_EVENT_SR_IND_T))
++			return;
+ 		PrintSrEventSrInd((struct SR_EVENT_SR_IND_T *)Data);
+ 		break;
+ 	case SR_EVENT_GET_SR_FNQ_CTRL_ALL_INFO:
++		if (Length < sizeof(struct SR_EVENT_SR_FNQ_CTRL_T))
++			return;
+ 		PrintSrEventSrFNQCtrl((struct SR_EVENT_SR_FNQ_CTRL_T *)Data);
+ 		break;
+ 	case SR_EVENT_GET_SR_FRM_FILT_ALL_INFO:
++		if (Length < sizeof(struct SR_EVENT_SR_FRM_FILT_T))
++			return;
+ 		PrintSrEventSrFrmFilt((struct SR_EVENT_SR_FRM_FILT_T *)Data);
+ 		break;
+ 	case SR_EVENT_GET_SR_INTERPS_CTRL_ALL_INFO:
++		if (Length < sizeof(struct SR_EVENT_SR_INTERPS_CTRL_T))
++			return;
+ 		PrintSrEventSrInterPsCtrl((struct SR_EVENT_SR_INTERPS_CTRL_T *)Data);
+ 		break;
+ 	case SR_EVENT_GET_SR_INTERPS_DBG_ALL_INFO:
++		if (Length < sizeof(struct SR_EVENT_SR_INTERPS_DBG_T))
++			return;
+ 		PrintSrEventSrInterPsDbg((struct SR_EVENT_SR_INTERPS_DBG_T *)Data);
+ 		break;
+ 	case SR_EVENT_GET_SR_SIGA_FLAG_ALL_INFO:
++		if (Length < sizeof(struct SR_EVENT_SR_SIGA_T))
++			return;
+ 		PrintSrEventSrSiga(pAd, (struct SR_EVENT_SR_SIGA_T *)Data);
+ 		break;
+ 	case SR_EVENT_GET_SR_SIGA_AUTO_FLAG_ALL_INFO:
++		if (Length < sizeof(struct _SR_EVENT_SR_SIGA_AUTO_T))
++			return;
+ 		PrintSrEventSrSigaAuto(pAd, (struct _SR_EVENT_SR_SIGA_AUTO_T *)Data);
+ 		break;
+ 	case SR_EVENT_GET_REMOTE_FH_RSSI:
+ 	case SR_EVENT_GET_REMOTE_BH_INFO:
+ 	case SR_EVENT_GET_MAP_TOPO:
++		if (Length < sizeof(struct _SR_EVENT_MESH_TOPOLOGY_T))
++			return;
+ 		PrintSrEventMeshTopo(pAd, (struct _SR_EVENT_MESH_TOPOLOGY_T *)Data);
+ 		break;
+ 	case SR_EVENT_GET_MAP_TRAFFIC_STATUS:
++		if (Length < sizeof(struct _SR_EVENT_SR_UL_TRAFFIC_STATUS_T))
++			return;
+ 		PrintSrEventSrUlStatus(pAd, (struct _SR_EVENT_SR_UL_TRAFFIC_STATUS_T *)Data);
+ 		break;
+ 	case SR_EVENT_SEND_MESH_UPLINK_TRAFFIC:
++		if (Length < sizeof(struct _SR_EVENT_SR_UL_TRAFFIC_STATUS_T))
++			return;
+ 		ExtEventMeshUplinkTraffic(pAd, (struct _SR_EVENT_SR_UL_TRAFFIC_STATUS_T *)Data);
+ 		break;
+ 	case SR_EVENT_GET_MESH_PHASE:
++		if (Length < sizeof(struct _SR_EVENT_SR_MESH_PHASE_T))
++			return;
+ 		PrintSrEventSrMeshPhase(pAd, (struct _SR_EVENT_SR_MESH_PHASE_T *)Data);
+ 		break;
+ 	case SR_EVENT_GET_SR_CFG_MESH_REMOTE_STA_MODE:
++		if (Length < sizeof(struct _SR_EVENT_SR_REMOTE_AP_STA_ALL_HE_T))
++			return;
+ 		PrintSrEventSrRemoteAPStaAllHe(pAd, (struct _SR_EVENT_SR_REMOTE_AP_STA_ALL_HE_T *)Data);
+ 		break;
+ 	default:
+@@ -11658,6 +11721,9 @@
+ 	CHAR *enable[2] = {" ", "V"};
+ 	/*UINT_32 u4Color = 0, u4pBssid = 0;*/
+ 
++	if (!prSrSrgBitmap || u1DbdcIdx >= RAM_BAND_NUM)
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 		"Color - 31_0:%x, 63_32:%x pBssid - 31_0:%x, 63_32:%x\n",
+ 		(prSrSrgBitmap + u1DbdcIdx)->u4Color_31_0, (prSrSrgBitmap + u1DbdcIdx)->u4Color_63_32,
+@@ -11780,6 +11846,9 @@
+ 	UINT_16 au2GenTxcSucTtl[ENUM_SR_RXRPT_SRC_NUM] = {0}, au2GenTxcFailTtl[ENUM_SR_RXRPT_SRC_NUM]  = {0};
+ 	UINT_16 au2SrTxSucTtl[ENUM_SR_RXRPT_SRC_NUM]   = {0}, au2SrTxFailTtl[ENUM_SR_RXRPT_SRC_NUM]    = {0};
+ 
++	if (!prSrCnt || u1DbdcIdx >= RAM_BAND_NUM)
++		return;
++
+ 	if (u1PpduType == ENUM_SR_NONSRG_OBSS_OR_NONHE) {
+ 		MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"%s: Band%d Reuse NonSgr:OBSS Packets\n", __func__, u1DbdcIdx);
+@@ -11912,6 +11981,13 @@
+ 	UINT_8 u1McsIdx = 0;
+ 	CHAR *srsdrules[4] = {"1 - NO CONNECTED", "2 - NO CONGESTION", "3 - NO INTERFERENCE", "4 - SR ON"};
+ 	CHAR *srtxstate[9] = {"1 - ON OM INIT", "2 - OFF SRSD FAIL", "3 - ON SRSD PASS", "4 - ON LOW TPUT", "5 - ON OM START", "6 - ON CONT WEAK", "7 - ON CONT NORM", "8 - ON LONG PKT CHK", "9 - OFF ENV DETECTED"};
++	UINT_8 rule, tx_state;
++
++	if (!prSrSd || u1DbdcIdx >= RAM_BAND_NUM)
++		return;
++
++	rule = (prSrSd + u1DbdcIdx)->u1Rule;
++	tx_state = (prSrSd + u1DbdcIdx)->u1SrTxState;
+ 
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR, "Band%d\n", u1DbdcIdx);
+ 
+@@ -11923,7 +11999,7 @@
+ 		  "Rxrpt Count = %d\n"
+ 		  "RXV = %d\n"
+ 		  "MAC = %d\n",
+-		  srsdrules[(prSrSd + u1DbdcIdx)->u1Rule],
++		  (rule < ARRAY_SIZE(srsdrules)) ? srsdrules[rule] : (CHAR *)"UNKNOWN",
+ 		  (prSrSd + u1DbdcIdx)->u2RxrptRxvCnt + (prSrSd + u1DbdcIdx)->u2RxrptMacCnt,
+ 		  (prSrSd + u1DbdcIdx)->u2RxrptRxvCnt,
+ 		  (prSrSd + u1DbdcIdx)->u2RxrptMacCnt);
+@@ -11973,7 +12049,7 @@
+ 		"TxD PG Cnt = %d\n"
+ 		"Low Tput Cnt = %d\n"
+ 		"Contention Point = %d\n",
+-		srtxstate[(prSrSd + u1DbdcIdx)->u1SrTxState],
++		(tx_state < ARRAY_SIZE(srtxstate)) ? srtxstate[tx_state] : (CHAR *)"UNKNOWN",
+ 		(prSrSd + u1DbdcIdx)->u4TxByteSum,
+ 		(prSrSd + u1DbdcIdx)->u4TxdPgCnt,
+ 		(prSrSd + u1DbdcIdx)->u1LowTrafficCnt,
+@@ -12193,10 +12269,14 @@
+ {
+ 	CHAR *status[5] = {"SUCCESS", "SANITY_FAIL", "CALL_MIDDLE_FAIL", "SW_HW_VAL_NOT_SYNC", "UNKNOWN"};
+ 
++	if (!prSrEvent)
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"u1EventSubId = %x, u1ArgNum = %d, u1DbdcIdx = %d, u1Status = %s\n"
+ 			"u1DropTaIdx = %d, u1StaIdx = %d, u4Value = %d\n",
+-			prSrEvent->u1EventSubId, prSrEvent->u1ArgNum, prSrEvent->u1DbdcIdx, status[prSrEvent->u1Status],
++			prSrEvent->u1EventSubId, prSrEvent->u1ArgNum, prSrEvent->u1DbdcIdx,
++			(prSrEvent->u1Status < ARRAY_SIZE(status)) ? status[prSrEvent->u1Status] : (CHAR *)"UNKNOWN",
+ 			prSrEvent->u1DropTaIdx, prSrEvent->u1StaIdx, prSrEvent->u4Value);
+ }
+ 
+@@ -12431,18 +12511,25 @@
+ 
+ void PrintSharedStaRaInfo(IN PRTMP_ADAPTER pAd, IN struct SHARED_STA_RA_T *prCsrSharedInfo)
+ {
+-	UINT_32 per = prCsrSharedInfo->u2CoSrTtlTxCnt == 0 ? 0 : 1000 * (prCsrSharedInfo->u2CoSrTtlTxCnt - prCsrSharedInfo->u2CoSrSucCnt) / prCsrSharedInfo->u2CoSrTtlTxCnt;
++	UINT_32 per;
+ 	CHAR *mode[2] = {"AUTO", "FIXED"};
+ 	CHAR *state[5] = {"Invalid", "Not Stable", "Good", "Bad", "Timeout"};
+ 	CHAR *rastate[2] = {"Stable", "Active"};
+ 
++	if (!prCsrSharedInfo)
++		return;
++
++	per = prCsrSharedInfo->u2CoSrTtlTxCnt == 0 ? 0 : 1000 * (prCsrSharedInfo->u2CoSrTtlTxCnt - prCsrSharedInfo->u2CoSrSucCnt) / prCsrSharedInfo->u2CoSrTtlTxCnt;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 		  "u1Mode = %s, u1State = %s\n",
+-		  mode[prCsrSharedInfo->u1Mode], state[prCsrSharedInfo->u1State]);
++		  (prCsrSharedInfo->u1Mode < ARRAY_SIZE(mode)) ? mode[prCsrSharedInfo->u1Mode] : (CHAR *)"UNKNOWN",
++		  (prCsrSharedInfo->u1State < ARRAY_SIZE(state)) ? state[prCsrSharedInfo->u1State] : (CHAR *)"UNKNOWN");
+ 
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 		 "CoSrRateOffset = %d, CoSrRaTryCnt = %x, CoSrRaRound = %x, CoSrRaState = %s\n",
+-		  prCsrSharedInfo->i1CoSrRateOffset, prCsrSharedInfo->u1CoSrRaTryCnt, prCsrSharedInfo->u1CoSrRaRound, rastate[prCsrSharedInfo->u1CoSrRaState]);
++		  prCsrSharedInfo->i1CoSrRateOffset, prCsrSharedInfo->u1CoSrRaTryCnt, prCsrSharedInfo->u1CoSrRaRound,
++		  (prCsrSharedInfo->u1CoSrRaState < ARRAY_SIZE(rastate)) ? rastate[prCsrSharedInfo->u1CoSrRaState] : (CHAR *)"UNKNOWN");
+ 
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 		 "CoSrSucCnt = %x, CoSrTtlTxCnt = %x, PER = %d.%1d%%\n",
+@@ -12456,18 +12543,25 @@
+ 
+ void PrintSharingStaRaInfo(IN PRTMP_ADAPTER pAd, IN struct SHARING_STA_RA_T *prCsrSharingInfo)
+ {
+-	UINT_32 per = prCsrSharingInfo->u2CoSrTtlTxCnt == 0 ? 0 : 1000 * (prCsrSharingInfo->u2CoSrTtlTxCnt - prCsrSharingInfo->u2CoSrSucCnt) / prCsrSharingInfo->u2CoSrTtlTxCnt;
++	UINT_32 per;
+ 	CHAR *mode[2] = {"AUTO", "FIXED"};
+ 	CHAR *state[5] = {"Invalid", "Not Stable", "Good", "Bad", "Timeout"};
+ 	CHAR *rastate[2] = {"Stable", "Active"};
+ 
++	if (!prCsrSharingInfo)
++		return;
++
++	per = prCsrSharingInfo->u2CoSrTtlTxCnt == 0 ? 0 : 1000 * (prCsrSharingInfo->u2CoSrTtlTxCnt - prCsrSharingInfo->u2CoSrSucCnt) / prCsrSharingInfo->u2CoSrTtlTxCnt;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 		  "u1Mode = %s, u1State = %s\n",
+-		  mode[prCsrSharingInfo->u1Mode], state[prCsrSharingInfo->u1State]);
++		  (prCsrSharingInfo->u1Mode < ARRAY_SIZE(mode)) ? mode[prCsrSharingInfo->u1Mode] : (CHAR *)"UNKNOWN",
++		  (prCsrSharingInfo->u1State < ARRAY_SIZE(state)) ? state[prCsrSharingInfo->u1State] : (CHAR *)"UNKNOWN");
+ 
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 		 "TxPowerOffset = %d, CoSrRaTryCnt = %x, CoSrRaRound = %x, CoSrRaState = %s\n",
+-		  prCsrSharingInfo->u1TxPowerOffset, prCsrSharingInfo->u1CoSrPwrTryCnt, prCsrSharingInfo->u1CoSrPwrRound, rastate[prCsrSharingInfo->u1CoSrPwrState]);
++		  prCsrSharingInfo->u1TxPowerOffset, prCsrSharingInfo->u1CoSrPwrTryCnt, prCsrSharingInfo->u1CoSrPwrRound,
++		  (prCsrSharingInfo->u1CoSrPwrState < ARRAY_SIZE(rastate)) ? rastate[prCsrSharingInfo->u1CoSrPwrState] : (CHAR *)"UNKNOWN");
+ 
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 		 "CoSrSucCnt = %x, CoSrTtlTxCnt = %x, PER = %d.%1d%%\n",
+@@ -12709,6 +12803,9 @@
+ 	struct UNI_EVENT_SR_UL_TRAFFIC_STATUS_T *prSrEventSrUlStatus = (struct UNI_EVENT_SR_UL_TRAFFIC_STATUS_T *)Data;
+ 	struct wifi_dev *wdev;
+ 
++	if (!Data || Length < sizeof(*prSrEventSrUlStatus))
++		return;
++
+ 	wdev = wdev_search_by_band_omac_idx(pAd, u1DbdcIdx, HW_BSSID_0);
+ 
+ 	if (wdev == NULL) {
+@@ -12731,6 +12828,9 @@
+ {
+ 	struct UNI_EVENT_SR_UL_TRAFFIC_STATUS_T *prSrEventSrUlStatus = (struct UNI_EVENT_SR_UL_TRAFFIC_STATUS_T *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrEventSrUlStatus))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"u1DbdcIdx = %d\n", u1DbdcIdx);
+ 	MTWF_DBG(pAd, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+@@ -12743,6 +12843,9 @@
+ 
+ 	struct UNI_EVENT_MESH_TOPOLOGY_T *prSrMeshTopo = (struct UNI_EVENT_MESH_TOPOLOGY_T *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrMeshTopo))
++		return;
++
+ 	if (prSrMeshTopo->u2Tag == UNI_EVENT_SR_HW_REMOTE_FH_RSSI)
+ 		MTWF_DBG(pAd, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"u1CmdSubId:%u i1Rssi:%d FHStat:%u\n",
+@@ -12768,6 +12871,9 @@
+ {
+ 	struct UNI_EVENT_SR_MESH_DL_STA_THRESHOLD_T *prSrEventMeshDlStaTh = (struct UNI_EVENT_SR_MESH_DL_STA_THRESHOLD_T  *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrEventMeshDlStaTh))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"u1DbdcIdx = %d\n", u1DbdcIdx);
+ 
+@@ -12778,6 +12884,9 @@
+ {
+ 	struct UNI_EVENT_SR_SIGA_T *prSrEventSrSigaFlag = (struct UNI_EVENT_SR_SIGA_T  *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrEventSrSigaFlag))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"u1DbdcIdx = %d\n", u1DbdcIdx);
+ 
+@@ -12789,6 +12898,9 @@
+ 
+ 	struct UNI_EVENT_SR_SW_SR_TX_COUNTER_T *prSrTxCount = (struct UNI_EVENT_SR_SW_SR_TX_COUNTER_T *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrTxCount))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"SRTxCount = %d, SRTxSucCount = %d\n", prSrTxCount->u4SrTotalTxCount, prSrTxCount->u4SrTotalSucTxCount);
+ 
+@@ -12798,6 +12910,9 @@
+ {
+ 	struct UNI_EVENT_SR_INTERPS_DBG_T *prSrEventSrInterPsDbg = (struct UNI_EVENT_SR_INTERPS_DBG_T  *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrEventSrInterPsDbg))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"u1DbdcIdx = %d\n", u1DbdcIdx);
+ 
+@@ -12808,6 +12923,9 @@
+ {
+ 	struct UNI_EVENT_SR_INTERPS_CTRL_T *prSrEventSrInterPsCtrl = (struct UNI_EVENT_SR_INTERPS_CTRL_T *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrEventSrInterPsCtrl))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"u1DbdcIdx = %d\n", u1DbdcIdx);
+ 
+@@ -12818,6 +12936,9 @@
+ {
+ 	struct UNI_EVENT_SR_FRM_FILT_T *prSrEventSrFrmFilt = (struct UNI_EVENT_SR_FRM_FILT_T *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrEventSrFrmFilt))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"u1DbdcIdx = %d\n", u1DbdcIdx);
+ 	PrintSrFrmFilt(&(prSrEventSrFrmFilt->u4SrFrmFilt));
+@@ -12827,6 +12948,9 @@
+ {
+ 	struct UNI_EVENT_SR_FNQ_CTRL_T *prSrEventSrFNQCtrl = (struct UNI_EVENT_SR_FNQ_CTRL_T *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrEventSrFNQCtrl))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"u1DbdcIdx = %d\n", u1DbdcIdx);
+ 
+@@ -12837,6 +12961,9 @@
+ {
+ 	struct UNI_EVENT_SR_IND_T *prSrEventSrInd = (struct UNI_EVENT_SR_IND_T *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrEventSrInd))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"u1DbdcIdx = %d\n", u1DbdcIdx);
+ 
+@@ -12848,6 +12975,9 @@
+ 
+ 	struct UNI_EVENT_SR_NRT_CTRL_T_SR_V2 *prSrEventSrNRTCtrl = (struct UNI_EVENT_SR_NRT_CTRL_T_SR_V2 *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrEventSrNRTCtrl))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"u1DbdcIdx = %d\n", u1DbdcIdx);
+ 
+@@ -12860,6 +12990,9 @@
+ 
+ 	struct UNI_EVENT_SR_NRT_T_SR_V2 *prSrEventSrNRT = (struct UNI_EVENT_SR_NRT_T_SR_V2 *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrEventSrNRT))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"u1DbdcIdx = %d\n", u1DbdcIdx);
+ 
+@@ -12871,6 +13004,9 @@
+ {
+ 	struct UNI_EVENT_SR_IBPD_T *prSrCmdSrIBPD = (struct UNI_EVENT_SR_IBPD_T *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrCmdSrIBPD))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"u1DbdcIdx = %d\n", u1DbdcIdx);
+ 
+@@ -12882,6 +13018,9 @@
+ 
+ 	struct UNI_EVENT_SR_Q_CTRL_T_SR_V2 *prSrCmdSrQCtrl = (struct UNI_EVENT_SR_Q_CTRL_T_SR_V2 *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrCmdSrQCtrl))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"u1DbdcIdx = %d\n", u1DbdcIdx);
+ 
+@@ -12892,6 +13031,9 @@
+ {
+ 	struct UNI_EVENT_SR_RCPITBL_OFST_T_SR_V2 *prSrEventSrRcpiTblOfst = (struct UNI_EVENT_SR_RCPITBL_OFST_T_SR_V2 *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrEventSrRcpiTblOfst))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"u1DbdcIdx = %d\n", u1DbdcIdx);
+ 
+@@ -12902,6 +13044,9 @@
+ {
+ 	struct UNI_EVENT_SR_RCPITBL_T *prSrEventSrRcpiTbl = (struct UNI_EVENT_SR_RCPITBL_T *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrEventSrRcpiTbl))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"u1DbdcIdx = %d\n", u1DbdcIdx);
+ 
+@@ -12912,6 +13057,9 @@
+ {
+ 	struct UNI_EVENT_SR_COND_T_SR_V2 *prSrEventSrCond = (struct UNI_EVENT_SR_COND_T_SR_V2 *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrEventSrCond))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"u1DbdcIdx = %d\n", u1DbdcIdx);
+ 
+@@ -12922,6 +13070,9 @@
+ {
+ 	struct UNI_EVENT_SR_PARA_T *prSrEventSrPara = (struct UNI_EVENT_SR_PARA_T *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrEventSrPara))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"u1DbdcIdx = %d\n", u1DbdcIdx);
+ 
+@@ -12932,6 +13083,9 @@
+ {
+ 	struct UNI_EVENT_SR_HW_CAP_T *prSrEventSrCap = (struct UNI_EVENT_SR_HW_CAP_T *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrEventSrCap))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"u1DbdcIdx = %d\n", u1DbdcIdx);
+ 
+@@ -12941,6 +13095,9 @@
+ {
+ 	struct UNI_EVENT_SR_GLOBAL_VAR_SINGLE_DROP_TA_T *prSrEventGloverDrop = (struct UNI_EVENT_SR_GLOBAL_VAR_SINGLE_DROP_TA_T *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrEventGloverDrop))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 		 "SR Info - u1CurSrDropTaIdx = %d, u2SrTtlTxCntThr=%d\n",
+ 		  prSrEventGloverDrop->u1CurSrDropTaIdx,
+@@ -12954,10 +13111,13 @@
+ 	struct UNI_EVENT_CSR_FIXED_TXPOWER *prCsrFixedPwr = (struct UNI_EVENT_CSR_FIXED_TXPOWER *)Data;
+ 	CHAR *mode[2] = {"AUTO", "FIXED"};
+ 
++	if (!Data || Length < sizeof(*prCsrFixedPwr))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 		"Mode = %s\n"
+ 		"Fixed Power = %d\n",
+-		mode[prCsrFixedPwr->u1Mode],
++		(prCsrFixedPwr->u1Mode < ARRAY_SIZE(mode)) ? mode[prCsrFixedPwr->u1Mode] : (CHAR *)"UNKNOWN",
+ 		prCsrFixedPwr->u1FixedTXpower);
+ 
+ }
+@@ -12967,10 +13127,13 @@
+ 	struct UNI_EVENT_CSR_FIXED_RATE *prCsrFixedRate = (struct UNI_EVENT_CSR_FIXED_RATE *)Data;
+ 	CHAR *mode[2] = {"AUTO", "FIXED"};
+ 
++	if (!Data || Length < sizeof(*prCsrFixedRate))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 		"Mode = %s\n"
+ 		"Fixed Rate = %d\n",
+-		mode[prCsrFixedRate->u1Mode],
++		(prCsrFixedRate->u1Mode < ARRAY_SIZE(mode)) ? mode[prCsrFixedRate->u1Mode] : (CHAR *)"UNKNOWN",
+ 		prCsrFixedRate->u1FixedRate);
+ 
+ }
+@@ -12980,6 +13143,9 @@
+ 	struct UNI_EVENT_CSR_STA_INFO_T *prCsrStaInfo = (struct UNI_EVENT_CSR_STA_INFO_T *)Data;
+ 	UINT_8 i = 0;
+ 
++	if (!Data || Length < sizeof(*prCsrStaInfo))
++		return;
++
+ 	for (i = 0; i < 8; i++) {
+ 		MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"STA Info\nWCID = %d\n"
+@@ -13002,6 +13168,9 @@
+ 	struct UNI_EVENT_COSR_EVENT_REC_CNT_T *prCsrEventCnt = (struct UNI_EVENT_COSR_EVENT_REC_CNT_T *)Data;
+ 	INT i = 0;
+ 
++	if (!Data || Length < sizeof(*prCsrEventCnt))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_NOTICE,
+ 		"Share to\n");
+ 	for (i = 0; i < COSR_COOR_AP_NUM; i++) {
+@@ -13095,6 +13264,9 @@
+ {
+ 	struct UNI_EVENT_CSR_INFO_T *prCsrInfo = (struct UNI_EVENT_CSR_INFO_T *)Data;
+ 
++	if (!Data || Length < sizeof(*prCsrInfo))
++		return;
++
+ 	PrintSharedStaRaInfo(pAd, &prCsrInfo->rSharedStaRAInfo);
+ 	PrintSharingStaRaInfo(pAd, &prCsrInfo->rSharingStaRAInfo);
+ }
+@@ -13106,6 +13278,9 @@
+ 	struct UNI_EVENT_CSR_COORDAP_INFO_T *prCsrCoordApInfo = (struct UNI_EVENT_CSR_COORDAP_INFO_T *)Data;
+ 	UINT_8 i = 0;
+ 
++	if (!Data || Length < sizeof(*prCsrCoordApInfo))
++		return;
++
+ 	for (i = 0; i < 3; i++) {
+ 		MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"CoordAp Info\nAPID = %d\n"
+@@ -13127,6 +13302,11 @@
+ {
+ 	struct UNI_EVENT_SR_SD_T *prSrEventSrSd = (struct UNI_EVENT_SR_SD_T *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrEventSrSd))
++		return;
++	if (u1DbdcIdx >= ARRAY_SIZE(prSrEventSrSd->rSrSd))
++		return;
++
+ 	PrintSrSd(u1DbdcIdx, prSrEventSrSd->rSrSd);
+ }
+ 
+@@ -13134,6 +13314,11 @@
+ {
+ 	struct UNI_EVENT_SR_CNT_T *prSrEventSrCnt = (struct UNI_EVENT_SR_CNT_T *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrEventSrCnt))
++		return;
++	if (u1DbdcIdx >= ARRAY_SIZE(prSrEventSrCnt->rSrCnt))
++		return;
++
+ 	PrintSrCnt(u1DbdcIdx, prSrEventSrCnt->rSrCnt, prSrEventSrCnt->u4Value);
+ }
+ 
+@@ -13142,6 +13327,12 @@
+ 	struct UNI_EVENT_SR_SW_SRG_BITMAP_T *prSrEventSrgBitmap = (struct UNI_EVENT_SR_SW_SRG_BITMAP_T *)Data;
+ 	UINT_8 u1BitmapIdx = 0, u1ColorEn = 0, u1pBssidEn = 0;
+ 	CHAR *enable[2] = {" ", "V"};
++
++	if (!Data || Length < sizeof(*prSrEventSrgBitmap))
++		return;
++	if (u1DbdcIdx >= ARRAY_SIZE(prSrEventSrgBitmap->rSrSrgBitmap))
++		return;
++
+ 	/*UINT_32 u4Color = 0, u4pBssid = 0;*/
+ 
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+@@ -13170,6 +13361,9 @@
+ {
+ 	struct UNI_EVENT_SR_EVENT_T *prSrEvent = (struct UNI_EVENT_SR_EVENT_T *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrEvent))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			" u4Value = %d\n", prSrEvent->u4Value);
+ }
+@@ -13179,6 +13373,9 @@
+ {
+ 	struct UNI_EVENT_SR_EVENT_T *prSrEvent = (struct UNI_EVENT_SR_EVENT_T *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrEvent))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 		"[%s] u4Value = %d\n", __func__, prSrEvent->u4Value);
+ 	wapp_send_sr_support_mode_query_rsp(pAd, prSrEvent->u4Value);
+@@ -13197,7 +13394,7 @@
+ 	UINT32 fixed_len = sizeof(struct UNI_EVENT_SR_T);
+ 	struct _RTMP_ADAPTER *pAd = NULL;
+ 
+-	if (Length < fixed_len) {
++	if (!pData || Length < fixed_len + 1) {
+ 		MTWF_DBG(pAd, DBG_CAT_FW, CATCFG_SR, DBG_LVL_WARN,
+ 			"invalid length = %d\n", Length);
+ 		return;
