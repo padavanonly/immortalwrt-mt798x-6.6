@@ -1,0 +1,404 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk: add gdm_ppe_cfg debugfs and MAC PPE lookup
+
+Add /sys/kernel/debug/mtketh/gdm_ppe_cfg so runtime GMAC->PPE mapping
+can be inspected and overridden by PPE index or raw gdma_to_ppe register
+value without DT changes or interface bounces resetting mac->ppe_idx:
+
+1. Initialize default mac->ppe_idx in mtk_add_mac() and read it via
+   READ_ONCE() in mtk_open() and mtk_poll_rx() instead of hardcoding
+   GMAC->PPE assignments on every interface open.
+2. Bound gdm_ppe_cfg PPE selection with min(soc->ppe_num, ARRAY_SIZE())
+   so MT7987 (which shares mt7988_reg_map with 3 entries while having
+   ppe_num = 2) cannot select PPE2, serialize updates under rtnl_lock(),
+   handle unprefixed hex inputs such as "cccc", and guard hardware
+   MTK_GDMA_FWD_CFG writes on refcount_read(&eth->dma_refcnt) > 0.
+3. Export mtk_eth_get_gmac_ppe_idx() in mtk_eth_soc.c/mtk_eth_reset.h
+   so mtk_hnat (set_gmac_ppe_fwd() and hnat_sport_to_ppe()) looks up
+   each MAC's live ppe_idx under RCU without depending on mtketh-soc DT
+   properties, omitting unused l4s_toggle/TDMA and DTS hunks.
+
+Origin: mtk-openwrt-feeds:f63b7f94c00
+Refs: WAVE_4D-3, MTK-ACT-115
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_eth_dbg.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_dbg.c
+@@ -24,6 +24,7 @@
+ #include <linux/ctype.h>
+ #include <linux/debugfs.h>
+ #include <linux/rcupdate.h>
++#include <linux/rtnetlink.h>
+ #include <linux/of_mdio.h>
+ #include <linux/of_address.h>
+ #include <net/dsa.h>
+@@ -991,6 +992,133 @@
+ 	.llseek = default_llseek,
+ };
+ 
++static int mtk_gdm_ppe_cfg_show(struct seq_file *m, void *v)
++{
++	struct mtk_eth *eth = m->private;
++	struct mtk_mac *mac;
++	int i;
++
++	seq_puts(m, "gmac\tppe\n");
++	rtnl_lock();
++	if (!test_bit(MTK_REMOVING, &eth->state)) {
++		for (i = 0; i < MTK_MAX_DEVS; i++) {
++			mac = eth->mac[i];
++			if (!mac)
++				continue;
++
++			seq_printf(m, "%4d\t%3u\n", mac->id,
++				   READ_ONCE(mac->ppe_idx));
++		}
++	}
++	rtnl_unlock();
++
++	return 0;
++}
++
++static int mtk_gdm_ppe_cfg_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, mtk_gdm_ppe_cfg_show, inode->i_private);
++}
++
++static ssize_t mtk_gdm_ppe_cfg_write(struct file *file, const char __user *buffer,
++				     size_t count, loff_t *data)
++{
++	struct seq_file *m = file->private_data;
++	struct mtk_eth *eth = m->private;
++	const u32 *gdma_to_ppe = eth->soc->reg_map->gdma_to_ppe;
++	unsigned int nr_ppe = min_t(unsigned int, eth->soc->ppe_num,
++				    ARRAY_SIZE(eth->soc->reg_map->gdma_to_ppe));
++	bool parsed_hex_only = false;
++	struct mtk_mac *mac;
++	char val_str[16] = { 0 };
++	char buf[32] = { 0 };
++	unsigned int gmac_id, i;
++	u32 val;
++
++	if (count >= sizeof(buf))
++		return -EINVAL;
++
++	if (copy_from_user(buf, buffer, count))
++		return -EFAULT;
++
++	buf[count] = '\0';
++
++	/* Accepted forms:
++	 *   "<gmac_id> <ppe_idx>"   e.g. "0 1"
++	 *   "<gmac_id> 0xVVVV"      raw gdma_to_ppe[] value, hex with 0x prefix
++	 *   "<gmac_id> VVVV"        raw gdma_to_ppe[] value, hex without 0x (e.g. "3333")
++	 */
++	if (sscanf(buf, "%u %15s", &gmac_id, val_str) != 2) {
++		pr_warn("usage: echo <gmac_id> <ppe_idx> > gdm_ppe_cfg\n");
++		return -EINVAL;
++	}
++
++	if (!eth->soc->offload_version || !nr_ppe) {
++		pr_warn("SoC has no PPE offload support\n");
++		return -EINVAL;
++	}
++
++	if (kstrtou32(val_str, 0, &val)) {
++		if (kstrtou32(val_str, 16, &val)) {
++			pr_warn("invalid value %s\n", val_str);
++			return -EINVAL;
++		}
++		parsed_hex_only = true;
++	}
++
++	/* If val isn't a valid ppe_idx, treat it as a raw gdma_to_ppe[]
++	 * entry. Re-parse as hex when the 0x prefix was omitted.
++	 */
++	if (parsed_hex_only || val >= nr_ppe || !gdma_to_ppe[val]) {
++		if (!parsed_hex_only && strncasecmp(val_str, "0x", 2) &&
++		    kstrtou32(val_str, 16, &val)) {
++			pr_warn("invalid value %s\n", val_str);
++			return -EINVAL;
++		}
++
++		for (i = 0; i < nr_ppe; i++) {
++			if (gdma_to_ppe[i] && val == gdma_to_ppe[i])
++				break;
++		}
++
++		if (i == nr_ppe) {
++			pr_warn("0x%x does not map to any PPE\n", val);
++			return -EINVAL;
++		}
++		val = i;
++	}
++
++	rtnl_lock();
++	if (test_bit(MTK_REMOVING, &eth->state)) {
++		rtnl_unlock();
++		return -ENODEV;
++	}
++
++	if (gmac_id >= MTK_MAX_DEVS || !eth->mac[gmac_id]) {
++		rtnl_unlock();
++		pr_warn("invalid gmac_id %u\n", gmac_id);
++		return -EINVAL;
++	}
++
++	mac = eth->mac[gmac_id];
++	WRITE_ONCE(mac->ppe_idx, val);
++	if (refcount_read(&eth->dma_refcnt) > 0)
++		mtk_m32(eth, 0xffff, gdma_to_ppe[val],
++			MTK_GDMA_FWD_CFG(mac->id));
++	rtnl_unlock();
++
++	return count;
++}
++
++static const struct file_operations fops_gdm_ppe_cfg = {
++	.owner = THIS_MODULE,
++	.open = mtk_gdm_ppe_cfg_open,
++	.read = seq_read,
++	.write = mtk_gdm_ppe_cfg_write,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++
+ void mtketh_debugfs_exit(struct mtk_eth *eth)
+ {
+ 	debugfs_remove_recursive(eth_debug.root);
+@@ -1018,6 +1146,8 @@
+ 			    eth_debug.root, eth, &fops_tx_full_cnt);
+ 	debugfs_create_file("ser_dump_regs", 0644,
+ 			    eth_debug.root, eth, &fops_ser_dump_regs);
++	debugfs_create_file("gdm_ppe_cfg", 0644,
++			    eth_debug.root, eth, &fops_gdm_ppe_cfg);
+ 	if (mt7530_exist(eth)) {
+ 		debugfs_create_file("mt7530sw_regs", 0444,
+ 				    eth_debug.root, eth,
+--- a/drivers/net/ethernet/mediatek/mtk_eth_reset.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_reset.h
+@@ -107,6 +107,7 @@
+ struct sk_buff;
+ 
+ bool mtk_eth_is_gmac_dev(const struct net_device *dev);
++int mtk_eth_get_gmac_ppe_idx(int gmac_id);
+ 
+ typedef bool (*mtk_eth_hnat_hqos_ext_rxd_fn)(u32 rxd5);
+ typedef bool (*mtk_eth_hnat_hqos_ext_skb_fn)(struct sk_buff *skb);
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -3060,7 +3060,7 @@
+ 
+ 		if (!netdev)
+ 			netdev = eth->netdev[mac];
+-		ppe_idx = eth->mac[mac]->ppe_idx;
++		ppe_idx = READ_ONCE(eth->mac[mac]->ppe_idx);
+ 
+ 		if (unlikely(test_bit(MTK_RESETTING, &eth->state)))
+ 			goto release_desc;
+@@ -5354,9 +5354,7 @@
+ 	struct mtk_eth *eth = mac->hw;
+ 	struct mtk_mac *target_mac;
+ 	bool phy_pd = mtk_phy_should_powerdown(eth);
+-	int i, err, ppe_num;
+-
+-	ppe_num = eth->soc->ppe_num;
++	int i, err;
+ 
+ 	if (phy_pd) {
+ 		err = phylink_of_phy_connect(mac->phylink, mac->of_node, 0);
+@@ -5391,17 +5389,15 @@
+ 
+ 			target_mac = netdev_priv(eth->netdev[i]);
+ 			if (!soc->offload_version) {
+-				target_mac->ppe_idx = 0;
+ 				gdm_config = MTK_GDMA_TO_PDMA;
+-			} else if (ppe_num >= 3 && target_mac->id == 2) {
+-				target_mac->ppe_idx = 2;
+-				gdm_config = soc->reg_map->gdma_to_ppe[2];
+-			} else if (ppe_num >= 2 && target_mac->id == 1) {
+-				target_mac->ppe_idx = 1;
+-				gdm_config = soc->reg_map->gdma_to_ppe[1];
+ 			} else {
+-				target_mac->ppe_idx = 0;
+-				gdm_config = soc->reg_map->gdma_to_ppe[0];
++				u8 ppe_idx = READ_ONCE(target_mac->ppe_idx);
++
++				if (ppe_idx >= ARRAY_SIZE(soc->reg_map->gdma_to_ppe) ||
++				    ppe_idx >= soc->ppe_num ||
++				    !soc->reg_map->gdma_to_ppe[ppe_idx])
++					ppe_idx = 0;
++				gdm_config = soc->reg_map->gdma_to_ppe[ppe_idx];
+ 			}
+ 			mtk_gdm_config(eth, target_mac->id, gdm_config);
+ 		}
+@@ -6365,6 +6361,28 @@
+ }
+ EXPORT_SYMBOL(mtk_eth_hnat_get_supplier);
+ 
++int mtk_eth_get_gmac_ppe_idx(int gmac_id)
++{
++	struct mtk_eth *eth;
++	struct mtk_mac *mac;
++	int ppe_idx = -ENODEV;
++
++	if (gmac_id < 0 || gmac_id >= MTK_MAX_DEVS)
++		return -EINVAL;
++
++	rcu_read_lock();
++	eth = rcu_dereference(g_eth);
++	if (eth && !test_bit(MTK_REMOVING, &eth->state)) {
++		mac = READ_ONCE(eth->mac[gmac_id]);
++		if (mac)
++			ppe_idx = READ_ONCE(mac->ppe_idx);
++	}
++	rcu_read_unlock();
++
++	return ppe_idx;
++}
++EXPORT_SYMBOL_GPL(mtk_eth_get_gmac_ppe_idx);
++
+ static int
+ mtk_eth_hnat_begin_rtnl(struct mtk_eth_hnat_tx *tx,
+ 			bool allow_reset, bool owns_rtnl)
+@@ -9014,6 +9032,16 @@
+ 	mac->hw = eth;
+ 	mac->of_node = np;
+ 	mac->is_ppd_dev = of_property_match_string(np, "label", "hnat") == 0;
++
++	/* Default GMAC->PPE mapping; overridable via gdm_ppe_cfg debugfs. */
++	if (!eth->soc->offload_version)
++		mac->ppe_idx = 0;
++	else if (eth->soc->ppe_num >= 3 && id == 2)
++		mac->ppe_idx = 2;
++	else if (eth->soc->ppe_num >= 2 && id == 1)
++		mac->ppe_idx = 1;
++	else
++		mac->ppe_idx = 0;
+ 	pcs_np = of_parse_phandle(mac->of_node, "pcs-handle", 0);
+ 	if (pcs_np) {
+ 		mac->sgmii_pcs = mtk_pcs_lynxi_get(eth->dev, pcs_np);
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+@@ -384,21 +384,40 @@
+ 	return 0;
+ }
+ 
+-void set_gmac_ppe_fwd(int id, int enable)
++void set_gmac_ppe_fwd(int port, int enable)
+ {
+ 	void __iomem *reg;
++	int gmac_id, ppe_idx;
+ 	u32 val;
+ 
+-	reg = hnat_priv->fe_base +
+-		((id == NR_GMAC1_PORT) ? GDMA1_FWD_CFG :
+-		 (id == NR_GMAC2_PORT) ? GDMA2_FWD_CFG : GDMA3_FWD_CFG);
++	switch (port) {
++	case NR_GMAC1_PORT:
++		reg = hnat_priv->fe_base + GDMA1_FWD_CFG;
++		gmac_id = MTK_GMAC1_ID;
++		break;
++	case NR_GMAC2_PORT:
++		reg = hnat_priv->fe_base + GDMA2_FWD_CFG;
++		gmac_id = MTK_GMAC2_ID;
++		break;
++	case NR_GMAC3_PORT:
++		reg = hnat_priv->fe_base + GDMA3_FWD_CFG;
++		gmac_id = MTK_GMAC3_ID;
++		break;
++	default:
++		return;
++	}
++
++	/* Skip GMACs that mtk_eth doesn't own (e.g. disabled in DT). */
++	ppe_idx = mtk_eth_get_gmac_ppe_idx(gmac_id);
++	if (ppe_idx < 0)
++		return;
+ 
+ 	if (enable) {
+ #if defined(CONFIG_MEDIATEK_NETSYS_V2) || defined(CONFIG_MEDIATEK_NETSYS_V3)
+-		if (CFG_PPE_NUM >= 3 && id == NR_GMAC3_PORT)
++		if (CFG_PPE_NUM >= 3 && ppe_idx == 2)
+ 			cr_set_field(reg, GDM_ALL_FRC_MASK,
+ 				     BITS_GDM_ALL_FRC_P_PPE2);
+-		else if (CFG_PPE_NUM >= 2 && id == NR_GMAC2_PORT)
++		else if (CFG_PPE_NUM >= 2 && ppe_idx == 1)
+ 			cr_set_field(reg, GDM_ALL_FRC_MASK,
+ 				     BITS_GDM_ALL_FRC_P_PPE1);
+ 		else
+@@ -410,20 +429,20 @@
+ 		return;
+ 	}
+ 
+-	/*disabled */
+-	val = readl(reg);
++	/* Disable: revert any HNAT-managed forward target back to CPU/PDMA. */
++	val = readl(reg) & GDM_ALL_FRC_MASK;
++	switch (val) {
++	case BITS_GDM_ALL_FRC_P_PPE:
+ #if defined(CONFIG_MEDIATEK_NETSYS_V2) || defined(CONFIG_MEDIATEK_NETSYS_V3)
+-	if ((CFG_PPE_NUM >= 2 &&
+-	    ((val & GDM_ALL_FRC_MASK) == BITS_GDM_ALL_FRC_P_PPE1 ||
+-	     (val & GDM_ALL_FRC_MASK) == BITS_GDM_ALL_FRC_P_PPE2)))
+-		cr_set_field(reg, GDM_ALL_FRC_MASK,
+-			     BITS_GDM_ALL_FRC_P_CPU_PDMA);
++	case BITS_GDM_ALL_FRC_P_PPE1:
++	case BITS_GDM_ALL_FRC_P_PPE2:
+ #endif
+-
+-	if ((val & GDM_ALL_FRC_MASK) == BITS_GDM_ALL_FRC_P_PPE)
+ 		cr_set_field(reg, GDM_ALL_FRC_MASK,
+-				 BITS_GDM_ALL_FRC_P_CPU_PDMA);
+-
++			     BITS_GDM_ALL_FRC_P_CPU_PDMA);
++		break;
++	default:
++		return;
++	}
+ }
+ 
+ static int entry_mac_cmp(struct foe_entry *entry, u8 *mac)
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+@@ -1528,7 +1528,7 @@
+ void hnat_cache_clr(u32 ppe_id);
+ void __hnat_cache_clr(u32 ppe_id);
+ void hnat_qos_shaper_ebl(u32 id, u32 enable);
+-void set_gmac_ppe_fwd(int gmac_no, int enable);
++void set_gmac_ppe_fwd(int port, int enable);
+ int entry_detail(u32 ppe_id, int index);
+ int entry_delete_by_mac(u8 *mac);
+ int entry_delete(u32 ppe_id, int index);
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -7298,10 +7298,25 @@
+ #if defined(CONFIG_MEDIATEK_NETSYS_V3)
+ static u32 hnat_sport_to_ppe(const struct mtk_hnat *h, u32 sport)
+ {
+-	if (sport == NR_GMAC3_PORT && h->ppe_num >= 3)
+-		return 2;
+-	if (sport == NR_GMAC2_PORT && h->ppe_num >= 2)
+-		return 1;
++	int gmac_id, ppe_idx;
++
++	switch (sport) {
++	case NR_GMAC1_PORT:
++		gmac_id = MTK_GMAC1_ID;
++		break;
++	case NR_GMAC2_PORT:
++		gmac_id = MTK_GMAC2_ID;
++		break;
++	case NR_GMAC3_PORT:
++		gmac_id = MTK_GMAC3_ID;
++		break;
++	default:
++		return 0;
++	}
++
++	ppe_idx = mtk_eth_get_gmac_ppe_idx(gmac_id);
++	if (ppe_idx >= 0 && ppe_idx < h->ppe_num)
++		return ppe_idx;
+ 
+ 	return 0;
+ }
