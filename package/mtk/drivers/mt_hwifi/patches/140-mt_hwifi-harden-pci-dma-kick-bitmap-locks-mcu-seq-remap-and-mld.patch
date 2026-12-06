@@ -1,0 +1,251 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_hwifi: harden PCI DMA kick bitmap, BH locks, MCU seq, MT7990 remap, and MLD lookup
+
+
+1. Make pci_trans->kick_txq_bitmap atomic using unsigned long + set_bit() and
+   xchg() + for_each_set_bit() in wlan_hwifi/bus/mtk_pci_dma.{c,h}.
+2. Upgrade q->lock in mtk_pci_dma.c and hw_txq_lock in connac_if.c to
+   spin_lock_bh()/spin_unlock_bh() to close BH/process-context lock inversions.
+3. Mask mcu_entry->msg_seq with 0xf on fragmented MCU messages (mcu/mcu.c).
+4. Serialize MT7990 L1/L2 CR remap accesses with mt7990_remap_lock and invoke
+   __mt7990_l1_remap_read() from mt7990_l2_remap_read() to avoid self-deadlock.
+5. Remove redundant mtk_wsys_mld_sta_entry_get() and NULL-guard target_sta,
+   target_sta->bss, and mld_sta_entry->mld_bss in bmac_connac.c while preserving
+   the !TX_BLK_TEST_FLAG(tx_blk, fTX_ForceLink) guard.
+
+---
+
+--- a/wlan_hwifi/bus/mtk_pci_dma.h
++++ b/wlan_hwifi/bus/mtk_pci_dma.h
+@@ -532,7 +532,7 @@
+ 	u32 pause_trxq_reg_addr;
+ 	u32 pause_trxq_mask;
+ 	u32 dma_addr;
+-	u16 kick_txq_bitmap;
++	unsigned long kick_txq_bitmap;
+ 	u8 txq_num;
+ 	u8 rxq_num;
+ 	u8 coherent_dma_addr_size;
+--- a/wlan_hwifi/bus/mtk_pci_dma.c
++++ b/wlan_hwifi/bus/mtk_pci_dma.c
+@@ -28,6 +28,8 @@
+  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+  */
+ 
++#include <linux/atomic.h>
++#include <linux/bitops.h>
+ #include <linux/interrupt.h>
+ #include <linux/prefetch.h>
+ #include <linux/version.h>
+@@ -1243,9 +1245,9 @@
+ inline void
+ pci_dma_kick_queue(struct pci_trans *trans, struct pci_queue *q)
+ {
+-	spin_lock(&q->lock);
++	spin_lock_bh(&q->lock);
+ 	bus_write(to_bus_trans(trans), q->hw_cidx_addr, q->head);
+-	spin_unlock(&q->lock);
++	spin_unlock_bh(&q->lock);
+ }
+ 
+ static int
+@@ -2633,9 +2635,9 @@
+ 				(unsigned long long)virt_to_phys(skb->data));
+ 	mtk_dbg(MTK_BUS, "%s(): bus = %pad\n", __func__, &addr);
+ 
+-	spin_lock(&q->lock);
++	spin_lock_bh(&q->lock);
+ 	pci_dma_add_buf(q, &buf, 1, tx_info, skb);
+-	spin_unlock(&q->lock);
++	spin_unlock_bh(&q->lock);
+ 
+ 	pci_dma_kick_queue(trans, q);
+ 	return 0;
+@@ -2694,7 +2696,7 @@
+ 	dev = to_hw_dev(trans);
+ 	chip_drv = dev->chip_drv;
+ 
+-	spin_lock(&q->lock);
++	spin_lock_bh(&q->lock);
+ 
+ 	if (chip_drv->hw_caps->mac_cap & BIT(CAP_OFFLOAD_TXD)) {
+ 		buf[0].addr = tk_entry->dma_addr;
+@@ -2716,8 +2718,9 @@
+ 
+ 	tk_entry->rdy = true;
+ 	dbg_bus_tx_inc(to_bus_trans(trans));
+-	trans->kick_txq_bitmap |= (1 << q->resource_idx);
+-	spin_unlock(&q->lock);
++	if (likely(q->resource_idx < BITS_PER_LONG))
++		set_bit(q->resource_idx, &trans->kick_txq_bitmap);
++	spin_unlock_bh(&q->lock);
+ 
+ 	return 0;
+ }
+@@ -2727,21 +2730,15 @@
+ {
+ 	struct pci_trans *trans = to_pci_trans(hw);
+ 	struct pci_tx_queue *tq;
+-	u8 i = 0;
+-	u16 txq_bitmap = trans->kick_txq_bitmap;
+-
+-	while (txq_bitmap) {
+-		if (txq_bitmap & 0x1) {
+-			tq = &trans->txq[i];
+-			pci_dma_kick_queue(trans, (struct pci_queue *)tq);
+-		}
++	unsigned long txq_bitmap = xchg(&trans->kick_txq_bitmap, 0);
++	unsigned int max_txq = min_t(unsigned int, trans->txq_num, BITS_PER_LONG);
++	unsigned int i;
+ 
+-		txq_bitmap >>= 1;
+-		i++;
++	for_each_set_bit(i, &txq_bitmap, max_txq) {
++		tq = &trans->txq[i];
++		pci_dma_kick_queue(trans, (struct pci_queue *)tq);
+ 	}
+ 
+-	trans->kick_txq_bitmap = 0;
+-
+ 	return 0;
+ }
+ 
+--- a/wlan_hwifi/interface/connac_if.c
++++ b/wlan_hwifi/interface/connac_if.c
+@@ -842,10 +842,10 @@
+ 	if (txq) {
+ 		hw_txq = (struct mtk_hw_txq *)txq->drv_priv;
+ 
+-		spin_lock(&hw_txq->hw_txq_lock);
++		spin_lock_bh(&hw_txq->hw_txq_lock);
+ 		hw_txq->tx_pkt_info = (void *)&resource_type;
+ 		ret = mtk_hdev_tx_check_resource(hw_phy, hw_txq);
+-		spin_unlock(&hw_txq->hw_txq_lock);
++		spin_unlock_bh(&hw_txq->hw_txq_lock);
+ 	}
+ 
+ 	return ret;
+@@ -896,12 +896,12 @@
+ 		goto err;
+ 	}
+ 
+-	spin_lock(&hw_txq->hw_txq_lock);
++	spin_lock_bh(&hw_txq->hw_txq_lock);
+ 	hw_txq->tx_pkt_info = (void *)tx_blk;
+ 
+ 	ret = mtk_hdev_tx_data(hw_phy, hw_txq);
+ 
+-	spin_unlock(&hw_txq->hw_txq_lock);
++	spin_unlock_bh(&hw_txq->hw_txq_lock);
+ 
+ 	return ret;
+ err:
+--- a/wlan_hwifi/mcu/mcu.c
++++ b/wlan_hwifi/mcu/mcu.c
+@@ -221,7 +221,7 @@
+ 		if (!mcu_txblk->seq)
+ 			mcu_txblk->seq = ++mcu_entry->msg_seq & 0xf;
+ 	} else {
+-		mcu_txblk->seq = mcu_entry->msg_seq;
++		mcu_txblk->seq = mcu_entry->msg_seq & 0xf;
+ 	}
+ 
+ 	return mcu_entry->ops->tx(dev, mcu_entry, mcu_txblk);
+--- a/wlan_hwifi/chips/mt7990/mt7990.c
++++ b/wlan_hwifi/chips/mt7990/mt7990.c
+@@ -31,6 +31,7 @@
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/firmware.h>
++#include <linux/spinlock.h>
+ #include "mt7990.h"
+ #include "mac_if.h"
+ #include "core.h"
+@@ -815,8 +816,10 @@
+ 	return 0;
+ }
+ 
++static DEFINE_SPINLOCK(mt7990_remap_lock);
++
+ static u32
+-mt7990_l1_remap_read(struct pci_trans *trans, u32 offset)
++__mt7990_l1_remap_read(struct pci_trans *trans, u32 offset)
+ {
+ 	u32 bk_val, tmp_val;
+ 
+@@ -831,11 +834,26 @@
+ 	return tmp_val;
+ }
+ 
++static u32
++mt7990_l1_remap_read(struct pci_trans *trans, u32 offset)
++{
++	unsigned long flags;
++	u32 val;
++
++	spin_lock_irqsave(&mt7990_remap_lock, flags);
++	val = __mt7990_l1_remap_read(trans, offset);
++	spin_unlock_irqrestore(&mt7990_remap_lock, flags);
++
++	return val;
++}
++
+ static void
+ mt7990_l1_remap_write(struct pci_trans *trans, u32 offset, u32 value)
+ {
++	unsigned long flags;
+ 	u32 bk_val, tmp_val;
+ 
++	spin_lock_irqsave(&mt7990_remap_lock, flags);
+ 	bk_val = bus_read(to_bus_trans(trans), L1_REMAP_ADDR);
+ 	tmp_val = bk_val & ~L1_REMAP_MASK;
+ 	tmp_val |= GET_L1_REMAP_BASE(offset) << L1_REMAP_SHFT;
+@@ -843,19 +861,23 @@
+ 	tmp_val = GET_L1_REMAP_OFFSET(offset);
+ 	bus_write(to_bus_trans(trans), L1_REMAP_BASE_ADDR + tmp_val, value);
+ 	bus_write(to_bus_trans(trans), L1_REMAP_ADDR, bk_val);
++	spin_unlock_irqrestore(&mt7990_remap_lock, flags);
+ }
+ 
+ static u32
+ mt7990_l2_remap_read(struct pci_trans *trans, u32 offset)
+ {
++	unsigned long flags;
+ 	u32 bk_val, tmp_val;
+ 
++	spin_lock_irqsave(&mt7990_remap_lock, flags);
+ 	bk_val = bus_read(to_bus_trans(trans), L2_REMAP_ADDR);
+ 	tmp_val = bk_val & ~L2_REMAP_MASK;
+ 	tmp_val |= GET_L2_REMAP_BASE(offset) << L2_REMAP_SHFT;
+ 	bus_write(to_bus_trans(trans), L2_REMAP_ADDR, tmp_val);
+-	tmp_val = mt7990_l1_remap_read(trans, L2_REMAP_BASE_ADDR);
++	tmp_val = __mt7990_l1_remap_read(trans, L2_REMAP_BASE_ADDR);
+ 	bus_write(to_bus_trans(trans), L2_REMAP_ADDR, bk_val);
++	spin_unlock_irqrestore(&mt7990_remap_lock, flags);
+ 
+ 	return tmp_val;
+ }
+--- a/wlan_hwifi/chips/bmac_connac.c
++++ b/wlan_hwifi/chips/bmac_connac.c
+@@ -487,13 +487,17 @@
+ 	mld_sta_entry = mtk_wsys_mld_sta_entry_get(sta->mld_sta_idx);
+ 	if (mld_sta_entry &&
+ 	    !TX_BLK_TEST_FLAG(tx_blk, fTX_ForceLink)) {
+-		sta = tx_blk->UserPriority % 2 ?
++		struct mtk_hw_sta *target_sta = tx_blk->UserPriority % 2 ?
+ 			mld_sta_entry->secondary :
+ 			mld_sta_entry->primary;
+-		bss = sta->bss;
+ 
+-		mld_sta_entry = mtk_wsys_mld_sta_entry_get(sta->mld_sta_idx);
+-		if (mld_sta_entry && mld_sta_entry->mld_bss->remap_id != OM_REMAP_IDX_NONE) {
++		if (target_sta && target_sta->bss) {
++			sta = target_sta;
++			bss = sta->bss;
++		}
++
++		if (mld_sta_entry->mld_bss &&
++		    mld_sta_entry->mld_bss->remap_id != OM_REMAP_IDX_NONE) {
+ 			om_map = true;
+ 			om_idx = mld_sta_entry->mld_bss->remap_id;
+ 		} else {
