@@ -1,0 +1,48 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7996: guard offchannel beacon restore on CSA
+
+Track whether beacon transmission was stopped for off-channel activity in
+mphy->offchan_bcn_stopped so mt7996_set_channel() only re-updates beacons
+when returning from off-channel, avoiding unintended beacon updates during
+normal CSA channel switches.
+
+Origin: mtk-openwrt-feeds:575216947ac
+Refs: WAVE_5, MTK-ACT-153
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/mt76.h
++++ b/mt76.h
+@@ -874,6 +874,7 @@
+ 	struct cfg80211_chan_def chandef;
+ 	struct cfg80211_chan_def main_chandef;
+ 	bool offchannel;
++	bool offchan_bcn_stopped;
+ 	bool radar_enabled;
+ 
+ 	struct delayed_work roc_work;
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -552,8 +552,10 @@
+ 	struct mt7996_phy *phy = mphy->priv;
+ 	int ret;
+ 
+-	if (mphy->offchannel)
++	if (mphy->offchannel) {
+ 		mt7996_mac_update_beacons(phy);
++		mphy->offchan_bcn_stopped = true;
++	}
+ 
+ 	ret = mt7996_mcu_set_chan_info(phy, UNI_CHANNEL_SWITCH);
+ 	if (ret)
+@@ -572,8 +574,10 @@
+ 
+ 	mt7996_mac_reset_counters(phy);
+ 	phy->noise = 0;
+-	if (!mphy->offchannel)
++	if (!mphy->offchannel && mphy->offchan_bcn_stopped) {
+ 		mt7996_mac_update_beacons(phy);
++		mphy->offchan_bcn_stopped = false;
++	}
+ 
+ out:
+ 	ieee80211_queue_delayed_work(mphy->hw, &mphy->mac_work,
