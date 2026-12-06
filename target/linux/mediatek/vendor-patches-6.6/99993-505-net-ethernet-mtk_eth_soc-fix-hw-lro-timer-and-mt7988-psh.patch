@@ -1,0 +1,96 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk_eth_soc: fix HW LRO timer offset and scope PSH check to MT7988
+
+Consolidate upstream HW LRO fixes from mtk/main:
+- MTK-ACT-010 (mtk/main 25405954b15): replace global LROv1 macro
+  MTK_PDMA_LRO_ALT_REFRESH_TIMER (0x1c) with per-SoC reg_map->pdma.lro_alt_timer
+  (0x6c00 on LROv2 MT7987/MT7988) so candidate flows age out in ~1s instead of 30s.
+- MTK-ACT-012 (mtk/main 6d334561b78): enable MTK_LRO_L4_CTRL_PSH_EN (BIT(23))
+  exclusively on MT7988 (mtk_is_netsys_v3_or_greater && !MTK_GLO_MEM_ACCESS),
+  avoiding PSH out-of-order packets on MT7987 and older SoCs.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -138,6 +138,7 @@
+ 		.rx_cnt_cfg	= 0x0904,
+ 		.pcrx_ptr	= 0x0908,
+ 		.pdrx_ptr	= 0x090c,
++		.lro_alt_timer	= 0x001c,
+ 		.lro_ctrl_dw0   = 0x0980,
+ 		.glo_cfg	= 0x0a04,
+ 		.rst_idx	= 0x0a08,
+@@ -197,6 +198,7 @@
+ 		.rx_cnt_cfg	= 0x0904,
+ 		.pcrx_ptr	= 0x0908,
+ 		.pdrx_ptr	= 0x090c,
++		.lro_alt_timer	= 0x001c,
+ 		.glo_cfg	= 0x0a04,
+ 		.rst_idx	= 0x0a08,
+ 		.delay_irq	= 0x0a0c,
+@@ -223,6 +225,7 @@
+ 		.adma_rx_dbg0	= 0x4238,
+ 		.int_grp	= 0x4250,
+ 		.int_grp3	= 0x422c,
++		.lro_alt_timer	= 0x001c,
+ 		.lro_ctrl_dw0	= 0x4180,
+ 		.lro_alt_score_delta	= 0x424c,
+ 		.lro_rx1_dly_int	= 0x4270,
+@@ -288,6 +291,7 @@
+ 		.int_grp3	= 0x6a58,
+ 		.tx_delay_irq	= 0x6ab0,
+ 		.rx_delay_irq	= 0x6ac0,
++		.lro_alt_timer	= 0x6c00,
+ 		.lro_ctrl_dw0	= 0x6c08,
+ 		.lro_alt_score_delta	= 0x6c1c,
+ 		.lro_ring_dip_dw0	= 0x6c14,
+@@ -3878,6 +3882,11 @@
+ 	/* switch priority comparison to packet count mode */
+ 	lro_ctrl_dw0 |= MTK_LRO_ALT_PKT_CNT_MODE;
+ 
++	/* enable L4 PSH flag check on MT7988 only */
++	if (mtk_is_netsys_v3_or_greater(eth) &&
++	    !MTK_HAS_CAPS(eth->soc->caps, MTK_GLO_MEM_ACCESS))
++		lro_ctrl_dw0 |= MTK_LRO_L4_CTRL_PSH_EN;
++
+ 	/* bandwidth threshold setting */
+ 	mtk_w32(eth, MTK_HW_LRO_BW_THRE, MTK_PDMA_LRO_CTRL_DW2);
+ 
+@@ -3886,7 +3895,7 @@
+ 
+ 	/* set refresh timer for altering flows to 1 sec. (unit: 20us) */
+ 	mtk_w32(eth, (MTK_HW_LRO_TIMER_UNIT << 16) | MTK_HW_LRO_REFRESH_TIME,
+-		MTK_PDMA_LRO_ALT_REFRESH_TIMER);
++		reg_map->pdma.lro_alt_timer);
+ 
+ 	if (mtk_is_netsys_v3_or_greater(eth)) {
+ 		val = mtk_r32(eth, reg_map->pdma.rx_cfg);
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -113,9 +113,6 @@
+ #define MTK_FE_IRQ_NUM		(3)
+ #define MTK_PDMA_IRQ_NUM	(4)
+ 
+-/* PDMA HW LRO Alter Flow Timer Register */
+-#define MTK_PDMA_LRO_ALT_REFRESH_TIMER	0x1c
+-
+ /* Frame Engine Interrupt Grouping Register */
+ #define MTK_FE_INT_GRP		0x20
+ 
+@@ -250,6 +247,7 @@
+ #define MTK_LRO_DLY_INT_EN		BIT(5)
+ #define MTK_L3_CKS_UPD_EN		BIT(mtk_is_netsys_v3_or_greater(eth) ? 19 : 7)
+ #define MTK_LRO_ALT_PKT_CNT_MODE	BIT(21)
++#define MTK_LRO_L4_CTRL_PSH_EN		BIT(23)
+ #define MTK_LRO_RING_RELINQUISH_REQ	(mtk_is_netsys_v3_or_greater(eth) ? 0xf << 24 : 0x7 << 26)
+ #define MTK_LRO_RING_RELINQUISH_DONE	(mtk_is_netsys_v3_or_greater(eth) ? 0xf << 28 : 0x7 << 29)
+ 
+@@ -1578,6 +1576,7 @@
+ 		u32	int_grp3;		/* interrupt group3 */
+ 		u32	tx_delay_irq;		/* tx delay interrupt */
+ 		u32	rx_delay_irq;		/* rx delay interrupt */
++		u32	lro_alt_timer;		/* lro auto-learn refresh timer */
+ 		u32	lro_ctrl_dw0;		/* lro ctrl dword0 */
+ 		u32	lro_alt_score_delta;	/* lro auto-learn score delta */
+ 		u32	lro_rx1_dly_int;	/* lro rx ring1 delay interrupt */
