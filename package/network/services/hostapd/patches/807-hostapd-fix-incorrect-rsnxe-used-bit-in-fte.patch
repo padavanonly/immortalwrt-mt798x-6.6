@@ -1,0 +1,121 @@
+From: Allen Ye <allen.ye@mediatek.com>
+Subject: [PATCH] hostapd: fix incorrect RSNXE used bit in FTE
+
+Backport and adapt mtk/main 0cf2db1cab4 for hostapd
+2024-09-15: determine FTE rsnxe_used from whether WLAN_EID_RSNX is
+actually advertised in wpa_auth_get_wpa_ie() (checking all affiliated MLD
+links when CONFIG_IEEE80211BE and sm->mld_assoc_link_id >= 0 apply),
+rather than assuming it from sae_pwe alone (e.g. FT-EAP).
+
+Signed-off-by: Allen Ye <allen.ye@mediatek.com>
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/src/ap/wpa_auth.h
++++ b/src/ap/wpa_auth.h
+@@ -415,6 +415,7 @@
+ 			      const u8 *data, size_t data_len);
+ 	int (*add_tspec)(void *ctx, const u8 *sta_addr, u8 *tspec_ie,
+ 			 size_t tspec_ielen);
++	int (*get_rsnxe_used)(void *ctx, bool is_mld);
+ #endif /* CONFIG_IEEE80211R_AP */
+ #ifdef CONFIG_MESH
+ 	int (*start_ampe)(void *ctx, const u8 *sta_addr);
+--- a/src/ap/wpa_auth_ft.c
++++ b/src/ap/wpa_auth_ft.c
+@@ -682,6 +682,15 @@
+ }
+ 
+ 
++static int wpa_ft_get_rsnxe_used(struct wpa_authenticator *wpa_auth,
++				 bool is_mld)
++{
++	if (!wpa_auth->cb->get_rsnxe_used)
++		return 0;
++	return wpa_auth->cb->get_rsnxe_used(wpa_auth->cb_ctx, is_mld);
++}
++
++
+ static int wpa_ft_set_vlan(struct wpa_authenticator *wpa_auth,
+ 			   const u8 *sta_addr, struct vlan_description *vlan)
+ {
+@@ -2565,7 +2574,7 @@
+ 	size_t mdie_len, ftie_len, rsnie_len = 0, r0kh_id_len, subelem_len = 0;
+ 	u8 rsnxe_buf[10], *rsnxe = rsnxe_buf;
+ 	size_t rsnxe_len;
+-	int rsnxe_used;
++	int rsnxe_used = 0;
+ 	int res;
+ 	struct wpa_auth_config *conf;
+ 	struct wpa_ft_ies parse;
+@@ -2747,9 +2756,14 @@
+ 		anonce = NULL;
+ 		snonce = NULL;
+ 	}
+-	rsnxe_used = (auth_alg == WLAN_AUTH_FT) &&
+-		(conf->sae_pwe == SAE_PWE_HASH_TO_ELEMENT ||
+-		 conf->sae_pwe == SAE_PWE_BOTH);
++	if (auth_alg == WLAN_AUTH_FT) {
++		bool is_mld = false;
++
++#ifdef CONFIG_IEEE80211BE
++		is_mld = sm->mld_assoc_link_id >= 0;
++#endif /* CONFIG_IEEE80211BE */
++		rsnxe_used = wpa_ft_get_rsnxe_used(sm->wpa_auth, is_mld);
++	}
+ #ifdef CONFIG_TESTING_OPTIONS
+ 	if (sm->wpa_auth->conf.ft_rsnxe_used) {
+ 		rsnxe_used = sm->wpa_auth->conf.ft_rsnxe_used == 1;
+--- a/src/ap/wpa_auth_glue.c
++++ b/src/ap/wpa_auth_glue.c
+@@ -12,6 +12,7 @@
+ #include "utils/eloop.h"
+ #include "utils/list.h"
+ #include "common/ieee802_11_defs.h"
++#include "common/ieee802_11_common.h"
+ #include "common/sae.h"
+ #include "common/wpa_ctrl.h"
+ #include "common/ptksa_cache.h"
+@@ -1216,6 +1217,35 @@
+ }
+ 
+ 
++static int hostapd_wpa_auth_get_rsnxe_used(void *ctx, bool is_mld)
++{
++	struct hostapd_data *hapd = ctx;
++	const u8 *wpa_ie;
++	size_t wpa_ie_len;
++
++#ifdef CONFIG_IEEE80211BE
++	if (is_mld && hapd->conf->mld_ap && hapd->mld) {
++		struct hostapd_data *bss;
++
++		for_each_mld_link(bss, hapd) {
++			if (!bss->wpa_auth)
++				continue;
++			wpa_ie = wpa_auth_get_wpa_ie(bss->wpa_auth,
++						     &wpa_ie_len);
++			if (wpa_ie &&
++			    get_ie(wpa_ie, wpa_ie_len, WLAN_EID_RSNX))
++				return 1;
++		}
++		return 0;
++	}
++#endif /* CONFIG_IEEE80211BE */
++	if (!hapd->wpa_auth)
++		return 0;
++	wpa_ie = wpa_auth_get_wpa_ie(hapd->wpa_auth, &wpa_ie_len);
++	return wpa_ie && get_ie(wpa_ie, wpa_ie_len, WLAN_EID_RSNX) != NULL;
++}
++
++
+ static int hostapd_wpa_auth_set_vlan(void *ctx, const u8 *sta_addr,
+ 				     struct vlan_description *vlan)
+ {
+@@ -1709,6 +1739,7 @@
+ 		.get_radius_cui = hostapd_wpa_auth_get_radius_cui,
+ 		.set_session_timeout = hostapd_wpa_auth_set_session_timeout,
+ 		.get_session_timeout = hostapd_wpa_auth_get_session_timeout,
++		.get_rsnxe_used = hostapd_wpa_auth_get_rsnxe_used,
+ #endif /* CONFIG_IEEE80211R_AP */
+ #ifndef CONFIG_NO_RADIUS
+ 		.request_radius_psk = hostapd_request_radius_psk,
