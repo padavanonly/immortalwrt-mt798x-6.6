@@ -1,0 +1,41 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] hostapd: fix 160MHz subchannel verification and ML defrag status
+
+Fix two upstream wpa_supplicant/hostapd defects from MTK critical patches:
+- Drop redundant HOSTAPD_CHAN_VHT_80MHZ_SUBCHANNEL / 160MHZ_SUBCHANNEL
+  flag check in verify_160mhz() after all 8 channels are verified by
+  allow_channel(), allowing contiguous Ch36-Ch64 160MHz bandwidth.
+- Set status = WLAN_STATUS_UNSPECIFIED_FAILURE in ieee80211_ml_process_link()
+  when ieee802_11_defrag() returns NULL instead of leaving WLAN_STATUS_SUCCESS.
+
+Origin: mtk-openwrt-feeds:0b089f85b07
+Refs: WAVE_5, MTK-ACT-154
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/wpa_supplicant/op_classes.c
++++ b/wpa_supplicant/op_classes.c
+@@ -171,10 +171,6 @@
+ 		    NOT_ALLOWED)
+ 			return NOT_ALLOWED;
+ 
+-		if (!(flags & HOSTAPD_CHAN_VHT_80MHZ_SUBCHANNEL) ||
+-		    !(flags & HOSTAPD_CHAN_VHT_160MHZ_SUBCHANNEL))
+-			return NOT_ALLOWED;
+-
+ 		if (flags & HOSTAPD_CHAN_NO_IR)
+ 			no_ir = 1;
+ 	}
+--- a/src/ap/ieee802_11.c
++++ b/src/ap/ieee802_11.c
+@@ -4607,8 +4607,10 @@
+ 	}
+ 
+ 	mlbuf = ieee802_11_defrag(elems.basic_mle, elems.basic_mle_len, true);
+-	if (!mlbuf)
++	if (!mlbuf) {
++		status = WLAN_STATUS_UNSPECIFIED_FAILURE;
+ 		goto out;
++	}
+ 
+ 	if (ieee802_11_parse_link_assoc_req(ies, ies_len, &elems, mlbuf,
+ 					    hapd->mld_link_id, true) ==
