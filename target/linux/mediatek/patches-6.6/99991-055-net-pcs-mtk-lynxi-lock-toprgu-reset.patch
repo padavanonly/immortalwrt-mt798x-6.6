@@ -1,0 +1,175 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: pcs: mtk-lynxi: serialize TOPRGU reset and regmap accesses
+
+Adapted from mtk-openwrt-feeds 3893974b3b51 (SEQ=3814) for Linux 6.6
+pcs-mtk-lynxi: add mpcs->regmap_lock (struct mutex) initialized in
+mtk_pcs_lynxi_init() and serialize regmap/TOPRGU accesses across
+mtk_pcs_lynxi_{get_state,config,restart_an,link_up,disable}. Unlock
+mpcs->regmap_lock in get_state() before calling mtk_pcs_lynxi_config()
+to avoid self-deadlock during link polling.
+
+Refs: MTK-ACT-081, SEQ=3814
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/pcs/pcs-mtk-lynxi.c	2026-12-07 01:07:27.955834403 +0800
++++ b/drivers/net/pcs/pcs-mtk-lynxi.c	2026-12-07 01:07:27.974866937 +0800
+@@ -92,6 +92,7 @@
+  * @sgmii_sel:             SGMII Register Clock
+  * @sgmii_rx:              SGMII RX Clock
+  * @sgmii_tx:              SGMII TX Clock
++ * @regmap_lock:           Mutex serializing TOPRGU reset and regmap accesses
+  * @node:                  List node
+  */
+ struct mtk_pcs_lynxi {
+@@ -104,6 +105,7 @@
+ 	unsigned long		link_poll_expire;
+ 	unsigned int		neg_mode;
+ 	__ETHTOOL_DECLARE_LINK_MODE_MASK(advertising);
++	struct mutex		regmap_lock;
+ 	struct reset_control	*rstc;
+ 	struct clk		*sgmii_sel;
+ 	struct clk		*sgmii_rx;
+@@ -146,17 +148,19 @@
+ 	struct mtk_pcs_lynxi *mpcs = pcs_to_mtk_pcs_lynxi(pcs);
+ 	unsigned int bm, bmsr, adv, rgc3, sgm_mode;
+ 
++	mutex_lock(&mpcs->regmap_lock);
++
+ 	/* Read the BMSR and LPA */
+ 	if (regmap_read(mpcs->regmap, SGMSYS_PCS_CONTROL_1, &bm)) {
+ 		state->link = false;
+-		return;
++		goto out_unlock;
+ 	}
+ 	bmsr = FIELD_GET(SGMII_BMSR, bm);
+ 
+ 	if (bm & BMCR_ANENABLE) {
+ 		if (regmap_read(mpcs->regmap, SGMSYS_PCS_ADVERTISE, &adv)) {
+ 			state->link = false;
+-			return;
++			goto out_unlock;
+ 		}
+ 		phylink_mii_c22_pcs_decode_state(state, bmsr,
+ 						 FIELD_GET(SGMII_LPA, adv));
+@@ -166,7 +170,7 @@
+ 
+ 		if (regmap_read(mpcs->regmap, SGMSYS_SGMII_MODE, &sgm_mode)) {
+ 			state->link = false;
+-			return;
++			goto out_unlock;
+ 		}
+ 
+ 		switch (sgm_mode & SGMII_SPEED_MASK) {
+@@ -179,7 +183,7 @@
+ 		case SGMII_SPEED_1000:
+ 			if (regmap_read(mpcs->regmap, mpcs->ana_rgc3, &rgc3)) {
+ 				state->link = false;
+-				return;
++				goto out_unlock;
+ 			}
+ 			rgc3 &= SGMII_PHY_SPEED_MASK;
+ 			state->speed = (rgc3 == SGMII_PHY_SPEED_3_125G) ? SPEED_2500 : SPEED_1000;
+@@ -190,7 +194,7 @@
+ 			 * link down so phylink re-polls until speed resolves.
+ 			 */
+ 			state->link = false;
+-			return;
++			goto out_unlock;
+ 		}
+ 
+ 		if (sgm_mode & SGMII_DUPLEX_HALF)
+@@ -199,12 +203,20 @@
+ 			state->duplex = DUPLEX_FULL;
+ 	}
+ 
++	/* Release before calling mtk_pcs_lynxi_config() to avoid self-deadlock */
++	mutex_unlock(&mpcs->regmap_lock);
++
+ 	/* Continuously repeat re-configuration sequence until link comes up */
+ 	if (!state->link && time_after(jiffies, mpcs->link_poll_expire)) {
+ 		mpcs->link_poll_expire = jiffies + HZ;
+ 		mtk_pcs_lynxi_config(pcs, mpcs->neg_mode,
+ 				     state->interface, mpcs->advertising, false);
+ 	}
++
++	return;
++
++out_unlock:
++	mutex_unlock(&mpcs->regmap_lock);
+ }
+ 
+ static void mtk_sgmii_reset(struct mtk_pcs_lynxi *mpcs)
+@@ -259,10 +271,14 @@
+ 		trxbuf_thr = 0x2111;
+ 	}
+ 
++	mutex_lock(&mpcs->regmap_lock);
++
+ 	if (mpcs->interface != interface || mpcs->neg_mode != neg_mode) {
+ 		link_timer = phylink_get_link_timer_ns(interface);
+-		if (link_timer < 0)
++		if (link_timer < 0) {
++			mutex_unlock(&mpcs->regmap_lock);
+ 			return link_timer;
++		}
+ 
+ 		/* PHYA power down */
+ 		regmap_set_bits(mpcs->regmap, SGMSYS_QPHY_PWR_STATE_CTRL,
+@@ -335,6 +351,8 @@
+ 	if (mode_changed)
+ 		phy_set_mode_ext(mpcs->xfi_tphy, PHY_MODE_ETHERNET, interface);
+ 
++	mutex_unlock(&mpcs->regmap_lock);
++
+ 	return changed || mode_changed;
+ }
+ 
+@@ -342,7 +360,9 @@
+ {
+ 	struct mtk_pcs_lynxi *mpcs = pcs_to_mtk_pcs_lynxi(pcs);
+ 
++	mutex_lock(&mpcs->regmap_lock);
+ 	regmap_set_bits(mpcs->regmap, SGMSYS_PCS_CONTROL_1, BMCR_ANRESTART);
++	mutex_unlock(&mpcs->regmap_lock);
+ }
+ 
+ static void mtk_pcs_lynxi_link_up(struct phylink_pcs *pcs,
+@@ -365,9 +385,11 @@
+ 		if (duplex != DUPLEX_FULL)
+ 			sgm_mode |= SGMII_DUPLEX_HALF;
+ 
++		mutex_lock(&mpcs->regmap_lock);
+ 		regmap_update_bits(mpcs->regmap, SGMSYS_SGMII_MODE,
+ 				   SGMII_DUPLEX_HALF | SGMII_SPEED_MASK,
+ 				   sgm_mode);
++		mutex_unlock(&mpcs->regmap_lock);
+ 	}
+ }
+ 
+@@ -390,15 +412,16 @@
+ {
+ 	struct mtk_pcs_lynxi *mpcs = pcs_to_mtk_pcs_lynxi(pcs);
+ 
++	mutex_lock(&mpcs->regmap_lock);
+ 	regmap_set_bits(mpcs->regmap, SGMSYS_QPHY_PWR_STATE_CTRL, SGMII_PHYA_PWD);
++	mpcs->interface = PHY_INTERFACE_MODE_NA;
++	mutex_unlock(&mpcs->regmap_lock);
+ 
+ 	if (mpcs->sgmii_tx && mpcs->sgmii_rx) {
+ 		clk_disable_unprepare(mpcs->sgmii_tx);
+ 		clk_disable_unprepare(mpcs->sgmii_rx);
+ 	}
+ 
+-	mpcs->interface = PHY_INTERFACE_MODE_NA;
+-
+ 	if (mpcs->xfi_tphy)
+ 		phy_power_off(mpcs->xfi_tphy);
+ }
+@@ -451,6 +474,7 @@
+ 			return ERR_PTR(-ENOMEM);
+ 	};
+ 
++	mutex_init(&mpcs->regmap_lock);
+ 	mpcs->ana_rgc3 = ana_rgc3;
+ 	mpcs->regmap = regmap;
+ 	mpcs->flags = flags;
