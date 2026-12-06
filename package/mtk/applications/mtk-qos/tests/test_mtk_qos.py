@@ -70,7 +70,7 @@ class FakeSysEnv:
         for fname, content in {
             "hook_toggle": "enabled\n",
             "qos_toggle": "0\n",
-            "sqm_toggle": "enabled=0 dpi=1 ul_eqos=1..15 ul_sqm=16..31 dl_eqos=33..47 dl_sqm=48..63 qos_toggle=0 ul=0 dl=0\n",
+            "sqm_toggle": "enabled=0 dpi=1 ul_eqos=1..13 ul_sqm=16..31 dl_eqos=33..47 dl_sqm=48..63 qos_toggle=0 ul=0 dl=0\n",
             "qos_dpi": "enabled=1 realtime_pkts=10 fair_pkts=20 video_pkts=5 p2p_pkts=2 eqos_flows=1\n",
             "qos_ack_prio": "1\n",
             "hnat_setting": "11 30\n",
@@ -410,11 +410,11 @@ if kv.get('mtk_qos.global.enabled') == '1' and kv.get('mtk_qos.global.eqos_enabl
         p = line.split()
         if len(p) >= 3:
             leases[p[1].lower()] = p[2]
-    min_slot = max(1, min(15, int(opts.get('eqos-min-slot', '5') or 5)))
+    min_slot = max(1, min(13, int(opts.get('eqos-min-slot', '5') or 5)))
     dev_ids = sorted({{k.split('.')[1] for k in kv if k.startswith('mtk_qos.dev')}})
     slot = min_slot
     for did in dev_ids:
-        if slot > 15:
+        if slot > 13:
             break
         if kv.get(f'mtk_qos.{{did}}.enabled', '1') == '0':
             continue
@@ -744,7 +744,7 @@ class MtkQosTests(unittest.TestCase):
             self.assertEqual(env.run("start").returncode, 0)
             # Simulate kernel formatted sqm_toggle readback as exposed by mtk_hnat
             (env.hnat_dir / "sqm_toggle").write_text(
-                "enabled=1 dpi=1 ul_eqos=1..15 ul_sqm=16..31 dl_eqos=33..47 dl_sqm=48..63 qos_toggle=1 ul=1 dl=1\n"
+                "enabled=1 dpi=1 ul_eqos=1..13 ul_sqm=16..31 dl_eqos=33..47 dl_sqm=48..63 qos_toggle=1 ul=1 dl=1\n"
             )
             (env.logs / "nft.log").unlink(missing_ok=True)
             (env.hnat_dir / "qos_toggle").write_text("SENTINEL_UNTOUCHED\n")
@@ -766,7 +766,7 @@ class MtkQosTests(unittest.TestCase):
 
             # 3. Kernel sqm_toggle drifts (qos_toggle=0) -> full re-apply heals hardware
             (env.hnat_dir / "sqm_toggle").write_text(
-                "enabled=1 dpi=1 ul_eqos=1..15 ul_sqm=16..31 dl_eqos=33..47 dl_sqm=48..63 qos_toggle=0 ul=0 dl=0\n"
+                "enabled=1 dpi=1 ul_eqos=1..13 ul_sqm=16..31 dl_eqos=33..47 dl_sqm=48..63 qos_toggle=0 ul=0 dl=0\n"
             )
             self.assertEqual(env.run("sync").returncode, 0)
             self.assertEqual((env.hnat_dir / "qos_toggle").read_text().strip(), "1")
@@ -859,7 +859,7 @@ class MtkQosTests(unittest.TestCase):
                 self.assertFalse((env.run_dir / "pending_apply").exists())
                 if not cake_mode:
                     (env.hnat_dir / "sqm_toggle").write_text(
-                        "enabled=1 dpi=1 ul_eqos=1..15 ul_sqm=16..31 dl_eqos=33..47 dl_sqm=48..63 qos_toggle=1 ul=1 dl=1\n"
+                        "enabled=1 dpi=1 ul_eqos=1..13 ul_sqm=16..31 dl_eqos=33..47 dl_sqm=48..63 qos_toggle=1 ul=1 dl=1\n"
                     )
                 (env.logs / "nft.log").unlink(missing_ok=True)
                 (env.logs / "tc.log").unlink(missing_ok=True)
@@ -914,7 +914,7 @@ class MtkQosTests(unittest.TestCase):
             })
             self.assertEqual(env.run("start").returncode, 0)
             (env.hnat_dir / "sqm_toggle").write_text(
-                "enabled=1 dpi=1 ul_eqos=1..15 ul_sqm=16..31 dl_eqos=33..47 dl_sqm=48..63 qos_toggle=1 ul=1 dl=1\n"
+                "enabled=1 dpi=1 ul_eqos=1..13 ul_sqm=16..31 dl_eqos=33..47 dl_sqm=48..63 qos_toggle=1 ul=1 dl=1\n"
             )
             env.leases.write_text("1700000100 aa:bb:cc:dd:ee:02 192.168.59.77 nas *\n")
             (env.hnat_dir / "qos_toggle").write_text("SENTINEL_UNTOUCHED\n")
@@ -943,7 +943,7 @@ class MtkQosTests(unittest.TestCase):
             })
             self.assertEqual(env.run("start").returncode, 0)
             (env.hnat_dir / "sqm_toggle").write_text(
-                "enabled=1 dpi=1 ul_eqos=1..15 ul_sqm=16..31 dl_eqos=33..47 dl_sqm=48..63 qos_toggle=1 ul=1 dl=1\n"
+                "enabled=1 dpi=1 ul_eqos=1..13 ul_sqm=16..31 dl_eqos=33..47 dl_sqm=48..63 qos_toggle=1 ul=1 dl=1\n"
             )
             (env.hnat_dir / "qos_toggle").write_text("SENTINEL_UNTOUCHED\n")
             (env.qdma_dir / "qdma_sch2").write_text("SENTINEL_SCH2\n")
@@ -971,7 +971,7 @@ class MtkQosTests(unittest.TestCase):
             })
             self.assertEqual(env.run("start").returncode, 0)
             (env.hnat_dir / "sqm_toggle").write_text(
-                "enabled=1 dpi=1 ul_eqos=1..15 ul_sqm=16..31 dl_eqos=33..47 dl_sqm=48..63 qos_toggle=1 ul=1 dl=1\n"
+                "enabled=1 dpi=1 ul_eqos=1..13 ul_sqm=16..31 dl_eqos=33..47 dl_sqm=48..63 qos_toggle=1 ul=1 dl=1\n"
             )
 
             # Fail midway through QDMA write (qdma_txq5 written, then qdma_txq37 missing)
@@ -994,7 +994,7 @@ class MtkQosTests(unittest.TestCase):
 
             # Third identical sync after full recovery skips cleanly
             (env.hnat_dir / "sqm_toggle").write_text(
-                "enabled=1 dpi=1 ul_eqos=1..15 ul_sqm=16..31 dl_eqos=33..47 dl_sqm=48..63 qos_toggle=1 ul=1 dl=1\n"
+                "enabled=1 dpi=1 ul_eqos=1..13 ul_sqm=16..31 dl_eqos=33..47 dl_sqm=48..63 qos_toggle=1 ul=1 dl=1\n"
             )
             (env.hnat_dir / "qos_toggle").write_text("SENTINEL_UNTOUCHED\n")
             (env.qdma_dir / "qdma_sch2").write_text("SENTINEL_SCH2\n")
@@ -1218,7 +1218,9 @@ class MtkQosTests(unittest.TestCase):
             samples = {
                 0: (999, 99),
                 5: (10, 1),
-                15: (20, 2),
+                13: (20, 2),
+                14: (500, 50),
+                15: (600, 60),
                 16: (30, 3),
                 17: (40, 4),
                 29: (50, 5),
@@ -1289,6 +1291,33 @@ class MtkQosTests(unittest.TestCase):
             r_active = env.run("start")
             self.assertNotEqual(r_active.returncode, 0)
             self.assertIn("conflict: eqos or mtkhqos is enabled", r_active.stderr)
+
+    def test_eqos_reserves_qid_14_and_15_for_hnat_tops(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = FakeSysEnv(Path(td))
+            for idx in range(1, 13):
+                did = f"dev{idx:02d}"
+                env.uci_kv[f"mtk_qos.{did}.enabled"] = "1"
+                env.uci_kv[f"mtk_qos.{did}.ip"] = f"192.168.59.{100 + idx}"
+                env.uci_kv[f"mtk_qos.{did}.upload_kbps"] = str(1000 + idx * 100)
+                env.uci_kv[f"mtk_qos.{did}.download_kbps"] = str(2000 + idx * 100)
+
+            (env.qdma_dir / "qdma_txq14").write_text("SENTINEL_Q14\n")
+            (env.qdma_dir / "qdma_txq15").write_text("SENTINEL_Q15\n")
+
+            r_start = env.run("start")
+            self.assertEqual(r_start.returncode, 0, r_start.stderr)
+
+            slots = (env.run_dir / "eqos_slots.tsv").read_text().splitlines()
+            self.assertEqual(len(slots), 9)
+            self.assertEqual([int(line.split("|")[0]) for line in slots], list(range(5, 14)))
+            self.assertEqual((env.qdma_dir / "qdma_txq14").read_text(), "SENTINEL_Q14\n")
+            self.assertEqual((env.qdma_dir / "qdma_txq15").read_text(), "SENTINEL_Q15\n")
+
+            r_stop = env.run("stop")
+            self.assertEqual(r_stop.returncode, 0, r_stop.stderr)
+            self.assertEqual((env.qdma_dir / "qdma_txq14").read_text(), "SENTINEL_Q14\n")
+            self.assertEqual((env.qdma_dir / "qdma_txq15").read_text(), "SENTINEL_Q15\n")
 
 
 if __name__ == "__main__":
