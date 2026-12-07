@@ -25,7 +25,7 @@ PKG_LICENSE:=Apache-2.0
 PKG_MAINTAINER:=coolsnowwolf <coolsnowwolf@gmail.com>
 
 LUCI_TITLE:=LuCI Status Overview Online Hosts Monitor
-LUCI_DEPENDS:=+luci-mod-status +rpcd-mod-mtk-clients +rpcd-mod-rrdns +ucode +ucode-mod-fs +ucode-mod-ubus +ucode-mod-socket
+LUCI_DEPENDS:=+luci-mod-status +rpcd-mod-mtk-clients +rpcd-mod-rrdns +ucode +ucode-mod-fs +ucode-mod-ubus +ucode-mod-uloop +ucode-mod-socket
 LUCI_PKGARCH:=all
 
 define Package/$(PKG_NAME)/description

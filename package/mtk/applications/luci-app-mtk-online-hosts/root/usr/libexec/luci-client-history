@@ -5,47 +5,89 @@
 'use strict';
 import { readfile, writefile, rename, chmod } from 'fs';
 import { connect } from 'ubus';
+import * as uloop from 'uloop';
 import { netbios_names } from 'luci.client_names';
 import { arp_leases, slaac_leases, update_history, reverse_names } from 'luci.client_history';
 
 const path = '/tmp/luci-client-history.json';
+const DAEMON = (length(ARGV) > 0 && ARGV[0] == '--daemon');
+const DAEMON_INTERVAL_MS = 30000;
 const boot_id = trim(readfile('/proc/sys/kernel/random/boot_id') || '');
 if (!length(boot_id))
 	exit(1);
+
+let last_written = readfile(path) || '';
 let previous = {};
-try { previous = json(readfile(path) || '{}'); } catch (e) {}
-const bus = connect();
-let current = bus ? bus.call('luci-rpc', 'getDHCPLeases', {}) : null;
-current ||= {};
-const hints = bus ? (bus.call('luci-rpc', 'getHostHints', {}) || {}) : {};
-const lan_status = bus ? (bus.call('network.interface.lan', 'status', {}) || {}) : {};
-const active = arp_leases(readfile('/proc/net/arp'));
-const reverse_dns = reverse_names(previous, current, active, boot_id,
-	int(split(readfile('/proc/uptime'), ' ')[0]), function(addrs) {
-		let names = bus ? (bus.call('network.rrdns', 'lookup', { addrs, timeout: 1000, limit: 8 }) || {}) : {};
-		return { ...names, ...netbios_names(filter(addrs, ip => !names[ip])) };
-	});
-if (bus)
-	bus.disconnect();
-// Recheck ownership after the asynchronous DNS query.
-const owners = {};
-for (let lease in arp_leases(readfile('/proc/net/arp')))
-	owners[lease.ipaddr] = lease.macaddr;
-current.dhcp_leases = [ ...(current.dhcp_leases || []),
-	...filter(active, lease => owners[lease.ipaddr] == lease.macaddr) ];
-const known_macs = {};
-for (let lease in [ ...(previous.dhcp_leases || []), ...(current.dhcp_leases || []), ...active ])
-	if (type(lease) == 'object' && type(lease.macaddr) == 'string')
-		known_macs[uc(lease.macaddr)] = true;
-current.dhcp6_leases = [ ...(current.dhcp6_leases || []),
-	...slaac_leases(hints, lan_status, known_macs) ];
-const result = update_history(previous, current, boot_id, lan_status);
-result.reverse_dns = reverse_dns;
-const next = sprintf('%J', result);
-if (next != readfile(path)) {
-	if (writefile(path + '.new', next) != length(next))
-		exit(1);
-	chmod(path + '.new', 0600);
-	if (!rename(path + '.new', path))
-		exit(1);
+try { previous = json(length(last_written) ? last_written : '{}'); } catch (e) {}
+
+function collect_once() {
+	const bus = connect();
+	let current = bus ? bus.call('luci-rpc', 'getDHCPLeases', {}) : null;
+	current ||= {};
+	const hints = bus ? (bus.call('luci-rpc', 'getHostHints', {}) || {}) : {};
+	const lan_status = bus ? (bus.call('network.interface.lan', 'status', {}) || {}) : {};
+	const arp_raw = readfile('/proc/net/arp') || '';
+	const active = arp_leases(arp_raw);
+	let queried_dns = false;
+	const uptime_line = readfile('/proc/uptime') || '0 0';
+	const reverse_dns = reverse_names(previous, current, active, boot_id,
+		int(split(uptime_line, ' ')[0]), function(addrs) {
+			queried_dns = true;
+			let names = bus ? (bus.call('network.rrdns', 'lookup', { addrs, timeout: 1000, limit: 8 }) || {}) : {};
+			return { ...names, ...netbios_names(filter(addrs, ip => !names[ip])) };
+		});
+	if (bus)
+		bus.disconnect();
+
+	// Re-check ownership only if async DNS/NBNS queries actually ran.
+	const owners = {};
+	const arp_list = queried_dns ? arp_leases(readfile('/proc/net/arp') || '') : active;
+	for (let lease in arp_list)
+		owners[lease.ipaddr] = lease.macaddr;
+	current.dhcp_leases = [ ...(current.dhcp_leases || []),
+		...filter(active, lease => owners[lease.ipaddr] == lease.macaddr) ];
+	const known_macs = {};
+	for (let lease in [ ...(previous.dhcp_leases || []), ...(current.dhcp_leases || []), ...active ])
+		if (type(lease) == 'object' && type(lease.macaddr) == 'string')
+			known_macs[uc(lease.macaddr)] = true;
+	current.dhcp6_leases = [ ...(current.dhcp6_leases || []),
+		...slaac_leases(hints, lan_status, known_macs) ];
+	const result = update_history(previous, current, boot_id, lan_status);
+	result.reverse_dns = reverse_dns;
+	previous = result;
+
+	const next = sprintf('%J', result);
+	if (next != last_written) {
+		if (writefile(path + '.new', next) != length(next))
+			return false;
+		chmod(path + '.new', 0600);
+		if (!rename(path + '.new', path))
+			return false;
+		last_written = next;
+	}
+	return true;
 }
+
+if (!DAEMON)
+	exit(collect_once() ? 0 : 1);
+
+collect_once();
+uloop.init();
+let stop_req = false;
+let sig_term = uloop.signal('SIGTERM', function() { stop_req = true; uloop.end(); });
+let sig_int = uloop.signal('SIGINT', function() { stop_req = true; uloop.end(); });
+let hist_timer = null;
+hist_timer = uloop.timer(DAEMON_INTERVAL_MS, function() {
+	if (stop_req) {
+		uloop.end();
+		return;
+	}
+	collect_once();
+	if (!stop_req)
+		hist_timer.set(DAEMON_INTERVAL_MS);
+});
+uloop.run();
+hist_timer.cancel();
+sig_term.delete();
+sig_int.delete();
+uloop.done();

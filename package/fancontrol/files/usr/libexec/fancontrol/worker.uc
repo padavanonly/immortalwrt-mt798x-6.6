@@ -5,6 +5,7 @@
 'use strict';
 
 import * as fs from 'fs';
+import * as uloop from 'uloop';
 
 unshift(REQUIRE_SEARCH_PATH, '/usr/share/ucode/*.uc');
 let __sp = sourcepath(0, true);
@@ -248,16 +249,18 @@ if (cfg.mode != 'smart') {
 	finish_clean(false);
 }
 
-// Step 2: Zero-flash-write smart control loop
+// Step 2: Zero-flash-write smart control loop via event-driven uloop
 smart_loop_active = true;
 let cur_pwm = init_pwm;
+let loop_failed = false;
 
-while (!stop_requested) {
+function smart_step() {
 	let tinfo = fc.read_temps(cfg);
 	if (!tinfo.ok) {
 		restore_kernel_thermal(true);
 		cleanup_runtime_files(true);
-		exit(1);
+		loop_failed = true;
+		return false;
 	}
 
 	let target_pwm = fc.compute_smart_pwm(tinfo.active_mC, cur_pwm, cfg);
@@ -266,17 +269,39 @@ while (!stop_requested) {
 		if (!fc.write_fan_logical(active_fan, target_pwm)) {
 			restore_kernel_thermal(true);
 			cleanup_runtime_files(true);
-			exit(1);
+			loop_failed = true;
+			return false;
 		}
 	}
 	cur_pwm = target_pwm;
+	return true;
+}
 
-	let slept = 0;
-	while (!stop_requested && slept < SLEEP_TOTAL_MS) {
-		let step = (SLEEP_TOTAL_MS - slept > 50) ? 50 : (SLEEP_TOTAL_MS - slept);
-		sleep(step);
-		slept += step;
-	}
+if (!stop_requested) {
+	uloop.init();
+	let sig_term = uloop.signal('SIGTERM', function() {
+		stop_requested = true;
+		uloop.end();
+	});
+	let sig_int = uloop.signal('SIGINT', function() {
+		stop_requested = true;
+		uloop.end();
+	});
+	let step_timer = null;
+	step_timer = uloop.timer(SLEEP_TOTAL_MS, function() {
+		if (stop_requested || !smart_step() || stop_requested) {
+			uloop.end();
+			return;
+		}
+		step_timer.set(SLEEP_TOTAL_MS);
+	});
+	uloop.run();
+	step_timer.cancel();
+	sig_term.delete();
+	sig_int.delete();
+	uloop.done();
+	if (loop_failed)
+		exit(1);
 }
 
 finish_clean(true);
