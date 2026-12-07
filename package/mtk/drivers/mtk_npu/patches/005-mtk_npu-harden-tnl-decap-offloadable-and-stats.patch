@@ -1,0 +1,512 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mtk_npu: harden tunnel decap parsing and skip non-tunnel fast-path overhead
+
+- Fast-reject non-tunnel L4 packets (anything other than GRE or UDP
+  1701/4789) inside mtk_npu_tnl_decap_offloadable() before calling
+  ndo_flow_offload_check(), mtk_npu_mcu_alive(), or walking tunnel
+  protocol handlers.
+- Replace unchecked ip_hdr()/udp_hdr() + skb_pull()/skb_push() mutations
+  across l2tpv2/vxlan/pptp/gretap with read-only skb_header_pointer()
+  helpers (fixing NF_BR_PRE_ROUTING wrong transport_header reads and
+  nonlinear skb_pull panics/over-push).
+- Gate hnat_ts counter increments in npu-nf_hnat/tnl-offload.c behind
+  mtk_npu_nf_hnat_statistic_is_enabled() so disabled stats never dirty a
+  global cacheline on every IPv4 packet.
+
+---
+--- a/npu-nf_hnat/tnl-offload.c
++++ b/npu-nf_hnat/tnl-offload.c
+@@ -41,33 +41,56 @@ static struct npu_tnl_info_ops hnat_tnl_info_ops = {
+ };
+ static struct npu_nf_hnat_statistic hnat_ts;
+ 
++static inline bool mtk_npu_nf_hnat_stat_on(void)
++{
++	return unlikely(READ_ONCE(hnat_ts.en) && mtk_npu_tnl_statistic_is_enabled());
++}
++
+ static inline void inc_tnl_hnat_decap_offloadable_statistic_success(void)
+ {
++	if (!mtk_npu_nf_hnat_stat_on())
++		return;
++
+ 	hnat_ts.decap_offloadable.success++;
+ }
+ 
+ static inline void inc_tnl_hnat_decap_offloadable_statistic_fail(void)
+ {
++	if (!mtk_npu_nf_hnat_stat_on())
++		return;
++
+ 	hnat_ts.decap_offloadable.fail++;
+ }
+ 
+ static inline void inc_tnl_hnat_decap_offload_statistic_success(void)
+ {
++	if (!mtk_npu_nf_hnat_stat_on())
++		return;
++
+ 	hnat_ts.decap_offload.success++;
+ }
+ 
+ static inline void inc_tnl_hnat_decap_offload_statistic_fail(void)
+ {
++	if (!mtk_npu_nf_hnat_stat_on())
++		return;
++
+ 	hnat_ts.decap_offload.fail++;
+ }
+ 
+ static inline void inc_tnl_hnat_encap_offload_statistic_success(void)
+ {
++	if (!mtk_npu_nf_hnat_stat_on())
++		return;
++
+ 	hnat_ts.encap_offload.success++;
+ }
+ 
+ static inline void inc_tnl_hnat_encap_offload_statistic_fail(void)
+ {
++	if (!mtk_npu_nf_hnat_stat_on())
++		return;
++
+ 	hnat_ts.encap_offload.fail++;
+ }
+ 
+@@ -429,11 +452,44 @@ static bool mtk_npu_tnl_decap_offloadable(struct sk_buff *skb)
+ {
+ 	struct flow_offload_hw_path hw_path = { 0 };
+ 	struct npu_tnl_type *tnl_type;
+-	struct iphdr *iph;
++	struct iphdr _iph;
++	const struct iphdr *iph;
++	int nh_off;
+ 	u32 offload_tnl_type_num;
+ 	u32 cnt;
+ 	u32 i;
+ 
++	/* skb should not carry npu here */
++	if (skb_hnat_tops(skb)) {
++		inc_tnl_hnat_decap_offloadable_statistic_fail();
++		return false;
++	}
++
++	nh_off = skb_network_offset(skb);
++	if (unlikely(nh_off < 0))
++		return false;
++
++	iph = skb_header_pointer(skb, nh_off, sizeof(_iph), &_iph);
++	/* TODO: currently decap only support ipv4 */
++	if (unlikely(!iph || iph->version != 4 || iph->ihl < 5))
++		return false;
++
++	/* Fast-reject non-tunnel L4 packets before ndo_flow_offload_check() */
++	if (iph->protocol == IPPROTO_UDP) {
++		struct udphdr _uh;
++		const struct udphdr *uh;
++
++		uh = skb_header_pointer(skb, nh_off + iph->ihl * 4,
++					sizeof(_uh), &_uh);
++		if (!uh ||
++		    !((uh->dest == htons(UDP_L2TP_PORT) &&
++		       uh->source == htons(UDP_L2TP_PORT)) ||
++		      uh->dest == htons(UDP_VXLAN_PORT)))
++			return false;
++	} else if (iph->protocol != IPPROTO_GRE) {
++		return false;
++	}
++
+ 	/* only allow packets decrypted by xfrm packet offload */
+ 	if (secpath_exists(skb)) {
+ 		struct sec_path *sp = skb_sec_path(skb);
+@@ -449,17 +505,6 @@ static bool mtk_npu_tnl_decap_offloadable(struct sk_buff *skb)
+ 		return false;
+ 	}
+ 
+-	/* skb should not carry npu here */
+-	if (skb_hnat_tops(skb)) {
+-		inc_tnl_hnat_decap_offloadable_statistic_fail();
+-		return false;
+-	}
+-
+-	iph = ip_hdr(skb);
+-	/* TODO: currently decap only support ipv4 */
+-	if (iph->version != 4)
+-		return false;
+-
+ 	hw_path.dev = skb->dev;
+ 	hw_path.virt_dev = skb->dev;
+ 
+@@ -784,10 +829,10 @@ void mtk_npu_nf_hnat_statistic_clear(void)
+ 
+ void mtk_npu_nf_hnat_statistic_enable(bool en)
+ {
+-	hnat_ts.en = en;
++	WRITE_ONCE(hnat_ts.en, en);
+ }
+ 
+ bool mtk_npu_nf_hnat_statistic_is_enabled(void)
+ {
+-	return mtk_npu_tnl_statistic_is_enabled() && hnat_ts.en;
++	return mtk_npu_tnl_statistic_is_enabled() && READ_ONCE(hnat_ts.en);
+ }
+--- a/protocol/inc/npu/protocol/mac/ppp.h
++++ b/protocol/inc/npu/protocol/mac/ppp.h
+@@ -19,5 +19,6 @@ struct ppp_hdr {
+ 	u16 proto;
+ };
+ 
++bool mtk_npu_ppp_valid_at(struct sk_buff *skb, int offset);
+ bool mtk_npu_ppp_valid(struct sk_buff *skb);
+ #endif /* _NPU_PPP_H_ */
+--- a/protocol/mac/ppp.c
++++ b/protocol/mac/ppp.c
+@@ -8,12 +8,12 @@
+ 
+ #include "npu/protocol/mac/ppp.h"
+ 
+-bool mtk_npu_ppp_valid(struct sk_buff *skb)
++bool mtk_npu_ppp_valid_at(struct sk_buff *skb, int offset)
+ {
+ 	struct ppp_hdr *ppp;
+ 	struct ppp_hdr ppph;
+ 
+-	ppp = skb_header_pointer(skb, 0, sizeof(struct ppp_hdr), &ppph);
++	ppp = skb_header_pointer(skb, offset, sizeof(struct ppp_hdr), &ppph);
+ 
+ 	if (unlikely(!ppp))
+ 		return false;
+@@ -21,3 +21,8 @@ bool mtk_npu_ppp_valid(struct sk_buff *skb)
+ 	return (ppp->addr == PPP_ALLSTATIONS &&
+ 		ppp->ctrl == PPP_UI && ntohs(ppp->proto) == PPP_IP);
+ }
++
++bool mtk_npu_ppp_valid(struct sk_buff *skb)
++{
++	return mtk_npu_ppp_valid_at(skb, 0);
++}
+--- a/protocol/tunnel/gre/gretap.c
++++ b/protocol/tunnel/gre/gretap.c
+@@ -166,22 +166,29 @@ static int gretap_tnl_debug_param_setup(const char *buf, int *ofs,
+ 
+ static bool gretap_tnl_decap_offloadable(struct sk_buff *skb)
+ {
+-	struct iphdr *ip = ip_hdr(skb);
++	struct iphdr iph;
++	struct iphdr *ip;
+ 	struct gre_base_hdr *pgre;
+ 	struct gre_base_hdr greh;
++	int nh_off;
++
++	nh_off = skb_network_offset(skb);
++	if (unlikely(nh_off < 0))
++		return false;
++
++	ip = skb_header_pointer(skb, nh_off, sizeof(iph), &iph);
++	if (unlikely(!ip || ip->version != 4 || ip->ihl < 5))
++		return false;
+ 
+ 	if (ip->protocol != IPPROTO_GRE)
+ 		return false;
+ 
+-	pgre = skb_header_pointer(skb, ip_hdr(skb)->ihl * 4,
++	pgre = skb_header_pointer(skb, nh_off + ip->ihl * 4,
+ 				  sizeof(struct gre_base_hdr), &greh);
+ 	if (unlikely(!pgre))
+ 		return false;
+ 
+-	if (ntohs(pgre->protocol) != ETH_P_TEB)
+-		return false;
+-
+-	return true;
++	return ntohs(pgre->protocol) == ETH_P_TEB;
+ }
+ 
+ static void gretap_tnl_param_dump(struct seq_file *s, struct npu_params *params)
+--- a/protocol/tunnel/l2tp/l2tpv2.c
++++ b/protocol/tunnel/l2tp/l2tpv2.c
+@@ -159,16 +159,21 @@ out:
+ 	return ret;
+ }
+ 
+-static void l2tpv2_hdr_pull(struct sk_buff *skb, u16 hdrflags)
++static u32 l2tpv2_hdr_len(u16 hdrflags)
+ {
+-	uint32_t len;
++	u32 len;
+ 
+ 	len = sizeof(struct udp_l2tp_data_hdr) + sizeof(struct l2tp_flag_hdr);
+ 
+ 	if (hdrflags & L2TP_HDRFLAG_L)
+ 		len += sizeof(struct l2tp_len_hdr);
+ 
+-	skb_pull(skb, len);
++	return len;
++}
++
++static void l2tpv2_hdr_pull(struct sk_buff *skb, u16 hdrflags)
++{
++	skb_pull(skb, l2tpv2_hdr_len(hdrflags));
+ }
+ 
+ static void l2tpv2_hdr_push(struct sk_buff *skb, u16 hdrflags)
+@@ -405,55 +410,41 @@ static bool l2tpv2_tnl_decap_offloadable(struct sk_buff *skb)
+ {
+ 	struct l2tp_flag_hdr *l2tp;
+ 	struct l2tp_flag_hdr l2tph;
+-	struct iphdr *ip;
++	struct udphdr udph;
+ 	struct udphdr *udp;
+-	bool ret = true;
++	struct iphdr iph;
++	struct iphdr *ip;
++	int nh_off, l4_off, l2tp_off;
+ 	u16 hdrflags;
+-	u32 ip_len;
+ 
+-	ip = ip_hdr(skb);
+-	if (ip->protocol != IPPROTO_UDP)
++	nh_off = skb_network_offset(skb);
++	if (unlikely(nh_off < 0))
+ 		return false;
+ 
+-	ip_len = ip_hdr(skb)->ihl * 4;
+-
+-	skb_pull(skb, ip_len);
+-
+-	udp = udp_hdr(skb);
+-	if (udp->dest != htons(UDP_L2TP_PORT) || udp->source != htons(UDP_L2TP_PORT)) {
+-		ret = false;
+-		goto restore_ip;
+-	}
+-	skb_pull(skb, sizeof(struct udphdr));
+-
+-	l2tp = skb_header_pointer(skb, 0, sizeof(struct l2tp_flag_hdr), &l2tph);
+-	if (!l2tp) {
+-		ret = false;
+-		goto restore_udp;
+-	}
+-	hdrflags = ntohs(l2tp->flag_ver);
+-	if (!l2tpv2_hdr_valid(skb, hdrflags)) {
+-		ret = false;
+-		goto restore_udp;
+-	}
+-
+-	l2tpv2_hdr_pull(skb, hdrflags);
++	ip = skb_header_pointer(skb, nh_off, sizeof(iph), &iph);
++	if (unlikely(!ip || ip->version != 4 || ip->ihl < 5))
++		return false;
+ 
+-	if (!mtk_npu_ppp_valid(skb)) {
+-		ret = false;
+-		goto restore_l2tp;
+-	}
++	if (ip->protocol != IPPROTO_UDP)
++		return false;
+ 
+-restore_l2tp:
+-	l2tpv2_hdr_push(skb, hdrflags);
++	l4_off = nh_off + ip->ihl * 4;
++	udp = skb_header_pointer(skb, l4_off, sizeof(udph), &udph);
++	if (!udp ||
++	    udp->dest != htons(UDP_L2TP_PORT) ||
++	    udp->source != htons(UDP_L2TP_PORT))
++		return false;
+ 
+-restore_udp:
+-	skb_push(skb, sizeof(struct udphdr));
++	l2tp_off = l4_off + sizeof(struct udphdr);
++	l2tp = skb_header_pointer(skb, l2tp_off, sizeof(struct l2tp_flag_hdr), &l2tph);
++	if (!l2tp)
++		return false;
+ 
+-restore_ip:
+-	skb_push(skb, ip_len);
++	hdrflags = ntohs(l2tp->flag_ver);
++	if (!l2tpv2_hdr_valid(skb, hdrflags))
++		return false;
+ 
+-	return ret;
++	return mtk_npu_ppp_valid_at(skb, l2tp_off + l2tpv2_hdr_len(hdrflags));
+ }
+ 
+ static void l2tpv2_tnl_param_restore(struct npu_params *old, struct npu_params *new)
+--- a/protocol/tunnel/pptp/pptp.c
++++ b/protocol/tunnel/pptp/pptp.c
+@@ -171,12 +171,12 @@ static int pptp_get_seq_gen_idx(uint16_t call_id, uint32_t seq_start,
+ 	return ret;
+ }
+ 
+-static inline bool pptp_gre_offload_valid(struct sk_buff *skb)
++static inline bool pptp_gre_offload_valid_at(struct sk_buff *skb, int offset)
+ {
+ 	struct pptp_gre_header *pptp_gre;
+ 	struct pptp_gre_header pptp_greh;
+ 
+-	pptp_gre = skb_header_pointer(skb, 0, sizeof(struct pptp_gre_header), &pptp_greh);
++	pptp_gre = skb_header_pointer(skb, offset, sizeof(struct pptp_gre_header), &pptp_greh);
+ 	if (unlikely(!pptp_gre))
+ 		return false;
+ 
+@@ -191,6 +191,11 @@ static inline bool pptp_gre_offload_valid(struct sk_buff *skb)
+ 	return true;
+ }
+ 
++static inline bool pptp_gre_offload_valid(struct sk_buff *skb)
++{
++	return pptp_gre_offload_valid_at(skb, 0);
++}
++
+ static inline int pptp_gre_len_evaluate(struct sk_buff *skb)
+ {
+ 	static const int possible_greh_len[] = {
+@@ -418,50 +423,34 @@ static bool pptp_tnl_decap_offloadable(struct sk_buff *skb)
+ 	struct pptp_gre_header *pptp_gre;
+ 	struct pptp_gre_header pptp_greh;
+ 	struct iphdr *ip;
++	struct iphdr iph;
+ 	int pptp_gre_len;
+-	int ip_len;
+-	bool ret = true;
++	int nh_off, l4_off;
+ 
+-	/* check ip */
+-	ip = ip_hdr(skb);
+-	if (ip->protocol != IPPROTO_GRE)
++	nh_off = skb_network_offset(skb);
++	if (unlikely(nh_off < 0))
+ 		return false;
+ 
+-	ip_len = ip_hdr(skb)->ihl * 4;
++	ip = skb_header_pointer(skb, nh_off, sizeof(iph), &iph);
++	if (unlikely(!ip || ip->version != 4 || ip->ihl < 5))
++		return false;
+ 
+-	skb_pull(skb, ip_len);
++	if (ip->protocol != IPPROTO_GRE)
++		return false;
+ 
+-	/* check gre */
+-	if (!pptp_gre_offload_valid(skb)) {
+-		ret = false;
+-		goto restore_ip;
+-	}
++	l4_off = nh_off + ip->ihl * 4;
++	if (!pptp_gre_offload_valid_at(skb, l4_off))
++		return false;
+ 
+-	pptp_gre = skb_header_pointer(skb, 0, sizeof(struct pptp_gre_header), &pptp_greh);
+-	if (unlikely(!pptp_gre)) {
+-		ret = false;
+-		goto restore_ip;
+-	}
++	pptp_gre = skb_header_pointer(skb, l4_off, sizeof(struct pptp_gre_header), &pptp_greh);
++	if (unlikely(!pptp_gre))
++		return false;
+ 
+ 	pptp_gre_len = sizeof(*pptp_gre);
+ 	if (!(GRE_IS_ACK(pptp_gre->gre_hd.flags)))
+ 		pptp_gre_len -= sizeof(pptp_gre->ack);
+ 
+-	skb_pull(skb, pptp_gre_len);
+-
+-	/* check ppp */
+-	if (unlikely(!mtk_npu_ppp_valid(skb))) {
+-		ret = false;
+-		goto restore_pptp_gre;
+-	}
+-
+-restore_pptp_gre:
+-	skb_push(skb, pptp_gre_len);
+-
+-restore_ip:
+-	skb_push(skb, ip_len);
+-
+-	return ret;
++	return mtk_npu_ppp_valid_at(skb, l4_off + pptp_gre_len);
+ }
+ 
+ static void pptp_tnl_param_restore(struct npu_params *old, struct npu_params *new)
+--- a/protocol/tunnel/vxlan/vxlan.c
++++ b/protocol/tunnel/vxlan/vxlan.c
+@@ -104,18 +104,23 @@ static int vxlan_cls_entry_setup(struct npu_tnl_info *tnl_info,
+ 	return 0;
+ }
+ 
+-static inline bool vxlan_offload_valid(struct sk_buff *skb)
++static inline bool vxlan_offload_valid_at(struct sk_buff *skb, int offset)
+ {
+ 	struct vxlanhdr *vxlan;
+ 	struct vxlanhdr vxlanh;
+ 
+-	vxlan = skb_header_pointer(skb, 0, sizeof(struct vxlanhdr), &vxlanh);
++	vxlan = skb_header_pointer(skb, offset, sizeof(struct vxlanhdr), &vxlanh);
+ 	if (!vxlan)
+ 		return false;
+ 
+ 	return (VXLAN_HF_VNI & vxlan->vx_flags);
+ }
+ 
++static inline bool vxlan_offload_valid(struct sk_buff *skb)
++{
++	return vxlan_offload_valid_at(skb, 0);
++}
++
+ static int vxlan_udp_decap_param_setup(struct sk_buff *skb, struct npu_params *params)
+ {
+ 	struct npu_udp_params *udpp = &params->transport.udp;
+@@ -226,40 +231,26 @@ static bool vxlan_tnl_decap_offloadable(struct sk_buff *skb)
+ 	struct udphdr *udp;
+ 	struct udphdr udph;
+ 	struct iphdr *ip;
+-	bool ret = true;
+-	u32 ip_len;
++	struct iphdr iph;
++	int nh_off, l4_off;
+ 
+-	ip = ip_hdr(skb);
+-	if (ip->protocol != IPPROTO_UDP)
++	nh_off = skb_network_offset(skb);
++	if (unlikely(nh_off < 0))
+ 		return false;
+ 
+-	ip_len = ip_hdr(skb)->ihl * 4;
+-
+-	/* check udp */
+-	skb_pull(skb, ip_len);
+-	udp = skb_header_pointer(skb, 0, sizeof(struct udphdr), &udph);
+-	if (!udp) {
+-		ret = false;
+-		goto restore_ip;
+-	}
+-
+-	if (ntohs(udp->dest) != UDP_VXLAN_PORT) {
+-		ret = false;
+-		goto restore_ip;
+-	}
++	ip = skb_header_pointer(skb, nh_off, sizeof(iph), &iph);
++	if (unlikely(!ip || ip->version != 4 || ip->ihl < 5))
++		return false;
+ 
+-	skb_pull(skb, sizeof(struct udphdr));
+-	if (!vxlan_offload_valid(skb)) {
+-		ret = false;
+-		goto restore_udp;
+-	}
++	if (ip->protocol != IPPROTO_UDP)
++		return false;
+ 
+-restore_udp:
+-	skb_push(skb, sizeof(struct udphdr));
+-restore_ip:
+-	skb_push(skb, ip_len);
++	l4_off = nh_off + ip->ihl * 4;
++	udp = skb_header_pointer(skb, l4_off, sizeof(struct udphdr), &udph);
++	if (!udp || ntohs(udp->dest) != UDP_VXLAN_PORT)
++		return false;
+ 
+-	return ret;
++	return vxlan_offload_valid_at(skb, l4_off + sizeof(struct udphdr));
+ }
+ 
+ static void vxlan_tnl_param_restore(struct npu_params *old, struct npu_params *new)
