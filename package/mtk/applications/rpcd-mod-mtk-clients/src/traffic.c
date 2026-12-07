@@ -96,7 +96,7 @@ static bool incomplete;
 static bool dumping, initialized;
 static const char *failure = "warming_up";
 static struct blob_buf result;
-#define STATE_SAVE_INTERVAL_MS 120000ULL
+#define STATE_SAVE_INTERVAL_MS 300000ULL
 static uint64_t last_state_save, last_rates_query, last_discover, last_ifaddrs;
 static bool state_saved, state_dirty;
 
@@ -938,4 +938,10 @@ int mtk_traffic_init(struct ubus_context *ctx)
 		uloop_timeout_set(&timer, 1);
 	}
 	return ubus_add_object(ctx, &obj);
+}
+
+static void __attribute__((destructor)) traffic_cleanup(void)
+{
+	if (state_dirty)
+		save_state();
 }
