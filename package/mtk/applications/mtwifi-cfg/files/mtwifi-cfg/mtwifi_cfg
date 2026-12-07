@@ -267,6 +267,222 @@ function derive_mld_mac(mac) {
 		int("0x" + octets[5], 0));
 }
 
+function load_wireless_uci() {
+	try {
+		let uci = require("uci");
+		if (!uci || !uci.cursor)
+			return null;
+		let root = getenv("MTWIFI_ROOT") || getenv("MTWIFI_SYSFS_ROOT") || "";
+		let cur = (root != "") ? uci.cursor(root + "/etc/config") : uci.cursor();
+		if (!cur)
+			return null;
+		let all = cur.get_all("wireless");
+		if (type(all) != "object")
+			return null;
+		for (let _, s in all) {
+			if (type(s) == "object" && s[".type"] == "wifi-device")
+				return all;
+		}
+		return null;
+	} catch (e) {
+		return null;
+	}
+}
+
+function make_mlo_tuple(ssid, enc, band, key) {
+	let enc_pair = resolve_enc2dat(enc, band, "ap");
+	if (!enc_pair)
+		return null;
+	let authmode = enc_pair[0];
+	if (authmode != "OWE" && authmode != "WPA3PSK" && authmode != "WPA2PSKWPA3PSK")
+		return null;
+	let pmf_req = (authmode == "OWE" || authmode == "WPA3PSK") ? "1" : "0";
+	return {
+		ssid: (ssid != null) ? ("" + ssid) : "",
+		authmode: authmode,
+		encryptype: enc_pair[1],
+		pmf_req: pmf_req,
+		key: (key != null) ? ("" + key) : "",
+	};
+}
+
+function mlo_tuple_diff(a, b) {
+	let diffs = [];
+	if (a.ssid != b.ssid)
+		push(diffs, "ssid");
+	if (a.authmode != b.authmode)
+		push(diffs, "authmode");
+	if (a.encryptype != b.encryptype)
+		push(diffs, "encryptype");
+	if (a.pmf_req != b.pmf_req)
+		push(diffs, "pmf_req");
+	if (a.key != b.key)
+		push(diffs, "key");
+	return diffs;
+}
+
+function mlo_tuples_equal(a, b) {
+	return length(mlo_tuple_diff(a, b)) == 0;
+}
+
+function collect_chip_mlo_state(devname, dev, cfg, eff_be) {
+	let wcfg = load_wireless_uci();
+	let by_radio = {};
+
+	if (is_wifi7_dev(dev) && eff_be && cfg && cfg.interfaces) {
+		let cur_list = [];
+		let vif_num = vif_count(cfg)[0];
+		for (let idx = 0; idx <= vif_num - 1; idx++) {
+			let v = cfg.interfaces[sprintf("%d", idx)];
+			if (!v || !v.config || v.config.mode != "ap" || lua_truthy(v.config.disabled))
+				continue;
+			if (!lua_truthy(v.config.mlo))
+				continue;
+			let t = make_mlo_tuple(v.config.ssid, v.config.encryption, cfg.config.band, v.config.key);
+			if (t)
+				push(cur_list, t);
+		}
+		if (length(cur_list) > 0)
+			by_radio[devname] = cur_list;
+	}
+
+	if (wcfg) {
+		let ifaces = [];
+		for (let sec_name, sec in wcfg) {
+			if (type(sec) == "object" && sec[".type"] == "wifi-iface")
+				push(ifaces, sec);
+		}
+		sort(ifaces, function(a, b) {
+			return int(a[".index"] ?? 0) - int(b[".index"] ?? 0);
+		});
+
+		for (let k, peer in l1dat.devname_ridx) {
+			if (k == devname || peer.INDEX != dev.INDEX || peer.mainidx != dev.mainidx)
+				continue;
+			if (!is_wifi7_dev(peer))
+				continue;
+			let wdev = wcfg[k];
+			if (type(wdev) != "object" || wdev[".type"] != "wifi-device")
+				continue;
+			if (bool_opt(wdev.disabled, false))
+				continue;
+			if (type(wdev.htmode) != "string" || substr(wdev.htmode, 0, 3) != "EHT")
+				continue;
+
+			let peer_list = [];
+			let peer_band = (type(wdev.band) == "string") ? wdev.band : "";
+			let ap_seen = 0;
+			for (let s in ifaces) {
+				if (s.device != k || s.mode != "ap" || bool_opt(s.disabled, false))
+					continue;
+				ap_seen++;
+				if (ap_seen > defs.max_runtime_ap)
+					break;
+				if (!bool_opt(s.mlo, false))
+					continue;
+				let t = make_mlo_tuple(s.ssid, s.encryption, peer_band, s.key);
+				if (t)
+					push(peer_list, t);
+			}
+			if (length(peer_list) > 0)
+				by_radio[k] = peer_list;
+		}
+	}
+
+	return {
+		uci_ok: (wcfg != null),
+		by_radio: by_radio,
+	};
+}
+
+function find_matching_peer_radio(chip_mlo, radio_name, tuple) {
+	if (!chip_mlo || !chip_mlo.uci_ok)
+		return null;
+	for (let k, list in chip_mlo.by_radio) {
+		if (k == radio_name)
+			continue;
+		for (let pt in list) {
+			if (mlo_tuples_equal(tuple, pt))
+				return k;
+		}
+	}
+	return null;
+}
+
+function describe_peer_mlo_mismatch(chip_mlo, radio_name, tuple) {
+	if (!chip_mlo || !chip_mlo.uci_ok)
+		return "UCI wireless config unavailable to verify peer partner";
+	if (!tuple)
+		return "invalid MLO interface configuration";
+	let best_peer = null;
+	let best_diffs = null;
+	for (let k, list in chip_mlo.by_radio) {
+		if (k == radio_name)
+			continue;
+		for (let pt in list) {
+			let d = mlo_tuple_diff(tuple, pt);
+			if (!best_diffs || length(d) < length(best_diffs)) {
+				best_peer = k;
+				best_diffs = d;
+			}
+		}
+	}
+	if (!best_peer)
+		return "no eligible peer BE MLO AP partner on chip";
+	return sprintf("cross-band mismatch with %s (fields: %s)", best_peer, join(", ", best_diffs));
+}
+
+function clear_orphan_peer_mlo(devname, dev, chip_mlo) {
+	let cleared = false;
+	if (!chip_mlo || !chip_mlo.uci_ok)
+		return false;
+
+	for (let k, peer in l1dat.devname_ridx) {
+		if (k == devname || peer.INDEX != dev.INDEX || peer.mainidx != dev.mainidx ||
+		    !peer.profile_path || peer.profile_path == dev.profile_path)
+			continue;
+		let peer_has_match = false;
+		let peer_list = chip_mlo.by_radio[k];
+		if (peer_list) {
+			for (let pt in peer_list) {
+				if (find_matching_peer_radio(chip_mlo, k, pt) != null) {
+					peer_has_match = true;
+					break;
+				}
+			}
+		}
+		if (peer_has_match)
+			continue;
+
+		let peer_dats = load_profile(peer.profile_path);
+		if (!peer_dats)
+			continue;
+		let had_mlo = has_nonzero_token(peer_dats.MldGroup) ||
+			(peer_dats.MldAddr1 != null && "" + peer_dats.MldAddr1 != "");
+		if (!had_mlo)
+			continue;
+
+		let tokens = split("" + (peer_dats.MldGroup ?? ""), ";");
+		let n_tok = length(tokens) > 0 ? length(tokens) : 1;
+		let reset_mg = "";
+		for (let i = 1; i <= n_tok; i++) {
+			reset_mg = utils.token_set(reset_mg, i, "0");
+		}
+		peer_dats.MldGroup = reset_mg;
+		peer_dats.MldAddr1 = "";
+		if (save_profile(peer_dats, peer.profile_path)) {
+			utils.syslog("warning", sprintf(
+				"mtwifi-cfg: cleared orphan MldGroup/MldAddr1 on peer %s (no matching MLO partner in UCI)",
+				k));
+			cleared = true;
+		} else {
+			utils.syslog("err", "mtwifi-cfg: failed to save cleared orphan MLO profile " + peer.profile_path);
+		}
+	}
+
+	return cleared;
+}
+
 function resolve_chip_mld_mac(devname, dev, dats) {
 	let main_devname = (dev && dev.INDEX != null && dev.mainidx != null)
 		? (dev.INDEX + "_" + dev.mainidx + "_1")
@@ -834,11 +1050,9 @@ function mtwifi_cfg_setup(argv) {
 	}
 
 	// setup vif cfgs
+	let chip_mlo = wifi7 ? collect_chip_mlo_state(devname, dev, cfg, eff_be) : null;
 	let apidx = 1;
 	let mlo_assigned = false;
-	let mlo_ssid = null;
-	let mlo_auth = null;
-	let mlo_pmf_req = null;
 	for (let idx = 0; idx <= vif_num - 1; idx++) {
 		let v = cfg.interfaces[sprintf("%d", idx)];
 		if (v && v.config.mode == "ap") {
@@ -858,14 +1072,14 @@ function mtwifi_cfg_setup(argv) {
 			set_dat(dats, apidx, "HideSSID", v.config.hidden);
 			let vif_mlo = false;
 			if (wifi7) {
-				if (!mlo_assigned && lua_truthy(v.config.mlo) && eff_be &&
-				    (authmode == "OWE" || authmode == "WPA3PSK" || authmode == "WPA2PSKWPA3PSK")) {
+				let cur_tuple = (!mlo_assigned && lua_truthy(v.config.mlo) && eff_be)
+					? make_mlo_tuple(v.config.ssid, v.config.encryption, cfg.config.band, v.config.key)
+					: null;
+				if (cur_tuple && find_matching_peer_radio(chip_mlo, devname, cur_tuple) != null) {
 					set_dat(dats, apidx, "MldGroup", "1");
 					vif_mlo = true;
 					mlo_assigned = true;
 					// MacAddress remains per-link; MldAddr1 is shared across radios.
-					mlo_ssid = lua_or(v.config.ssid, "");
-					mlo_auth = authmode;
 					let emlsr_en = bool_opt(v.config.mlo_emlsr, false) ? 1 : 0;
 					let t2lm_en = bool_opt(v.config.mlo_t2lm, false) ? 1 : 0;
 					set_dat(dats, apidx, "EHT_ApEmlsr_mr", emlsr_en);
@@ -874,9 +1088,12 @@ function mtwifi_cfg_setup(argv) {
 					set_dat(dats, apidx, "EHT_ApT2lmNegoSupport", t2lm_en);
 				} else {
 					if (lua_truthy(v.config.mlo) && !mlo_assigned) {
+						let reason = (!eff_be || (authmode != "OWE" && authmode != "WPA3PSK" && authmode != "WPA2PSKWPA3PSK"))
+							? "requires EHT/BE mode and sae, sae-mixed, or owe"
+							: describe_peer_mlo_mismatch(chip_mlo, devname, cur_tuple);
 						utils.syslog("warning", sprintf(
-							"mtwifi-cfg: MLO disabled on %s VIF %d (requires EHT/BE mode and sae, sae-mixed, or owe)",
-							devname, apidx));
+							"mtwifi-cfg: MLO disabled on %s VIF %d (%s)",
+							devname, apidx, reason));
 					}
 					set_dat(dats, apidx, "MldGroup", "0");
 				}
@@ -974,8 +1191,6 @@ function mtwifi_cfg_setup(argv) {
 				set_dat(dats, apidx, "PMFMFPR", 0);
 				set_dat(dats, apidx, "PMFSHA256", 0);
 			}
-			if (vif_mlo)
-				mlo_pmf_req = utils.token_get(dats.PMFMFPR, apidx, "0");
 
 			if (authmode == "OPEN" || authmode == "OWE") {
 				set_dat(dats, apidx, "RekeyMethod", "DISABLE");
@@ -1002,36 +1217,16 @@ function mtwifi_cfg_setup(argv) {
 		}
 	}
 
+	let peer_mlo_cleared = false;
 	if (wifi7) {
 		if (mlo_assigned) {
 			let mld_mac = resolve_chip_mld_mac(devname, dev, dats);
 			if (mld_mac != "")
 				dats.MldAddr1 = mld_mac;
-			for (let k, peer in l1dat.devname_ridx) {
-				if (k != devname && peer.INDEX == dev.INDEX && peer.mainidx == dev.mainidx && peer.profile_path) {
-					let peer_dats = load_profile(peer.profile_path);
-					if (peer_dats) {
-						for (let p_idx = 1; p_idx <= defs.max_runtime_ap; p_idx++) {
-							if (utils.token_get(peer_dats.MldGroup, p_idx, "0") == "1") {
-								let peer_ssid = peer_dats["SSID" + p_idx] ?? "";
-								let peer_auth = utils.token_get(peer_dats.AuthMode, p_idx, "");
-								let peer_pmf_req = utils.token_get(peer_dats.PMFMFPR, p_idx, "0");
-								if (peer_ssid != mlo_ssid || peer_auth != mlo_auth || peer_pmf_req != mlo_pmf_req) {
-									let mlo_warn = sprintf(
-										"mtwifi-cfg: cross-band MLO mismatch between %s (SSID='%s', AuthMode='%s', PMFMFPR=%s) and %s (SSID='%s', AuthMode='%s', PMFMFPR=%s)",
-										devname, mlo_ssid, mlo_auth, mlo_pmf_req, k, peer_ssid, peer_auth, peer_pmf_req);
-									utils.syslog("warning", mlo_warn);
-									utils.log2file(mlo_warn);
-								}
-								break;
-							}
-						}
-					}
-				}
-			}
 		} else {
 			dats.MldAddr1 = "";
 		}
+		peer_mlo_cleared = clear_orphan_peer_mlo(devname, dev, chip_mlo);
 	}
 
 	let reinstall_wifidrv = false;
@@ -1083,7 +1278,7 @@ function mtwifi_cfg_setup(argv) {
 				return false;
 		} else {
 			let restore_vifs = [];
-			let restart_other_dbdc_dev = (length(keys(cfg_diff)) > 0);
+			let restart_other_dbdc_dev = (length(keys(cfg_diff)) > 0) || peer_mlo_cleared;
 
 			if (restart_other_dbdc_dev) {
 				for (let k, j in l1dat.devname_ridx) {
