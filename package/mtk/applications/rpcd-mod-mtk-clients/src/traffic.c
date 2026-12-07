@@ -35,6 +35,11 @@
 #include <libubus.h>
 
 #define SAMPLE_MS 2000
+#define SAMPLE_IDLE_MS 10000
+#define UI_ACTIVE_WINDOW_MS 15000ULL
+#define DISCOVER_ACTIVE_MS 10000ULL
+#define DISCOVER_IDLE_MS 30000ULL
+#define IFADDRS_REFRESH_MS 30000ULL
 #define WINDOW_SAMPLES 3
 #define ADDRESS_IDLE_MS (24ULL * 60 * 60 * 1000)
 #define MAX_HOSTS 4096
@@ -91,9 +96,9 @@ static bool incomplete;
 static bool dumping, initialized;
 static const char *failure = "warming_up";
 static struct blob_buf result;
-#define STATE_SAVE_INTERVAL_MS 30000ULL
-static uint64_t last_state_save;
-static bool state_saved;
+#define STATE_SAVE_INTERVAL_MS 120000ULL
+static uint64_t last_state_save, last_rates_query, last_discover, last_ifaddrs;
+static bool state_saved, state_dirty;
 
 static void save_state(void);
 static void load_state(void);
@@ -433,6 +438,8 @@ static void add_bytes(struct client *c, const unsigned char *owner, uint64_t up,
 	struct host *h = get_host(owner, false);
 	if (h) h->available = true;
 	if (count && h) {
+		if (up || down)
+			state_dirty = true;
 		h->total[0] += up;
 		h->total[1] += down;
 		if (h->warm) {
@@ -470,35 +477,8 @@ static bool router_destination(const struct address *address)
 	return false;
 }
 
-/* Count dump records independently of byte accounting and flow tombstones. */
-static void count_connection(struct nlmsghdr *nlh)
-{
-	struct nfgenmsg *msg = NLMSG_DATA(nlh);
-	struct address orig_src = {0}, reply_src = {0};
-	if (nlh->nlmsg_len < NLMSG_LENGTH(sizeof(*msg)) ||
-	    (msg->nfgen_family != AF_INET && msg->nfgen_family != AF_INET6))
-		return;
-	void *data = (char *)msg + NLMSG_ALIGN(sizeof(*msg));
-	size_t len = nlh->nlmsg_len - NLMSG_LENGTH(sizeof(*msg));
-	if (!tuple_address(attr_find(data, len, CTA_TUPLE_ORIG), msg->nfgen_family, true, &orig_src) ||
-	    !tuple_address(attr_find(data, len, CTA_TUPLE_REPLY), msg->nfgen_family, true, &reply_src))
-		return;
-	struct client *src = avl_find_element(&clients, &orig_src, src, avl);
-	struct client *dst = avl_find_element(&clients, &reply_src, dst, avl);
-	struct host *a = src ? get_host(src->mac, false) : NULL;
-	struct host *b = dst ? get_host(dst->mac, false) : NULL;
-	if (a) a->pending_connections++;
-	/* Hairpin and dual-address connections count once for the same MAC. */
-	if (b && b != a) b->pending_connections++;
-	struct nlattr *info = nested(attr_find(data, len, CTA_PROTOINFO), CTA_PROTOINFO_TCP);
-	uint8_t state = 0;
-	attr_copy(nested(info, CTA_PROTOINFO_TCP_STATE), &state, sizeof(state));
-	if (a && state != TCP_CONNTRACK_TIME_WAIT && state != TCP_CONNTRACK_CLOSE &&
-	    !router_destination(&reply_src))
-		a->pending_routed_connections++;
-}
-
-static bool process_flow(struct nlmsghdr *nlh)
+/* Single-pass parser combining connection counting and byte delta accounting. */
+static bool handle_conntrack_entry(struct nlmsghdr *nlh, bool do_count, bool do_flow)
 {
 	struct nfgenmsg *msg = NLMSG_DATA(nlh);
 	struct flow_key key = {0};
@@ -514,19 +494,38 @@ static bool process_flow(struct nlmsghdr *nlh)
 	size_t len = nlh->nlmsg_len - NLMSG_LENGTH(sizeof(*msg));
 	struct nlattr *orig = attr_find(data, len, CTA_TUPLE_ORIG);
 	struct nlattr *reply = attr_find(data, len, CTA_TUPLE_REPLY);
-	struct nlattr *proto = nested(orig, CTA_TUPLE_PROTO);
 	if (!tuple_address(orig, msg->nfgen_family, true, &key.src) ||
-	    !tuple_address(orig, msg->nfgen_family, false, &key.dst) ||
-	    !tuple_address(reply, msg->nfgen_family, true, &key.reply_src) ||
+	    !tuple_address(reply, msg->nfgen_family, true, &key.reply_src))
+		return true;
+	src = avl_find_element(&clients, &key.src, src, avl);
+	/* reply.src identifies the internal destination of a DNAT connection. */
+	dst = avl_find_element(&clients, &key.reply_src, dst, avl);
+
+	if (do_count) {
+		struct host *a = src ? get_host(src->mac, false) : NULL;
+		struct host *b = dst ? get_host(dst->mac, false) : NULL;
+		if (a) a->pending_connections++;
+		/* Hairpin and dual-address connections count once for the same MAC. */
+		if (b && b != a) b->pending_connections++;
+		struct nlattr *info = nested(attr_find(data, len, CTA_PROTOINFO), CTA_PROTOINFO_TCP);
+		uint8_t state = 0;
+		attr_copy(nested(info, CTA_PROTOINFO_TCP_STATE), &state, sizeof(state));
+		if (a && state != TCP_CONNTRACK_TIME_WAIT && state != TCP_CONNTRACK_CLOSE &&
+		    !router_destination(&key.reply_src))
+			a->pending_routed_connections++;
+	}
+
+	if (!do_flow)
+		return true;
+
+	struct nlattr *proto = nested(orig, CTA_TUPLE_PROTO);
+	if (!tuple_address(orig, msg->nfgen_family, false, &key.dst) ||
 	    !attr_copy(nested(proto, CTA_PROTO_NUM), &key.protocol, 1) ||
 	    !attr_copy(attr_find(data, len, CTA_ID), &key.id, 4))
 		return true;
 	attr_copy(nested(proto, CTA_PROTO_SRC_PORT), &key.sport, 2);
 	attr_copy(nested(proto, CTA_PROTO_DST_PORT), &key.dport, 2);
 	attr_copy(attr_find(data, len, CTA_ZONE), &key.zone, 2);
-	src = avl_find_element(&clients, &key.src, src, avl);
-	/* reply.src identifies the internal destination of a DNAT connection. */
-	dst = avl_find_element(&clients, &key.reply_src, dst, avl);
 	f = avl_find_element(&flows, &key, f, avl);
 	known = f != NULL;
 	if (!src && !dst && !f)
@@ -553,6 +552,7 @@ static bool process_flow(struct nlmsghdr *nlh)
 		if (dst) memcpy(f->owner[1], dst->mac, 6);
 		f->avl.key = &f->key;
 		avl_insert(&flows, &f->avl);
+		state_dirty = true;
 	}
 	/* A dump record can be queued before a destroy notification is delivered.
 	 * Keep tombstones for two rounds to avoid counting that old record twice. */
@@ -568,8 +568,10 @@ static bool process_flow(struct nlmsghdr *nlh)
 	if (memcmp(f->owner[0], f->owner[1], 6))
 		add_bytes(dst, f->owner[1], delta[1], delta[0], known || (dst && dst->warm));
 	f->generation = generation;
-	if (destroyed)
+	if (destroyed) {
 		f->destroyed = true;
+		state_dirty = true;
+	}
 	return true;
 }
 
@@ -650,10 +652,11 @@ static void finish_dump(void)
 	sampled = now;
 	dumping = false;
 	failure = NULL;
-	if (!state_saved || now - last_state_save >= STATE_SAVE_INTERVAL_MS) {
+	if (state_dirty && (!state_saved || now - last_state_save >= STATE_SAVE_INTERVAL_MS)) {
 		save_state();
 		last_state_save = now;
 		state_saved = true;
+		state_dirty = false;
 	}
 }
 
@@ -696,10 +699,10 @@ static void receive_conntrack(struct uloop_fd *fd, unsigned int events)
 			}
 			if ((nlh->nlmsg_type >> 8) != NFNL_SUBSYS_CTNETLINK)
 				continue;
-			if (response && (nlh->nlmsg_type & 0xff) == IPCTNL_MSG_CT_NEW)
-				count_connection(nlh);
-			if (response || (nlh->nlmsg_type & 0xff) == IPCTNL_MSG_CT_DELETE) {
-				if (!process_flow(nlh)) {
+			bool do_count = response && (nlh->nlmsg_type & 0xff) == IPCTNL_MSG_CT_NEW;
+			bool do_flow = response || (nlh->nlmsg_type & 0xff) == IPCTNL_MSG_CT_DELETE;
+			if (do_count || do_flow) {
+				if (!handle_conntrack_entry(nlh, do_count, do_flow)) {
 					reset_sampler("flow_limit");
 					/* Drop baselines only at capacity, allowing a later smaller dump
 					 * to recover. Cold clients will establish a fresh baseline. */
@@ -744,16 +747,13 @@ static void sample_timer(struct uloop_timeout *t)
 			free(c);
 		}
 	}
-	uloop_timeout_set(&timer, SAMPLE_MS);
+	bool ui_active = last_rates_query && (now - last_rates_query < UI_ACTIVE_WINDOW_MS);
+	uloop_timeout_set(&timer, ui_active ? SAMPLE_MS : SAMPLE_IDLE_MS);
 	if (dumping) {
 		if (now - dump_started > 10000)
 			reset_sampler("dump_timeout");
 		return;
 	}
-	discover_clients();
-	freeifaddrs(router_addresses);
-	router_addresses = NULL;
-	getifaddrs(&router_addresses);
 	FILE *acct = fopen("/proc/sys/net/netfilter/nf_conntrack_acct", "r");
 	int enabled = 0;
 	if (acct) { enabled = fgetc(acct) == '1'; fclose(acct); }
@@ -761,6 +761,17 @@ static void sample_timer(struct uloop_timeout *t)
 		reset_sampler("accounting_disabled");
 		uloop_timeout_set(&timer, 10000);
 		return;
+	}
+	uint64_t disc_interval = ui_active ? DISCOVER_ACTIVE_MS : DISCOVER_IDLE_MS;
+	if (!last_discover || now - last_discover >= disc_interval || mtk_discover_leases_changed()) {
+		discover_clients();
+		last_discover = now;
+	}
+	if (!router_addresses || !last_ifaddrs || now - last_ifaddrs >= IFADDRS_REFRESH_MS) {
+		freeifaddrs(router_addresses);
+		router_addresses = NULL;
+		getifaddrs(&router_addresses);
+		last_ifaddrs = now;
 	}
 	if (ct_fd.fd < 0 && !open_conntrack()) {
 		failure = "netlink_unavailable";
@@ -804,6 +815,9 @@ static int get_rates(struct ubus_context *ctx, struct ubus_object *obj,
 	int rem, count = 0;
 	if (!msg)
 		return UBUS_STATUS_INVALID_ARGUMENT;
+	last_rates_query = now;
+	if (!dumping && (!sampled || now - sampled > SAMPLE_MS))
+		uloop_timeout_set(&timer, 1);
 	blobmsg_parse(policy, 1, tb, blob_data(msg), blob_len(msg));
 	if (!tb[0])
 		return UBUS_STATUS_INVALID_ARGUMENT;
@@ -826,7 +840,7 @@ static int get_rates(struct ubus_context *ctx, struct ubus_object *obj,
 		parse_address(blobmsg_get_string(a), &address);
 		c = avl_find_element(&clients, &address, c, avl);
 		void *entry = blobmsg_open_table(&result, blobmsg_get_string(a));
-		bool ready = c && c->ready && sampled && now - sampled < 3 * SAMPLE_MS;
+		bool ready = c && c->ready && sampled && now - sampled < 3 * SAMPLE_IDLE_MS;
 		blobmsg_add_u8(&result, "ready", ready);
 		struct host *h = c ? get_host(c->mac, false) : NULL;
 		if (h) {
@@ -857,7 +871,7 @@ static int get_rates(struct ubus_context *ctx, struct ubus_object *obj,
 	avl_for_each_element(&hosts, host, avl) {
 		if (!host->available && !sampled) continue;
 		char mac[18];
-		bool hready = host->ready && sampled && !failure && now - sampled < 3 * SAMPLE_MS;
+		bool hready = host->ready && sampled && !failure && now - sampled < 3 * SAMPLE_IDLE_MS;
 		snprintf(mac, sizeof(mac), "%02X:%02X:%02X:%02X:%02X:%02X",
 		         host->mac[0], host->mac[1], host->mac[2], host->mac[3], host->mac[4], host->mac[5]);
 		void *entry = blobmsg_open_table(&result, mac);
@@ -884,7 +898,7 @@ static int get_rates(struct ubus_context *ctx, struct ubus_object *obj,
 	blobmsg_close_table(&result, traffic);
 
 	void *connections = blobmsg_open_table(&result, "connections");
-	if (sampled && !failure && now - sampled < 3 * SAMPLE_MS) {
+	if (sampled && !failure && now - sampled < 3 * SAMPLE_IDLE_MS) {
 		avl_for_each_element(&hosts, host, avl) {
 			char mac[18];
 			snprintf(mac, sizeof(mac), "%02X:%02X:%02X:%02X:%02X:%02X",
@@ -894,7 +908,7 @@ static int get_rates(struct ubus_context *ctx, struct ubus_object *obj,
 	}
 	blobmsg_close_table(&result, connections);
 	void *routed = blobmsg_open_table(&result, "routed_connections");
-	if (router_addresses && sampled && !failure && now - sampled < 3 * SAMPLE_MS) {
+	if (router_addresses && sampled && !failure && now - sampled < 3 * SAMPLE_IDLE_MS) {
 		avl_for_each_element(&hosts, host, avl) {
 			char mac[18];
 			snprintf(mac, sizeof(mac), "%02X:%02X:%02X:%02X:%02X:%02X",

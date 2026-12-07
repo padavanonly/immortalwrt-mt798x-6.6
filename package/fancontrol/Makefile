@@ -13,7 +13,7 @@ define Package/fancontrol
   SECTION:=utils
   CATEGORY:=Utilities
   TITLE:=Unified Thermal Fan Controller for OpenWrt
-  DEPENDS:=+ucode +ucode-mod-fs +ucode-mod-ubus +rpcd
+  DEPENDS:=+ucode +ucode-mod-fs +ucode-mod-ubus +ucode-mod-uloop +rpcd
   PKGARCH:=all
 endef
 

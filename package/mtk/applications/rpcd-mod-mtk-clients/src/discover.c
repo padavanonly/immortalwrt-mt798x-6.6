@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 
 #include <linux/rtnetlink.h>
@@ -146,6 +147,36 @@ static void strip_colon(char *str)
 	*pw = '\0';
 }
 
+#define DISCOVER_CFG_CACHE_MS 30000ULL
+#define DISCOVER_MAX_LEASEFILES 16
+
+struct cached_leasefile {
+	char path[256];
+	bool odhcpd;
+};
+
+static struct {
+	struct cached_leasefile entries[DISCOVER_MAX_LEASEFILES];
+	size_t count;
+	uint64_t ts;
+	bool valid;
+} lease_cache = { };
+
+static struct {
+	int ifindices[64];
+	size_t count;
+	uint64_t ts;
+	bool valid;
+} wan_cache = { };
+
+static uint64_t discover_now_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
 static struct {
 	time_t now;
 	size_t num, off;
@@ -194,6 +225,26 @@ add_leasefile(const char *path, bool is_odhcpd)
 	return true;
 }
 
+static void
+cache_add_lease_path(const char *path, bool is_odhcpd)
+{
+	if (!path || !*path || strlen(path) >= sizeof(lease_cache.entries[0].path))
+		return;
+
+	for (size_t i = 0; i < lease_cache.count; i++) {
+		if (!strcmp(lease_cache.entries[i].path, path) &&
+		    lease_cache.entries[i].odhcpd == is_odhcpd)
+			return;
+	}
+	if (lease_cache.count >= DISCOVER_MAX_LEASEFILES)
+		return;
+
+	snprintf(lease_cache.entries[lease_cache.count].path,
+	         sizeof(lease_cache.entries[lease_cache.count].path), "%s", path);
+	lease_cache.entries[lease_cache.count].odhcpd = is_odhcpd;
+	lease_cache.count++;
+}
+
 static bool
 find_leasefiles(struct uci_context *uci, bool is_odhcpd)
 {
@@ -225,11 +276,35 @@ find_leasefiles(struct uci_context *uci, bool is_odhcpd)
 			continue;
 		if (ptr.o->type != UCI_TYPE_STRING)
 			continue;
-		if (add_leasefile(ptr.o->v.string, is_odhcpd))
-			found = true;
+		cache_add_lease_path(ptr.o->v.string, is_odhcpd);
+		found = true;
 	}
 
 	return found;
+}
+
+static void
+refresh_lease_paths(uint64_t now)
+{
+	struct uci_context *uci;
+
+	if (lease_cache.valid && now - lease_cache.ts < DISCOVER_CFG_CACHE_MS)
+		return;
+
+	lease_cache.count = 0;
+	uci = uci_alloc_context();
+	if (uci) {
+		if (!find_leasefiles(uci, false))
+			cache_add_lease_path("/tmp/dhcp.leases", false);
+		if (!find_leasefiles(uci, true))
+			cache_add_lease_path("/tmp/odhcpd.leases", true);
+		uci_free_context(uci);
+	} else {
+		cache_add_lease_path("/tmp/dhcp.leases", false);
+		cache_add_lease_path("/tmp/odhcpd.leases", true);
+	}
+	lease_cache.ts = now;
+	lease_cache.valid = true;
 }
 
 static void
@@ -247,20 +322,38 @@ lease_close(void)
 static void
 lease_open(void)
 {
-	struct uci_context *uci;
-
 	lease_close();
-	uci = uci_alloc_context();
-	if (!uci)
-		return;
-
+	refresh_lease_paths(discover_now_ms());
 	lease_state.now = time(NULL);
-	if (!find_leasefiles(uci, false))
-		add_leasefile("/tmp/dhcp.leases", false);
-	if (!find_leasefiles(uci, true))
-		add_leasefile("/tmp/odhcpd.leases", true);
+	for (size_t i = 0; i < lease_cache.count; i++)
+		add_leasefile(lease_cache.entries[i].path, lease_cache.entries[i].odhcpd);
+}
 
-	uci_free_context(uci);
+bool
+mtk_discover_leases_changed(void)
+{
+	static uint64_t last_sig;
+	static bool has_sig;
+	uint64_t sig = 0;
+
+	refresh_lease_paths(discover_now_ms());
+	for (size_t i = 0; i < lease_cache.count; i++) {
+		struct stat st;
+
+		sig *= 1315423911ULL;
+		if (!stat(lease_cache.entries[i].path, &st)) {
+			sig ^= (uint64_t)st.st_mtime ^ ((uint64_t)st.st_size << 20) ^
+			       ((uint64_t)st.st_ctime << 10) ^ (uint64_t)st.st_ino;
+		} else {
+			sig ^= 0x9e3779b97f4a7c15ULL;
+		}
+	}
+	if (!has_sig || sig != last_sig) {
+		last_sig = sig;
+		has_sig = true;
+		return true;
+	}
+	return false;
 }
 
 static struct lease_entry *
@@ -631,7 +724,15 @@ discover_uci_opt_enabled(struct uci_context *uci, struct uci_section *s, const c
 static void
 discover_populate_wan_ifindices(struct discover_context *dctx)
 {
+	uint64_t now = discover_now_ms();
 	FILE *fh;
+
+	if (wan_cache.valid && now - wan_cache.ts < DISCOVER_CFG_CACHE_MS) {
+		memcpy(dctx->wan_ifindices, wan_cache.ifindices,
+		       wan_cache.count * sizeof(wan_cache.ifindices[0]));
+		dctx->n_wan_ifindices = wan_cache.count;
+		return;
+	}
 	char line[512];
 	struct uci_context *uci;
 	struct uci_package *net_pkg = NULL, *dhcp_pkg = NULL, *fw_pkg = NULL;
@@ -666,7 +767,7 @@ discover_populate_wan_ifindices(struct discover_context *dctx)
 
 	uci = uci_alloc_context();
 	if (!uci)
-		return;
+		goto cache_save;
 
 	uci_load(uci, "network", &net_pkg);
 	if (!uci_load(uci, "dhcp", &dhcp_pkg) && dhcp_pkg) {
@@ -719,6 +820,12 @@ discover_populate_wan_ifindices(struct discover_context *dctx)
 	}
 
 	uci_free_context(uci);
+cache_save:
+	memcpy(wan_cache.ifindices, dctx->wan_ifindices,
+	       dctx->n_wan_ifindices * sizeof(wan_cache.ifindices[0]));
+	wan_cache.count = dctx->n_wan_ifindices;
+	wan_cache.ts = now;
+	wan_cache.valid = true;
 }
 
 static bool
