@@ -73,35 +73,35 @@ MT7987_whnat()
 
 	dbg "[MT7987_whnat]"
 	if [ "$num_of_wifi" = "0" ]; then
-		CPU0_AFFINITY="$wifi1_irq $eth_rx0 $crypto_r0"
+		CPU0_AFFINITY="$eth_rx0 $crypto_r0"
 		CPU1_AFFINITY="$usb_irq $eth_rx1 $crypto_r1"
 		CPU2_AFFINITY="$eth_tx $eth_rx2 $crypto_r2"
-		CPU3_AFFINITY="$eth_rx3 $crypto_r3"
+		CPU3_AFFINITY="$wifi1_irq $eth_rx3 $crypto_r3"
 
 		CPU0_RPS=""
 		CPU1_RPS="$ethif1 $ethif2 $ethif3"
 		CPU2_RPS="$ethif1 $ethif2 $ethif3"
 		CPU3_RPS="$ethif1 $ethif2 $ethif3"
 	elif [ "$num_of_wifi" = "1" ]; then
-		CPU0_AFFINITY="$wifi1_irq $eth_rx0 $crypto_r0"
+		CPU0_AFFINITY="$eth_rx0 $crypto_r0"
 		CPU1_AFFINITY="$usb_irq $eth_rx1 $crypto_r1"
 		CPU2_AFFINITY="$eth_tx $eth_rx2 $crypto_r2"
-		CPU3_AFFINITY="$eth_rx3 $crypto_r3"
+		CPU3_AFFINITY="$wifi1_irq $eth_rx3 $crypto_r3"
 
-		CPU0_RPS=""
+		CPU0_RPS="                $wifi1 $wifi1_apcli0 $wifi1_vifs"
 		CPU1_RPS="$ethif1 $ethif2 $ethif3"
-		CPU2_RPS="$ethif1 $ethif2 $ethif3 $wifi1 $wifi1_apcli0"
-		CPU3_RPS="$ethif1 $ethif2 $ethif3 $wifi1 $wifi1_apcli0"
+		CPU2_RPS="$ethif1 $ethif2 $ethif3 $wifi1 $wifi1_apcli0 $wifi1_vifs"
+		CPU3_RPS="$ethif1 $ethif2 $ethif3"
 	else
-		CPU0_AFFINITY="$wifi1_irq $eth_rx0 $crypto_r0"
+		CPU0_AFFINITY="$eth_rx0 $crypto_r0"
 		CPU1_AFFINITY="$usb_irq $eth_rx1 $crypto_r1"
 		CPU2_AFFINITY="$eth_tx $eth_rx2 $crypto_r2"
-		CPU3_AFFINITY="$eth_rx3 $crypto_r3"
+		CPU3_AFFINITY="$wifi1_irq $eth_rx3 $crypto_r3"
 
-		CPU0_RPS=""
+		CPU0_RPS="                $wifi1 $wifi2 $wifi1_apcli0 $wifi2_apcli0 $wifi1_vifs $wifi2_vifs"
 		CPU1_RPS="$ethif1 $ethif2 $ethif3"
-		CPU2_RPS="$ethif1 $ethif2 $ethif3 $wifi1 $wifi2 $wifi1_apcli0 $wifi2_apcli0"
-		CPU3_RPS="$ethif1 $ethif2 $ethif3 $wifi1 $wifi2 $wifi1_apcli0 $wifi2_apcli0"
+		CPU2_RPS="$ethif1 $ethif2 $ethif3 $wifi1 $wifi2 $wifi1_apcli0 $wifi2_apcli0 $wifi1_vifs $wifi2_vifs"
+		CPU3_RPS="$ethif1 $ethif2 $ethif3"
 	fi
 }
 
@@ -137,6 +137,8 @@ MT7990_whnat()
 	wo1_irq=243
 	wo2_irq=244
 	wo3_irq=304
+	npu_mbox=312
+	npu_wdt=313
 	has_wifi2_irq=""
 	has_wifi3_irq=""
 	[ -n "$wifi2_irq" ] && has_wifi2_irq="$(get_virtual_irq "$wifi2_irq")"
@@ -150,7 +152,7 @@ MT7990_whnat()
 		CPU0_AFFINITY="$wifi1_irq $eth_rx0 $crypto_r0"
 		CPU1_AFFINITY="$wifi2_irq $eth_rx1 $crypto_r1"
 		CPU2_AFFINITY="$eth_tx $eth_rx2 $crypto_r2"
-		CPU3_AFFINITY="$eth_rx3 $usb_irq $crypto_r3"
+		CPU3_AFFINITY="$eth_rx3 $usb_irq $crypto_r3 $npu_mbox $npu_wdt"
 
 		CPU0_RPS=""
 		CPU1_RPS="$ethif1 $ethif2 $ethif3"
@@ -161,21 +163,21 @@ MT7990_whnat()
 			CPU0_AFFINITY="$eth_rx0 $crypto_r0"
 			CPU1_AFFINITY="$wifi1_irq $eth_rx1 $crypto_r1"
 			CPU2_AFFINITY="$eth_tx $eth_rx2 $crypto_r2"
-			CPU3_AFFINITY="$wo1_irq $eth_rx3 $usb_irq $crypto_r3"
+			CPU3_AFFINITY="$wo1_irq $eth_rx3 $usb_irq $crypto_r3 $npu_mbox $npu_wdt"
 
-			CPU0_RPS="                $wifi1 $wifi1_apcli0"
+			CPU0_RPS="                $wifi1 $wifi1_apcli0 $wifi1_vifs"
 			CPU1_RPS="$ethif1 $ethif2 $ethif3"
-			CPU2_RPS="$ethif1 $ethif2 $ethif3 $wifi1 $wifi1_apcli0"
-			CPU3_RPS="$ethif1 $ethif2 $ethif3 $wifi1 $wifi1_apcli0"
+			CPU2_RPS="$ethif1 $ethif2 $ethif3"
+			CPU3_RPS="$ethif1 $ethif2 $ethif3 $wifi1 $wifi1_apcli0 $wifi1_vifs"
 		else
 			CPU0_AFFINITY="$wifi1_irq $eth_rx0 $crypto_r0"
 			CPU1_AFFINITY="$wifi2_irq $eth_rx1 $crypto_r1"
 			CPU2_AFFINITY="$eth_tx $wo2_irq $eth_rx2 $crypto_r2"
-			CPU3_AFFINITY="$wo1_irq $eth_rx3 $usb_irq $crypto_r3"
+			CPU3_AFFINITY="$wo1_irq $eth_rx3 $usb_irq $crypto_r3 $npu_mbox $npu_wdt"
 
-			CPU0_RPS="                $wifi1 $wifi1_apcli0"
-			CPU1_RPS="$ethif1 $ethif2 $ethif3 $wifi1 $wifi1_apcli0"
-			CPU2_RPS="$ethif1 $ethif2 $ethif3 $wifi1 $wifi1_apcli0"
+			CPU0_RPS="                $wifi1 $wifi1_apcli0 $wifi1_vifs"
+			CPU1_RPS="$ethif1 $ethif2 $ethif3 $wifi1 $wifi1_apcli0 $wifi1_vifs"
+			CPU2_RPS="$ethif1 $ethif2 $ethif3 $wifi1 $wifi1_apcli0 $wifi1_vifs"
 			CPU3_RPS="$ethif1 $ethif2 $ethif3"
 		fi
 	elif [ "$num_of_wifi" = "2" ]; then
@@ -183,33 +185,33 @@ MT7990_whnat()
 			CPU0_AFFINITY="$eth_rx0 $crypto_r0"
 			CPU1_AFFINITY="$wifi1_irq $eth_rx1 $crypto_r1"
 			CPU2_AFFINITY="$eth_tx $eth_rx2 $crypto_r2"
-			CPU3_AFFINITY="$wo1_irq $eth_rx3 $usb_irq $crypto_r3"
+			CPU3_AFFINITY="$wo1_irq $eth_rx3 $usb_irq $crypto_r3 $npu_mbox $npu_wdt"
 
-			CPU0_RPS="                $wifi1 $wifi2 $wifi1_apcli0 $wifi2_apcli0"
+			CPU0_RPS="                $wifi1 $wifi2 $wifi1_apcli0 $wifi2_apcli0 $wifi1_vifs $wifi2_vifs"
 			CPU1_RPS="$ethif1 $ethif2 $ethif3"
-			CPU2_RPS="$ethif1 $ethif2 $ethif3 $wifi1 $wifi2 $wifi1_apcli0 $wifi2_apcli0"
-			CPU3_RPS="$ethif1 $ethif2 $ethif3 $wifi1 $wifi2 $wifi1_apcli0 $wifi2_apcli0"
+			CPU2_RPS="$ethif1 $ethif2 $ethif3"
+			CPU3_RPS="$ethif1 $ethif2 $ethif3 $wifi1 $wifi2 $wifi1_apcli0 $wifi2_apcli0 $wifi1_vifs $wifi2_vifs"
 		else
 			CPU0_AFFINITY="$wifi1_irq $eth_rx0 $crypto_r0"
 			CPU1_AFFINITY="$wifi2_irq $eth_rx1 $crypto_r1"
 			CPU2_AFFINITY="$eth_tx $wo2_irq $eth_rx2 $crypto_r2"
-			CPU3_AFFINITY="$wo1_irq $eth_rx3 $usb_irq $crypto_r3"
+			CPU3_AFFINITY="$wo1_irq $eth_rx3 $usb_irq $crypto_r3 $npu_mbox $npu_wdt"
 
-			CPU0_RPS="                $wifi1 $wifi2 $wifi1_apcli0 $wifi2_apcli0"
-			CPU1_RPS="$ethif1 $ethif2 $ethif3  $wifi1 $wifi2 $wifi1_apcli0 $wifi2_apcli0"
-			CPU2_RPS="$ethif1 $ethif2 $ethif3 $wifi1 $wifi2 $wifi1_apcli0 $wifi2_apcli0"
+			CPU0_RPS="                $wifi1 $wifi2 $wifi1_apcli0 $wifi2_apcli0 $wifi1_vifs $wifi2_vifs"
+			CPU1_RPS="$ethif1 $ethif2 $ethif3  $wifi1 $wifi2 $wifi1_apcli0 $wifi2_apcli0 $wifi1_vifs $wifi2_vifs"
+			CPU2_RPS="$ethif1 $ethif2 $ethif3 $wifi1 $wifi2 $wifi1_apcli0 $wifi2_apcli0 $wifi1_vifs $wifi2_vifs"
 			CPU3_RPS="$ethif1 $ethif2 $ethif3"
 		fi
 	elif [ "$num_of_wifi" = "3" ]; then
 		CPU0_AFFINITY="$wifi1_irq $wo2_irq $eth_rx0 $crypto_r0"
 		CPU1_AFFINITY="$wifi2_irq $wo3_irq $eth_rx1 $crypto_r1"
 		CPU2_AFFINITY="$PCIe0 $wifi3_irq $eth_rx2 $crypto_r2"
-		CPU3_AFFINITY="$eth_tx $wo1_irq $eth_rx3 $usb_irq $crypto_r3"
+		CPU3_AFFINITY="$eth_tx $wo1_irq $eth_rx3 $usb_irq $crypto_r3 $npu_mbox $npu_wdt"
 
 		CPU0_RPS=""
-		CPU1_RPS="$ethif1 $ethif2 $wifi3 $wifi3_apcli0 $ethif3"
-		CPU2_RPS="$ethif1 $ethif2 $wifi1 $wifi2 $wifi1_apcli0 $wifi2_apcli0 $ethif3"
-		CPU3_RPS="$ethif1 $ethif2 $wifi1 $wifi2 $wifi3 $wifi1_apcli0 $wifi2_apcli0 $wifi3_apcli0 $ethif3"
+		CPU1_RPS="$ethif1 $ethif2 $wifi3 $wifi3_apcli0 $wifi3_vifs $ethif3"
+		CPU2_RPS="$ethif1 $ethif2 $wifi1 $wifi2 $wifi1_apcli0 $wifi2_apcli0 $wifi1_vifs $wifi2_vifs $ethif3"
+		CPU3_RPS="$ethif1 $ethif2 $wifi1 $wifi2 $wifi3 $wifi1_apcli0 $wifi2_apcli0 $wifi3_apcli0 $wifi1_vifs $wifi2_vifs $wifi3_vifs $ethif3"
 	else
 		dbg "MT7990_whnat with $NUM_OF_WIFI Wi-Fi bands is not support"
 	fi
@@ -876,6 +878,22 @@ get_wifi_if_name()
 
 	RPS_IF_LIST="$RPS_IF_LIST $wifi1 $wifi2 $wifi3"
 
+	wifi1_vifs=""
+	wifi2_vifs=""
+	wifi3_vifs=""
+	for _idx in 1 2 3; do
+		eval _pfx=\$wifi${_idx}_prefix
+		eval _base=\$wifi${_idx}
+		[ -n "$_pfx" ] || continue
+		for _vdev in /sys/class/net/${_pfx}[1-9]*; do
+			[ -d "$_vdev" ] || continue
+			_vname="${_vdev##*/}"
+			[ "$_vname" = "$_base" ] && continue
+			eval wifi${_idx}_vifs=\"\$wifi${_idx}_vifs \$_vname\"
+			RPS_IF_LIST="$RPS_IF_LIST $_vname"
+		done
+	done
+
 	gen_vifs_to_rps_if "wifi1_apcli" 1
 	gen_vifs_to_rps_if "wifi2_apcli" 1
 	gen_vifs_to_rps_if "wifi3_apcli" 1
@@ -1046,6 +1064,21 @@ set_rps_cpus()
 	for i in $RPS_IF_LIST; do
 		var=${VAR_PREFIX}_${i//-/_}
 		eval cpu_map=\$$var
+		if [ "$i" = "hnat" ]; then
+			cpu_map="0"
+		elif [ -z "$cpu_map" ]; then
+			for _idx in 1 2 3; do
+				eval _pfx=\$wifi${_idx}_prefix
+				eval _base=\$wifi${_idx}
+				[ -n "$_pfx" ] && [ -n "$_base" ] || continue
+				case "$i" in
+					${_pfx}[1-9]*)
+						eval cpu_map=\$${VAR_PREFIX}_${_base//-/_}
+						break
+						;;
+				esac
+			done
+		fi
 		drv=""
 		if [ -L "/sys/class/net/$i/device/driver" ]; then
 			drv="$(readlink "/sys/class/net/$i/device/driver" 2>/dev/null)"
@@ -1080,12 +1113,20 @@ set_rps_cpus()
 				fi
 				dbg "echo $target_mask > $rps_node"
 				echo "$target_mask" > "$rps_node" 2>/dev/null || true
-				[ -w "$flow_node" ] && echo 4096 > "$flow_node" 2>/dev/null || true
+				if [ "$target_mask" = "0" ]; then
+					[ -w "$flow_node" ] && echo 0 > "$flow_node" 2>/dev/null || true
+				else
+					[ -w "$flow_node" ] && echo 4096 > "$flow_node" 2>/dev/null || true
+				fi
 			elif [ -n "$cpu_map" ]; then
 				cpu_map_hex=`printf '%x' $cpu_map`
 				dbg "echo $cpu_map_hex > $rps_node"
 				echo "$cpu_map_hex" > "$rps_node" 2>/dev/null || true
-				[ -w "$flow_node" ] && echo 4096 > "$flow_node" 2>/dev/null || true
+				if [ "$cpu_map_hex" = "0" ]; then
+					[ -w "$flow_node" ] && echo 0 > "$flow_node" 2>/dev/null || true
+				else
+					[ -w "$flow_node" ] && echo 4096 > "$flow_node" 2>/dev/null || true
+				fi
 			elif [ -n "$1" ]; then
 				dbg "echo $1 > $rps_node"
 				echo "$1" > "$rps_node" 2>/dev/null || true
@@ -1139,6 +1180,59 @@ dbg2()
 
 #NUM_OF_CPU=2	#7622
 #NUM_OF_CPU=4	#7623
+SMP_LOCK_DIR="/tmp/run/mtk-smp.lock"
+SMP_LOCK_FILE="/tmp/run/mtk-smp.flock"
+SMP_STAMP_FILE="/tmp/run/mtk-smp.stamp"
+_now_s=""
+_has_smp_lock=0
+if [ -z "$1" ] && mkdir -p /tmp/run 2>/dev/null; then
+	if command -v flock >/dev/null 2>&1; then
+		exec 9>"$SMP_LOCK_FILE" && flock -w 2 9 || exit 0
+		_has_smp_lock=1
+	else
+		_try=0
+		while ! mkdir "$SMP_LOCK_DIR" 2>/dev/null; do
+			_oldpid=""
+			_lock_ts=""
+			_cur_ts=""
+			[ -r "$SMP_LOCK_DIR/pid" ] && read -r _oldpid < "$SMP_LOCK_DIR/pid" 2>/dev/null
+			if [ -n "$_oldpid" ] && ! kill -0 "$_oldpid" 2>/dev/null; then
+				rm -f "$SMP_LOCK_DIR/pid" "$SMP_LOCK_DIR/ts" 2>/dev/null || true
+				rmdir "$SMP_LOCK_DIR" 2>/dev/null || true
+				continue
+			fi
+			[ -r "$SMP_LOCK_DIR/ts" ] && read -r _lock_ts < "$SMP_LOCK_DIR/ts" 2>/dev/null
+			_cur_ts="$(awk -F. '{print $1; exit}' /proc/uptime 2>/dev/null)"
+			case "$_lock_ts:$_cur_ts" in
+				[0-9]*:[0-9]*)
+					if [ $((_cur_ts - _lock_ts)) -gt 10 ]; then
+						rm -f "$SMP_LOCK_DIR/pid" "$SMP_LOCK_DIR/ts" 2>/dev/null || true
+						rmdir "$SMP_LOCK_DIR" 2>/dev/null || true
+						continue
+					fi
+					;;
+			esac
+			_try=$((_try + 1))
+			[ "$_try" -ge 40 ] && exit 0
+			usleep 50000 2>/dev/null || sleep 1
+		done
+		printf '%s\n' "$$" > "$SMP_LOCK_DIR/pid" 2>/dev/null || true
+		awk -F. '{print $1; exit}' /proc/uptime > "$SMP_LOCK_DIR/ts" 2>/dev/null || true
+		_has_smp_lock=1
+		trap 'rm -f "$SMP_LOCK_DIR/pid" "$SMP_LOCK_DIR/ts" 2>/dev/null || true; rmdir "$SMP_LOCK_DIR" 2>/dev/null || true' EXIT INT TERM
+	fi
+	_now_s="$(awk -F. '{print $1; exit}' /proc/uptime 2>/dev/null)"
+	_last_s=""
+	[ -r "$SMP_STAMP_FILE" ] && _last_s="$(cat "$SMP_STAMP_FILE" 2>/dev/null)"
+	case "$_now_s:$_last_s" in
+		[0-9]*:[0-9]*)
+			if [ $((_now_s - _last_s)) -lt 2 ]; then
+				dbg "# debounced duplicate smp.sh call (${_now_s}s)"
+				exit 0
+			fi
+			;;
+	esac
+fi
 dbg "# RPS and AFFINITY Setting"
 dbg "# NUM_OF_CPU=$NUM_OF_CPU"
 VAR_PREFIX="autogen"
@@ -1152,4 +1246,7 @@ set_rps_cpu_bitmap
 set_rps_cpus $DEFAULT_RPS
 set_smp_affinity
 disable_gro_fraglist
+if [ -n "$_now_s" ] && [ "$_has_smp_lock" = "1" ]; then
+	awk -F. '{print $1; exit}' /proc/uptime > "$SMP_STAMP_FILE" 2>/dev/null || true
+fi
 #end of file
