@@ -1,0 +1,70 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] warp: fix WO rxcnt bounds, PAO max length cap, and PN session init
+
+- Bounds-check msg_len before reading count and validate count against
+  (msg_len - sizeof(u32)) / sizeof(struct wo_cmd_rxcnt_t) without
+  integer overflow in wo_rxcnt_update_handle(); widen report_idx to u32.
+- Tighten WED_PAO_LEN_MAX_CAP in regs/reg_v3/pao_hw.c from 16384 to 16128
+  (63 * 256) so max_amsdu_len >>= 8 never overflows the 6-bit AMSDU_LEN field.
+- Initialize session_id == 1024 in reg_v3_1 warp_rx_pn_chk_init_hw() to
+  match _warp_rx_pn_chk_set_hw() / _warp_rx_pn_chk_get_hw() bounds.
+
+---
+--- a/mcu/warp_wo.c
++++ b/mcu/warp_wo.c
+@@ -652,20 +652,26 @@
+ 	struct warp_entry *warp = (struct warp_entry *)user_data;
+ 	struct wo_cmd_rxcnt_t *r_cnt = NULL;
+ 	u32 count = 0;
+-	u8 report_idx = 0;
+-
+-	if (msg == NULL) {
+-		warp_dbg(WARP_DBG_ERR, "%s(): msg is NULL\n", __func__);
++	u32 report_idx = 0;
++
++	if (!msg || msg_len < sizeof(u32)) {
++		warp_dbg(WARP_DBG_ERR, "%s(): invalid msg (%p, len=%u)\n",
++			 __func__, msg, msg_len);
+ 		return;
+ 	}
+ 
+ 	count = *(u32 *)msg;
+-	r_cnt = (struct wo_cmd_rxcnt_t *)((u32 *)msg+1);
+-	warp_dbg(WARP_DBG_LOU, "%s(): report count:%d\n", __func__, count);
++	if (count > (msg_len - sizeof(u32)) / sizeof(struct wo_cmd_rxcnt_t)) {
++		warp_dbg(WARP_DBG_ERR, "%s(): invalid count:%u (len=%u)\n",
++			 __func__, count, msg_len);
++		return;
++	}
++
++	r_cnt = (struct wo_cmd_rxcnt_t *)((u32 *)msg + 1);
++	warp_dbg(WARP_DBG_LOU, "%s(): report count:%u\n", __func__, count);
+ 
+ 	for (report_idx = 0 ; report_idx < count ; report_idx++)
+ 		wifi_chip_update_wo_rxcnt(&warp->wifi, (void *)&r_cnt[report_idx]);
+-
+ }
+ 
+ void wo_log_event_register(struct warp_entry *warp)
+--- a/regs/reg_v3/pao_hw.c
++++ b/regs/reg_v3/pao_hw.c
+@@ -22,7 +22,7 @@
+ /* amsdu length per 256-bytes */
+ #define WED_PAO_LEN_SHIFT_256_bytes 8
+ #define WED_PAO_NUM_MAX_CAP 13
+-#define WED_PAO_LEN_MAX_CAP 16384
++#define WED_PAO_LEN_MAX_CAP 16128
+ 
+ #define WED_PAO_NUM_LEN_SET_TO_DEFAULT 0
+ #define WED_PAO_NUM_LEN_SKIP 1
+--- a/regs/reg_v3_1/warp_hw.c
++++ b/regs/reg_v3_1/warp_hw.c
+@@ -2863,7 +2863,7 @@
+ 	u32 value = 0;
+ 	u32 session_id = 0;
+ 
+-	for (session_id = 0; session_id < 1024; session_id++) {
++	for (session_id = 0; session_id <= 1024; session_id++) {
+ 		value = PN_CONF_WDATA_M_IS_FIRST_MASK;
+ 		warp_io_write32(wed, PN_CONF_WDATA_M_ADDR, value);
+ 
