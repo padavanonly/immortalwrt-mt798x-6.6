@@ -1,0 +1,115 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] warp: trim WED v3 RX_BM copy-mode padding and fix BM status/threshold hygiene
+
+- On WED v3+ (wed->ver >= 3), host RX data copy mode (RQ_FLAG_RX_DATA_COPY)
+  allocates fresh skbs before delivery, so WED_RX_BM buffers do not need
+  SKB_BUF_HEADROOM_RSV + SKB_BUF_TAILROOM_RSV padding; trim copy-mode RX_BM
+  allocations to SKB_DATA_ALIGN(dma_cb->pkt_size) and set pkt_va = pkt
+  (~9 MiB RAM saved per wed->ver >= 3 instance), keeping legacy padding for
+  wed->ver < 3.
+- In regs/reg_v3/warp_hw.c procfs dump, report wed->res_ctrl.tx_ctrl.tx_bm.pkt_num
+  when WED_TX_BM_CTRL_FLD_LEGACY_EN is clear instead of reading zero from the
+  legacy group count field.
+- In regs/reg_v3_1/warp_hw.c warp_rx_bm_init_hw(), initialize
+  WED_RX_BM_DYN_ALLOC_TH H_BUF_TH to 0xffff so dynamic RX_BM shrink interrupts
+  do not trigger on uninitialized high threshold 0.
+
+---
+--- a/warp_rx_bm.c
++++ b/warp_rx_bm.c
+@@ -99,7 +99,7 @@
+ }
+ 
+ static int
+-wed_rx_bm_dma_cb_init(struct platform_device *pdev,
++wed_rx_bm_dma_cb_init(struct wed_entry *wed,
+ 		      struct wed_rx_bm_res *res,
+ 		      struct warp_dma_buf *desc,
+ 		      u32 idx,
+@@ -130,33 +130,33 @@
+ 
+ 		if (idx < res->pkt_num) {
+ 			/* allocate Wi-Fi RXD + RXP buffer */
++			u32 headroom = (wed->ver >= 3) ? 0 : SKB_BUF_HEADROOM_RSV;
++			u32 alloc_sz = (wed->ver >= 3) ?
++				SKB_DATA_ALIGN(dma_cb->pkt_size) :
++				(SKB_DATA_ALIGN(SKB_BUF_HEADROOM_RSV + dma_cb->pkt_size) +
++				 SKB_DATA_ALIGN(SKB_BUF_TAILROOM_RSV));
+ 
+ 			if (idx < res->pkt_num / 2)
+ 				i = 0;
+ 			else
+ 				i = 1;
+ 
+ #if (KERNEL_VERSION(4, 10, 0) <= LINUX_VERSION_CODE)
+-			pkt = page_frag_alloc(&res->rx_page[i],
+-						SKB_DATA_ALIGN(SKB_BUF_HEADROOM_RSV + dma_cb->pkt_size)
+-						+ SKB_DATA_ALIGN(SKB_BUF_TAILROOM_RSV), gfp);
++			pkt = page_frag_alloc(&res->rx_page[i], alloc_sz, gfp);
+ #else
+-			pkt = __alloc_page_frag(&res->rx_page[i],
+-						SKB_DATA_ALIGN(SKB_BUF_HEADROOM_RSV + dma_cb->pkt_size)
+-						+ SKB_DATA_ALIGN(SKB_BUF_TAILROOM_RSV), gfp);
++			pkt = __alloc_page_frag(&res->rx_page[i], alloc_sz, gfp);
+ #endif
+ 			if (!pkt) {
+ 				warp_dbg(WARP_DBG_ERR, "%s(): allocate pkt fail\n", __func__);
+ 				return -ENOMEM;
+ 			}
+ 			dma_cb->pkt = (struct sk_buff *)(pkt);
+ #ifdef WED_MEM_LEAK_DBG
+-			pkt_alloc_mem((SKB_DATA_ALIGN(SKB_BUF_HEADROOM_RSV + dma_cb->pkt_size)
+-						+ SKB_DATA_ALIGN(SKB_BUF_TAILROOM_RSV)),
++			pkt_alloc_mem(alloc_sz,
+ 						(void *)pkt, __builtin_return_address(0));
+ #endif	/* WED_MEM_LEAK_DBG */
+ 
+-			dma_cb->pkt_va = ((unsigned char *)pkt + SKB_BUF_HEADROOM_RSV);
++			dma_cb->pkt_va = ((unsigned char *)pkt + headroom);
+ 
+ 			dma_cb->pkt_pa = dma_map_single(&wdev->dev, dma_cb->pkt_va, dma_cb->pkt_size,
+ 							DMA_FROM_DEVICE);
+@@ -224,7 +224,7 @@
+ 	}
+ 
+ 	for (i = 0; i < res->ring_len; i++) {
+-		if (wed_rx_bm_dma_cb_init(wed->pdev, res, desc, i, &ring->cell[i], GFP_KERNEL) < 0) {
++		if (wed_rx_bm_dma_cb_init(wed, res, desc, i, &ring->cell[i], GFP_KERNEL) < 0) {
+ 			wed_rx_bm_ring_exit(wed, ring, i, desc);
+ 			return -ENOMEM;
+ 		}
+@@ -377,7 +377,7 @@
+ 	memset(ring->cell, 0, len);
+ 
+ 	for (i = 0; i < res->ring_len; i++) {
+-		if (wed_rx_bm_dma_cb_init(wed->pdev, res, desc, i, &ring->cell[i], gfp) < 0) {
++		if (wed_rx_bm_dma_cb_init(wed, res, desc, i, &ring->cell[i], gfp) < 0) {
+ 			ret = -ENOMEM;
+ 			goto err_free_cell;
+ 		}
+--- a/regs/reg_v3/warp_hw.c
++++ b/regs/reg_v3/warp_hw.c
+@@ -4806,7 +4806,10 @@
+ 	dump_io(seq, wed, "WED_TX_BM_BASE", WED_TX_BM_BASE);
+ 	warp_io_read32(wed, WED_TX_BM_CTRL, &bm_size);
+ 	dump_string(seq, "WED_TX_BM_CTRL\t:%x\n", bm_size);
+-	dump_string(seq, "(BM size\t:%d packets)\n", (bm_size & 0x1ff)*wed->res_ctrl.tx_ctrl.res.bm_grp_sz);
++	dump_string(seq, "(BM size\t:%d packets)\n",
++		(bm_size & (1 << WED_TX_BM_CTRL_FLD_LEGACY_EN)) ?
++		((bm_size & 0x1ff) * wed->res_ctrl.tx_ctrl.res.bm_grp_sz) :
++		wed->res_ctrl.tx_ctrl.tx_bm.pkt_num);
+ 	dump_io(seq, wed, "WED_TX_BM_STS", WED_TX_BM_STS);
+ 	dump_io(seq, wed, "WED_TX_BM_DYN_TH", WED_TX_BM_DYN_TH);
+ 	dump_io(seq, wed, "WED_TX_BM_RECYC", WED_TX_BM_RECYC);
+--- a/regs/reg_v3_1/warp_hw.c
++++ b/regs/reg_v3_1/warp_hw.c
+@@ -2451,6 +2451,9 @@
+ 	value |= WED_RX_BM_INIT_PTR_INIT_SW_TAIL_HEAD_IDX_MASK;
+ 	warp_io_write32(wed, WED_RX_BM_INIT_PTR_ADDR, value);
+ 
++	value = SET_FIELD(WED_RX_BM_DYN_ALLOC_TH_H_BUF_TH, 0xffff);
++	warp_io_write32(wed, WED_RX_BM_DYN_ALLOC_TH_ADDR, value);
++
+ 	/* Enable RX_BM to fetch DMAD */
+ 	warp_io_read32(wed, WED_CTRL_ADDR, &value);
+ 	value |= WED_CTRL_WED_RX_BM_EN_MASK;
