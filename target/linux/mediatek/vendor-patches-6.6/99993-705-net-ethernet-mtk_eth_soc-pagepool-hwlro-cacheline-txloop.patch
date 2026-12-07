@@ -1,0 +1,275 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk_eth_soc: PagePool napi link, hwlro default off, cacheline isolation, and TX NAPI drain loop
+
+- ETH-1: Link each normal RSS RX page_pool to &eth->rx_napi[id].napi so
+  page_pool recycling fast-paths remain active (mtk_dma_free() always
+  runs with NAPI disabled and page_pool_destroy() unlinks cleanly).
+- ETH-2: Default PDMA hardware LRO rings off behind module parameter hwlro
+  (default false), initialize eth->hwlro before mtk_hw_init(), gate all
+  MTK_HWLRO/NETIF_F_LRO sites on eth->hwlro, and move rx_events++ after
+  the IRQ_NONE check in mtk_handle_irq_rx().
+- ETH-3: Limit mtk_dim_rx() PDMA RX delay register writes on NETSYS v3 to
+  ring_no < 2 so rings 2..3 do not write RAZ offset 0x6ac4.
+- ETH-4: Add ____cacheline_aligned_in_smp to struct mtk_napi and hot
+  TX/RX/DIM fields of struct mtk_eth (including dummy_dev and tx_ring) to
+  isolate per-CPU RX NAPI lines from TX IRQ/NAPI/DIM lines.
+- HZ-9: Convert mtk_napi_tx() to drain all pending MTK_TX_DONE_INT batches
+  within budget via a do/while loop mirroring mtk_napi_rx().
+- mtk_eth_dbg: Validate kstrtol() return values and bounds-check x against
+  ARRAY_SIZE(lro_dbg_func) before indexing lro_dbg_func[x].
+
+---
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -1364,7 +1364,7 @@
+ 	u32			rx_packets;
+ 	u32			rx_bytes;
+ 	struct dim		rx_dim;
+-};
++} ____cacheline_aligned_in_smp;
+ 
+ /* struct mtk_qdma_params -	This is the structure holding parameters
+ 				for the HQoS
+@@ -1808,9 +1808,9 @@
+ 	u64				sram_size;
+ 	dma_addr_t			phy_sram_base;
+-	spinlock_t			page_lock;
++	spinlock_t			page_lock ____cacheline_aligned_in_smp;
+-	spinlock_t			tx_irq_lock;
+-	spinlock_t			rx_irq_lock;
+-	struct net_device		*dummy_dev;
++	spinlock_t			tx_irq_lock ____cacheline_aligned_in_smp;
++	spinlock_t			rx_irq_lock ____cacheline_aligned_in_smp;
++	struct net_device		*dummy_dev ____cacheline_aligned_in_smp;
+ 	struct net_device		*netdev[MTK_MAX_DEVS];
+ 	struct mtk_mac			*mac[MTK_MAX_DEVS];
+ 	struct mtk_mux			*mux[MTK_MAX_DEVS];
+@@ -1827,11 +1827,11 @@
+ 	bool				hwlro;
+ 	refcount_t			dma_refcnt;
+ 	unsigned long			dma_active;
+-	struct mtk_tx_ring		tx_ring;
++	struct mtk_tx_ring		tx_ring ____cacheline_aligned_in_smp;
+ 	struct mtk_rx_ring		rx_ring[MTK_MAX_RX_RING_NUM];
+ 	struct mtk_rx_ring		rx_ring_qdma;
+ 	struct mtk_fq_ring		fq_ring;
+-	struct napi_struct		tx_napi;
++	struct napi_struct		tx_napi ____cacheline_aligned_in_smp;
+ 	struct mtk_napi			rx_napi[MTK_RX_NAPI_NUM];
+ 	struct mtk_rss_params		rss_params;
+ 	struct mtk_qdma_params		qdma_params;
+@@ -1844,16 +1844,16 @@
+ 
+ 	const struct mtk_soc_data	*soc;
+ 
+-	spinlock_t			dim_lock;
++	spinlock_t			dim_lock ____cacheline_aligned_in_smp;
+ 
+ 	u32				rx_buf_len;
+ 
+-	u32				tx_events;
++	u32				tx_events ____cacheline_aligned_in_smp;
+ 	u32				tx_packets;
+ 	u32				tx_bytes;
+ 	struct dim			tx_dim;
+ 
+-	int				ip_align;
++	int				ip_align ____cacheline_aligned_in_smp;
+ 
+ 	struct metadata_dst		*dsa_meta[MTK_MAX_DSA_PORTS];
+ 
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -94,6 +94,10 @@
+ int mtk_ser_dump_regs;
+ module_param_named(ser_dump_regs, mtk_ser_dump_regs, int, 0644);
+ MODULE_PARM_DESC(ser_dump_regs, "Dump FE/ADMA/QDMA/WDMA/PPE/GMAC registers during SER (default 0)");
++
++static bool hwlro;
++module_param(hwlro, bool, 0444);
++MODULE_PARM_DESC(hwlro, "Enable PDMA hardware LRO rings (default: false)");
+ 
+ #define MTK_ETHTOOL_STAT(x) { #x, \
+ 			      offsetof(struct mtk_hw_stats, x) / sizeof(u64) }
+@@ -2642,6 +2646,7 @@
+ 		.pool_size = size,
+ 		.nid = NUMA_NO_NODE,
+ 		.dev = eth->dma_dev,
++		.napi = &eth->rx_napi[id].napi,
+ 		.offset = MTK_PP_HEADROOM,
+ 		.max_len = max_len,
+ 	};
+@@ -3570,30 +3575,34 @@
+ {
+ 	struct mtk_eth *eth = container_of(napi, struct mtk_eth, tx_napi);
+ 	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
+-	int tx_done = 0;
++	int tx_done_total = 0;
+ 
+ 	if (MTK_HAS_CAPS(eth->soc->caps, MTK_QDMA))
+ 		mtk_handle_status_irq(eth);
+-	mtk_w32(eth, MTK_TX_DONE_INT, reg_map->tx_irq_status);
+-	tx_done = mtk_poll_tx(eth, budget);
+-
+-	if (unlikely(netif_msg_intr(eth))) {
+-		dev_info(eth->dev,
+-			 "done tx %d, intr 0x%08x/0x%x\n", tx_done,
+-			 mtk_r32(eth, reg_map->tx_irq_status),
+-			 mtk_r32(eth, reg_map->tx_irq_mask));
+-	}
+-
+-	if (tx_done == budget)
+-		return budget;
+-
+-	if (mtk_r32(eth, reg_map->tx_irq_status) & MTK_TX_DONE_INT)
+-		return budget;
+-
+-	if (napi_complete_done(napi, tx_done))
++
++	do {
++		int tx_done;
++
++		mtk_w32(eth, MTK_TX_DONE_INT, reg_map->tx_irq_status);
++		tx_done = mtk_poll_tx(eth, budget - tx_done_total);
++		tx_done_total += tx_done;
++
++		if (unlikely(netif_msg_intr(eth))) {
++			dev_info(eth->dev,
++				 "done tx %d, intr 0x%08x/0x%x\n", tx_done,
++				 mtk_r32(eth, reg_map->tx_irq_status),
++				 mtk_r32(eth, reg_map->tx_irq_mask));
++		}
++
++		if (tx_done_total >= budget)
++			return budget;
++
++	} while (mtk_r32(eth, reg_map->tx_irq_status) & MTK_TX_DONE_INT);
++
++	if (napi_complete_done(napi, tx_done_total))
+ 		mtk_tx_irq_enable(eth, MTK_TX_DONE_INT);
+ 
+-	return tx_done;
++	return tx_done_total;
+ }
+ 
+ static int mtk_napi_rx(struct napi_struct *napi, int budget)
+@@ -4574,8 +4583,12 @@
+ static netdev_features_t mtk_fix_features(struct net_device *dev,
+ 					  netdev_features_t features)
+ {
++	struct mtk_mac *mac = netdev_priv(dev);
++
++	if (!mac->hw->hwlro)
++		return features & ~NETIF_F_LRO;
++
+ 	if (!(features & NETIF_F_LRO)) {
+-		struct mtk_mac *mac = netdev_priv(dev);
+ 		int ip_cnt = mtk_hwlro_get_ip_cnt(mac);
+ 
+ 		if (ip_cnt) {
+@@ -4590,7 +4603,11 @@
+ 
+ static int mtk_set_features(struct net_device *dev, netdev_features_t features)
+ {
++	struct mtk_mac *mac = netdev_priv(dev);
+ 	netdev_features_t diff = dev->features ^ features;
++
++	if (!mac->hw->hwlro)
++		return 0;
+ 
+ 	if ((diff & NETIF_F_LRO) && !(features & NETIF_F_LRO))
+ 		mtk_hwlro_netdev_disable(dev);
+@@ -4765,11 +4782,12 @@
+ 	struct mtk_eth *eth = rx_napi->eth;
+ 	struct mtk_rx_ring *ring = rx_napi->rx_ring;
+ 
+-	rx_napi->rx_events++;
+ 	if (unlikely(!(mtk_r32(eth, eth->soc->reg_map->pdma.irq_status) &
+ 		       mtk_r32(eth, eth->soc->reg_map->pdma.irq_mask) &
+ 		       MTK_RX_DONE_INT(ring->ring_no))))
+ 		return IRQ_NONE;
++
++	rx_napi->rx_events++;
+ 
+ 
+ 	if (likely(napi_schedule_prep(&rx_napi->napi))) {
+@@ -5741,9 +5759,9 @@
+ 		else if (ring_no <= 3 && reg_map->pdma.lro_rx1_dly_int)
+ 			mtk_w32(eth, val,
+ 				reg_map->pdma.lro_rx1_dly_int + (ring_no - 1) * 4);
+-	} else if (ring_no < 4) {
+-		/* Rings 0..3 map to RX_DELAY_INT_CFG_0/1 (+0x0/+0x4); +0x8/+0xc are DMA_RX_FC_CFG_0/1. */
+-		u32 reg = reg_map->pdma.rx_delay_irq + (ring_no >> 1) * 4;
++	} else if (ring_no < 2) {
++		/* RX_DELAY_INT_CFG_0 (+0x0) holds rings 0..1; +0x4 is RAZ on NETSYS v3. */
++		u32 reg = reg_map->pdma.rx_delay_irq;
+ 
+ 		if (ring_no & 1)
+ 			mtk_m32(eth, MTK_PDMA_DELAY_TX_MASK,
+@@ -7435,7 +7453,7 @@
+ 	if (MTK_HAS_CAPS(eth->soc->caps, MTK_RSS)) {
+ 		for (i = 1; i < MTK_RX_RSS_NUM; i++)
+ 			mtk_dim_rx(&eth->rx_napi[MTK_RSS_RING(i)].rx_dim.work);
+-	} else if (MTK_HAS_CAPS(eth->soc->caps, MTK_HWLRO) &&
++	} else if (eth->hwlro &&
+ 		   eth->soc->rx.desc_size == sizeof(struct mtk_rx_dma)) {
+ 		for (i = 1; i <= 3; i++)
+ 			mtk_dim_rx(&eth->rx_napi[i].rx_dim.work);
+@@ -9623,11 +9641,11 @@
+ 	eth->msg_enable = netif_msg_init(mtk_msg_level, MTK_DEFAULT_MSG_ENABLE);
+ 	INIT_WORK(&eth->pending_work, mtk_pending_work);
+ 
++	eth->hwlro = hwlro && MTK_HAS_CAPS(eth->soc->caps, MTK_HWLRO);
++
+ 	err = mtk_hw_init(eth, false);
+ 	if (err)
+ 		goto err_wed_exit;
+-
+-	eth->hwlro = MTK_HAS_CAPS(eth->soc->caps, MTK_HWLRO);
+ 
+ 	for_each_child_of_node(pdev->dev.of_node, mac_np) {
+ 		if (!of_device_is_compatible(mac_np,
+--- a/drivers/net/ethernet/mediatek/mtk_eth_dbg.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_dbg.c
+@@ -1814,7 +1814,7 @@
+ 					   i * MTK_QRX_OFFSET));
+ 		}
+ 	}
+-	if (MTK_HAS_CAPS(eth->soc->caps, MTK_HWLRO)) {
++	if (eth->hwlro) {
+ 		for (i = 0; i < MTK_HW_LRO_RING_NUM; i++) {
+ 			seq_printf(seq, "| PDMA_CRX_IDX%d	: %08x |\n",
+ 				   MTK_HW_LRO_RING(i),
+@@ -2335,17 +2335,26 @@
+ 
+ 	p_buf = buf;
+ 	p_token = strsep(&p_buf, p_delimiter);
+-	if (!p_token)
++	if (!p_token || !*p_token) {
+ 		x = 0;
+-	else
++	} else {
+ 		ret = kstrtol(p_token, 10, &x);
++		if (ret)
++			return ret;
++	}
+ 
+ 	p_token = strsep(&p_buf, "\t\n ");
+-	if (p_token)
++	if (p_token && *p_token) {
+ 		ret = kstrtol(p_token, 10, &y);
+-
+-	if (lro_dbg_func[x] && (ARRAY_SIZE(lro_dbg_func) > x))
+-		(*lro_dbg_func[x]) (y);
++		if (ret)
++			return ret;
++	}
++
++	if (x < 0 || (size_t)x >= ARRAY_SIZE(lro_dbg_func) ||
++	    !lro_dbg_func[x])
++		return -EINVAL;
++
++	(*lro_dbg_func[x])(y);
+ 
+ 	return count;
+ }
