@@ -1,0 +1,142 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi7: fix PN keyidx return, Null-frame drop stats, TxDropCount, and MLO SSID check
+
+- Return isAllow instead of unconditional TRUE when rx_blk->key_idx > 3
+  in check_rx_pkt_pn_allowed() so PN replay failures are not bypassed.
+- Release clean Null/QoS-Null frames with NDIS_STATUS_SUCCESS and return
+  TRUE in ap_ieee_802_3_data_rx() / ap_ieee_802_11_data_rx() so PS poll
+  Null frames do not inflate RxDropCount/RxErrorCount or leak skbs;
+  remove write-only drop_err local.
+- Stop overwriting mbss->TxDropCount and apcli->StaStatistic.TxDropCount
+  with TxErrorCount in uni_event_parse_tx_stat().
+- Gate mt7992 PN check table walk in mt7992.c behind
+  (ad->Mlme.PeriodicRound % 80) == 0 without skipping CHIP_EXTRA_ACTION_ICV_ERR_INIT.
+- Enforce SSID match rejection when adding links to an MLD group in
+  bss_mngr_con_mld_group_add_link().
+
+---
+--- a/mt_wifi/common/cmm_data.c
++++ b/mt_wifi/common/cmm_data.c
+@@ -759,7 +759,7 @@
+ 	}
+ 
+ 	if (rx_blk->key_idx > 3) {
+-		return TRUE;
++		return isAllow;
+ 	}
+ 
+ 	if (rx_blk->pRxInfo->Mcast || rx_blk->pRxInfo->Bcast) {
+--- a/mt_wifi/ap/ap_data.c
++++ b/mt_wifi/ap/ap_data.c
+@@ -4535,6 +4535,11 @@
+ 		}
+ #endif /* TXRX_STAT_SUPPORT */
+ 
++		if (!pRxInfo->CipherErr) {
++			RELEASE_NDIS_PACKET(pAd, pRxBlk->pRxPacket, NDIS_STATUS_SUCCESS);
++			return TRUE;
++		}
++
+ 		return FALSE;
+ 	}
+ 
+@@ -4623,7 +4628,6 @@
+ 	INT hdr_len = LENGTH_802_11;
+ 	COUNTER_RALINK *pCounter = &pAd->RalinkCounters;
+ 	UCHAR *pData;
+-	BOOLEAN drop_err = TRUE;
+ #if defined(SOFT_ENCRYPT) || defined(SW_CONNECT_SUPPORT)
+ 	PCIPHER_KEY pPairwiseKey = NULL;
+ #ifdef SW_CONNECT_SUPPORT
+@@ -4678,6 +4682,10 @@
+ 		else
+ 			tr_cnt->rx_invalid_small_pkt_drop++;
+ #endif /* TXRX_STAT_SUPPORT */
++		if ((pFmeCtrl->SubType & 0x04) && !pRxInfo->CipherErr) {
++			RELEASE_NDIS_PACKET(pAd, pRxBlk->pRxPacket, NDIS_STATUS_SUCCESS);
++			return TRUE;
++		}
+ 		return FALSE;
+ 	}
+ 
+@@ -4735,6 +4743,10 @@
+ 			else
+ 				tr_cnt->rx_invalid_small_pkt_drop++;
+ #endif /* TXRX_STAT_SUPPORT */
++			if ((pFmeCtrl->SubType & 0x04) && !pRxInfo->CipherErr) {
++				RELEASE_NDIS_PACKET(pAd, pRxBlk->pRxPacket, NDIS_STATUS_SUCCESS);
++				return TRUE;
++			}
+ 			return FALSE;
+ 		}
+ 	}
+@@ -4789,6 +4801,10 @@
+ 			else
+ 				tr_cnt->rx_invalid_small_pkt_drop++;
+ #endif /* TXRX_STAT_SUPPORT */
++			if ((pFmeCtrl->SubType & 0x04) && !pRxInfo->CipherErr) {
++				RELEASE_NDIS_PACKET(pAd, pRxBlk->pRxPacket, NDIS_STATUS_SUCCESS);
++				return TRUE;
++			}
+ 			return FALSE;
+ 		}
+ 	}
+@@ -4796,10 +4812,13 @@
+ 	/* Drop NULL, CF-ACK(no data), CF-POLL(no data), and CF-ACK+CF-POLL(no data) data frame */
+ 	if (pFmeCtrl->SubType & 0x04) { /* bit 2 : no DATA */
+ 		MTWF_DBG(pAd, DBG_CAT_RX, CATRX_802_11D, DBG_LVL_DEBUG, "Null/QosNull frame!\n");
+-		drop_err = FALSE;
+ #ifdef TXRX_STAT_SUPPORT
+ 		INC_COUNTER64(pAd->WlanCounters.RxDataNullCnt);
+ #endif /* TXRX_STAT_SUPPORT */
++		if (!pRxInfo->CipherErr) {
++			RELEASE_NDIS_PACKET(pAd, pRxBlk->pRxPacket, NDIS_STATUS_SUCCESS);
++			return TRUE;
++		}
+ 		return FALSE;
+ 	}
+ 
+--- a/mt_wifi/chip/mcu/cmm_fw_uni_event.c
++++ b/mt_wifi/chip/mcu/cmm_fw_uni_event.c
+@@ -7489,7 +7489,6 @@
+ 				struct _BSS_STRUCT *mbss = MBSS_GET(pEntry->pMbss);
+ 
+ 				mbss->TxErrorCount += le2cpu32(prTxStatResult->u4TotalTxFailCount);
+-				mbss->TxDropCount = mbss->TxErrorCount;
+ 			} else
+ 				MTWF_DBG(pAd, DBG_CAT_TX, CATTX_TMAC, DBG_LVL_INFO,
+ 					"pMbss ptr invalid\n");
+@@ -7499,7 +7498,6 @@
+ 				struct _STA_ADMIN_CONFIG *apcli = GetStaCfgByWdev(pAd, pEntry->wdev);
+ 
+ 				apcli->StaStatistic.TxErrorCount += le2cpu32(prTxStatResult->u4TotalTxFailCount);
+-				apcli->StaStatistic.TxDropCount = apcli->StaStatistic.TxErrorCount;
+ 			}
+ #endif /*APCLI_SUPPORT*/
+ 
+--- a/mt_wifi/chip/mt7992/mt7992.c
++++ b/mt_wifi/chip/mt7992/mt7992.c
+@@ -12144,7 +12144,8 @@
+ 		return;
+ 	}
+ 
+-	if (action & CHIP_EXTRA_ACTION_PN_CHK) {
++	if ((action & CHIP_EXTRA_ACTION_PN_CHK) &&
++	    ((ad->Mlme.PeriodicRound % 80) == 0)) {
+ 		struct ba_control *ba_ctl = PD_GET_BA_CTRL_PTR(ad->physical_dev);
+ 		struct BA_REC_ENTRY *pBAEntry;
+ 		struct BA_INFO *ba_info;
+--- a/mt_wifi/common/bss_mngr/bss_mngr.c
++++ b/mt_wifi/common/bss_mngr/bss_mngr.c
+@@ -2443,11 +2443,8 @@
+ 				MTWF_DBG(NULL, DBG_CAT_MLO, CATMLO_BMGR, DBG_LVL_ERROR,
+ 					"\tNotice: SSID(%s) of BSS is different from MLD SSID(%s)\n",
+ 					entry->entry_info.ssid, mld->mld_ssid);
+-				/* TODO: */
+-				/*
+ 				mutex_unlock(&bss_mngr.op_mutex);
+ 				return NDIS_STATUS_FAILURE;
+-				*/
+ 			}
+ 		}
+ 
