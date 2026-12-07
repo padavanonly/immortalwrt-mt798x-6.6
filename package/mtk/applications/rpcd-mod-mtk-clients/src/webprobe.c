@@ -26,6 +26,7 @@
 #define WEB_TIMEOUT_MS 750
 #define WEB_INTERVAL_MS 300000
 #define WEB_LEASE_REFRESH_MS 30000
+#define WEB_IDLE_PAUSE_MS 60000ULL
 
 static const uint16_t web_ports[] = { 80, 8080, 5666, 443, 4430, 5667 };
 #define WEB_PORT_COUNT (sizeof(web_ports) / sizeof(web_ports[0]))
@@ -49,6 +50,7 @@ static struct avl_tree web_clients;
 static struct web_job web_jobs[WEB_CONCURRENCY];
 static struct uloop_timeout web_inventory, web_pump;
 static uint32_t web_generation;
+static uint64_t web_last_query;
 static bool web_initialized;
 static struct blob_buf web_result;
 
@@ -171,7 +173,8 @@ static void web_run(struct uloop_timeout *timeout)
 			uint64_t due = client->scanning || client->next_scan <= now ? 250 : client->next_scan - now;
 			if (due < delay) delay = due;
 		}
-		uloop_timeout_set(&web_pump, delay < 250 ? 250 : delay);
+		if (web_last_query && now - web_last_query < WEB_IDLE_PAUSE_MS)
+			uloop_timeout_set(&web_pump, delay < 250 ? 250 : delay);
 	}
 }
 
@@ -203,6 +206,11 @@ static void web_add_client(const struct in_addr *address, const unsigned char *m
 static void web_refresh(struct uloop_timeout *timeout)
 {
 	struct web_client *client, *next;
+	uint64_t now = web_now();
+	if (!web_last_query || now - web_last_query >= WEB_IDLE_PAUSE_MS) {
+		uloop_timeout_cancel(&web_pump);
+		return;
+	}
 	web_generation++;
 	mtk_dhcp4_clients(web_add_client);
 	avl_for_each_element_safe(&web_clients, client, avl, next) {
@@ -221,6 +229,10 @@ static int web_get(struct ubus_context *ctx, struct ubus_object *object,
 {
 	struct web_client *client;
 	uint64_t now = web_now();
+	bool wake = (!web_last_query || now - web_last_query >= WEB_IDLE_PAUSE_MS);
+	web_last_query = now;
+	if (wake)
+		uloop_timeout_set(&web_inventory, 1);
 	blob_buf_init(&web_result, 0);
 	blobmsg_add_u32(&web_result, "interval_ms", WEB_INTERVAL_MS);
 	void *clients = blobmsg_open_table(&web_result, "clients");
@@ -259,7 +271,6 @@ int mtk_webprobe_init(struct ubus_context *ctx)
 		web_inventory.cb = web_refresh;
 		web_pump.cb = web_run;
 		web_initialized = true;
-		uloop_timeout_set(&web_inventory, 5000);
 	}
 	return ret;
 }
