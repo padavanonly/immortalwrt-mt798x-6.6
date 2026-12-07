@@ -1,0 +1,83 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] crypto-eip: guard magic-tag headroom and validate GMAC device in PPE lookup
+
+- Check IS_SPACE_AVAILABLE_HEAD(skb) before is_magic_tag_valid(skb) in
+  mtk_crypto_nf_pre_routing().
+- Check ndo_flow_offload_check() return value and guard dev with
+  mtk_eth_is_gmac_dev(dev) before casting netdev_priv(dev) to
+  struct mtk_mac * (prevents OOB slab read on loopback and type
+  confusion on br-lan/overlay interfaces), and consult
+  mtk_eth_get_gmac_ppe_idx().
+
+---
+--- a/crypto_hook.c
++++ b/crypto_hook.c
+@@ -28,7 +28,7 @@ mtk_crypto_nf_pre_routing(void *priv, struct sk_buff *skb,
+ 	if (!skb)
+ 		return NF_DROP;
+ 
+-	if (!is_magic_tag_valid(skb))
++	if (!IS_SPACE_AVAILABLE_HEAD(skb) || !is_magic_tag_valid(skb))
+ 		return NF_ACCEPT;
+ 
+ 	if (skb_hnat_cdrt(skb)) {
+--- a/init.c
++++ b/init.c
+@@ -19,6 +19,7 @@
+ #include <net/dsa.h>
+ 
+ #include <mtk_eth_soc.h>
++#include <mtk_eth_reset.h>
+ 
+ #if IS_ENABLED(CONFIG_NET_MEDIATEK_HNAT)
+ #include <mtk_hnat/hnat.h>
+@@ -242,14 +243,22 @@ u32 mtk_crypto_ppe_get_num(struct net_device *dev)
+ {
+ 	struct mtk_mac *mac;
+ 	struct dsa_port *dp;
++	int ppe_idx;
+ #if IS_ENABLED(CONFIG_NET_MEDIATEK_HNAT)
+ 	struct flow_offload_hw_path hw_path = { .dev = (struct net_device *) dev,
+ 						.virt_dev = (struct net_device *) dev };
+ 
++	if (!dev)
++		return PSE_PORT_PPE0;
++
+ 	if (dev->netdev_ops && dev->netdev_ops->ndo_flow_offload_check) {
+-		dev->netdev_ops->ndo_flow_offload_check(&hw_path);
+-		dev = hw_path.dev;
++		if (!dev->netdev_ops->ndo_flow_offload_check(&hw_path) &&
++		    hw_path.dev)
++			dev = hw_path.dev;
+ 	}
++#else
++	if (!dev)
++		return PSE_PORT_PPE0;
+ #endif // HNAT
+ 
+ 	if (mcrypto.ppe_num == 1)
+@@ -273,10 +282,23 @@ u32 mtk_crypto_ppe_get_num(struct net_device *dev)
+ 	}
+ #endif
+ 
++	if (!dev || !mtk_eth_is_gmac_dev(dev))
++		return PSE_PORT_PPE0;
++
+ 	mac = netdev_priv(dev);
++	ppe_idx = mtk_eth_get_gmac_ppe_idx(mac->id);
++	if (ppe_idx >= 0 && (u32)ppe_idx < mcrypto.ppe_num) {
++		if (ppe_idx == 1)
++			return PSE_PORT_PPE1;
++		else if (ppe_idx == 2)
++			return PSE_PORT_PPE2;
++		else
++			return PSE_PORT_PPE0;
++	}
++
+ 	if (mac->id == MTK_GMAC2_ID)
+ 		return PSE_PORT_PPE1;
+-	else if (mac->id == MTK_GMAC3_ID)
++	else if (mac->id == MTK_GMAC3_ID && mcrypto.ppe_num > 2)
+ 		return PSE_PORT_PPE2;
+ 	else
+ 		return PSE_PORT_PPE0;
