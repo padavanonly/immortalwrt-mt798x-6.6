@@ -149,22 +149,71 @@ static void strip_colon(char *str)
 
 #define DISCOVER_CFG_CACHE_MS 30000ULL
 #define DISCOVER_MAX_LEASEFILES 16
+#define DISCOVER_MAX_WAN_IFNAMES 64
 
 struct cached_leasefile {
 	char path[256];
 	bool odhcpd;
 };
 
+struct discover_file_sig {
+	bool present;
+	time_t mtime_sec;
+	long mtime_nsec;
+	time_t ctime_sec;
+	long ctime_nsec;
+	off_t size;
+	ino_t ino;
+};
+
+static struct discover_file_sig
+discover_stat_sig(const char *path)
+{
+	struct stat st;
+	struct discover_file_sig sig = { };
+
+	if (stat(path, &st) == 0) {
+		sig.present = true;
+		sig.mtime_sec = st.st_mtim.tv_sec;
+		sig.mtime_nsec = st.st_mtim.tv_nsec;
+		sig.ctime_sec = st.st_ctim.tv_sec;
+		sig.ctime_nsec = st.st_ctim.tv_nsec;
+		sig.size = st.st_size;
+		sig.ino = st.st_ino;
+	}
+	return sig;
+}
+
+static bool
+discover_file_sig_eq(const struct discover_file_sig *a,
+		     const struct discover_file_sig *b)
+{
+	if (a->present != b->present)
+		return false;
+	if (!a->present)
+		return true;
+	return a->mtime_sec == b->mtime_sec &&
+	       a->mtime_nsec == b->mtime_nsec &&
+	       a->ctime_sec == b->ctime_sec &&
+	       a->ctime_nsec == b->ctime_nsec &&
+	       a->size == b->size &&
+	       a->ino == b->ino;
+}
+
 static struct {
 	struct cached_leasefile entries[DISCOVER_MAX_LEASEFILES];
 	size_t count;
+	struct discover_file_sig dhcp_sig;
 	uint64_t ts;
 	bool valid;
 } lease_cache = { };
 
 static struct {
-	int ifindices[64];
+	char ifnames[DISCOVER_MAX_WAN_IFNAMES][IFNAMSIZ];
 	size_t count;
+	struct discover_file_sig net_sig;
+	struct discover_file_sig dhcp_sig;
+	struct discover_file_sig fw_sig;
 	uint64_t ts;
 	bool valid;
 } wan_cache = { };
@@ -286,9 +335,13 @@ find_leasefiles(struct uci_context *uci, bool is_odhcpd)
 static void
 refresh_lease_paths(uint64_t now)
 {
+	struct discover_file_sig sig = discover_stat_sig("/etc/config/dhcp");
 	struct uci_context *uci;
 
-	if (lease_cache.valid && now - lease_cache.ts < DISCOVER_CFG_CACHE_MS)
+	if (lease_cache.valid &&
+	    ((sig.present && discover_file_sig_eq(&sig, &lease_cache.dhcp_sig)) ||
+	     (!sig.present && !lease_cache.dhcp_sig.present &&
+	      now - lease_cache.ts < DISCOVER_CFG_CACHE_MS)))
 		return;
 
 	lease_cache.count = 0;
@@ -303,6 +356,7 @@ refresh_lease_paths(uint64_t now)
 		cache_add_lease_path("/tmp/dhcp.leases", false);
 		cache_add_lease_path("/tmp/odhcpd.leases", true);
 	}
+	lease_cache.dhcp_sig = sig;
 	lease_cache.ts = now;
 	lease_cache.valid = true;
 }
@@ -657,7 +711,25 @@ discover_add_wan_ifname(struct discover_context *dctx, const char *ifname)
 }
 
 static void
-discover_add_wan_ifname_tokens(struct discover_context *dctx, const char *val)
+wan_cache_add_name(const char *ifname)
+{
+	if (!ifname || !*ifname || strlen(ifname) >= IFNAMSIZ)
+		return;
+	if (!strcmp(ifname, ".") || !strcmp(ifname, "..") || strchr(ifname, '/'))
+		return;
+
+	for (size_t i = 0; i < wan_cache.count; i++) {
+		if (!strcmp(wan_cache.ifnames[i], ifname))
+			return;
+	}
+	if (wan_cache.count < DISCOVER_MAX_WAN_IFNAMES) {
+		snprintf(wan_cache.ifnames[wan_cache.count], IFNAMSIZ, "%s", ifname);
+		wan_cache.count++;
+	}
+}
+
+static void
+discover_add_wan_ifname_tokens(const char *val)
 {
 	char buf[256], *tok, *saveptr = NULL;
 
@@ -666,12 +738,12 @@ discover_add_wan_ifname_tokens(struct discover_context *dctx, const char *val)
 
 	snprintf(buf, sizeof(buf), "%s", val);
 	for (tok = strtok_r(buf, " \t\r\n", &saveptr); tok; tok = strtok_r(NULL, " \t\r\n", &saveptr))
-		discover_add_wan_ifname(dctx, tok);
+		wan_cache_add_name(tok);
 }
 
 static void
 discover_resolve_network_iface(struct uci_context *uci, struct uci_package *net_pkg,
-                               struct discover_context *dctx, const char *iface, int depth)
+                               const char *iface, int depth)
 {
 	struct uci_section *s;
 	const char *opts[] = { "device", "ifname" };
@@ -680,9 +752,9 @@ discover_resolve_network_iface(struct uci_context *uci, struct uci_package *net_
 	if (!iface || !*iface || depth > 1)
 		return;
 
-	discover_add_wan_ifname(dctx, iface);
+	wan_cache_add_name(iface);
 	if (snprintf(ppp_dev, sizeof(ppp_dev), "pppoe-%s", iface) < (int)sizeof(ppp_dev))
-		discover_add_wan_ifname(dctx, ppp_dev);
+		wan_cache_add_name(ppp_dev);
 
 	if (!net_pkg)
 		return;
@@ -698,16 +770,16 @@ discover_resolve_network_iface(struct uci_context *uci, struct uci_package *net_
 		if (o->type == UCI_TYPE_STRING) {
 			const char *v = o->v.string;
 			if (v && v[0] == '@' && v[1])
-				discover_resolve_network_iface(uci, net_pkg, dctx, v + 1, depth + 1);
+				discover_resolve_network_iface(uci, net_pkg, v + 1, depth + 1);
 			else
-				discover_add_wan_ifname_tokens(dctx, v);
+				discover_add_wan_ifname_tokens(v);
 		} else if (o->type == UCI_TYPE_LIST) {
 			struct uci_element *le;
 			uci_foreach_element(&o->v.list, le) {
 				if (le->name && le->name[0] == '@' && le->name[1])
-					discover_resolve_network_iface(uci, net_pkg, dctx, le->name + 1, depth + 1);
+					discover_resolve_network_iface(uci, net_pkg, le->name + 1, depth + 1);
 				else
-					discover_add_wan_ifname(dctx, le->name);
+					wan_cache_add_name(le->name);
 			}
 		}
 	}
@@ -726,17 +798,19 @@ discover_populate_wan_ifindices(struct discover_context *dctx)
 {
 	uint64_t now = discover_now_ms();
 	FILE *fh;
-
-	if (wan_cache.valid && now - wan_cache.ts < DISCOVER_CFG_CACHE_MS) {
-		memcpy(dctx->wan_ifindices, wan_cache.ifindices,
-		       wan_cache.count * sizeof(wan_cache.ifindices[0]));
-		dctx->n_wan_ifindices = wan_cache.count;
-		return;
-	}
 	char line[512];
-	struct uci_context *uci;
-	struct uci_package *net_pkg = NULL, *dhcp_pkg = NULL, *fw_pkg = NULL;
-	struct uci_element *e;
+	struct discover_file_sig net_sig = discover_stat_sig("/etc/config/network");
+	struct discover_file_sig dhcp_sig = discover_stat_sig("/etc/config/dhcp");
+	struct discover_file_sig fw_sig = discover_stat_sig("/etc/config/firewall");
+	bool any_present = net_sig.present || dhcp_sig.present || fw_sig.present;
+	bool uci_cached = wan_cache.valid &&
+		(any_present
+		 ? (discover_file_sig_eq(&net_sig, &wan_cache.net_sig) &&
+		    discover_file_sig_eq(&dhcp_sig, &wan_cache.dhcp_sig) &&
+		    discover_file_sig_eq(&fw_sig, &wan_cache.fw_sig))
+		 : (!wan_cache.net_sig.present && !wan_cache.dhcp_sig.present &&
+		    !wan_cache.fw_sig.present &&
+		    now - wan_cache.ts < DISCOVER_CFG_CACHE_MS));
 
 	fh = fopen("/proc/net/route", "r");
 	if (fh) {
@@ -765,67 +839,74 @@ discover_populate_wan_ifindices(struct discover_context *dctx)
 		fclose(fh);
 	}
 
-	uci = uci_alloc_context();
-	if (!uci)
-		goto cache_save;
+	if (!uci_cached) {
+		struct uci_context *uci = uci_alloc_context();
+		if (uci) {
+			struct uci_package *net_pkg = NULL, *dhcp_pkg = NULL, *fw_pkg = NULL;
+			struct uci_element *e;
 
-	uci_load(uci, "network", &net_pkg);
-	if (!uci_load(uci, "dhcp", &dhcp_pkg) && dhcp_pkg) {
-		uci_foreach_element(&dhcp_pkg->sections, e) {
-			struct uci_section *s = uci_to_section(e);
-			const char *iface;
-			if (strcmp(s->type, "dhcp") || !discover_uci_opt_enabled(uci, s, "ignore"))
-				continue;
-			iface = uci_lookup_option_string(uci, s, "interface");
-			if (iface)
-				discover_resolve_network_iface(uci, net_pkg, dctx, iface, 0);
-		}
-	}
-
-	if (!uci_load(uci, "firewall", &fw_pkg) && fw_pkg) {
-		uci_foreach_element(&fw_pkg->sections, e) {
-			struct uci_section *s = uci_to_section(e);
-			struct uci_option *o;
-			if (strcmp(s->type, "zone"))
-				continue;
-			if (!discover_uci_opt_enabled(uci, s, "masq") &&
-			    !discover_uci_opt_enabled(uci, s, "masq6"))
-				continue;
-
-			o = uci_lookup_option(uci, s, "network");
-			if (o) {
-				if (o->type == UCI_TYPE_STRING) {
-					char buf[256], *tok, *sp = NULL;
-					snprintf(buf, sizeof(buf), "%s", o->v.string);
-					for (tok = strtok_r(buf, " \t\r\n", &sp); tok; tok = strtok_r(NULL, " \t\r\n", &sp))
-						discover_resolve_network_iface(uci, net_pkg, dctx, tok, 0);
-				} else if (o->type == UCI_TYPE_LIST) {
-					struct uci_element *le;
-					uci_foreach_element(&o->v.list, le)
-						discover_resolve_network_iface(uci, net_pkg, dctx, le->name, 0);
+			wan_cache.count = 0;
+			uci_load(uci, "network", &net_pkg);
+			if (!uci_load(uci, "dhcp", &dhcp_pkg) && dhcp_pkg) {
+				uci_foreach_element(&dhcp_pkg->sections, e) {
+					struct uci_section *s = uci_to_section(e);
+					const char *iface;
+					if (strcmp(s->type, "dhcp") || !discover_uci_opt_enabled(uci, s, "ignore"))
+						continue;
+					iface = uci_lookup_option_string(uci, s, "interface");
+					if (iface)
+						discover_resolve_network_iface(uci, net_pkg, iface, 0);
 				}
 			}
 
-			o = uci_lookup_option(uci, s, "device");
-			if (o) {
-				if (o->type == UCI_TYPE_STRING)
-					discover_add_wan_ifname_tokens(dctx, o->v.string);
-				else if (o->type == UCI_TYPE_LIST) {
-					struct uci_element *le;
-					uci_foreach_element(&o->v.list, le)
-						discover_add_wan_ifname(dctx, le->name);
+			if (!uci_load(uci, "firewall", &fw_pkg) && fw_pkg) {
+				uci_foreach_element(&fw_pkg->sections, e) {
+					struct uci_section *s = uci_to_section(e);
+					struct uci_option *o;
+					if (strcmp(s->type, "zone"))
+						continue;
+					if (!discover_uci_opt_enabled(uci, s, "masq") &&
+					    !discover_uci_opt_enabled(uci, s, "masq6"))
+						continue;
+
+					o = uci_lookup_option(uci, s, "network");
+					if (o) {
+						if (o->type == UCI_TYPE_STRING) {
+							char buf[256], *tok, *sp = NULL;
+							snprintf(buf, sizeof(buf), "%s", o->v.string);
+							for (tok = strtok_r(buf, " \t\r\n", &sp); tok; tok = strtok_r(NULL, " \t\r\n", &sp))
+								discover_resolve_network_iface(uci, net_pkg, tok, 0);
+						} else if (o->type == UCI_TYPE_LIST) {
+							struct uci_element *le;
+							uci_foreach_element(&o->v.list, le)
+								discover_resolve_network_iface(uci, net_pkg, le->name, 0);
+						}
+					}
+
+					o = uci_lookup_option(uci, s, "device");
+					if (o) {
+						if (o->type == UCI_TYPE_STRING)
+							discover_add_wan_ifname_tokens(o->v.string);
+						else if (o->type == UCI_TYPE_LIST) {
+							struct uci_element *le;
+							uci_foreach_element(&o->v.list, le)
+								wan_cache_add_name(le->name);
+						}
+					}
 				}
 			}
+
+			uci_free_context(uci);
+			wan_cache.net_sig = net_sig;
+			wan_cache.dhcp_sig = dhcp_sig;
+			wan_cache.fw_sig = fw_sig;
+			wan_cache.ts = now;
+			wan_cache.valid = true;
 		}
 	}
 
-	uci_free_context(uci);
-cache_save:
-	memcpy(wan_cache.ifindices, dctx->wan_ifindices,
-	       dctx->n_wan_ifindices * sizeof(wan_cache.ifindices[0]));
-	wan_cache.count = dctx->n_wan_ifindices;
-	wan_cache.ts = now;
-	wan_cache.valid = true;
+	for (size_t i = 0; i < wan_cache.count; i++)
+		discover_add_wan_ifname(dctx, wan_cache.ifnames[i]);
 }
 
 static bool
@@ -915,19 +996,34 @@ nl_cb_dump_neigh(struct nl_msg *msg, void *arg)
 	return NL_SKIP;
 }
 
+static struct nl_sock *persist_nl_sock = NULL;
+
+static void __attribute__((destructor))
+discover_cleanup(void)
+{
+	if (persist_nl_sock) {
+		nl_socket_free(persist_nl_sock);
+		persist_nl_sock = NULL;
+	}
+}
+
 static void
 discover_host_hints_nl(struct discover_context *dctx)
 {
-	struct nl_sock *sock = NULL;
 	struct nl_msg *msg = NULL;
 	struct nl_cb *cb = NULL;
 	struct ndmsg ndm = { };
+	bool reset_sock = false;
 
-	sock = nl_socket_alloc();
-	if (!sock)
-		goto out;
-	if (nl_connect(sock, NETLINK_ROUTE))
-		goto out;
+	if (!persist_nl_sock) {
+		persist_nl_sock = nl_socket_alloc();
+		if (!persist_nl_sock)
+			goto out;
+		if (nl_connect(persist_nl_sock, NETLINK_ROUTE)) {
+			reset_sock = true;
+			goto out;
+		}
+	}
 	cb = nl_cb_alloc(NL_CB_DEFAULT);
 	if (!cb)
 		goto out;
@@ -941,16 +1037,21 @@ discover_host_hints_nl(struct discover_context *dctx)
 	nl_cb_err(cb, NL_CB_CUSTOM, nl_cb_error, dctx);
 
 	dctx->pending = 1;
-	if (nl_send_auto_complete(sock, msg) < 0)
+	reset_sock = true;
+	if (nl_send_auto_complete(persist_nl_sock, msg) < 0)
 		goto out;
 	while (dctx->pending) {
-		if (nl_recvmsgs(sock, cb) < 0)
+		if (nl_recvmsgs(persist_nl_sock, cb) < 0)
 			break;
 	}
+	if (!dctx->pending)
+		reset_sock = false;
 
 out:
-	if (sock)
-		nl_socket_free(sock);
+	if (reset_sock && persist_nl_sock) {
+		nl_socket_free(persist_nl_sock);
+		persist_nl_sock = NULL;
+	}
 	if (cb)
 		nl_cb_put(cb);
 	if (msg)
