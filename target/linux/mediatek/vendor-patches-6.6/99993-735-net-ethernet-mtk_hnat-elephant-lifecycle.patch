@@ -1,0 +1,940 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mtk_hnat: bind elephant demotion to FOE lifecycle
+
+Tag MIB samples and bind commits with per-slot generations and a PPE table
+epoch. Serialize each bounded demotion or flush batch with a nonblocking
+RTNL/provider transaction, and invalidate ownership before reset/stop clears
+FOE state. Keep MIB access closed until warm initialization resumes PPEs.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+@@ -79,8 +79,16 @@
+ 
+ static DEFINE_MUTEX(hnat_elephant_lock);
+ #define HNAT_ELEPHANT_MAX_ENTRIES	(MAX_PPE_NUM * 32768U)
++#define HNAT_ELEPHANT_BATCH_SIZE	32U
+ static DECLARE_BITMAP(hnat_elephant_demoted_bits, HNAT_ELEPHANT_MAX_ENTRIES);
+-static bool hnat_elephant_stopping;
++static u64 hnat_elephant_demoted_epoch[MAX_PPE_NUM];
++
++struct hnat_elephant_candidate {
++	u32 index;
++	u64 bytes;
++	struct hnat_mib_token token;
++};
++static bool hnat_elephant_stopping = true;
+ static bool hnat_elephant_demote = true;
+ static unsigned long hnat_elephant_bytes = 20UL * 1024UL * 1024UL;
+ static unsigned int hnat_elephant_qid = 1;
+@@ -223,13 +231,53 @@
+ static void hnat_elephant_work_fn(struct work_struct *work);
+ static DECLARE_DELAYED_WORK(hnat_elephant_work, hnat_elephant_work_fn);
+ 
++static void hnat_elephant_forget_ppe(struct mtk_hnat *h, u32 ppe_id)
++{
++	u32 first, nbits;
++
++	if (!h || ppe_id >= CFG_PPE_NUM || ppe_id >= MAX_PPE_NUM)
++		return;
++
++	first = ppe_id * 32768U;
++	nbits = min_t(u32, h->foe_etry_num, 32768U);
++	spin_lock_bh(&h->entry_lock);
++	bitmap_clear(hnat_elephant_demoted_bits, first, nbits);
++	hnat_elephant_demoted_epoch[ppe_id] = 0;
++	spin_unlock_bh(&h->entry_lock);
++}
++
++static bool hnat_elephant_is_demoted(struct mtk_hnat *h, u32 ppe_id,
++				     u32 index, u32 bit)
++{
++	struct hnat_mib_ppe *mib = &h->mib[ppe_id];
++	struct hnat_ct_cursor *cursor = &h->ct_cursor[ppe_id][index];
++	unsigned long flags;
++	bool demoted = false;
++
++	spin_lock_bh(&h->entry_lock);
++	spin_lock_irqsave(&mib->lock, flags);
++	if (test_bit(bit, hnat_elephant_demoted_bits)) {
++		if (!mib->stopping &&
++		    mib->table_epoch == hnat_elephant_demoted_epoch[ppe_id] &&
++		    cursor->demoted_generation == cursor->generation) {
++			demoted = true;
++		} else {
++			clear_bit(bit, hnat_elephant_demoted_bits);
++			cursor->demoted_generation = 0;
++		}
++	}
++	spin_unlock_irqrestore(&mib->lock, flags);
++	spin_unlock_bh(&h->entry_lock);
++
++	return demoted;
++}
++
+ static void hnat_elephant_work_fn(struct work_struct *work)
+ {
+ 	struct mtk_hnat *h = READ_ONCE(hnat_priv);
+ 	unsigned int target_qid, ul_sqm_qid, dl_sqm_qid, interval_ms;
+ 	u64 threshold;
+-	bool changed = false;
+-	u32 ppe_id, i;
++	u32 ppe_id, base;
+ 
+ 	if (!h || READ_ONCE(hnat_elephant_stopping) ||
+ 	    !READ_ONCE(hnat_elephant_demote) ||
+@@ -252,29 +300,38 @@
+ 	for (ppe_id = 0; ppe_id < CFG_PPE_NUM && ppe_id < MAX_PPE_NUM; ppe_id++) {
+ 		u32 max_idx = min_t(u32, h->foe_etry_num, 32768U);
+ 
+-		if (!h->foe_table_cpu[ppe_id])
++		if (!h->foe_table_cpu[ppe_id] || !h->ct_cursor[ppe_id])
+ 			continue;
+ 
+-		for (i = 0; i < max_idx; i++) {
+-			struct hnat_accounting snap = { 0 };
+-			struct foe_entry *entry;
+-			struct hnat_info_blk2 *iblk2;
+-			u8 tops, cdrt, tport;
+-			u32 bit = ppe_id * 32768U + i;
+-
+-			if ((i & 255U) == 0U)
+-				cond_resched();
++		for (base = 0; base < max_idx; base += HNAT_ELEPHANT_BATCH_SIZE) {
++			struct hnat_elephant_candidate candidates[HNAT_ELEPHANT_BATCH_SIZE];
++			struct mtk_eth_hnat_tx tx = { 0 };
++			unsigned int count = 0, j;
++			u32 i;
++			u32 end = min_t(u32, max_idx,
++					      base + HNAT_ELEPHANT_BATCH_SIZE);
++			bool changed = false;
++			int ret;
+ 
+ 			if (READ_ONCE(hnat_elephant_stopping) ||
+ 			    !READ_ONCE(hnat_elephant_demote))
+ 				goto out_resched;
+ 
+-			entry = &h->foe_table_cpu[ppe_id][i];
+-			{
++			for (i = base; i < end; i++) {
++				struct hnat_accounting snap = { 0 };
++				struct hnat_mib_token token;
++				struct foe_entry *entry = &h->foe_table_cpu[ppe_id][i];
+ 				union {
+ 					struct hnat_bind_info_blk bfib1;
+ 					u32 raw;
+ 				} blk1;
++				u32 bit = ppe_id * 32768U + i;
++
++				if (READ_ONCE(hnat_elephant_stopping) ||
++				    !READ_ONCE(hnat_elephant_demote))
++					goto out_resched;
++				if ((i & 255U) == 0U)
++					cond_resched();
+ 
+ 				blk1.raw = READ_ONCE(entry->ipv4_hnapt.info_blk1);
+ 				if (blk1.bfib1.state != BIND) {
+@@ -282,116 +339,241 @@
+ 						clear_bit(bit, hnat_elephant_demoted_bits);
+ 					continue;
+ 				}
++				if (test_bit(bit, hnat_elephant_demoted_bits) &&
++				    hnat_elephant_is_demoted(h, ppe_id, i, bit))
++					continue;
++				if (hnat_get_count_snapshot_token(h, ppe_id, i,
++							  &snap, &token))
++					continue;
++				if (snap.bytes < threshold &&
++				    !test_bit(bit, hnat_elephant_demoted_bits))
++					continue;
++
++				candidates[count].index = i;
++				candidates[count].bytes = snap.bytes;
++				candidates[count].token = token;
++				count++;
+ 			}
+ 
+-			if (test_bit(bit, hnat_elephant_demoted_bits))
++			if (!count)
+ 				continue;
+ 
+-			/* Sample MIB strictly outside entry_lock */
+-			if (hnat_get_count_snapshot(h, ppe_id, i, &snap) != 0)
++			ret = mtk_eth_hnat_try_begin(&tx);
++			if (ret)
+ 				continue;
+-
+-			if (snap.bytes < threshold)
++			if (tx.provider != h->ppe_owner) {
++				mtk_eth_hnat_end(&tx);
+ 				continue;
++			}
++			ret = mtk_eth_can_warm_init_ppes_locked(&tx, BIT(ppe_id));
++			if (ret) {
++				mtk_eth_hnat_end(&tx);
++				continue;
++			}
+ 
+ 			spin_lock_bh(&h->entry_lock);
+ 			if (READ_ONCE(hnat_elephant_stopping) ||
++			    !READ_ONCE(hnat_elephant_demote) ||
+ 			    !h->foe_table_cpu[ppe_id]) {
+ 				spin_unlock_bh(&h->entry_lock);
++				mtk_eth_hnat_end(&tx);
+ 				goto out_resched;
+ 			}
+-			entry = &h->foe_table_cpu[ppe_id][i];
+-			if (!entry_hnat_is_bound(entry) || is_hnat_pre_filled(entry)) {
+-				spin_unlock_bh(&h->entry_lock);
+-				continue;
+-			}
+-			if (!hnat_elephant_foe_fields(entry, &iblk2, &tops, &cdrt, &tport)) {
+-				spin_unlock_bh(&h->entry_lock);
+-				continue;
+-			}
+-			if (!iblk2 || iblk2->mcast || iblk2->winfoi ||
+-			    tops != 0 || cdrt != 0 ||
+-			    (tport != 0 && tport != NR_QDMA_TPORT) ||
+-			    (iblk2->dp != NR_GMAC1_PORT &&
+-			     iblk2->dp != NR_GMAC2_PORT &&
+-			     iblk2->dp != NR_GMAC3_PORT)) {
+-				spin_unlock_bh(&h->entry_lock);
+-				continue;
+-			}
+-			{
+-				u32 cur_qid = iblk2->qid;
+-				unsigned int demote_qid;
+-
+-				if (cur_qid >= 17 && cur_qid <= 30)
+-					demote_qid = ul_sqm_qid;
+-				else if (cur_qid >= 49 && cur_qid <= 62)
+-					demote_qid = dl_sqm_qid;
+-				else if (cur_qid < 14)
+-					demote_qid = target_qid;
+-				else {
+-					spin_unlock_bh(&h->entry_lock);
++
++			for (j = 0; j < count; j++) {
++				struct hnat_elephant_candidate *candidate = &candidates[j];
++				struct hnat_ct_cursor *cursor =
++					&h->ct_cursor[ppe_id][candidate->index];
++				struct hnat_mib_ppe *mib = &h->mib[ppe_id];
++				struct foe_entry *entry =
++					&h->foe_table_cpu[ppe_id][candidate->index];
++				struct hnat_info_blk2 *iblk2;
++				unsigned long flags;
++				u8 tops, cdrt, tport;
++				u32 bit = ppe_id * 32768U + candidate->index;
++				bool token_valid;
++
++				spin_lock_irqsave(&mib->lock, flags);
++				token_valid = !mib->stopping &&
++					       mib->table_epoch == candidate->token.table_epoch &&
++					       cursor->generation == candidate->token.generation;
++				spin_unlock_irqrestore(&mib->lock, flags);
++				if (!token_valid) {
++					if (test_bit(bit, hnat_elephant_demoted_bits) &&
++					    cursor->demoted_generation != cursor->generation) {
++						clear_bit(bit, hnat_elephant_demoted_bits);
++						cursor->demoted_generation = 0;
++					}
+ 					continue;
+ 				}
+-				if (cur_qid == demote_qid) {
+-					spin_unlock_bh(&h->entry_lock);
++
++				if (hnat_elephant_demoted_epoch[ppe_id] !=
++				    candidate->token.table_epoch) {
++					bitmap_clear(hnat_elephant_demoted_bits,
++						     ppe_id * 32768U,
++						     min_t(u32, h->foe_etry_num, 32768U));
++					hnat_elephant_demoted_epoch[ppe_id] =
++						candidate->token.table_epoch;
++				}
++
++				if (test_bit(bit, hnat_elephant_demoted_bits)) {
++					if (cursor->demoted_generation ==
++					    candidate->token.generation)
++						continue;
++					clear_bit(bit, hnat_elephant_demoted_bits);
++					cursor->demoted_generation = 0;
++				}
++
++				if (candidate->bytes < threshold ||
++				    !entry_hnat_is_bound(entry) || is_hnat_pre_filled(entry))
+ 					continue;
++				if (!hnat_elephant_foe_fields(entry, &iblk2, &tops, &cdrt,
++							&tport))
++					continue;
++				if (!iblk2 || iblk2->mcast || iblk2->winfoi ||
++				    tops != 0 || cdrt != 0 ||
++				    (tport != 0 && tport != NR_QDMA_TPORT) ||
++				    (iblk2->dp != NR_GMAC1_PORT &&
++				     iblk2->dp != NR_GMAC2_PORT &&
++				     iblk2->dp != NR_GMAC3_PORT))
++					continue;
++
++				{
++					u32 cur_qid = iblk2->qid;
++					unsigned int demote_qid;
++
++					if (cur_qid >= 17 && cur_qid <= 30)
++						demote_qid = ul_sqm_qid;
++					else if (cur_qid >= 49 && cur_qid <= 62)
++						demote_qid = dl_sqm_qid;
++					else if (cur_qid < 14)
++						demote_qid = target_qid;
++					else
++						continue;
++
++					if (cur_qid == demote_qid)
++						continue;
++					iblk2->qid = demote_qid;
++					iblk2->fqos = 1;
+ 				}
+-				iblk2->qid = demote_qid;
+-				iblk2->fqos = 1;
++
++				hnat_elephant_set_tport_qdma(entry);
++				cursor->demoted_generation = candidate->token.generation;
++				hnat_elephant_demoted_epoch[ppe_id] =
++					candidate->token.table_epoch;
++				__set_bit(bit, hnat_elephant_demoted_bits);
++				hnat_elephant_demoted_cnt++;
++				changed = true;
+ 			}
+-			hnat_elephant_set_tport_qdma(entry);
+-			__set_bit(bit, hnat_elephant_demoted_bits);
+-			hnat_elephant_demoted_cnt++;
+-			changed = true;
+ 			spin_unlock_bh(&h->entry_lock);
++
++			if (changed) {
++				wmb();
++				hnat_cache_clr(ppe_id);
++			}
++			mtk_eth_hnat_end(&tx);
+ 		}
+ 	}
+ 
+ out_resched:
+-	if (changed) {
+-		wmb();
+-		hnat_cache_ebl(1);
+-	}
+-
+ 	if (READ_ONCE(hnat_elephant_demote) && !READ_ONCE(hnat_elephant_stopping))
+ 		schedule_delayed_work(&hnat_elephant_work,
+ 				      msecs_to_jiffies(interval_ms));
+ }
+ 
+-static void hnat_elephant_flush_demoted(void)
++static int hnat_elephant_flush_demoted(void)
+ {
+ 	struct mtk_hnat *h = READ_ONCE(hnat_priv);
+-	bool flushed = false;
+-	u32 bit;
++	u32 ppe_id;
++	int ret = 0;
+ 
+ 	if (!h) {
+ 		bitmap_zero(hnat_elephant_demoted_bits, HNAT_ELEPHANT_MAX_ENTRIES);
+-		return;
+-	}
+-
+-	spin_lock_bh(&h->entry_lock);
+-	for_each_set_bit(bit, hnat_elephant_demoted_bits, HNAT_ELEPHANT_MAX_ENTRIES) {
+-		u32 ppe_id = bit / 32768U;
+-		u32 idx = bit % 32768U;
+-		struct foe_entry *entry;
+-
+-		if (ppe_id >= CFG_PPE_NUM || idx >= h->foe_etry_num ||
+-		    !h->foe_table_cpu[ppe_id])
+-			continue;
+-
+-		entry = &h->foe_table_cpu[ppe_id][idx];
+-		if (entry_hnat_is_bound(entry)) {
+-			__entry_delete(entry);
+-			flushed = true;
+-		}
+-	}
+-	bitmap_zero(hnat_elephant_demoted_bits, HNAT_ELEPHANT_MAX_ENTRIES);
+-	spin_unlock_bh(&h->entry_lock);
+-
+-	if (flushed) {
+-		wmb();
+-		hnat_cache_ebl(1);
+-	}
++		memset(hnat_elephant_demoted_epoch, 0,
++		       sizeof(hnat_elephant_demoted_epoch));
++		return 0;
++	}
++	if (!h->data || !h->data->per_flow_accounting)
++		return 0;
++
++	for (ppe_id = 0; ppe_id < CFG_PPE_NUM && ppe_id < MAX_PPE_NUM; ppe_id++) {
++		u32 max_idx = min_t(u32, h->foe_etry_num, 32768U);
++		u32 base;
++
++		if (!h->foe_table_cpu[ppe_id] || !h->ct_cursor[ppe_id]) {
++			ret = -ENODEV;
++			break;
++		}
++
++		for (base = 0; base < max_idx; base += HNAT_ELEPHANT_BATCH_SIZE) {
++			struct mtk_eth_hnat_tx tx = { 0 };
++			unsigned int i;
++			u32 end = min_t(u32, max_idx,
++					      base + HNAT_ELEPHANT_BATCH_SIZE);
++			bool flushed = false;
++			u64 table_epoch;
++			unsigned long flags;
++
++			if (find_next_bit(hnat_elephant_demoted_bits,
++					  ppe_id * 32768U + end,
++					  ppe_id * 32768U + base) >=
++			    ppe_id * 32768U + end)
++				continue;
++
++			ret = mtk_eth_hnat_try_begin(&tx);
++			if (ret)
++				return ret;
++			if (tx.provider != h->ppe_owner) {
++				mtk_eth_hnat_end(&tx);
++				return -ENODEV;
++			}
++			ret = mtk_eth_can_warm_init_ppes_locked(&tx, BIT(ppe_id));
++			if (ret) {
++				mtk_eth_hnat_end(&tx);
++				return ret;
++			}
++
++			spin_lock_bh(&h->entry_lock);
++			spin_lock_irqsave(&h->mib[ppe_id].lock, flags);
++			table_epoch = h->mib[ppe_id].table_epoch;
++			ret = h->mib[ppe_id].stopping ? -EBUSY : 0;
++			spin_unlock_irqrestore(&h->mib[ppe_id].lock, flags);
++			if (ret) {
++				spin_unlock_bh(&h->entry_lock);
++				mtk_eth_hnat_end(&tx);
++				return ret;
++			}
++
++			for (i = base; i < end; i++) {
++				u32 bit = ppe_id * 32768U + i;
++				struct hnat_ct_cursor *cursor;
++				struct foe_entry *entry;
++
++				if (!test_bit(bit, hnat_elephant_demoted_bits))
++					continue;
++
++				cursor = &h->ct_cursor[ppe_id][i];
++				entry = &h->foe_table_cpu[ppe_id][i];
++				if (hnat_elephant_demoted_epoch[ppe_id] == table_epoch &&
++				    cursor->demoted_generation == cursor->generation &&
++				    entry_hnat_is_bound(entry)) {
++					__entry_delete(entry);
++					flushed = true;
++				}
++				cursor->demoted_generation = 0;
++				clear_bit(bit, hnat_elephant_demoted_bits);
++			}
++			spin_unlock_bh(&h->entry_lock);
++
++			if (flushed) {
++				wmb();
++				hnat_cache_clr(ppe_id);
++			}
++			mtk_eth_hnat_end(&tx);
++		}
++	}
++
++	return ret;
+ }
+ 
+ static int hnat_elephant_demote_set(const char *val, const struct kernel_param *kp)
+@@ -405,12 +587,31 @@
+ 
+ 	mutex_lock(&hnat_elephant_lock);
+ 	prev = READ_ONCE(hnat_elephant_demote);
+-	WRITE_ONCE(hnat_elephant_demote, next);
++	if (prev == next) {
++		mutex_unlock(&hnat_elephant_lock);
++		return 0;
++	}
++	if (READ_ONCE(hnat_elephant_stopping) || !READ_ONCE(hnat_priv)) {
++		WRITE_ONCE(hnat_elephant_demote, next);
++		mutex_unlock(&hnat_elephant_lock);
++		return 0;
++	}
+ 
+ 	if (prev && !next) {
++		WRITE_ONCE(hnat_elephant_demote, false);
+ 		cancel_delayed_work_sync(&hnat_elephant_work);
+-		hnat_elephant_flush_demoted();
+-	} else if (!prev && next) {
++		ret = hnat_elephant_flush_demoted();
++		if (ret) {
++			WRITE_ONCE(hnat_elephant_demote, prev);
++			if (READ_ONCE(hnat_priv) &&
++			    !READ_ONCE(hnat_elephant_stopping))
++				schedule_delayed_work(&hnat_elephant_work,
++						      msecs_to_jiffies(200));
++			mutex_unlock(&hnat_elephant_lock);
++			return ret;
++		}
++	} else {
++		WRITE_ONCE(hnat_elephant_demote, true);
+ 		if (READ_ONCE(hnat_priv) && !READ_ONCE(hnat_elephant_stopping))
+ 			schedule_delayed_work(&hnat_elephant_work,
+ 					      msecs_to_jiffies(200));
+@@ -1973,12 +2174,14 @@
+ 	set_gmac_ppe_fwd(NR_GMAC2_PORT, 0);
+ 	set_gmac_ppe_fwd(NR_GMAC3_PORT, 0);
+ 
+-	/* Quiesce per-flow MIB accounting first */
++	/* Invalidate MIB tokens before stopping the live table. */
++	spin_lock_irqsave(&h->mib[ppe_id].lock, flags);
++	h->mib[ppe_id].table_epoch++;
++	if (h->data->per_flow_accounting)
++		h->mib[ppe_id].stopping = true;
++	spin_unlock_irqrestore(&h->mib[ppe_id].lock, flags);
++
+ 	if (h->data->per_flow_accounting) {
+-		spin_lock_irqsave(&h->mib[ppe_id].lock, flags);
+-		h->mib[ppe_id].stopping = true;
+-		spin_unlock_irqrestore(&h->mib[ppe_id].lock, flags);
+-
+ 		wait_event(h->mib[ppe_id].idle,
+ 			   !READ_ONCE(h->mib[ppe_id].pending.polling));
+ 
+@@ -1987,6 +2190,7 @@
+ 		       sizeof(h->mib[ppe_id].pending));
+ 		spin_unlock_irqrestore(&h->mib[ppe_id].lock, flags);
+ 	}
++	hnat_elephant_forget_ppe(h, ppe_id);
+ 
+ 	/* Disable caching before invalidating FOE entries */
+ 	__hnat_cache_ebl(ppe_id, 0);
+@@ -2330,8 +2534,27 @@
+ 		}
+ 	}
+ 
+-	/* Drain the sampler before clearing the live tables in place. */
++	/* Drain the sampler before invalidating any live table identity. */
+ 	hnat_stop_ppe_occupancy(hnat_priv, false);
++	for (ppe_id = 0; ppe_id < CFG_PPE_NUM; ppe_id++) {
++		unsigned long flags;
++
++		spin_lock_irqsave(&hnat_priv->mib[ppe_id].lock, flags);
++		hnat_priv->mib[ppe_id].table_epoch++;
++		if (hnat_priv->data->per_flow_accounting)
++			hnat_priv->mib[ppe_id].stopping = true;
++		spin_unlock_irqrestore(&hnat_priv->mib[ppe_id].lock, flags);
++	}
++
++	if (hnat_priv->data->per_flow_accounting) {
++		for (ppe_id = 0; ppe_id < CFG_PPE_NUM; ppe_id++)
++			wait_event(hnat_priv->mib[ppe_id].idle,
++				   !READ_ONCE(hnat_priv->mib[ppe_id].pending.polling));
++	}
++
++	for (ppe_id = 0; ppe_id < CFG_PPE_NUM; ppe_id++)
++		hnat_elephant_forget_ppe(hnat_priv, ppe_id);
++
+ 	for (ppe_id = 0; ppe_id < CFG_PPE_NUM; ppe_id++) {
+ 		foe_table_sz =
+ 			hnat_priv->foe_etry_num * sizeof(struct foe_entry);
+@@ -2344,13 +2567,6 @@
+ 
+ 		if (hnat_priv->data->per_flow_accounting) {
+ 			unsigned long flags;
+-
+-			spin_lock_irqsave(&hnat_priv->mib[ppe_id].lock, flags);
+-			hnat_priv->mib[ppe_id].stopping = true;
+-			spin_unlock_irqrestore(&hnat_priv->mib[ppe_id].lock, flags);
+-
+-			wait_event(hnat_priv->mib[ppe_id].idle,
+-				   !READ_ONCE(hnat_priv->mib[ppe_id].pending.polling));
+ 
+ 			spin_lock_irqsave(&hnat_priv->mib[ppe_id].lock, flags);
+ 			memset(&hnat_priv->mib[ppe_id].pending, 0,
+@@ -2368,7 +2584,6 @@
+ 				       foe_mib_tb_sz);
+ 			writel(hnat_priv->foe_mib_dev[ppe_id],
+ 			       hnat_priv->ppe_base[ppe_id] + PPE_MIB_TB_BASE);
+-			hnat_priv->mib[ppe_id].stopping = false;
+ 			spin_unlock_irqrestore(&hnat_priv->mib[ppe_id].lock, flags);
+ 		}
+ 
+@@ -2380,7 +2595,12 @@
+ 			spin_unlock_bh(&hnat_priv->entry_lock);
+ 		}
+ 
+-		hnat_hw_init(ppe_id);
++		ret = hnat_hw_init(ppe_id);
++		if (ret) {
++			register_netevent_notifier(&nf_hnat_netevent_nb);
++			mtk_eth_hnat_end(&tx);
++			return ret;
++		}
+ 	}
+ 
+ 	if (hnat_priv->pmcast)
+@@ -2388,9 +2608,28 @@
+ 
+ 	ret = mtk_eth_resume_ppe_locked(&tx, ppe_mask);
+ 	if (ret) {
++		for (ppe_id = 0; ppe_id < CFG_PPE_NUM; ppe_id++) {
++			unsigned long flags;
++
++			spin_lock_irqsave(&hnat_priv->mib[ppe_id].lock, flags);
++			hnat_priv->mib[ppe_id].table_epoch++;
++			if (hnat_priv->data->per_flow_accounting)
++				hnat_priv->mib[ppe_id].stopping = true;
++			spin_unlock_irqrestore(&hnat_priv->mib[ppe_id].lock, flags);
++		}
+ 		register_netevent_notifier(&nf_hnat_netevent_nb);
+ 		mtk_eth_hnat_end(&tx);
+ 		return ret;
++	}
++
++	if (hnat_priv->data->per_flow_accounting) {
++		for (ppe_id = 0; ppe_id < CFG_PPE_NUM; ppe_id++) {
++			unsigned long flags;
++
++			spin_lock_irqsave(&hnat_priv->mib[ppe_id].lock, flags);
++			hnat_priv->mib[ppe_id].stopping = false;
++			spin_unlock_irqrestore(&hnat_priv->mib[ppe_id].lock, flags);
++		}
+ 	}
+ 
+ 	set_gmac_ppe_fwd(NR_GMAC1_PORT, 1);
+@@ -2455,6 +2694,7 @@
+ 	struct property *prop;
+ 	struct extdev_entry *ext_entry;
+ 	const struct of_device_id *match;
++	bool elephant_lock_held = false;
+ 
+ 	/* Validate before publishing the devm-owned object through hnat_priv. */
+ 	np = pdev->dev.of_node;
+@@ -2477,6 +2717,7 @@
+ 	for (i = 0; i < MAX_PPE_NUM; i++) {
+ 		spin_lock_init(&hnat_priv->mib[i].lock);
+ 		init_waitqueue_head(&hnat_priv->mib[i].idle);
++		hnat_priv->mib[i].table_epoch = 1;
+ 	}
+ 	spin_lock_init(&hnat_priv->cah_lock);
+ 	spin_lock_init(&hnat_priv->entry_lock);
+@@ -2696,15 +2937,23 @@
+ 		rtnl_unlock();
+ 	}
+ 
++	mutex_lock(&hnat_elephant_lock);
++	bitmap_zero(hnat_elephant_demoted_bits, HNAT_ELEPHANT_MAX_ENTRIES);
++	memset(hnat_elephant_demoted_epoch, 0,
++	       sizeof(hnat_elephant_demoted_epoch));
+ 	WRITE_ONCE(hnat_elephant_stopping, false);
+-	bitmap_zero(hnat_elephant_demoted_bits, HNAT_ELEPHANT_MAX_ENTRIES);
+ 	if (READ_ONCE(hnat_elephant_demote))
+ 		schedule_delayed_work(&hnat_elephant_work,
+ 				      msecs_to_jiffies(2000));
++	mutex_unlock(&hnat_elephant_lock);
+ 
+ 	return 0;
+ 
+ err_out:
++	mutex_lock(&hnat_elephant_lock);
++	elephant_lock_held = true;
++	WRITE_ONCE(hnat_elephant_stopping, true);
++	cancel_delayed_work_sync(&hnat_elephant_work);
+ 	if (mtk_eth_hnat_begin_teardown(&tx) == 0) {
+ 		for (i = 0; i < CFG_PPE_NUM; i++)
+ 			hnat_stop_locked(hnat_priv, &tx, i);
+@@ -2714,12 +2963,35 @@
+ 			hnat_stop_locked(hnat_priv, NULL, i);
+ 	}
+ err_out1:
++	if (!elephant_lock_held) {
++		mutex_lock(&hnat_elephant_lock);
++		elephant_lock_held = true;
++		WRITE_ONCE(hnat_elephant_stopping, true);
++		cancel_delayed_work_sync(&hnat_elephant_work);
++	}
+ 	hnat_deinit_debugfs(hnat_priv);
+ 	hnat_release_netdev();
+ err_priv:
++	if (!elephant_lock_held) {
++		mutex_lock(&hnat_elephant_lock);
++		elephant_lock_held = true;
++		WRITE_ONCE(hnat_elephant_stopping, true);
++		cancel_delayed_work_sync(&hnat_elephant_work);
++	}
+ 	hnat_clear_ext_hooks(true);
+ 	hook_toggle = 0;
++	if (hnat_priv) {
++		int ppe_id;
++
++		for (ppe_id = 0; ppe_id < CFG_PPE_NUM; ppe_id++)
++			hnat_elephant_forget_ppe(hnat_priv, ppe_id);
++	}
++	bitmap_zero(hnat_elephant_demoted_bits, HNAT_ELEPHANT_MAX_ENTRIES);
++	memset(hnat_elephant_demoted_epoch, 0,
++	       sizeof(hnat_elephant_demoted_epoch));
+ 	hnat_priv = NULL;
++	if (elephant_lock_held)
++		mutex_unlock(&hnat_elephant_lock);
+ 	return err;
+ }
+ 
+@@ -2737,6 +3009,7 @@
+ 	struct map46 *m, *next;
+ 	int i;
+ 
++	mutex_lock(&hnat_elephant_lock);
+ 	WRITE_ONCE(hnat_elephant_stopping, true);
+ 	cancel_delayed_work_sync(&hnat_elephant_work);
+ 	hnat_stop_ppe_occupancy(hnat_priv, true);
+@@ -2765,6 +3038,11 @@
+ 
+ 	hnat_release_netdev();
+ 	hnat_clear_ext_hooks(true);
++	for (i = 0; i < CFG_PPE_NUM; i++)
++		hnat_elephant_forget_ppe(hnat_priv, i);
++	bitmap_zero(hnat_elephant_demoted_bits, HNAT_ELEPHANT_MAX_ENTRIES);
++	memset(hnat_elephant_demoted_epoch, 0,
++	       sizeof(hnat_elephant_demoted_epoch));
+ 	spin_lock_bh(&hnat_priv->xlat.lock);
+ 	list_for_each_entry_safe(m, next, &hnat_priv->xlat.map_list, list) {
+ 		list_del(&m->list);
+@@ -2772,6 +3050,7 @@
+ 	}
+ 	spin_unlock_bh(&hnat_priv->xlat.lock);
+ 	hnat_priv = NULL;
++	mutex_unlock(&hnat_elephant_lock);
+ 
+ 	return 0;
+ }
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+@@ -939,6 +939,8 @@
+ 	u64 reported_bytes;
+ 	u64 reported_packets;
+ 	u32 generation;
++	/* Elephant ownership tag, protected by entry_lock. */
++	u32 demoted_generation;
+ };
+ 
+ struct hnat_foe_nh_meta {
+@@ -968,6 +970,8 @@
+ 	spinlock_t lock;
+ 	wait_queue_head_t idle;
+ 	struct hnat_mib_pending pending;
++	/* Changes whenever the live FOE/MIB tables are invalidated. */
++	u64 table_epoch;
+ 	bool stopping;
+ };
+ 
+@@ -978,9 +982,15 @@
+ 	int oif;
+ };
+ 
++struct hnat_mib_token {
++	u32 generation;
++	u64 table_epoch;
++};
++
+ struct hnat_mib_bind_guard {
+ 	unsigned long flags;
+ 	bool locked;
++	struct hnat_mib_token token;
+ 	struct hnat_vif_delta vif;
+ };
+ 
+@@ -1668,6 +1678,9 @@
+ 		      struct hnat_accounting *delta);
+ int hnat_get_count_snapshot(struct mtk_hnat *h, u32 ppe_id, u32 index,
+ 			    struct hnat_accounting *snapshot);
++int hnat_get_count_snapshot_token(struct mtk_hnat *h, u32 ppe_id, u32 index,
++				  struct hnat_accounting *snapshot,
++				  struct hnat_mib_token *token);
+ bool hnat_mib_bind_begin(struct mtk_hnat *h, u32 ppe_id, u32 index,
+ 			 struct hnat_mib_bind_guard *guard);
+ void hnat_mib_bind_end(struct mtk_hnat *h, u32 ppe_id,
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
+@@ -1120,8 +1120,10 @@
+ 		*last_packets = hw_packets;
+ }
+ 
+-int hnat_mib_sample_entry(struct mtk_hnat *h, u32 ppe_id, u32 index,
+-			  enum hnat_mib_op op, struct hnat_accounting *out)
++static int __hnat_mib_sample_entry(struct mtk_hnat *h, u32 ppe_id,
++				   u32 index, enum hnat_mib_op op,
++				   struct hnat_accounting *out,
++				   struct hnat_mib_token *token)
+ {
+ 	struct hnat_mib_ppe *mib;
+ 	struct hnat_ct_cursor *cursor;
+@@ -1201,6 +1203,10 @@
+ 	case HNAT_MIB_OP_SNAPSHOT:
+ 		if (out)
+ 			*out = h->acct[ppe_id][index];
++		if (token) {
++			token->generation = h->ct_cursor[ppe_id][index].generation;
++			token->table_epoch = mib->table_epoch;
++		}
+ 		break;
+ 	case HNAT_MIB_OP_CT_DELTA:
+ 		cursor = &h->ct_cursor[ppe_id][index];
+@@ -1226,6 +1232,12 @@
+ 	return 0;
+ }
+ 
++int hnat_mib_sample_entry(struct mtk_hnat *h, u32 ppe_id, u32 index,
++			  enum hnat_mib_op op, struct hnat_accounting *out)
++{
++	return __hnat_mib_sample_entry(h, ppe_id, index, op, out, NULL);
++}
++
+ int read_mib(struct mtk_hnat *h, u32 ppe_id,
+ 	     u32 index, u64 *bytes, u64 *packets)
+ {
+@@ -1281,6 +1293,17 @@
+ }
+ EXPORT_SYMBOL(hnat_get_count_snapshot);
+ 
++int hnat_get_count_snapshot_token(struct mtk_hnat *h, u32 ppe_id, u32 index,
++				  struct hnat_accounting *snapshot,
++				  struct hnat_mib_token *token)
++{
++	if (!snapshot || !token)
++		return -EINVAL;
++
++	return __hnat_mib_sample_entry(h, ppe_id, index,
++				       HNAT_MIB_OP_SNAPSHOT, snapshot, token);
++}
++
+ bool hnat_mib_bind_begin(struct mtk_hnat *h, u32 ppe_id, u32 index,
+ 			 struct hnat_mib_bind_guard *guard)
+ {
+@@ -1293,6 +1316,7 @@
+ 
+ 	guard->locked = false;
+ 	guard->flags = 0;
++	memset(&guard->token, 0, sizeof(guard->token));
+ 	memset(&guard->vif, 0, sizeof(guard->vif));
+ 
+ 	if (!h || ppe_id >= CFG_PPE_NUM || index >= h->foe_etry_num)
+@@ -1318,9 +1342,12 @@
+ 
+ 	cursor = &h->ct_cursor[ppe_id][index];
+ 	cursor->generation++;
++	cursor->demoted_generation = 0;
+ 	cursor->reported_bytes = 0;
+ 	cursor->reported_packets = 0;
+ 	memset(&h->acct[ppe_id][index], 0, sizeof(h->acct[ppe_id][index]));
++	guard->token.generation = cursor->generation;
++	guard->token.table_epoch = mib->table_epoch;
+ 
+ 	guard->flags = flags;
+ 	guard->locked = true;
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -6438,7 +6438,8 @@
+ 
+ static int
+ mtk_eth_hnat_begin_rtnl(struct mtk_eth_hnat_tx *tx,
+-			bool allow_reset, bool owns_rtnl)
++			bool allow_reset, bool owns_rtnl,
++			bool try_provider_lock)
+ {
+ 	struct mtk_eth *eth;
+ 	struct mtk_ppe_registry *r;
+@@ -6450,7 +6451,12 @@
+ 		return -EINVAL;
+ 
+ 	memset(tx, 0, sizeof(*tx));
+-	mutex_lock(&mtk_hnat_provider_lock);
++	if (try_provider_lock) {
++		if (!mutex_trylock(&mtk_hnat_provider_lock))
++			return -EBUSY;
++	} else {
++		mutex_lock(&mtk_hnat_provider_lock);
++	}
+ 
+ 	eth = rcu_dereference_protected(
+ 		g_eth, lockdep_is_held(&mtk_hnat_provider_lock));
+@@ -6494,13 +6500,32 @@
+ 		return -EINVAL;
+ 
+ 	rtnl_lock();
+-	err = mtk_eth_hnat_begin_rtnl(tx, false, true);
++	err = mtk_eth_hnat_begin_rtnl(tx, false, true, false);
+ 	if (err)
+ 		rtnl_unlock();
+ 
+ 	return err;
+ }
+ EXPORT_SYMBOL(mtk_eth_hnat_begin);
++
++int mtk_eth_hnat_try_begin(struct mtk_eth_hnat_tx *tx)
++{
++	int err;
++
++	if (!tx)
++		return -EINVAL;
++
++	memset(tx, 0, sizeof(*tx));
++	if (!rtnl_trylock())
++		return -EBUSY;
++
++	err = mtk_eth_hnat_begin_rtnl(tx, false, true, true);
++	if (err)
++		rtnl_unlock();
++
++	return err;
++}
++EXPORT_SYMBOL(mtk_eth_hnat_try_begin);
+ 
+ int mtk_eth_hnat_begin_teardown(struct mtk_eth_hnat_tx *tx)
+ {
+@@ -6527,7 +6552,7 @@
+ 			continue;
+ 		}
+ 
+-		err = mtk_eth_hnat_begin_rtnl(tx, false, true);
++		err = mtk_eth_hnat_begin_rtnl(tx, false, true, false);
+ 		if (err != -EBUSY) {
+ 			if (err)
+ 				rtnl_unlock();
+@@ -6577,7 +6602,7 @@
+ 	if (!rtnl_trylock())
+ 		return -EBUSY;
+ 	{
+-		int err = mtk_eth_hnat_begin_rtnl(tx, false, true);
++		int err = mtk_eth_hnat_begin_rtnl(tx, false, true, false);
+ 
+ 		if (err)
+ 			rtnl_unlock();
+@@ -6592,7 +6617,7 @@
+ 	if (!rtnl_is_locked())
+ 		return -EPERM;
+ 
+-	return mtk_eth_hnat_begin_rtnl(tx, true, false);
++	return mtk_eth_hnat_begin_rtnl(tx, true, false, false);
+ }
+ EXPORT_SYMBOL(mtk_eth_hnat_begin_reset);
+ 
+--- a/drivers/net/ethernet/mediatek/mtk_eth_reset.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_reset.h
+@@ -78,6 +78,8 @@
+ int mtk_eth_hnat_get_supplier(struct device **out);
+ 
+ int mtk_eth_hnat_begin(struct mtk_eth_hnat_tx *tx);
++/* Nonblocking RTNL/provider transaction; success pairs with end(). */
++int mtk_eth_hnat_try_begin(struct mtk_eth_hnat_tx *tx);
+ int mtk_eth_hnat_begin_teardown(struct mtk_eth_hnat_tx *tx);
+ int mtk_eth_hnat_begin_reset(struct mtk_eth_hnat_tx *tx);
+ void mtk_eth_hnat_end(struct mtk_eth_hnat_tx *tx);

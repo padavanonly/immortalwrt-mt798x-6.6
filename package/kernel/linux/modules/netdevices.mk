@@ -2108,6 +2108,12 @@ $(eval $(call KernelPackage,amazon-ena))
 define KernelPackage/mediatek_hnat
   SUBMENU:=$(NETWORK_DEVICES_MENU)
   TITLE:=Mediatek HNAT module
+  MODPARAMS.mtkhnat:=$(if $(and \
+	$(filter y,$(CONFIG_TARGET_mediatek_filogic_hwifi_a73)),\
+	$(filter y,$(CONFIG_PACKAGE_kmod-npu-autoload)),\
+	$(filter y,$(CONFIG_PACKAGE_kmod-npu-nf_hnat-autoload)),\
+	$(filter y,$(CONFIG_PACKAGE_npu-rebb-mod-fw))\
+  ),hnat_npu_ack_prio=1)
   AUTOLOAD:=$(call AutoLoad,20,mtkhnat)
   DEPENDS:=@(TARGET_mediatek_filogic_mtwifi||TARGET_mediatek_filogic_hwifi||TARGET_mediatek_filogic_hwifi_a73) +kmod-nf-conntrack +wireless-tools +@KERNEL_WIRELESS_EXT
   KCONFIG:= \

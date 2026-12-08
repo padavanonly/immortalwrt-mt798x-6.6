@@ -1,0 +1,1423 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk_hnat: bound NPU ACK steering lifecycle
+
+Make NPU ACK steering opt-in and account quota only after a successful,
+serialized FOE bind begins. Track only ACK-steered slots with generation and
+PPE epoch tokens, and use bounded reaping and targeted cleanup for live disable.
+Serialize firmware state changes with provider lifecycle and drain callbacks and
+work before freeing tracking state.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -36,8 +36,11 @@
+ #include <asm/unaligned.h>
+ #include <linux/jhash.h>
+ #include <linux/atomic.h>
++#include <linux/list.h>
++#include <linux/limits.h>
+ #include <linux/module.h>
+ #include <linux/phy.h>
++#include <linux/slab.h>
+ 
+ #include "nf_hnat_mtk.h"
+ #include "hnat.h"
+@@ -4495,12 +4498,20 @@
+ static unsigned int hnat_npu_ack_qid = 13;
+ static unsigned int hnat_npu_ack_max_flows = 64;
+ static DEFINE_MUTEX(hnat_npu_ack_lock);
++static DEFINE_MUTEX(hnat_npu_ack_config_lock);
+ static bool hnat_npu_ack_synced;
++static bool hnat_npu_ack_hooks_active;
++static bool hnat_npu_ack_purge_pending;
+ static unsigned long hnat_npu_ack_next_try;
+-static unsigned long hnat_npu_ack_cnt_ts;
+-static u32 hnat_npu_ack_cached_cnt;
+ static unsigned int hnat_npu_ack_sqm_qid = 16;
+ static u32 hnat_npu_ack_synced_qid;
++#define HNAT_NPU_ACK_RETRY_MS	100U
++
++static void hnat_npu_ack_sync_work_fn(struct work_struct *work);
++static DECLARE_WORK(hnat_npu_ack_sync_work, hnat_npu_ack_sync_work_fn);
++static void hnat_npu_ack_sync_retry_fn(struct work_struct *work);
++static DECLARE_DELAYED_WORK(hnat_npu_ack_sync_retry_work,
++			    hnat_npu_ack_sync_retry_fn);
+ 
+ extern int mtk_npu_mod_sync_flag(u32 flag_bit, u32 param_val, bool enable);
+ 
+@@ -4520,26 +4531,43 @@
+ 	return qid;
+ }
+ 
+-static int hnat_npu_ack_sync_now(bool enable)
++static int hnat_npu_ack_sync_flag(u32 qid, bool enable)
+ {
+ 	int (*fn)(u32 flag_bit, u32 param_val, bool enable);
+-	u32 qid;
+ 	int ret;
+ 
+-	mutex_lock(&hnat_npu_ack_lock);
+ 	fn = symbol_get(mtk_npu_mod_sync_flag);
+-	if (!fn) {
+-		WRITE_ONCE(hnat_npu_ack_synced, false);
+-		mutex_unlock(&hnat_npu_ack_lock);
++	if (!fn)
+ 		return -ENOENT;
+-	}
+ 
+-	qid = hnat_npu_ack_effective_qid();
+ 	ret = fn(BIT(0), qid, enable);
+ 	symbol_put(mtk_npu_mod_sync_flag);
+-	if (enable && ret == 0) {
++	return ret;
++}
++
++static bool hnat_npu_ack_sync_retryable(int ret)
++{
++	return ret == -EBUSY || ret == -EAGAIN || ret == -ETIMEDOUT;
++}
++
++static int hnat_npu_ack_sync_tx(struct mtk_eth_hnat_tx *tx)
++{
++	bool enable;
++	u32 qid;
++	int ret;
++
++	if (!tx || !tx->locked)
++		return -EINVAL;
++
++	mutex_lock(&hnat_npu_ack_lock);
++	qid = hnat_npu_ack_effective_qid();
++	enable = READ_ONCE(hnat_npu_ack_prio) &&
++		 READ_ONCE(hnat_npu_ack_hooks_active) &&
++		 !READ_ONCE(hnat_npu_ack_purge_pending);
++	ret = hnat_npu_ack_sync_flag(qid, enable);
++	if (enable && !ret) {
+ 		WRITE_ONCE(hnat_npu_ack_synced_qid, qid);
+-		WRITE_ONCE(hnat_npu_ack_synced, true);
++		smp_store_release(&hnat_npu_ack_synced, true);
+ 	} else {
+ 		WRITE_ONCE(hnat_npu_ack_synced, false);
+ 	}
+@@ -4547,15 +4575,43 @@
+ 	return ret;
+ }
+ 
+-static void hnat_npu_ack_sync_work_fn(struct work_struct *work)
+-{
+-	hnat_npu_ack_sync_now(READ_ONCE(hnat_npu_ack_prio));
+-}
+-static DECLARE_WORK(hnat_npu_ack_sync_work, hnat_npu_ack_sync_work_fn);
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++#define HNAT_NPU_ACK_INVALID_SLOT	(~0U)
++#define HNAT_NPU_ACK_REAP_BATCH		256U
++#define HNAT_NPU_ACK_PURGE_BATCH	128U
++#define HNAT_NPU_ACK_REAP_DELAY_MS	1U
++#define HNAT_NPU_ACK_REAP_PERIOD_MS	1000U
++
++struct hnat_npu_ack_track {
++	struct list_head list;
++	struct hnat_mib_token token;
++	u32 ppe_id;
++	u32 index;
++};
++
++static struct hnat_npu_ack_track *hnat_npu_ack_tracks;
++static u32 *hnat_npu_ack_track_by_foe;
++static u32 *hnat_npu_ack_free_slots;
++static bool hnat_npu_ack_tracker_ready;
++static u32 hnat_npu_ack_track_capacity;
++static u32 hnat_npu_ack_track_free_count;
++static u32 hnat_npu_ack_track_count;
++static u32 hnat_npu_ack_track_ppe_count[MAX_PPE_NUM];
++static u32 hnat_npu_ack_purge_ppe;
++static u32 hnat_npu_ack_reap_ppe;
++static u32 hnat_npu_ack_reap_left;
++static u64 hnat_npu_ack_seen_epoch[MAX_PPE_NUM];
++static bool hnat_npu_ack_seen_epoch_valid[MAX_PPE_NUM];
++static struct list_head hnat_npu_ack_active[MAX_PPE_NUM];
++static struct list_head *hnat_npu_ack_reap_cursor[MAX_PPE_NUM];
++static void hnat_npu_ack_reap_work_fn(struct work_struct *work);
++static DECLARE_WORK(hnat_npu_ack_reap_work, hnat_npu_ack_reap_work_fn);
++static void hnat_npu_ack_reap_retry_fn(struct work_struct *work);
++static DECLARE_DELAYED_WORK(hnat_npu_ack_reap_retry_work,
++			    hnat_npu_ack_reap_retry_fn);
+ 
+ static u8 hnat_npu_ack_get_tops_entry(const struct foe_entry *entry)
+ {
+-#if defined(CONFIG_MEDIATEK_NETSYS_V3)
+ 	switch (entry->bfib1.pkt_type) {
+ 	case IPV4_HNAPT:
+ 	case IPV4_HNAT:
+@@ -4577,65 +4633,769 @@
+ 	default:
+ 		return 0;
+ 	}
+-#else
++}
++
++static void hnat_npu_ack_tracker_free(void)
++{
++	u32 ppe_id;
++
++	WRITE_ONCE(hnat_npu_ack_tracker_ready, false);
++	kvfree(hnat_npu_ack_tracks);
++	kvfree(hnat_npu_ack_track_by_foe);
++	kvfree(hnat_npu_ack_free_slots);
++	hnat_npu_ack_tracks = NULL;
++	hnat_npu_ack_track_by_foe = NULL;
++	hnat_npu_ack_free_slots = NULL;
++	hnat_npu_ack_track_capacity = 0;
++	hnat_npu_ack_track_free_count = 0;
++	hnat_npu_ack_track_count = 0;
++	hnat_npu_ack_purge_ppe = 0;
++	hnat_npu_ack_reap_ppe = 0;
++	hnat_npu_ack_reap_left = 0;
++	memset(hnat_npu_ack_track_ppe_count, 0,
++	       sizeof(hnat_npu_ack_track_ppe_count));
++	memset(hnat_npu_ack_seen_epoch, 0, sizeof(hnat_npu_ack_seen_epoch));
++	memset(hnat_npu_ack_seen_epoch_valid, 0,
++	       sizeof(hnat_npu_ack_seen_epoch_valid));
++	for (ppe_id = 0; ppe_id < MAX_PPE_NUM; ppe_id++) {
++		INIT_LIST_HEAD(&hnat_npu_ack_active[ppe_id]);
++		hnat_npu_ack_reap_cursor[ppe_id] =
++			&hnat_npu_ack_active[ppe_id];
++	}
++}
++
++static int hnat_npu_ack_tracker_alloc(struct mtk_hnat *h)
++{
++	u64 total;
++	u32 i, ppe_id;
++
++	if (!h)
++		return -ENODEV;
++	if (smp_load_acquire(&hnat_npu_ack_tracker_ready))
++		return 0;
++
++	total = (u64)h->foe_etry_num * h->ppe_num;
++	if (!total || total > U32_MAX)
++		return -EOVERFLOW;
++
++	hnat_npu_ack_tracks = kvcalloc((u32)total,
++				       sizeof(*hnat_npu_ack_tracks), GFP_KERNEL);
++	hnat_npu_ack_track_by_foe = kvcalloc((u32)total,
++					     sizeof(*hnat_npu_ack_track_by_foe),
++					     GFP_KERNEL);
++	hnat_npu_ack_free_slots = kvcalloc((u32)total,
++					   sizeof(*hnat_npu_ack_free_slots),
++					   GFP_KERNEL);
++	if (!hnat_npu_ack_tracks || !hnat_npu_ack_track_by_foe ||
++	    !hnat_npu_ack_free_slots) {
++		hnat_npu_ack_tracker_free();
++		return -ENOMEM;
++	}
++
++	hnat_npu_ack_track_capacity = (u32)total;
++	hnat_npu_ack_track_free_count = (u32)total;
++	for (i = 0; i < hnat_npu_ack_track_capacity; i++) {
++		INIT_LIST_HEAD(&hnat_npu_ack_tracks[i].list);
++		hnat_npu_ack_free_slots[i] =
++			hnat_npu_ack_track_capacity - i - 1;
++	}
++	for (ppe_id = 0; ppe_id < MAX_PPE_NUM; ppe_id++) {
++		INIT_LIST_HEAD(&hnat_npu_ack_active[ppe_id]);
++		hnat_npu_ack_reap_cursor[ppe_id] =
++			&hnat_npu_ack_active[ppe_id];
++	}
++	smp_store_release(&hnat_npu_ack_tracker_ready, true);
++
+ 	return 0;
+-#endif
+ }
+ 
+-static void hnat_npu_ack_flush_entries(void)
++static u32 hnat_npu_ack_foe_key(const struct mtk_hnat *h,
++				u32 ppe_id, u32 index)
+ {
+-	struct mtk_hnat *h = READ_ONCE(hnat_priv);
+-	bool flushed = false;
+-	u32 ppe_id, i;
++	return ppe_id * h->foe_etry_num + index;
++}
++
++static void hnat_npu_ack_track_remove_locked(struct mtk_hnat *h, u32 slot)
++{
++	struct hnat_npu_ack_track *track;
++	struct list_head *next;
++	u32 key;
++
++	if (!smp_load_acquire(&hnat_npu_ack_tracker_ready) ||
++	    slot >= hnat_npu_ack_track_capacity)
++		return;
++
++	track = &hnat_npu_ack_tracks[slot];
++	if (list_empty(&track->list))
++		return;
++
++	key = hnat_npu_ack_foe_key(h, track->ppe_id, track->index);
++	if (key < hnat_npu_ack_track_capacity &&
++	    hnat_npu_ack_track_by_foe[key] == slot + 1)
++		hnat_npu_ack_track_by_foe[key] = 0;
++
++	next = track->list.next;
++	if (next == &hnat_npu_ack_active[track->ppe_id])
++		next = next->next;
++	if (next == &track->list)
++		next = &hnat_npu_ack_active[track->ppe_id];
++	if (hnat_npu_ack_reap_cursor[track->ppe_id] == &track->list)
++		hnat_npu_ack_reap_cursor[track->ppe_id] = next;
++	list_del_init(&track->list);
++	if (hnat_npu_ack_reap_cursor[track->ppe_id] ==
++	    &hnat_npu_ack_active[track->ppe_id])
++		hnat_npu_ack_reap_cursor[track->ppe_id] =
++			hnat_npu_ack_active[track->ppe_id].next;
++	if (hnat_npu_ack_track_ppe_count[track->ppe_id])
++		hnat_npu_ack_track_ppe_count[track->ppe_id]--;
++	if (hnat_npu_ack_track_count)
++		hnat_npu_ack_track_count--;
++	hnat_npu_ack_free_slots[hnat_npu_ack_track_free_count++] = slot;
++}
++
++static void hnat_npu_ack_track_forget_slot_locked(struct mtk_hnat *h,
++						  u32 ppe_id, u32 index)
++{
++	u32 key, slot;
++
++	if (!smp_load_acquire(&hnat_npu_ack_tracker_ready) ||
++	    ppe_id >= h->ppe_num || index >= h->foe_etry_num ||
++	    !hnat_npu_ack_track_by_foe)
++		return;
++
++	key = hnat_npu_ack_foe_key(h, ppe_id, index);
++	if (key >= hnat_npu_ack_track_capacity)
++		return;
++
++	slot = hnat_npu_ack_track_by_foe[key];
++	if (slot)
++		hnat_npu_ack_track_remove_locked(h, slot - 1);
++}
++
++static bool hnat_npu_ack_epoch_ready(u32 ppe_id, u64 table_epoch)
++{
++	u64 seen;
++	bool seen_valid;
++
++	if (ppe_id >= MAX_PPE_NUM)
++		return false;
++
++	seen = READ_ONCE(hnat_npu_ack_seen_epoch[ppe_id]);
++	seen_valid = READ_ONCE(hnat_npu_ack_seen_epoch_valid[ppe_id]);
++	if (!seen_valid) {
++		WRITE_ONCE(hnat_npu_ack_seen_epoch[ppe_id], table_epoch);
++		WRITE_ONCE(hnat_npu_ack_seen_epoch_valid[ppe_id], true);
++		WRITE_ONCE(hnat_npu_ack_synced, false);
++		WRITE_ONCE(hnat_npu_ack_next_try, 0);
++		schedule_work(&hnat_npu_ack_sync_work);
++		return false;
++	}
++	if (seen != table_epoch) {
++		WRITE_ONCE(hnat_npu_ack_seen_epoch[ppe_id], table_epoch);
++		WRITE_ONCE(hnat_npu_ack_seen_epoch_valid[ppe_id], true);
++		WRITE_ONCE(hnat_npu_ack_synced, false);
++		WRITE_ONCE(hnat_npu_ack_next_try, 0);
++		schedule_work(&hnat_npu_ack_sync_work);
++		return false;
++	}
++
++	return true;
++}
++
++static void hnat_npu_ack_seed_epoch(struct mtk_hnat *h)
++{
++	u32 ppe_id;
+ 
+ 	if (!h)
+ 		return;
+ 
++	for (ppe_id = 0; ppe_id < h->ppe_num; ppe_id++) {
++		unsigned long flags;
++
++		spin_lock_irqsave(&h->mib[ppe_id].lock, flags);
++		WRITE_ONCE(hnat_npu_ack_seen_epoch[ppe_id],
++			   h->mib[ppe_id].table_epoch);
++		WRITE_ONCE(hnat_npu_ack_seen_epoch_valid[ppe_id], true);
++		spin_unlock_irqrestore(&h->mib[ppe_id].lock, flags);
++	}
++}
++
++static bool hnat_npu_ack_qid_eligible(u32 cur_qid, u32 desired_qid)
++{
++	if (cur_qid == 14U || cur_qid == 15U || cur_qid > 63U ||
++	    cur_qid == desired_qid)
++		return false;
++	if (READ_ONCE(sqm_toggle))
++		return cur_qid < 14U || (cur_qid >= 17U && cur_qid <= 31U);
++	return cur_qid < 14U;
++}
++
++static bool hnat_npu_ack_want_steer(struct sk_buff *skb,
++				    struct foe_entry *entry,
++				    const struct net_device *dev,
++				    bool whnat)
++{
++	u32 desired_qid;
++
++	if (!READ_ONCE(hnat_npu_ack_prio) ||
++	    !READ_ONCE(hnat_npu_ack_hooks_active) ||
++	    READ_ONCE(hnat_npu_ack_purge_pending) || !dev || !IS_WAN(dev) ||
++	    IS_EXT(dev) || whnat || entry->bfib1.udp)
++		return false;
++
++	desired_qid = hnat_npu_ack_effective_qid();
++	if (!smp_load_acquire(&hnat_npu_ack_synced) ||
++	    READ_ONCE(hnat_npu_ack_synced_qid) != desired_qid) {
++		unsigned long next_try = READ_ONCE(hnat_npu_ack_next_try);
++
++		if (!next_try || time_after(jiffies, next_try)) {
++			WRITE_ONCE(hnat_npu_ack_next_try, jiffies + 2 * HZ);
++			schedule_work(&hnat_npu_ack_sync_work);
++		}
++		return false;
++	}
++
++	switch (entry->bfib1.pkt_type) {
++	case IPV4_HNAPT:
++	case IPV4_HNAT:
++		return !entry->ipv4_hnapt.tops_entry &&
++		       !entry->ipv4_hnapt.cdrt_id &&
++		       (!entry->ipv4_hnapt.tport_id ||
++			entry->ipv4_hnapt.tport_id == NR_QDMA_TPORT) &&
++		       !entry->ipv4_hnapt.iblk2.mcast &&
++		       !entry->ipv4_hnapt.iblk2.winfoi &&
++		       hnat_npu_ack_qid_eligible(entry->ipv4_hnapt.iblk2.qid,
++						 desired_qid);
++	case IPV6_5T_ROUTE:
++		return !entry->ipv6_5t_route.tops_entry &&
++		       !entry->ipv6_5t_route.cdrt_id &&
++		       (!entry->ipv6_5t_route.tport_id ||
++			entry->ipv6_5t_route.tport_id == NR_QDMA_TPORT) &&
++		       !entry->ipv6_5t_route.iblk2.mcast &&
++		       !entry->ipv6_5t_route.iblk2.winfoi &&
++		       hnat_npu_ack_qid_eligible(entry->ipv6_5t_route.iblk2.qid,
++						 desired_qid);
++	case IPV6_HNAPT:
++	case IPV6_HNAT:
++		return !entry->ipv6_hnapt.tops_entry &&
++		       !entry->ipv6_hnapt.cdrt_id &&
++		       (!entry->ipv6_hnapt.tport_id ||
++			entry->ipv6_hnapt.tport_id == NR_QDMA_TPORT) &&
++		       !entry->ipv6_hnapt.iblk2.mcast &&
++		       !entry->ipv6_hnapt.iblk2.winfoi &&
++		       hnat_npu_ack_qid_eligible(entry->ipv6_hnapt.iblk2.qid,
++						 desired_qid);
++	default:
++		return false;
++	}
++}
++
++static void hnat_npu_ack_apply_entry(struct foe_entry *entry)
++{
++	switch (entry->bfib1.pkt_type) {
++	case IPV4_HNAPT:
++	case IPV4_HNAT:
++		entry->ipv4_hnapt.tops_entry = 26;
++		entry->ipv4_hnapt.tport_id = NR_TDMA_QDMA_TPORT;
++		entry->ipv4_hnapt.iblk2.fqos = 1;
++		break;
++	case IPV6_5T_ROUTE:
++		entry->ipv6_5t_route.tops_entry = 26;
++		entry->ipv6_5t_route.tport_id = NR_TDMA_QDMA_TPORT;
++		entry->ipv6_5t_route.iblk2.fqos = 1;
++		break;
++	case IPV6_HNAPT:
++	case IPV6_HNAT:
++		entry->ipv6_hnapt.tops_entry = 26;
++		entry->ipv6_hnapt.tport_id = NR_TDMA_QDMA_TPORT;
++		entry->ipv6_hnapt.iblk2.fqos = 1;
++		break;
++	}
++}
++
++static u32 hnat_npu_ack_prepare_bind_locked(struct sk_buff *skb,
++					    struct mtk_hnat *h,
++					    struct foe_entry *entry,
++					    const struct net_device *dev,
++					    bool whnat, u32 ppe_id,
++					    u32 index,
++					    const struct hnat_mib_bind_guard *guard)
++{
++	u32 max_flows, slot;
++
++	if (!READ_ONCE(hnat_npu_ack_hooks_active) || !guard->locked ||
++	    !smp_load_acquire(&hnat_npu_ack_tracker_ready) ||
++	    ppe_id >= h->ppe_num || index >= h->foe_etry_num)
++		return HNAT_NPU_ACK_INVALID_SLOT;
++	if (!READ_ONCE(hnat_npu_ack_prio))
++		return HNAT_NPU_ACK_INVALID_SLOT;
++
++	/* A successful bind_begin advanced this FOE slot's generation. */
++	hnat_npu_ack_track_forget_slot_locked(h, ppe_id, index);
++	if (!hnat_npu_ack_epoch_ready(ppe_id, guard->token.table_epoch) ||
++	    !guard->token.generation ||
++	    !hnat_npu_ack_want_steer(skb, entry, dev, whnat))
++		return HNAT_NPU_ACK_INVALID_SLOT;
++
++	max_flows = READ_ONCE(hnat_npu_ack_max_flows);
++	if (!max_flows || hnat_npu_ack_track_count >= max_flows ||
++	    !hnat_npu_ack_track_free_count)
++		return HNAT_NPU_ACK_INVALID_SLOT;
++
++	slot = hnat_npu_ack_free_slots[--hnat_npu_ack_track_free_count];
++	hnat_npu_ack_apply_entry(entry);
++	return slot;
++}
++
++static void hnat_npu_ack_record_bind_locked(struct mtk_hnat *h,
++					    u32 ppe_id, u32 index,
++					    u32 slot,
++					    const struct hnat_mib_bind_guard *guard)
++{
++	struct hnat_npu_ack_track *track;
++	u32 key;
++
++	if (!smp_load_acquire(&hnat_npu_ack_tracker_ready) ||
++	    slot == HNAT_NPU_ACK_INVALID_SLOT ||
++	    slot >= hnat_npu_ack_track_capacity ||
++	    ppe_id >= h->ppe_num || index >= h->foe_etry_num)
++		return;
++
++	track = &hnat_npu_ack_tracks[slot];
++	track->ppe_id = ppe_id;
++	track->index = index;
++	track->token = guard->token;
++	list_add_tail(&track->list, &hnat_npu_ack_active[ppe_id]);
++	key = hnat_npu_ack_foe_key(h, ppe_id, index);
++	hnat_npu_ack_track_by_foe[key] = slot + 1;
++	hnat_npu_ack_track_ppe_count[ppe_id]++;
++	hnat_npu_ack_track_count++;
++	schedule_work(&hnat_npu_ack_reap_work);
++}
++
++enum hnat_npu_ack_token_state {
++	HNAT_NPU_ACK_TOKEN_MATCH,
++	HNAT_NPU_ACK_TOKEN_EPOCH_STALE,
++	HNAT_NPU_ACK_TOKEN_SLOT_STALE,
++	HNAT_NPU_ACK_TOKEN_UNAVAILABLE,
++};
++
++static enum hnat_npu_ack_token_state
++hnat_npu_ack_track_token_state(struct mtk_hnat *h,
++			       const struct hnat_npu_ack_track *track)
++{
++	unsigned long flags;
++	enum hnat_npu_ack_token_state state =
++		HNAT_NPU_ACK_TOKEN_UNAVAILABLE;
++	u32 ppe_id = track->ppe_id;
++
++	if (ppe_id >= h->ppe_num || track->index >= h->foe_etry_num ||
++	    !h->ct_cursor[ppe_id])
++		return HNAT_NPU_ACK_TOKEN_UNAVAILABLE;
++
++	spin_lock_irqsave(&h->mib[ppe_id].lock, flags);
++	if (h->mib[ppe_id].stopping)
++		state = HNAT_NPU_ACK_TOKEN_UNAVAILABLE;
++	else if (h->mib[ppe_id].table_epoch != track->token.table_epoch)
++		state = HNAT_NPU_ACK_TOKEN_EPOCH_STALE;
++	else if (h->ct_cursor[ppe_id][track->index].generation !=
++		 track->token.generation)
++		state = HNAT_NPU_ACK_TOKEN_SLOT_STALE;
++	else
++		state = HNAT_NPU_ACK_TOKEN_MATCH;
++	spin_unlock_irqrestore(&h->mib[ppe_id].lock, flags);
++	return state;
++}
++
++static u32 hnat_npu_ack_active_ppe_mask(struct mtk_hnat *h,
++				       struct mtk_eth_hnat_tx *tx)
++{
++	u32 mask = 0;
++	u32 ppe_id;
++
++	if (!tx || !tx->locked || tx->provider != h->ppe_owner)
++		return 0;
++
++	for (ppe_id = 0; ppe_id < h->ppe_num; ppe_id++)
++		if (!mtk_eth_can_warm_init_ppes_locked(tx, BIT(ppe_id)))
++			mask |= BIT(ppe_id);
++
++	return mask;
++}
++
++static bool hnat_npu_ack_reap_one_locked(struct mtk_hnat *h, u32 ppe_id,
++					 u32 active_mask, bool *unavailable)
++{
++	struct list_head *head, *node, *next;
++	struct hnat_npu_ack_track *track;
++	struct foe_entry *entry = NULL;
++	enum hnat_npu_ack_token_state token_state;
++	u32 slot;
++	bool stale;
++
++	if (ppe_id >= h->ppe_num || !hnat_npu_ack_track_ppe_count[ppe_id])
++		return false;
++
++	head = &hnat_npu_ack_active[ppe_id];
++	node = hnat_npu_ack_reap_cursor[ppe_id];
++	if (node == head || !node)
++		node = head->next;
++	if (node == head)
++		return false;
++	next = node->next;
++	if (next == head)
++		next = head->next;
++	track = list_entry(node, struct hnat_npu_ack_track, list);
++	slot = track - hnat_npu_ack_tracks;
++	hnat_npu_ack_reap_cursor[ppe_id] = next;
++
++	if (!(active_mask & BIT(ppe_id))) {
++		*unavailable = true;
++		return true;
++	}
++	if (!h->foe_table_cpu[ppe_id]) {
++		*unavailable = true;
++		return true;
++	}
++
++	token_state = hnat_npu_ack_track_token_state(h, track);
++	if (token_state == HNAT_NPU_ACK_TOKEN_UNAVAILABLE) {
++		*unavailable = true;
++		return true;
++	}
++	if (token_state == HNAT_NPU_ACK_TOKEN_EPOCH_STALE ||
++	    token_state == HNAT_NPU_ACK_TOKEN_SLOT_STALE) {
++		hnat_npu_ack_track_remove_locked(h, slot);
++		return true;
++	}
++
++	if (track->ppe_id == ppe_id && track->index < h->foe_etry_num &&
++	    h->foe_table_cpu[ppe_id])
++		entry = &h->foe_table_cpu[ppe_id][track->index];
++	stale = !entry || !entry_hnat_is_bound(entry) ||
++		hnat_npu_ack_get_tops_entry(entry) != 26;
++	if (stale)
++		hnat_npu_ack_track_remove_locked(h, slot);
++
++	return true;
++}
++
++static void hnat_npu_ack_reap_batch(struct mtk_hnat *h, u32 active_mask,
++				    u32 budget, bool *cycle_more,
++				    bool *active, bool *unavailable)
++{
++	u32 done = 0;
++	u32 ppe_id;
++
++	if (!h->ppe_num) {
++		*cycle_more = false;
++		*active = false;
++		return;
++	}
++
+ 	spin_lock_bh(&h->entry_lock);
+-	hnat_npu_ack_cnt_ts = 0;
+-	hnat_npu_ack_cached_cnt = 0;
+-	for (ppe_id = 0; ppe_id < CFG_PPE_NUM; ppe_id++) {
+-		if (!h->foe_table_cpu[ppe_id])
+-			continue;
+-		for (i = 0; i < h->foe_etry_num; i++) {
+-			struct foe_entry *e = &h->foe_table_cpu[ppe_id][i];
++	if (!hnat_npu_ack_reap_left)
++		hnat_npu_ack_reap_left = hnat_npu_ack_track_count;
++	for (ppe_id = 0; ppe_id < h->ppe_num; ppe_id++)
++		if (hnat_npu_ack_track_ppe_count[ppe_id] &&
++		    !(active_mask & BIT(ppe_id)))
++			*unavailable = true;
++
++	while (done < budget && hnat_npu_ack_reap_left &&
++	       hnat_npu_ack_track_count) {
++		u32 step;
++		bool found = false;
++
++		for (step = 0; step < h->ppe_num; step++) {
++			ppe_id = (hnat_npu_ack_reap_ppe + step) % h->ppe_num;
++			if (hnat_npu_ack_track_ppe_count[ppe_id] &&
++			    (active_mask & BIT(ppe_id))) {
++				found = true;
++				hnat_npu_ack_reap_ppe = (ppe_id + 1) % h->ppe_num;
++				break;
++			}
++		}
++		if (!found || !hnat_npu_ack_reap_one_locked(h, ppe_id,
++							    active_mask,
++							    unavailable)) {
++			hnat_npu_ack_reap_left = 0;
++			break;
++		}
++		hnat_npu_ack_reap_left--;
++		done++;
++	}
+ 
+-			if (!entry_hnat_is_bound(e))
+-				continue;
+-			if (hnat_npu_ack_get_tops_entry(e) == 26) {
+-				__entry_delete(e);
+-				flushed = true;
++	if (!hnat_npu_ack_track_count)
++		hnat_npu_ack_reap_left = 0;
++	*cycle_more = hnat_npu_ack_reap_left != 0;
++	*active = hnat_npu_ack_track_count != 0;
++	spin_unlock_bh(&h->entry_lock);
++}
++
++static void hnat_npu_ack_reap_work_fn(struct work_struct *work)
++{
++	struct mtk_eth_hnat_tx tx = { 0 };
++	struct mtk_hnat *h;
++	bool active, cycle_more, tracks_active, unavailable = false;
++	u32 active_mask;
++	int ret;
++
++	active = READ_ONCE(hnat_npu_ack_hooks_active) &&
++		 smp_load_acquire(&hnat_npu_ack_tracker_ready);
++	if (!active)
++		return;
++
++	ret = mtk_eth_hnat_try_begin(&tx);
++	if (ret) {
++		if (hnat_npu_ack_sync_retryable(ret) &&
++		    READ_ONCE(hnat_npu_ack_hooks_active))
++			schedule_delayed_work(&hnat_npu_ack_reap_retry_work,
++					      msecs_to_jiffies(HNAT_NPU_ACK_RETRY_MS));
++		return;
++	}
++	h = READ_ONCE(hnat_priv);
++	if (!h) {
++		mtk_eth_hnat_end(&tx);
++		return;
++	}
++	active_mask = hnat_npu_ack_active_ppe_mask(h, &tx);
++	if (tx.provider != h->ppe_owner)
++		unavailable = true;
++	hnat_npu_ack_reap_batch(h, active_mask, HNAT_NPU_ACK_REAP_BATCH,
++				&cycle_more, &tracks_active, &unavailable);
++	mtk_eth_hnat_end(&tx);
++	if (!READ_ONCE(hnat_npu_ack_hooks_active) || !tracks_active)
++		return;
++	if (unavailable)
++		schedule_delayed_work(&hnat_npu_ack_reap_retry_work,
++				      msecs_to_jiffies(HNAT_NPU_ACK_RETRY_MS));
++	else if (cycle_more)
++		schedule_delayed_work(&hnat_npu_ack_reap_retry_work,
++				      msecs_to_jiffies(HNAT_NPU_ACK_REAP_DELAY_MS));
++	else
++		schedule_delayed_work(&hnat_npu_ack_reap_retry_work,
++				      msecs_to_jiffies(HNAT_NPU_ACK_REAP_PERIOD_MS));
++}
++
++static void hnat_npu_ack_reap_retry_fn(struct work_struct *work)
++{
++	if (READ_ONCE(hnat_npu_ack_hooks_active) &&
++	    smp_load_acquire(&hnat_npu_ack_tracker_ready))
++		schedule_work(&hnat_npu_ack_reap_work);
++}
++
++static bool hnat_npu_ack_purge_batch(struct mtk_hnat *h,
++				     struct mtk_eth_hnat_tx *tx,
++				     u32 budget, bool *unavailable)
++{
++	bool more, flushed = false;
++	u32 active_mask, flushed_mask = 0;
++	u32 done = 0;
++	u32 ppe_id;
++
++	if (!smp_load_acquire(&hnat_npu_ack_tracker_ready) || !h->ppe_num)
++		return false;
++	if (!tx || !tx->locked || tx->provider != h->ppe_owner) {
++		*unavailable = true;
++		spin_lock_bh(&h->entry_lock);
++		more = hnat_npu_ack_track_count != 0;
++		spin_unlock_bh(&h->entry_lock);
++		return more;
++	}
++
++	active_mask = hnat_npu_ack_active_ppe_mask(h, tx);
++	spin_lock_bh(&h->entry_lock);
++	for (ppe_id = 0; ppe_id < h->ppe_num; ppe_id++)
++		if (hnat_npu_ack_track_ppe_count[ppe_id] &&
++		    !(active_mask & BIT(ppe_id)))
++			*unavailable = true;
++	while (done < budget && hnat_npu_ack_track_count) {
++		struct hnat_npu_ack_track *track;
++		struct list_head *head, *node, *next;
++		struct foe_entry *entry = NULL;
++		enum hnat_npu_ack_token_state token_state;
++		u32 slot, step;
++		bool found = false;
++
++		for (step = 0; step < h->ppe_num; step++) {
++			ppe_id = (hnat_npu_ack_purge_ppe + step) % h->ppe_num;
++			if (hnat_npu_ack_track_ppe_count[ppe_id] &&
++			    (active_mask & BIT(ppe_id))) {
++				found = true;
++				hnat_npu_ack_purge_ppe = (ppe_id + 1) % h->ppe_num;
++				break;
+ 			}
+ 		}
++		if (!found)
++			break;
++
++		head = &hnat_npu_ack_active[ppe_id];
++		node = hnat_npu_ack_reap_cursor[ppe_id];
++		if (node == head || !node)
++			node = head->next;
++		if (node == head)
++			break;
++		next = node->next;
++		if (next == head)
++			next = head->next;
++		track = list_entry(node, struct hnat_npu_ack_track, list);
++		slot = track - hnat_npu_ack_tracks;
++		hnat_npu_ack_reap_cursor[ppe_id] = next;
++		if (!h->foe_table_cpu[ppe_id]) {
++			*unavailable = true;
++			done++;
++			continue;
++		}
++		token_state = hnat_npu_ack_track_token_state(h, track);
++		if (token_state == HNAT_NPU_ACK_TOKEN_UNAVAILABLE) {
++			*unavailable = true;
++			done++;
++			continue;
++		}
++		if (token_state == HNAT_NPU_ACK_TOKEN_EPOCH_STALE ||
++		    token_state == HNAT_NPU_ACK_TOKEN_SLOT_STALE) {
++			hnat_npu_ack_track_remove_locked(h, slot);
++			done++;
++			continue;
++		}
++
++		if (track->index < h->foe_etry_num && h->foe_table_cpu[ppe_id])
++			entry = &h->foe_table_cpu[ppe_id][track->index];
++		if (entry && entry_hnat_is_bound(entry) &&
++		    hnat_npu_ack_get_tops_entry(entry) == 26) {
++			__entry_delete(entry);
++			flushed = true;
++			flushed_mask |= BIT(ppe_id);
++		}
++		hnat_npu_ack_track_remove_locked(h, slot);
++		done++;
+ 	}
++	more = hnat_npu_ack_track_count != 0;
+ 	spin_unlock_bh(&h->entry_lock);
+ 
+ 	if (flushed) {
+ 		wmb();
+-		hnat_cache_ebl(1);
++		for (ppe_id = 0; ppe_id < h->ppe_num; ppe_id++)
++			if (flushed_mask & BIT(ppe_id))
++				hnat_cache_clr(ppe_id);
+ 	}
++
++	return more;
+ }
+ 
+-static int hnat_npu_ack_prio_set(const char *val, const struct kernel_param *kp)
++static void hnat_npu_ack_purge_work_fn(struct work_struct *work);
++static DECLARE_WORK(hnat_npu_ack_purge_work, hnat_npu_ack_purge_work_fn);
++static void hnat_npu_ack_purge_retry_fn(struct work_struct *work);
++static DECLARE_DELAYED_WORK(hnat_npu_ack_purge_retry_work,
++			    hnat_npu_ack_purge_retry_fn);
++#else
++static int hnat_npu_ack_tracker_alloc(struct mtk_hnat *h)
+ {
+-	bool prev = READ_ONCE(hnat_npu_ack_prio);
+-	bool next;
++	return -EOPNOTSUPP;
++}
++
++static void hnat_npu_ack_tracker_free(void)
++{
++}
++#endif
++
++static int hnat_npu_ack_prio_set(const char *val,
++				 const struct kernel_param *kp)
++{
++	struct mtk_eth_hnat_tx tx = { 0 };
++	struct mtk_hnat *h = NULL;
++	bool active, next, more = false, unavailable = false;
+ 	int ret;
+ 
+ 	ret = kstrtobool(val, &next);
+ 	if (ret)
+ 		return ret;
+ 
++	mutex_lock(&hnat_npu_ack_config_lock);
++	mutex_lock(&hnat_npu_ack_lock);
++	active = READ_ONCE(hnat_npu_ack_hooks_active);
++	mutex_unlock(&hnat_npu_ack_lock);
++	if (active) {
++		ret = mtk_eth_hnat_try_begin(&tx);
++		if (ret) {
++			ret = -EBUSY;
++			goto out_config;
++		}
++		h = READ_ONCE(hnat_priv);
++		if (!h) {
++			ret = -ENODEV;
++			goto out_tx;
++		}
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++		if (next && !smp_load_acquire(&hnat_npu_ack_tracker_ready)) {
++			ret = hnat_npu_ack_tracker_alloc(h);
++			if (ret)
++				goto out_tx;
++			hnat_npu_ack_seed_epoch(h);
++		}
++#endif
++	}
++
++	mutex_lock(&hnat_npu_ack_lock);
++	if (active)
++		spin_lock_bh(&h->entry_lock);
+ 	WRITE_ONCE(hnat_npu_ack_prio, next);
+-	if (next) {
+-		hnat_npu_ack_sync_now(true);
+-	} else if (prev) {
+-		WRITE_ONCE(hnat_npu_ack_synced, false);
+-		hnat_npu_ack_sync_now(false);
+-		hnat_npu_ack_flush_entries();
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++	if (active && !next)
++		WRITE_ONCE(hnat_npu_ack_purge_pending, true);
++	else if (!active && !next)
++		WRITE_ONCE(hnat_npu_ack_purge_pending, false);
++#else
++	WRITE_ONCE(hnat_npu_ack_purge_pending, false);
++#endif
++	WRITE_ONCE(hnat_npu_ack_synced, false);
++	WRITE_ONCE(hnat_npu_ack_next_try, 0);
++	if (active)
++		spin_unlock_bh(&h->entry_lock);
++	mutex_unlock(&hnat_npu_ack_lock);
++
++	if (active) {
++		/* A running worker cannot publish an older desired state afterward. */
++		cancel_work_sync(&hnat_npu_ack_sync_work);
++		cancel_delayed_work_sync(&hnat_npu_ack_sync_retry_work);
++		ret = hnat_npu_ack_sync_tx(&tx);
++		if (hnat_npu_ack_sync_retryable(ret))
++			schedule_delayed_work(&hnat_npu_ack_sync_retry_work,
++					     msecs_to_jiffies(HNAT_NPU_ACK_RETRY_MS));
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++		if (!next) {
++			more = hnat_npu_ack_purge_batch(
++				h, &tx, HNAT_NPU_ACK_PURGE_BATCH,
++				&unavailable);
++			if (!more) {
++				mutex_lock(&hnat_npu_ack_lock);
++				WRITE_ONCE(hnat_npu_ack_purge_pending, false);
++				mutex_unlock(&hnat_npu_ack_lock);
++			}
++		}
++#endif
++		mtk_eth_hnat_end(&tx);
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++		if (!next && more) {
++			if (unavailable)
++				schedule_delayed_work(
++					&hnat_npu_ack_purge_retry_work,
++					msecs_to_jiffies(HNAT_NPU_ACK_RETRY_MS));
++			else
++				schedule_work(&hnat_npu_ack_purge_work);
++		}
++		else if (READ_ONCE(hnat_npu_ack_purge_pending))
++			schedule_work(&hnat_npu_ack_purge_work);
++#endif
+ 	}
++	ret = 0;
++	goto out_config;
+ 
+-	return 0;
++out_tx:
++	mtk_eth_hnat_end(&tx);
++out_config:
++	mutex_unlock(&hnat_npu_ack_config_lock);
++	return ret;
+ }
+ 
+ static const struct kernel_param_ops hnat_npu_ack_prio_ops = {
+@@ -4647,9 +5407,45 @@
+ MODULE_PARM_DESC(hnat_npu_ack_prio,
+ 		 "Steer WAN-UL TCP flows to NPU tops_entry=26 for pure ACK priority");
+ 
+-static int hnat_npu_ack_qid_set(const char *val, const struct kernel_param *kp)
++static void hnat_npu_ack_sync_work_fn(struct work_struct *work)
++{
++	struct mtk_eth_hnat_tx tx = { 0 };
++	bool active;
++	int ret;
++
++	mutex_lock(&hnat_npu_ack_lock);
++	active = READ_ONCE(hnat_npu_ack_hooks_active);
++	mutex_unlock(&hnat_npu_ack_lock);
++	if (!active)
++		return;
++
++	ret = mtk_eth_hnat_try_begin(&tx);
++	if (ret) {
++		if (hnat_npu_ack_sync_retryable(ret) &&
++		    READ_ONCE(hnat_npu_ack_hooks_active))
++			schedule_delayed_work(&hnat_npu_ack_sync_retry_work,
++					      msecs_to_jiffies(HNAT_NPU_ACK_RETRY_MS));
++		return;
++	}
++	ret = hnat_npu_ack_sync_tx(&tx);
++	mtk_eth_hnat_end(&tx);
++	if (hnat_npu_ack_sync_retryable(ret) &&
++	    READ_ONCE(hnat_npu_ack_hooks_active))
++		schedule_delayed_work(&hnat_npu_ack_sync_retry_work,
++				      msecs_to_jiffies(HNAT_NPU_ACK_RETRY_MS));
++}
++
++static void hnat_npu_ack_sync_retry_fn(struct work_struct *work)
++{
++	if (READ_ONCE(hnat_npu_ack_hooks_active))
++		schedule_work(&hnat_npu_ack_sync_work);
++}
++
++static int hnat_npu_ack_qid_set(const char *val,
++				const struct kernel_param *kp)
+ {
+ 	unsigned int qid;
++	bool active;
+ 	int ret;
+ 
+ 	ret = kstrtouint(val, 0, &qid);
+@@ -4658,9 +5454,16 @@
+ 	if (!hnat_npu_ack_qid_valid(qid))
+ 		return -EINVAL;
+ 
++	mutex_lock(&hnat_npu_ack_config_lock);
++	mutex_lock(&hnat_npu_ack_lock);
+ 	WRITE_ONCE(hnat_npu_ack_qid, qid);
+-	if (READ_ONCE(hnat_npu_ack_prio))
+-		hnat_npu_ack_sync_now(true);
++	WRITE_ONCE(hnat_npu_ack_synced, false);
++	active = READ_ONCE(hnat_npu_ack_hooks_active) &&
++		 READ_ONCE(hnat_npu_ack_prio);
++	mutex_unlock(&hnat_npu_ack_lock);
++	if (active)
++		schedule_work(&hnat_npu_ack_sync_work);
++	mutex_unlock(&hnat_npu_ack_config_lock);
+ 	return 0;
+ }
+ 
+@@ -4677,6 +5480,7 @@
+ 				    const struct kernel_param *kp)
+ {
+ 	unsigned int qid;
++	bool active;
+ 	int ret;
+ 
+ 	ret = kstrtouint(val, 0, &qid);
+@@ -4685,9 +5489,16 @@
+ 	if (!hnat_npu_ack_qid_valid(qid))
+ 		return -EINVAL;
+ 
++	mutex_lock(&hnat_npu_ack_config_lock);
++	mutex_lock(&hnat_npu_ack_lock);
+ 	WRITE_ONCE(hnat_npu_ack_sqm_qid, qid);
+-	if (READ_ONCE(hnat_npu_ack_prio))
+-		hnat_npu_ack_sync_now(true);
++	WRITE_ONCE(hnat_npu_ack_synced, false);
++	active = READ_ONCE(hnat_npu_ack_hooks_active) &&
++		 READ_ONCE(hnat_npu_ack_prio);
++	mutex_unlock(&hnat_npu_ack_lock);
++	if (active)
++		schedule_work(&hnat_npu_ack_sync_work);
++	mutex_unlock(&hnat_npu_ack_config_lock);
+ 	return 0;
+ }
+ 
+@@ -4700,146 +5511,131 @@
+ MODULE_PARM_DESC(hnat_npu_ack_sqm_qid,
+ 		 "Target QDMA SQM QID when sqm_toggle=1 (default 16 UL realtime)");
+ 
+-module_param(hnat_npu_ack_max_flows, uint, 0644);
+-MODULE_PARM_DESC(hnat_npu_ack_max_flows,
+-		 "Maximum concurrent FOE flows steered to NPU tops_entry=26 (default 64)");
+-
+-#if defined(CONFIG_MEDIATEK_NETSYS_V3)
+-static u32 hnat_npu_ack_count_active_locked(u32 limit)
++static int hnat_npu_ack_max_flows_set(const char *val,
++				      const struct kernel_param *kp)
+ {
+-	unsigned long now = jiffies;
+-	struct mtk_hnat *h = hnat_priv;
+-	u32 ppe_id, i, cnt = 0;
+-
+-	if (!h)
+-		return 0;
+-
+-	if (hnat_npu_ack_cnt_ts &&
+-	    time_before(now, hnat_npu_ack_cnt_ts + msecs_to_jiffies(500)))
+-		return hnat_npu_ack_cached_cnt;
++	struct mtk_eth_hnat_tx tx = { 0 };
++	struct mtk_hnat *h;
++	unsigned int max_flows;
++	bool active;
++	int ret;
+ 
+-	for (ppe_id = 0; ppe_id < CFG_PPE_NUM && cnt < limit; ppe_id++) {
+-		if (!h->foe_table_cpu[ppe_id])
+-			continue;
+-		for (i = 0; i < h->foe_etry_num && cnt < limit; i++) {
+-			const struct foe_entry *e = &h->foe_table_cpu[ppe_id][i];
++	ret = kstrtouint(val, 0, &max_flows);
++	if (ret)
++		return ret;
+ 
+-			if (entry_hnat_is_bound(e) &&
+-			    hnat_npu_ack_get_tops_entry(e) == 26)
+-				cnt++;
+-		}
++	mutex_lock(&hnat_npu_ack_config_lock);
++	mutex_lock(&hnat_npu_ack_lock);
++	active = READ_ONCE(hnat_npu_ack_hooks_active);
++	mutex_unlock(&hnat_npu_ack_lock);
++	if (!active) {
++		WRITE_ONCE(hnat_npu_ack_max_flows, max_flows);
++		ret = 0;
++		goto out_config;
+ 	}
+ 
+-	hnat_npu_ack_cnt_ts = now;
+-	hnat_npu_ack_cached_cnt = cnt;
+-	return cnt;
++	ret = mtk_eth_hnat_try_begin(&tx);
++	if (ret) {
++		ret = -EBUSY;
++		goto out_config;
++	}
++	h = READ_ONCE(hnat_priv);
++	if (!h) {
++		ret = -ENODEV;
++		goto out_tx;
++	}
++	spin_lock_bh(&h->entry_lock);
++	WRITE_ONCE(hnat_npu_ack_max_flows, max_flows);
++	spin_unlock_bh(&h->entry_lock);
++	ret = 0;
++out_tx:
++	mtk_eth_hnat_end(&tx);
++out_config:
++	mutex_unlock(&hnat_npu_ack_config_lock);
++	return ret;
+ }
+ 
+-static inline bool hnat_npu_ack_qid_eligible(u32 cur_qid, u32 desired_qid)
+-{
+-	if (cur_qid == 14U || cur_qid == 15U || cur_qid > 63U ||
+-	    cur_qid == desired_qid)
+-		return false;
+-	if (READ_ONCE(sqm_toggle))
+-		return cur_qid < 14U || (cur_qid >= 17U && cur_qid <= 31U);
+-	return cur_qid < 14U;
+-}
++static const struct kernel_param_ops hnat_npu_ack_max_flows_ops = {
++	.set = hnat_npu_ack_max_flows_set,
++	.get = param_get_uint,
++};
++module_param_cb(hnat_npu_ack_max_flows, &hnat_npu_ack_max_flows_ops,
++		&hnat_npu_ack_max_flows, 0644);
++MODULE_PARM_DESC(hnat_npu_ack_max_flows,
++		 "Maximum concurrent FOE flows steered to NPU tops_entry=26 (default 64; bounded by available FOE entries)");
+ 
+-static void hnat_npu_ack_maybe_steer(struct sk_buff *skb,
+-				     struct foe_entry *entry,
+-				     const struct net_device *dev,
+-				     bool whnat)
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++static void hnat_npu_ack_purge_work_fn(struct work_struct *work)
+ {
+-	u32 max_flows, desired_qid;
++	struct mtk_eth_hnat_tx tx = { 0 };
++	struct mtk_hnat *h;
++	bool active, more, unavailable = false;
++	int ret;
+ 
+-	if (!READ_ONCE(hnat_npu_ack_prio) || !dev || !IS_WAN(dev) ||
+-	    IS_EXT(dev) || whnat || entry->bfib1.udp)
++	mutex_lock(&hnat_npu_ack_lock);
++	active = READ_ONCE(hnat_npu_ack_hooks_active) &&
++		 READ_ONCE(hnat_npu_ack_purge_pending);
++	mutex_unlock(&hnat_npu_ack_lock);
++	if (!active)
+ 		return;
+ 
+-	desired_qid = hnat_npu_ack_effective_qid();
+-	if (!READ_ONCE(hnat_npu_ack_synced) ||
+-	    READ_ONCE(hnat_npu_ack_synced_qid) != desired_qid) {
+-		unsigned long next_try = READ_ONCE(hnat_npu_ack_next_try);
+-
+-		if (!next_try || time_after(jiffies, next_try)) {
+-			WRITE_ONCE(hnat_npu_ack_next_try, jiffies + 2 * HZ);
+-			schedule_work(&hnat_npu_ack_sync_work);
+-		}
++	ret = mtk_eth_hnat_try_begin(&tx);
++	if (ret) {
++		if (hnat_npu_ack_sync_retryable(ret) &&
++		    READ_ONCE(hnat_npu_ack_hooks_active) &&
++		    READ_ONCE(hnat_npu_ack_purge_pending))
++			schedule_delayed_work(&hnat_npu_ack_purge_retry_work,
++					      msecs_to_jiffies(HNAT_NPU_ACK_RETRY_MS));
+ 		return;
+ 	}
+-
+-	switch (entry->bfib1.pkt_type) {
+-	case IPV4_HNAPT:
+-	case IPV4_HNAT:
+-		if (entry->ipv4_hnapt.tops_entry || entry->ipv4_hnapt.cdrt_id ||
+-		    (entry->ipv4_hnapt.tport_id &&
+-		     entry->ipv4_hnapt.tport_id != NR_QDMA_TPORT) ||
+-		    entry->ipv4_hnapt.iblk2.mcast ||
+-		    entry->ipv4_hnapt.iblk2.winfoi ||
+-		    !hnat_npu_ack_qid_eligible(entry->ipv4_hnapt.iblk2.qid,
+-						desired_qid))
+-			return;
+-		break;
+-	case IPV6_5T_ROUTE:
+-		if (entry->ipv6_5t_route.tops_entry || entry->ipv6_5t_route.cdrt_id ||
+-		    (entry->ipv6_5t_route.tport_id &&
+-		     entry->ipv6_5t_route.tport_id != NR_QDMA_TPORT) ||
+-		    entry->ipv6_5t_route.iblk2.mcast ||
+-		    entry->ipv6_5t_route.iblk2.winfoi ||
+-		    !hnat_npu_ack_qid_eligible(entry->ipv6_5t_route.iblk2.qid,
+-						desired_qid))
+-			return;
+-		break;
+-	case IPV6_HNAPT:
+-	case IPV6_HNAT:
+-		if (entry->ipv6_hnapt.tops_entry || entry->ipv6_hnapt.cdrt_id ||
+-		    (entry->ipv6_hnapt.tport_id &&
+-		     entry->ipv6_hnapt.tport_id != NR_QDMA_TPORT) ||
+-		    entry->ipv6_hnapt.iblk2.mcast ||
+-		    entry->ipv6_hnapt.iblk2.winfoi ||
+-		    !hnat_npu_ack_qid_eligible(entry->ipv6_hnapt.iblk2.qid,
+-						desired_qid))
+-			return;
+-		break;
+-	default:
++	h = READ_ONCE(hnat_priv);
++	if (!h) {
++		mtk_eth_hnat_end(&tx);
+ 		return;
+ 	}
+ 
+-	max_flows = READ_ONCE(hnat_npu_ack_max_flows);
+-	if (!max_flows || hnat_npu_ack_count_active_locked(max_flows) >= max_flows)
+-		return;
++	more = hnat_npu_ack_purge_batch(h, &tx,
++					HNAT_NPU_ACK_PURGE_BATCH,
++					&unavailable);
++	if (!more) {
++		mutex_lock(&hnat_npu_ack_lock);
++		if (READ_ONCE(hnat_npu_ack_hooks_active))
++			WRITE_ONCE(hnat_npu_ack_purge_pending, false);
++		active = READ_ONCE(hnat_npu_ack_hooks_active) &&
++			 READ_ONCE(hnat_npu_ack_prio);
++		mutex_unlock(&hnat_npu_ack_lock);
++	}
++	mtk_eth_hnat_end(&tx);
+ 
+-	switch (entry->bfib1.pkt_type) {
+-	case IPV4_HNAPT:
+-	case IPV4_HNAT:
+-		entry->ipv4_hnapt.tops_entry = 26;
+-		entry->ipv4_hnapt.tport_id = NR_TDMA_QDMA_TPORT;
+-		entry->ipv4_hnapt.iblk2.fqos = 1;
+-		break;
+-	case IPV6_5T_ROUTE:
+-		entry->ipv6_5t_route.tops_entry = 26;
+-		entry->ipv6_5t_route.tport_id = NR_TDMA_QDMA_TPORT;
+-		entry->ipv6_5t_route.iblk2.fqos = 1;
+-		break;
+-	case IPV6_HNAPT:
+-	case IPV6_HNAT:
+-		entry->ipv6_hnapt.tops_entry = 26;
+-		entry->ipv6_hnapt.tport_id = NR_TDMA_QDMA_TPORT;
+-		entry->ipv6_hnapt.iblk2.fqos = 1;
+-		break;
+-	default:
+-		return;
++	if (more && READ_ONCE(hnat_npu_ack_hooks_active) &&
++	    READ_ONCE(hnat_npu_ack_purge_pending)) {
++		if (unavailable)
++			schedule_delayed_work(&hnat_npu_ack_purge_retry_work,
++					      msecs_to_jiffies(HNAT_NPU_ACK_RETRY_MS));
++		else
++			schedule_work(&hnat_npu_ack_purge_work);
++	} else if (!more && active &&
++		   READ_ONCE(hnat_npu_ack_hooks_active)) {
++		schedule_work(&hnat_npu_ack_sync_work);
+ 	}
++}
+ 
+-	hnat_npu_ack_cached_cnt++;
++static void hnat_npu_ack_purge_retry_fn(struct work_struct *work)
++{
++	if (READ_ONCE(hnat_npu_ack_hooks_active) &&
++	    READ_ONCE(hnat_npu_ack_purge_pending))
++		schedule_work(&hnat_npu_ack_purge_work);
+ }
+ #else
+-static inline void hnat_npu_ack_maybe_steer(struct sk_buff *skb,
+-					    struct foe_entry *entry,
+-					    const struct net_device *dev,
+-					    bool whnat)
++static void hnat_npu_ack_purge_work_fn(struct work_struct *work)
+ {
+ }
++static DECLARE_WORK(hnat_npu_ack_purge_work, hnat_npu_ack_purge_work_fn);
++static void hnat_npu_ack_purge_retry_fn(struct work_struct *work)
++{
++}
++static DECLARE_DELAYED_WORK(hnat_npu_ack_purge_retry_work,
++			    hnat_npu_ack_purge_retry_fn);
+ #endif
+ 
+ static inline int hnat_offload_engine_done(struct sk_buff *skb,
+@@ -5292,6 +6088,9 @@
+ 	struct net_device *master_dev = (struct net_device *)dev;
+ 	struct foe_entry entry = { 0 };
+ 	struct hnat_mib_bind_guard guard = { 0 };
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++	u32 ack_slot = HNAT_NPU_ACK_INVALID_SLOT;
++#endif
+ 	struct mtk_mac *mac = NULL;
+ 	int whnat = IS_WHNAT(dev);
+ 	bool is_dsa_pppq = false;
+@@ -6173,7 +6972,6 @@
+ 		    !IS_BR(master_dev) && !IS_EXT(master_dev))
+ 			rate_dev = master_dev;
+ 		hnat_fill_offload_engine_entry(skb, &entry, rate_dev);
+-		hnat_npu_ack_maybe_steer(skb, &entry, dev, whnat);
+ 	}
+ 
+ 	if (hnat_mcast_enabled() &&
+@@ -6221,6 +7019,11 @@
+ 					 skb_hnat_entry(skb), &guard))
+ 			return 0;
+ 
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++		ack_slot = hnat_npu_ack_prepare_bind_locked(
++			skb, hnat_priv, &entry, dev, whnat,
++			skb_hnat_ppe(skb), skb_hnat_entry(skb), &guard);
++#endif
+ 		entry.bfib1.state = BIND;
+ 	} else {
+ 		if (IS_IPV4_GRP(foe))
+@@ -6241,6 +7044,12 @@
+ 	/* After other fields have been written, write info1 to BIND the entry */
+ 	memcpy(&foe->bfib1, &entry.bfib1, sizeof(entry.bfib1));
+ 	dma_wmb();
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++	if (!whnat)
++		hnat_npu_ack_record_bind_locked(hnat_priv,
++				skb_hnat_ppe(skb), skb_hnat_entry(skb),
++				ack_slot, &guard);
++#endif
+ 	if (!whnat)
+ 		hnat_note_ppe_bind_locked(hnat_priv);
+ 	else
+@@ -8308,14 +9117,86 @@
+ 
+ int hnat_register_nf_hooks(void)
+ {
+-	return nf_register_net_hooks(&init_net, mtk_hnat_nf_ops, ARRAY_SIZE(mtk_hnat_nf_ops));
++	struct mtk_eth_hnat_tx tx = { 0 };
++	struct mtk_hnat *h;
++	bool enable;
++	int err;
++
++	mutex_lock(&hnat_npu_ack_config_lock);
++	mutex_lock(&hnat_npu_ack_lock);
++	enable = READ_ONCE(hnat_npu_ack_prio);
++	mutex_unlock(&hnat_npu_ack_lock);
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++	if (enable) {
++		h = READ_ONCE(hnat_priv);
++		err = h ? mtk_eth_hnat_try_begin(&tx) : -ENODEV;
++		if (!err) {
++			err = hnat_npu_ack_tracker_alloc(h);
++			if (!err)
++				hnat_npu_ack_seed_epoch(h);
++			mtk_eth_hnat_end(&tx);
++		}
++		if (err) {
++			pr_warn("hnat: disabling NPU ACK steering; tracker setup failed (%d)\n",
++				err);
++			mutex_lock(&hnat_npu_ack_lock);
++			WRITE_ONCE(hnat_npu_ack_prio, false);
++			WRITE_ONCE(hnat_npu_ack_synced, false);
++			mutex_unlock(&hnat_npu_ack_lock);
++			enable = false;
++		}
++	}
++#endif
++	err = nf_register_net_hooks(&init_net, mtk_hnat_nf_ops,
++				    ARRAY_SIZE(mtk_hnat_nf_ops));
++	if (err) {
++		hnat_npu_ack_tracker_free();
++		mutex_unlock(&hnat_npu_ack_config_lock);
++		return err;
++	}
++
++	mutex_lock(&hnat_npu_ack_lock);
++	WRITE_ONCE(hnat_npu_ack_hooks_active, true);
++	WRITE_ONCE(hnat_npu_ack_purge_pending, false);
++	WRITE_ONCE(hnat_npu_ack_synced, false);
++	mutex_unlock(&hnat_npu_ack_lock);
++	if (enable)
++		schedule_work(&hnat_npu_ack_sync_work);
++	mutex_unlock(&hnat_npu_ack_config_lock);
++	return 0;
+ }
+ 
+ void hnat_unregister_nf_hooks(void)
+ {
++	mutex_lock(&hnat_npu_ack_config_lock);
++	mutex_lock(&hnat_npu_ack_lock);
++	WRITE_ONCE(hnat_npu_ack_hooks_active, false);
++	WRITE_ONCE(hnat_npu_ack_purge_pending, false);
++	WRITE_ONCE(hnat_npu_ack_synced, false);
++	WRITE_ONCE(hnat_npu_ack_next_try, 0);
++	mutex_unlock(&hnat_npu_ack_lock);
+ 	nf_unregister_net_hooks(&init_net, mtk_hnat_nf_ops, ARRAY_SIZE(mtk_hnat_nf_ops));
++	/* nf_unregister_net_hooks() only defers hook reclamation through RCU. */
++	synchronize_net();
++	cancel_delayed_work_sync(&hnat_npu_ack_sync_retry_work);
++	cancel_work_sync(&hnat_npu_ack_sync_work);
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++	cancel_delayed_work_sync(&hnat_npu_ack_purge_retry_work);
++	cancel_work_sync(&hnat_npu_ack_purge_work);
++	cancel_delayed_work_sync(&hnat_npu_ack_reap_retry_work);
++	cancel_work_sync(&hnat_npu_ack_reap_work);
++	/* Drain retries that raced the first immediate-work cancellation. */
++	cancel_delayed_work_sync(&hnat_npu_ack_purge_retry_work);
++	cancel_work_sync(&hnat_npu_ack_purge_work);
++	cancel_delayed_work_sync(&hnat_npu_ack_reap_retry_work);
++	cancel_work_sync(&hnat_npu_ack_reap_work);
++#endif
++	cancel_delayed_work_sync(&hnat_npu_ack_sync_retry_work);
+ 	cancel_work_sync(&hnat_npu_ack_sync_work);
++	hnat_npu_ack_sync_flag(hnat_npu_ack_effective_qid(), false);
++	hnat_npu_ack_tracker_free();
+ 	cancel_work_sync(&hnat_npu_antiflood_sync_work);
++	mutex_unlock(&hnat_npu_ack_config_lock);
+ }
+ 
+ int whnat_adjust_nf_hooks(void)
