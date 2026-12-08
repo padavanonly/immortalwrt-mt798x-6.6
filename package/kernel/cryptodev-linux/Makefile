@@ -12,6 +12,7 @@ include $(INCLUDE_DIR)/kernel.mk
 PKG_NAME:=cryptodev-linux
 PKG_VERSION:=1.13
 PKG_RELEASE:=1
+PKG_CONFIG_DEPENDS:=CONFIG_CRYPTODEV_MT7988_FORCE_HW
 
 PKG_SOURCE_URL:=https://codeload.github.com/$(PKG_NAME)/$(PKG_NAME)/tar.gz/$(PKG_NAME)-$(PKG_VERSION)?
 PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz
@@ -32,7 +33,11 @@ define KernelPackage/cryptodev
   DEPENDS:=+kmod-crypto-authenc +kmod-crypto-hash
   FILES:=$(PKG_BUILD_DIR)/cryptodev.$(LINUX_KMOD_SUFFIX)
   AUTOLOAD:=$(call AutoLoad,50,cryptodev)
-  MODPARAMS.cryptodev:=cryptodev_verbosity=-1
+  MODPARAMS.cryptodev:=cryptodev_verbosity=-1 $(if $(CONFIG_CRYPTODEV_MT7988_FORCE_HW),cryptodev_force_hw=1)
+endef
+
+define KernelPackage/cryptodev/config
+	source "$(SOURCE)/Config.in"
 endef
 
 define KernelPackage/cryptodev/description
