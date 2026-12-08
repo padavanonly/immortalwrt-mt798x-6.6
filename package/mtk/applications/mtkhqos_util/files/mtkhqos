@@ -115,6 +115,18 @@ with_hnat_lock() {
 mtkhqos_main() {
 apply_ram_tiered_net_sysctls
 
+SOC="$(
+	for p in "$HQOS_DT_DIR/compatible" "$HQOS_DT_DIR"/soc/ethernet*/compatible "$HQOS_DT_DIR"/ethernet*/compatible; do
+		[ -r "$p" ] && tr '\0' '\n' < "$p" 2>/dev/null
+	done | grep -oE 'mt798[0-9]' | head -n 1
+)"
+
+npu_reserved_txq() {
+	[ "$SOC" = "mt7988" ] || return 1
+	[ -d /sys/devices/platform/soc/9100000.npu/npu ] || [ -d /sys/kernel/debug/npu ] || return 1
+	[ "$1" = "14" ] || [ "$1" = "15" ]
+}
+
 eqos_enabled="0"
 if [ -x "$HQOS_INITD_DIR/eqos" ]; then
 	eqos_enabled="$(uci -q get eqos.config.enabled 2>/dev/null || echo 0)"
@@ -174,6 +186,7 @@ if [ "$hnat" -eq "0" ]; then
 
 	echo 0 0 0 0 0 0 4 > "$hqos_path/qdma_txq0"
 	for i in $(seq 1 $((txq_num - 1))); do
+		npu_reserved_txq "$i" && continue
 		echo 0 0 0 0 0 0 0 > "$hqos_path/qdma_txq$i"
 	done
 
@@ -186,11 +199,6 @@ fi
 if [ "$hqos" -eq 0 ]; then
 	# disable hqos, enable hnat
 	dbg "disable hqos, enable hnat"
-	SOC="$(
-		for p in "$HQOS_DT_DIR/compatible" "$HQOS_DT_DIR"/soc/ethernet*/compatible "$HQOS_DT_DIR"/ethernet*/compatible; do
-			[ -r "$p" ] && tr '\0' '\n' < "$p" 2>/dev/null
-		done | grep -oE 'mt798[0-9]' | head -n 1
-	)"
 	DUAL_SCH=""
 	[ "$SOC" = "mt7981" ] && DUAL_SCH="true"
 
@@ -198,6 +206,7 @@ if [ "$hqos" -eq 0 ]; then
 	echo 0 $(sch_mode2str "$sch1_mode") "${sch1_bw}" > "$hqos_path/qdma_sch1"
 
 	for i in $(seq 0 $((txq_num - 1))); do
+		npu_reserved_txq "$i" && continue
 		if [ "${i}" -le $(((txq_num / 2) - 1)) ] || [ -z "$DUAL_SCH" ]; then
 			echo 0 0 0 0 0 0 4 > "$hqos_path/qdma_txq$i"
 		else
@@ -234,6 +243,7 @@ setup_queue() {
 
 	# check qid < txq max num or not for loop condition
 	[ "${queue_id}" -gt $((txq_num - 1)) ] && return 0
+	npu_reserved_txq "${queue_id}" && return 0
 
 	# start to set per queue config
 	queue_minebl=1
