@@ -1,0 +1,177 @@
+diff --git a/authenc.c b/authenc.c
+index 269b826..b008ead 100644
+--- a/authenc.c
++++ b/authenc.c
+@@ -232,8 +232,17 @@ static int fill_kcaop_from_caop(struct kernel_crypt_auth_op *kcaop, struct fcryp
+ 	if (caop->tag_len == 0)
+ 		caop->tag_len = cryptodev_get_tag_len(ses_ptr);
+ 
+-	kcaop->ivlen = caop->iv ? ses_ptr->cdata.ivsize : 0;
++	if (caop->op == COP_DECRYPT && caop->len < caop->tag_len) {
++		ret = -EINVAL;
++		goto out_unlock;
++	}
++
++	kcaop->ivlen = caop->iv ? min_t(int, ses_ptr->cdata.ivsize, EALG_MAX_BLOCK_LEN) : 0;
+ 	kcaop->dst_len = cryptodev_get_dst_len(caop, ses_ptr);
++	if (kcaop->dst_len < 0) {
++		ret = -EINVAL;
++		goto out_unlock;
++	}
+ 	kcaop->task = current;
+ 	kcaop->mm = current->mm;
+ 
+@@ -747,17 +756,25 @@ static int crypto_auth_zc_aead(struct csession *ses_ptr, struct kernel_crypt_aut
+ 			goto free_pages;
+ 		}
+ 
+-		sg_init_table(auth1, 2);
+-		sg_set_buf(auth1, auth_buf, caop->auth_len);
+-		sg_chain(auth1, 2, src_sg);
++		if (src_sg) {
++			sg_init_table(auth1, 2);
++			sg_set_buf(auth1, auth_buf, caop->auth_len);
++			sg_chain(auth1, 2, src_sg);
++		} else {
++			sg_init_one(auth1, auth_buf, caop->auth_len);
++		}
+ 
+ 		if (src_sg == dst_sg) {
+ 			src_sg = auth1;
+ 			dst_sg = auth1;
+ 		} else {
+-			sg_init_table(auth2, 2);
+-			sg_set_buf(auth2, auth_buf, caop->auth_len);
+-			sg_chain(auth2, 2, dst_sg);
++			if (dst_sg) {
++				sg_init_table(auth2, 2);
++				sg_set_buf(auth2, auth_buf, caop->auth_len);
++				sg_chain(auth2, 2, dst_sg);
++			} else {
++				sg_init_one(auth2, auth_buf, caop->auth_len);
++			}
+ 			src_sg = auth1;
+ 			dst_sg = auth2;
+ 		}
+diff --git a/ioctl.c b/ioctl.c
+index e3eefe1..175a9b6 100644
+--- a/ioctl.c
++++ b/ioctl.c
+@@ -345,6 +345,7 @@ restart:
+ 	mutex_unlock(&fcr->sem);
+ 
+ 	/* Fill in some values for the user. */
++	memzero_explicit(&keys, sizeof(keys));
+ 	sop->ses = ses_new->sid;
+ 	return 0;
+ 
+@@ -353,6 +354,7 @@ restart:
+ 	 * hdata->init and cdata->init are either zero or one as they have been
+ 	 * initialized or not */
+ session_error:
++	memzero_explicit(&keys, sizeof(keys));
+ 	cryptodev_hash_deinit(&ses_new->hdata);
+ 	cryptodev_cipher_deinit(&ses_new->cdata);
+ 	kfree(ses_new->sg);
+@@ -386,6 +388,7 @@ crypto_finish_session(struct fcrypt *fcr, uint32_t sid)
+ {
+ 	struct csession *tmp, *ses_ptr;
+ 	struct list_head *head;
++	bool found = false;
+ 	int ret = 0;
+ 
+ 	mutex_lock(&fcr->sem);
+@@ -394,11 +397,12 @@ crypto_finish_session(struct fcrypt *fcr, uint32_t sid)
+ 		if (ses_ptr->sid == sid) {
+ 			list_del(&ses_ptr->entry);
+ 			crypto_destroy_session(ses_ptr);
++			found = true;
+ 			break;
+ 		}
+ 	}
+ 
+-	if (unlikely(!ses_ptr)) {
++	if (unlikely(!found)) {
+ 		derr(1, "Session with sid=0x%08X not found!", sid);
+ 		ret = -ENOENT;
+ 	}
+@@ -692,8 +696,12 @@ static int crypto_async_run(struct crypt_priv *pcr, struct kernel_crypt_op *kcop
+ 
+ 	if (unlikely(!item)) {
+ 		item = kzalloc(sizeof(struct todo_list_item), GFP_KERNEL);
+-		if (unlikely(!item))
+-			return -EFAULT;
++		if (unlikely(!item)) {
++			mutex_lock(&pcr->free.lock);
++			pcr->itemcount--;
++			mutex_unlock(&pcr->free.lock);
++			return -ENOMEM;
++		}
+ 		dinfo(1, "increased item count to %d", pcr->itemcount);
+ 	}
+ 
+@@ -754,7 +762,7 @@ static int fill_kcop_from_cop(struct kernel_crypt_op *kcop, struct fcrypt *fcr)
+ 		derr(1, "invalid session ID=0x%08X", cop->ses);
+ 		return -EINVAL;
+ 	}
+-	kcop->ivlen = cop->iv ? ses_ptr->cdata.ivsize : 0;
++	kcop->ivlen = cop->iv ? min_t(int, ses_ptr->cdata.ivsize, EALG_MAX_BLOCK_LEN) : 0;
+ 	kcop->digestsize = 0; /* will be updated during operation */
+ 
+ 	crypto_put_session(ses_ptr);
+@@ -967,7 +975,7 @@ cryptodev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg_)
+ 		ret = get_session_info(fcr, &siop);
+ 		if (unlikely(ret))
+ 			return ret;
+-		return copy_to_user(arg, &siop, sizeof(siop));
++		return copy_to_user(arg, &siop, sizeof(siop)) ? -EFAULT : 0;
+ #ifdef CIOCCPHASH
+ 	case CIOCCPHASH:
+ 		if (unlikely(copy_from_user(&cphop, arg, sizeof(cphop))))
+diff --git a/zc.c b/zc.c
+index 00e00c1..717d05b 100644
+--- a/zc.c
++++ b/zc.c
+@@ -94,8 +94,13 @@ int __get_userbuf(uint8_t __user *addr, uint32_t len, int write,
+ #else
+ 	mmap_read_unlock(mm);
+ #endif
+-	if (ret != pgcount)
++	if (ret != pgcount) {
++		int j;
++
++		for (j = 0; j < ret; j++)
++			put_page(pg[j]);
+ 		return -EINVAL;
++	}
+ 
+ 	sg_init_table(sg, pgcount);
+ 
+@@ -201,6 +206,7 @@ int get_userbuf(struct csession *ses,
+ 		rc = __get_userbuf(src, src_len, 1, ses->used_pages,
+ 			               ses->pages, ses->sg, task, mm);
+ 		if (unlikely(rc)) {
++			ses->used_pages = 0;
+ 			derr(1, "failed to get user pages for data IO");
+ 			return rc;
+ 		}
+@@ -215,6 +221,8 @@ int get_userbuf(struct csession *ses,
+ 		rc = __get_userbuf(src, src_len, 0, ses->readonly_pages,
+ 					   ses->pages, ses->sg, task, mm);
+ 		if (unlikely(rc)) {
++			ses->used_pages = 0;
++			ses->readonly_pages = 0;
+ 			derr(1, "failed to get user pages for data input");
+ 			return rc;
+ 		}
+@@ -230,8 +238,9 @@ int get_userbuf(struct csession *ses,
+ 		rc = __get_userbuf(dst, dst_len, 1, writable_pages,
+ 					   dst_pages, *dst_sg, task, mm);
+ 		if (unlikely(rc)) {
++			ses->used_pages = *src_sg ? ses->readonly_pages : 0;
+ 			derr(1, "failed to get user pages for data output");
+-			release_user_pages(ses);  /* FIXME: use __release_userbuf(src, ...) */
++			release_user_pages(ses);
+ 			return rc;
+ 		}
+ 	}
