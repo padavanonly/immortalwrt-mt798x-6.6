@@ -33,7 +33,7 @@ static inline uint32_t npu_mmio_r32(uint32_t addr)
 	return *(volatile uint32_t *)(uintptr_t)addr;
 }
 
-__attribute__((noinline, section(".text.mod_ring5")))
+__attribute__((noinline, section(".text.mod_r5_mul")))
 static uint32_t npu_mul_u32(uint32_t a, uint32_t b)
 {
 	uint32_t res = 0u;
@@ -47,7 +47,7 @@ static uint32_t npu_mul_u32(uint32_t a, uint32_t b)
 	return res;
 }
 
-__attribute__((noinline, section(".text.mod_ring5")))
+__attribute__((noinline, section(".text.mod_r5_rst")))
 static void npu_ring5_hw_reset(void)
 {
 	__asm__ volatile("memw" ::: "memory");
@@ -78,7 +78,7 @@ static void npu_ring5_hw_reset(void)
 	__asm__ volatile("memw" ::: "memory");
 }
 
-__attribute__((noinline, section(".text.mod_ring5")))
+__attribute__((noinline, section(".text.mod_r5_init")))
 static uint32_t npu_mod_ring5_init_cmd(volatile struct npu_mod_state *st,
 				       struct npu_mbox_msg *msg)
 {
@@ -175,7 +175,7 @@ static uint32_t npu_mod_ring5_init_cmd(volatile struct npu_mod_state *st,
 	return 4u;
 }
 
-__attribute__((noinline, section(".text.mod_ring5")))
+__attribute__((noinline, section(".text.mod_r5_run")))
 static uint32_t npu_mod_ring5_run_cmd(volatile struct npu_mod_state *st,
 				      struct npu_mbox_msg *msg)
 {
@@ -247,7 +247,7 @@ static uint32_t npu_mod_ring5_run_cmd(volatile struct npu_mod_state *st,
 	return 4u;
 }
 
-__attribute__((noinline, section(".text.mod_ring5")))
+__attribute__((noinline, section(".text.mod_r5_disp")))
 static uint32_t npu_mod_ring5_dispatch(volatile struct npu_mod_state *st,
 				       uint32_t cmd, struct npu_mbox_msg *msg)
 {
@@ -276,4 +276,173 @@ static uint32_t npu_mod_ring5_dispatch(volatile struct npu_mod_state *st,
 	msg->msg3 = 0u;
 	msg->msg4 = 0u;
 	return 4u;
+}
+
+#define NPU_STOCK_NET_RECV	0x4e106a54u
+#define NPU_STOCK_TDMA_SEND	0x4e1057a8u
+#define NPU_STOCK_SET_QID	0x4e1058f0u
+#define NPU_STOCK_FWD_CPU	0x4e105934u
+#define NPU_STOCK_DHI		0x4e100cb0u
+
+typedef uint32_t (*npu_net_recv_fn)(void *pkt);
+typedef int (*npu_tdma_send_fn)(void *pkt);
+typedef void (*npu_tdma_set_qid_fn)(void *pkt, uint8_t qid);
+typedef void (*npu_tdma_fwd_cpu_fn)(void *pkt);
+typedef void (*npu_dhi_fn)(uint32_t addr, uint32_t size);
+
+static inline uint16_t npu_rd_be16(const uint8_t *p)
+{
+	return ((uint16_t)p[0] << 8) | (uint16_t)p[1];
+}
+
+__attribute__((noinline, section(".text.mod_rx_ack")))
+static int npu_pkt_is_pure_tcp_ack(void *pkt)
+{
+	uint32_t buf_ptr = *(const volatile uint32_t *)((uintptr_t)pkt + 40u);
+	int32_t headroom = (int32_t)*(const volatile int16_t *)((uintptr_t)pkt + 52u);
+	uint32_t pkt_len = (uint32_t)*(const volatile uint16_t *)((uintptr_t)pkt + 62u);
+	uint32_t data_base, frame_addr, off, vcnt, tcp_off, l4_len;
+	const uint8_t *p;
+	uint16_t etype;
+
+	if (buf_ptr == 0u || headroom < 0 || headroom >= 1024 ||
+	    pkt_len < 54u || pkt_len > 128u)
+		return 0;
+
+	data_base = *(const volatile uint32_t *)((uintptr_t)buf_ptr + 4u);
+	if (!((data_base >= 0x09700000u && data_base <= 0x097fffffu) ||
+	      (data_base >= 0x4e000000u && data_base <= 0x4e3fffffu)))
+		return 0;
+
+	frame_addr = data_base + (uint32_t)headroom;
+	if ((frame_addr & 0xf0000000u) == 0x40000000u)
+		((npu_dhi_fn)(uintptr_t)NPU_STOCK_DHI)(frame_addr & ~127u, 256u);
+
+	p = (const uint8_t *)(uintptr_t)frame_addr;
+	off = 12u;
+	if (off + 2u > pkt_len)
+		return 0;
+	etype = npu_rd_be16(p + off);
+	off += 2u;
+
+	for (vcnt = 0u; vcnt < 2u; vcnt++) {
+		if (etype != 0x8100u && etype != 0x88a8u)
+			break;
+		if (off + 4u > pkt_len)
+			return 0;
+		etype = npu_rd_be16(p + off + 2u);
+		off += 4u;
+	}
+
+	if (etype == 0x8864u) {
+		uint16_t ppp;
+
+		if (off + 8u > pkt_len)
+			return 0;
+		ppp = npu_rd_be16(p + off + 6u);
+		off += 8u;
+		if (ppp == 0x0021u)
+			etype = 0x0800u;
+		else if (ppp == 0x0057u)
+			etype = 0x86ddu;
+		else
+			return 0;
+	}
+
+	if (etype == 0x0800u) {
+		uint32_t ihl, tot_len;
+
+		if (off + 20u > pkt_len || (p[off] >> 4) != 4u)
+			return 0;
+		ihl = (uint32_t)(p[off] & 0x0fu) << 2;
+		if (ihl < 20u || p[off + 9u] != 6u)
+			return 0;
+		if ((npu_rd_be16(p + off + 6u) & 0x3fffu) != 0u)
+			return 0;
+		tot_len = (uint32_t)npu_rd_be16(p + off + 2u);
+		if (tot_len < ihl + 20u || off + tot_len > pkt_len)
+			return 0;
+		tcp_off = off + ihl;
+		l4_len = tot_len - ihl;
+	} else if (etype == 0x86ddu) {
+		uint32_t plen;
+
+		if (off + 40u > pkt_len || (p[off] >> 4) != 6u)
+			return 0;
+		if (p[off + 6u] != 6u)
+			return 0;
+		plen = (uint32_t)npu_rd_be16(p + off + 4u);
+		if (plen < 20u || off + 40u + plen > pkt_len)
+			return 0;
+		tcp_off = off + 40u;
+		l4_len = plen;
+	} else {
+		return 0;
+	}
+
+	{
+		uint32_t doff = (uint32_t)(p[tcp_off + 12u] >> 4) << 2;
+		uint8_t flags = p[tcp_off + 13u];
+
+		return (doff >= 20u && l4_len == doff && (flags & 0x17u) == 0x10u) ? 1 : 0;
+	}
+}
+
+__attribute__((section(".text.rx_hook"), used))
+uint32_t mod_rx_dispatch(void *pkt)
+{
+	uint8_t tops_entry = *(const volatile uint8_t *)((uintptr_t)pkt + 68u) & 0x3fu;
+	volatile struct npu_mod_state *st = MOD_STATE_PTR();
+	volatile struct npu_mod_core_counters *cc = &st->per_core[npu_mod_core_slot()];
+
+	if (tops_entry != 26u && tops_entry != 27u) {
+		cc->rx_hook_pass++;
+		return ((npu_net_recv_fn)(uintptr_t)NPU_STOCK_NET_RECV)(pkt);
+	}
+
+	npu_mod_ensure_state_init(st);
+
+	if (tops_entry == 26u) {
+		if ((st->feature_flags & NPU_MOD_FLAG_ACK_PRIO) &&
+		    npu_pkt_is_pure_tcp_ack(pkt)) {
+			uint32_t qid = st->ack_prio_qid;
+
+			if (!NPU_MOD_QID_IS_VALID(qid))
+				qid = NPU_MOD_DEFAULT_ACK_QID;
+			((npu_tdma_set_qid_fn)(uintptr_t)NPU_STOCK_SET_QID)(pkt, (uint8_t)qid);
+			cc->ack_hit++;
+		} else {
+			cc->ack_pass++;
+		}
+		return (uint32_t)((npu_tdma_send_fn)(uintptr_t)NPU_STOCK_TDMA_SEND)(pkt);
+	}
+
+	/* tops_entry == 27u: MUST reset pkt+69 via tdma_fwd_cpu BEFORE stamping verdict */
+	((npu_tdma_fwd_cpu_fn)(uintptr_t)NPU_STOCK_FWD_CPU)(pkt);
+
+	if (st->feature_flags & NPU_MOD_FLAG_ANTIFLOOD) {
+		uint32_t now = 0u, lim, per_core;
+
+		__asm__ volatile("rsr %0, ccount" : "=r"(now));
+		if (cc->flood_win_start == 0u ||
+		    (uint32_t)(now - cc->flood_win_start) >= 800000000u) {
+			cc->flood_win_start = now;
+			cc->flood_win_cnt = 0u;
+		}
+		lim = st->antiflood_pps_limit;
+		per_core = (lim == 0u) ? 0u : ((lim + 3u) >> 2);
+		if (cc->flood_win_cnt >= per_core) {
+			*(volatile uint8_t *)((uintptr_t)pkt + 69u) = 0x82u;
+			cc->flood_drop++;
+		} else {
+			cc->flood_win_cnt++;
+			*(volatile uint8_t *)((uintptr_t)pkt + 69u) = 0x81u;
+			cc->flood_pass++;
+		}
+	} else {
+		*(volatile uint8_t *)((uintptr_t)pkt + 69u) = 0x81u;
+		cc->flood_pass++;
+	}
+
+	return (uint32_t)((npu_tdma_send_fn)(uintptr_t)NPU_STOCK_TDMA_SEND)(pkt);
 }
