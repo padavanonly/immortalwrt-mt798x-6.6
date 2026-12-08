@@ -1,0 +1,140 @@
+diff --git a/cryptlib.c b/cryptlib.c
+index 0e59d4c..d8e7c08 100644
+--- a/cryptlib.c
++++ b/cryptlib.c
+@@ -159,7 +159,15 @@ int cryptodev_cipher_init(struct cipher_data *out, const char *alg_name,
+ 		struct ablkcipher_alg *alg;
+ #endif
+ 
+-		out->async.s = cryptodev_crypto_alloc_blkcipher(alg_name, 0, 0);
++		if (cryptodev_force_hw) {
++			out->async.s = cryptodev_crypto_alloc_blkcipher(alg_name,
++						CRYPTO_ALG_KERN_DRIVER_ONLY,
++						CRYPTO_ALG_KERN_DRIVER_ONLY);
++			if (IS_ERR(out->async.s))
++				out->async.s = cryptodev_crypto_alloc_blkcipher(alg_name, 0, 0);
++		} else {
++			out->async.s = cryptodev_crypto_alloc_blkcipher(alg_name, 0, 0);
++		}
+ 		if (unlikely(IS_ERR(out->async.s))) {
+ 			ddebug(1, "Failed to load cipher %s", alg_name);
+ 				return -EINVAL;
+@@ -203,7 +211,15 @@ int cryptodev_cipher_init(struct cipher_data *out, const char *alg_name,
+ 
+ 		ret = cryptodev_crypto_blkcipher_setkey(out->async.s, keyp, keylen);
+ 	} else {
+-		out->async.as = crypto_alloc_aead(alg_name, 0, 0);
++		if (cryptodev_force_hw) {
++			out->async.as = crypto_alloc_aead(alg_name,
++						CRYPTO_ALG_KERN_DRIVER_ONLY,
++						CRYPTO_ALG_KERN_DRIVER_ONLY);
++			if (IS_ERR(out->async.as))
++				out->async.as = crypto_alloc_aead(alg_name, 0, 0);
++		} else {
++			out->async.as = crypto_alloc_aead(alg_name, 0, 0);
++		}
+ 		if (unlikely(IS_ERR(out->async.as))) {
+ 			ddebug(1, "Failed to load cipher %s", alg_name);
+ 			return -EINVAL;
+@@ -363,7 +379,15 @@ int cryptodev_hash_init(struct hash_data *hdata, const char *alg_name,
+ {
+ 	int ret;
+ 
+-	hdata->async.s = crypto_alloc_ahash(alg_name, 0, 0);
++	if (cryptodev_force_hw) {
++		hdata->async.s = crypto_alloc_ahash(alg_name,
++					CRYPTO_ALG_KERN_DRIVER_ONLY,
++					CRYPTO_ALG_KERN_DRIVER_ONLY);
++		if (IS_ERR(hdata->async.s))
++			hdata->async.s = crypto_alloc_ahash(alg_name, 0, 0);
++	} else {
++		hdata->async.s = crypto_alloc_ahash(alg_name, 0, 0);
++	}
+ 	if (unlikely(IS_ERR(hdata->async.s))) {
+ 		ddebug(1, "Failed to load transform for %s", alg_name);
+ 		return -EINVAL;
+diff --git a/crypto/cryptodev.h b/crypto/cryptodev.h
+index 3672f50..9160faf 100644
+--- a/crypto/cryptodev.h
++++ b/crypto/cryptodev.h
+@@ -317,4 +317,14 @@ struct cphash_op {
+ #define CIOCCPHASH	_IOW('c', 112, struct cphash_op)
+ #endif
+ 
++#define CRYPTODEV_MAX_MULTI_OPS	64
++
++struct crypt_multi_op {
++	__u32	count;
++	__u32	completed;
++	struct crypt_op __user *ops;
++};
++
++#define CIOCMULTI	_IOWR('c', 113, struct crypt_multi_op)
++
+ #endif /* L_CRYPTODEV_H */
+diff --git a/cryptodev_int.h b/cryptodev_int.h
+index ba91765..46502b6 100644
+--- a/cryptodev_int.h
++++ b/cryptodev_int.h
+@@ -36,6 +36,7 @@
+ 
+ 
+ extern int cryptodev_verbosity;
++extern int cryptodev_force_hw;
+ 
+ struct fcrypt {
+ 	struct list_head list;
+diff --git a/ioctl.c b/ioctl.c
+index 175a9b6..179fdb1 100644
+--- a/ioctl.c
++++ b/ioctl.c
+@@ -71,6 +71,10 @@ int cryptodev_verbosity;
+ module_param(cryptodev_verbosity, int, 0644);
+ MODULE_PARM_DESC(cryptodev_verbosity, "0: normal, 1: verbose, 2: debug");
+ 
++int cryptodev_force_hw = 0;
++module_param(cryptodev_force_hw, int, 0644);
++MODULE_PARM_DESC(cryptodev_force_hw, "0: kernel priority order, 1: prefer CRYPTO_ALG_KERN_DRIVER_ONLY");
++
+ /* ====== CryptoAPI ====== */
+ struct todo_list_item {
+ 	struct list_head __hook;
+@@ -921,6 +925,8 @@ cryptodev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg_)
+ 	struct crypt_priv *pcr = filp->private_data;
+ 	struct fcrypt *fcr;
+ 	struct session_info_op siop;
++	struct crypt_multi_op mop;
++	__u32 idx;
+ #ifdef CIOCCPHASH
+ 	struct cphash_op cphop;
+ #endif
+@@ -1020,6 +1026,29 @@ cryptodev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg_)
+ 
+ 		return kcop_to_user(&kcop, fcr, arg);
+ #endif
++	case CIOCMULTI:
++		if (unlikely(copy_from_user(&mop, arg, sizeof(mop))))
++			return -EFAULT;
++		if (unlikely(!mop.count || mop.count > CRYPTODEV_MAX_MULTI_OPS || !mop.ops))
++			return -EINVAL;
++
++		mop.completed = 0;
++		ret = 0;
++		for (idx = 0; idx < mop.count; idx++) {
++			ret = kcop_from_user(&kcop, fcr, &mop.ops[idx]);
++			if (unlikely(ret))
++				break;
++			ret = crypto_run(fcr, &kcop);
++			if (unlikely(ret))
++				break;
++			ret = kcop_to_user(&kcop, fcr, &mop.ops[idx]);
++			if (unlikely(ret))
++				break;
++			mop.completed++;
++		}
++		if (unlikely(copy_to_user(arg, &mop, sizeof(mop))))
++			return -EFAULT;
++		return ret;
+ 	default:
+ 		return -EINVAL;
+ 	}
