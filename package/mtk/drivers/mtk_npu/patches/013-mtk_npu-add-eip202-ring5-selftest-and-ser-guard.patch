@@ -1,0 +1,349 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mtk_npu: add EIP-202 Ring 5 NIST TC4 selftest and SER quiesce guard
+
+Adds /sys/kernel/debug/npu/ring5_test to drive EIP-202 Ring 5 via NPU
+offload core 0 mailbox cmds 0x86..0x88 against low-4G coherent NIST TC4
+AES-128-GCM KAT buffers coordinated through symbol_get(mtk_crypto_ring5_ops_get),
+keeping zero hard module dependency on crypto-eip-inline.ko, and quiesces
+Ring 5 via MCU_STATE_TYPE_NETSTOP notifier on FE/NPU SER.
+
+--- a/Makefile
++++ b/Makefile
+@@ -49,3 +49,4 @@
+ npu-$(CONFIG_SYSFS) += sysfs-net.o
+ 
+ npu-$(CONFIG_DEBUG_FS) += debugfs.o
++npu-$(CONFIG_DEBUG_FS) += ring5_test.o
+--- a/debugfs.c
++++ b/debugfs.c
+@@ -11,6 +11,7 @@
+ #include "npu/debugfs.h"
+ #include "npu/internal.h"
+ #include "npu/tunnel.h"
++#include "npu/ring5_test.h"
+ 
+ static int debugfs_tnl_info_cls_setup(struct npu_tnl_info *tnl_info);
+ static void debugfs_tnl_info_cls_destroy(struct npu_tnl_info *tnl_info);
+@@ -161,10 +162,13 @@
+ 
+ 	debugfs_create_file("tunnel", 0444, npu_debugfs_root, NULL, &npu_tnl_fops);
+ 
++	mtk_npu_ring5_debugfs_init(npu_debugfs_root);
++
+ 	return 0;
+ }
+ 
+ void mtk_npu_debugfs_deinit(struct platform_device *pdev)
+ {
++	mtk_npu_ring5_debugfs_deinit();
+ 	debugfs_remove_recursive(npu_debugfs_root);
+ }
+--- /dev/null
++++ b/inc/npu/ring5_test.h
+@@ -0,0 +1,10 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef _NPU_RING5_TEST_H_
++#define _NPU_RING5_TEST_H_
++
++struct dentry;
++
++void mtk_npu_ring5_debugfs_init(struct dentry *root);
++void mtk_npu_ring5_debugfs_deinit(void);
++
++#endif /* _NPU_RING5_TEST_H_ */
+--- /dev/null
++++ b/ring5_test.c
+@@ -0,0 +1,293 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * EIP-202 Ring 5 selftest (NIST SP 800-38D TC4 AES-128-GCM) & SER guard.
++ */
++
++#include <linux/bitops.h>
++#include <linux/debugfs.h>
++#include <linux/errno.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
++
++#include "npu/firmware.h"
++#include "npu/internal.h"
++#include "npu/mbox.h"
++#include "npu/mcu.h"
++#include "npu/misc.h"
++#include "npu/ring5_test.h"
++
++#define NPU_MOD_MAGIC			0x4d4f4431U
++#define MTK_CRYPTO_RING5_ABI_VER	1U
++
++/* Mirror of inc/crypto-eip/ring5_coord.h for decoupled symbol_get() lookup */
++struct mtk_crypto_ring5_hw {
++	u32 abi_ver;
++	u32 cdr_base_pa;
++	u32 rdr_base_pa;
++	u32 ra_pe0_ctrl;
++	u32 cdr5_ver;
++	u32 cdr0_desc_size;
++	u32 rdr0_desc_size;
++	u32 cdr0_dma_cfg;
++	u32 rdr0_dma_cfg;
++	u32 rdr0_own_en;
++};
++
++struct mtk_crypto_ring5_kat {
++	void *priv;
++	u32 cdr_pa;
++	u32 rdr_pa;
++	u32 sa_pa;
++	u32 token_pa;
++	u32 src_pa;
++	u32 dst_pa;
++	u32 ring_entries;
++	u32 desc_stride_words;
++	u32 cdr_words;
++	u32 rdr_words;
++	u32 cdr_desc_size;
++	u32 rdr_desc_size;
++};
++
++struct mtk_crypto_ring5_ops {
++	int (*acquire)(struct mtk_crypto_ring5_hw *hw);
++	void (*release)(void);
++	int (*kat_alloc)(struct mtk_crypto_ring5_kat *kat);
++	int (*kat_verify)(struct mtk_crypto_ring5_kat *kat, char *err_buf,
++			  size_t err_len);
++	void (*kat_free)(struct mtk_crypto_ring5_kat *kat);
++};
++
++extern const struct mtk_crypto_ring5_ops *mtk_crypto_ring5_ops_get(void);
++
++static DEFINE_MUTEX(ring5_test_lock);
++static bool ring5_active;
++static bool ring5_notifier_reg;
++static char ring5_last_result[256] = "IDLE\n";
++
++static int ring5_send_cmd(u32 cmd, u32 arg1, u32 arg2, struct mailbox_msg *resp)
++{
++	int ret;
++
++	ret = mtk_npu_misc_mod_probe(CORE_OFFLOAD_0, cmd, arg1, arg2, resp);
++	if (ret)
++		return ret;
++	if (resp->msg1 != NPU_MOD_MAGIC)
++		return -EIO;
++	return 0;
++}
++
++static int ring5_run_selftest(void)
++{
++	const struct mtk_crypto_ring5_ops *(*ops_get_fn)(void);
++	const struct mtk_crypto_ring5_ops *ops;
++	struct mtk_crypto_ring5_hw hw;
++	struct mtk_crypto_ring5_kat kat;
++	struct mailbox_msg resp = { 0 };
++	char detail[96] = "not run";
++	bool kat_allocated = false;
++	bool acquired = false;
++	bool sym_held = false;
++	u32 init_flags;
++	int ret;
++
++	mutex_lock(&ring5_test_lock);
++
++	if (!mtk_npu_mcu_alive()) {
++		snprintf(ring5_last_result, sizeof(ring5_last_result),
++			 "FAIL err=-ENODEV msg=NPU MCU not alive\n");
++		ret = -ENODEV;
++		goto out_unlock;
++	}
++
++	if (!mtk_npu_mod_fw_active(NPU_ROLE_TYPE_CLUSTER)) {
++		snprintf(ring5_last_result, sizeof(ring5_last_result),
++			 "FAIL err=-EOPNOTSUPP msg=mod offload firmware not active\n");
++		ret = -EOPNOTSUPP;
++		goto out_unlock;
++	}
++
++	ops_get_fn = symbol_get(mtk_crypto_ring5_ops_get);
++	if (!ops_get_fn) {
++		snprintf(ring5_last_result, sizeof(ring5_last_result),
++			 "FAIL err=-ENOENT msg=crypto-eip-inline module or symbol unavailable\n");
++		ret = -ENOENT;
++		goto out_unlock;
++	}
++	sym_held = true;
++
++	ops = ops_get_fn();
++	if (!ops || !ops->acquire || !ops->release ||
++	    !ops->kat_alloc || !ops->kat_verify || !ops->kat_free) {
++		ret = -EINVAL;
++		goto out_cleanup;
++	}
++
++	ret = ops->acquire(&hw);
++	if (ret) {
++		snprintf(detail, sizeof(detail), "acquire failed");
++		goto out_cleanup;
++	}
++	if (hw.abi_ver != MTK_CRYPTO_RING5_ABI_VER) {
++		ret = -EPROTO;
++		snprintf(detail, sizeof(detail), "abi mismatch %u", hw.abi_ver);
++		acquired = true;
++		goto out_cleanup;
++	}
++	acquired = true;
++	ring5_active = true;
++
++	ret = ops->kat_alloc(&kat);
++	if (ret) {
++		snprintf(detail, sizeof(detail), "kat_alloc failed");
++		goto out_cleanup;
++	}
++	kat_allocated = true;
++
++	ret = ring5_send_cmd(MISC_CMD_TYPE_MOD_RING5_INIT, 0, kat.cdr_pa, &resp);
++	if (!ret)
++		ret = ring5_send_cmd(MISC_CMD_TYPE_MOD_RING5_INIT, 1, kat.rdr_pa, &resp);
++	if (!ret)
++		ret = ring5_send_cmd(MISC_CMD_TYPE_MOD_RING5_INIT, 2, kat.cdr_desc_size, &resp);
++	if (!ret)
++		ret = ring5_send_cmd(MISC_CMD_TYPE_MOD_RING5_INIT, 3, kat.rdr_desc_size, &resp);
++	if (!ret)
++		ret = ring5_send_cmd(MISC_CMD_TYPE_MOD_RING5_INIT, 4, hw.cdr0_dma_cfg, &resp);
++	if (!ret)
++		ret = ring5_send_cmd(MISC_CMD_TYPE_MOD_RING5_INIT, 5, hw.rdr0_dma_cfg, &resp);
++	init_flags = (hw.rdr0_own_en ? BIT(8) : 0U) | (kat.ring_entries & 0xffU);
++	if (!ret)
++		ret = ring5_send_cmd(MISC_CMD_TYPE_MOD_RING5_INIT, 6, init_flags, &resp);
++	if (ret) {
++		snprintf(detail, sizeof(detail),
++			 "ring5_init failed msg1=0x%08x msg2=0x%08x",
++			 resp.msg1, resp.msg2);
++		goto out_cleanup;
++	}
++
++	ret = ring5_send_cmd(MISC_CMD_TYPE_MOD_RING5_RUN,
++			     kat.desc_stride_words, 100000U, &resp);
++	if (ret) {
++		snprintf(detail, sizeof(detail),
++			 "ring5_run failed msg1=0x%08x stat=0x%08x cyc=%u proc=0x%08x",
++			 resp.msg1, resp.msg2, resp.msg3, resp.msg4);
++		goto out_cleanup;
++	}
++
++	ret = ops->kat_verify(&kat, detail, sizeof(detail));
++
++out_cleanup:
++	if (ring5_active) {
++		struct mailbox_msg rst_resp = { 0 };
++
++		mtk_npu_misc_mod_probe(CORE_OFFLOAD_0,
++				       MISC_CMD_TYPE_MOD_RING5_RESET,
++				       0, 0, &rst_resp);
++		ring5_active = false;
++	}
++	if (kat_allocated)
++		ops->kat_free(&kat);
++	if (acquired)
++		ops->release();
++	if (sym_held)
++		symbol_put(mtk_crypto_ring5_ops_get);
++
++	if (ret) {
++		snprintf(ring5_last_result, sizeof(ring5_last_result),
++			 "FAIL err=%d msg=%s\n", ret, detail);
++	} else {
++		snprintf(ring5_last_result, sizeof(ring5_last_result),
++			 "PASS stat=0x%08x cycles=%u proc=0x%08x sa=0x%08x cdr=0x%08x rdr=0x%08x %s\n",
++			 resp.msg2, resp.msg3, resp.msg4,
++			 kat.sa_pa, kat.cdr_pa, kat.rdr_pa, detail);
++	}
++
++out_unlock:
++	mutex_unlock(&ring5_test_lock);
++	return ret;
++}
++
++static int ring5_netstop_pre_enter(struct mcu_state_notifier *notifier)
++{
++	struct mailbox_msg resp = { 0 };
++
++	mutex_lock(&ring5_test_lock);
++	if (ring5_active && mtk_npu_mcu_alive()) {
++		mtk_npu_misc_mod_probe(CORE_OFFLOAD_0,
++				       MISC_CMD_TYPE_MOD_RING5_RESET,
++				       0, 0, &resp);
++		ring5_active = false;
++	}
++	mutex_unlock(&ring5_test_lock);
++
++	return 0;
++}
++
++static struct mcu_state_notifier ring5_netstop_notifier = {
++	.pre_enter = ring5_netstop_pre_enter,
++};
++
++static ssize_t ring5_test_read(struct file *file, char __user *buf,
++			       size_t count, loff_t *ppos)
++{
++	char snapshot[256];
++	size_t len;
++
++	mutex_lock(&ring5_test_lock);
++	strscpy(snapshot, ring5_last_result, sizeof(snapshot));
++	mutex_unlock(&ring5_test_lock);
++
++	len = strlen(snapshot);
++	return simple_read_from_buffer(buf, count, ppos, snapshot, len);
++}
++
++static ssize_t ring5_test_write(struct file *file, const char __user *ubuf,
++				size_t count, loff_t *ppos)
++{
++	char kbuf[32];
++	size_t n = min(count, sizeof(kbuf) - 1);
++	int ret;
++
++	if (!n)
++		return -EINVAL;
++	if (copy_from_user(kbuf, ubuf, n))
++		return -EFAULT;
++	kbuf[n] = '\0';
++
++	if (!sysfs_streq(kbuf, "run"))
++		return -EINVAL;
++
++	ret = ring5_run_selftest();
++	return ret ? ret : (ssize_t)count;
++}
++
++static const struct file_operations npu_ring5_test_fops = {
++	.open = simple_open,
++	.read = ring5_test_read,
++	.write = ring5_test_write,
++};
++
++void mtk_npu_ring5_debugfs_init(struct dentry *root)
++{
++	if (!ring5_notifier_reg) {
++		mtk_npu_mcu_state_notifier_register(MCU_STATE_TYPE_NETSTOP,
++						     &ring5_netstop_notifier);
++		ring5_notifier_reg = true;
++	}
++	if (root)
++		debugfs_create_file("ring5_test", 0600, root, NULL,
++				    &npu_ring5_test_fops);
++}
++
++void mtk_npu_ring5_debugfs_deinit(void)
++{
++	if (ring5_notifier_reg) {
++		mtk_npu_mcu_state_notifier_unregister(MCU_STATE_TYPE_NETSTOP,
++						       &ring5_netstop_notifier);
++		ring5_notifier_reg = false;
++	}
++}

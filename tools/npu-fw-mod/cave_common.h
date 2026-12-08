@@ -83,7 +83,14 @@ struct npu_mod_state {
 	uint32_t last_err;
 	uint32_t ring5_cdr_idx;
 	uint32_t ring5_rdr_idx;
-	uint32_t reserved[14];
+	uint32_t ring5_cdr_desc_size;
+	uint32_t ring5_rdr_desc_size;
+	uint32_t ring5_cdr_dma_cfg;
+	uint32_t ring5_rdr_dma_cfg;
+	uint32_t ring5_rdr_own_en;
+	uint32_t ring5_last_stat;
+	uint32_t ring5_last_cycles;
+	uint32_t reserved[7];
 	struct npu_mod_core_counters per_core[4];
 } __attribute__((aligned(128)));
 
