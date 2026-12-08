@@ -1,0 +1,646 @@
+diff -ruN a/mt_wifi/common/mgmt/mgmt_entrytb.c b/mt_wifi/common/mgmt/mgmt_entrytb.c
+--- a/mt_wifi/common/mgmt/mgmt_entrytb.c	2026-12-08 16:33:04.542222489 +0800
++++ b/mt_wifi/common/mgmt/mgmt_entrytb.c	2026-12-08 16:33:04.682971149 +0800
+@@ -24,6 +24,7 @@
+ */
+ 
+ #include <rt_config.h>
++#include "hw_ctrl_npu_mcast.h"
+ #ifdef VOW_SUPPORT
+ #include <ap_vow.h>
+ #endif /* VOW_SUPPORT */
+@@ -1795,6 +1796,15 @@
+ #endif /* DOT1X_SUPPORT */
+ #ifdef IGMP_SNOOP_SUPPORT
+ 				IgmpGroupDelMembers(pAd, (PUCHAR)pEntry->Addr, wdev, pEntry->wcid);
++				if (wdev
++#ifdef DOT11_EHT_BE
++				    && !pEntry->mlo.mlo_en
++#endif
++				    )
++					hw_ctrl_npu_mcast_sta_del_async(
++						wdev->bss_info_argument.ucBssIndex,
++						tr_entry ? tr_entry->HwWcid : WCID_INVALID,
++						pEntry->Addr);
+ #endif /* IGMP_SNOOP_SUPPORT */
+ 				if (pAd->ApCfg.MBSSID[pEntry->func_tb_idx].StaCount > 0)
+ 					pAd->ApCfg.MBSSID[pEntry->func_tb_idx].StaCount--;
+diff -ruN a/mt_wifi/hw_ctrl/hw_ctrl.c b/mt_wifi/hw_ctrl/hw_ctrl.c
+--- a/mt_wifi/hw_ctrl/hw_ctrl.c	2026-12-08 16:33:04.388553376 +0800
++++ b/mt_wifi/hw_ctrl/hw_ctrl.c	2026-12-08 16:33:04.682283785 +0800
+@@ -22,6 +22,7 @@
+ #include "hw_ctrl_basic.h"
+ #include "hw_ctrl/cmm_chip.h"
+ #include "mcu/mt_cmd.h"
++#include "hw_ctrl_npu_mcast.h"
+ #ifdef LINUX
+ #include <linux/netdevice.h>
+ #endif
+@@ -2134,6 +2135,7 @@
+ 	CmdMcastEntryInsert(pAd, &mcast_info->group_addr[0], mcast_info->bss_idx,
+ 		mcast_info->filter_type, &mcast_info->member_addr[0],
+ 		mcast_info->pdev, mcast_info->wcid);
++	hw_ctrl_npu_mcast_entry_add(pAd, mcast_info);
+ 	return NDIS_STATUS_SUCCESS;
+ }
+ 
+@@ -2146,6 +2148,7 @@
+ 
+ 	CmdMcastEntryDelete(pAd, &mcast_info->group_addr[0], mcast_info->bss_idx,
+ 		&mcast_info->member_addr[0], mcast_info->pdev, mcast_info->wcid);
++	hw_ctrl_npu_mcast_entry_del(pAd, mcast_info);
+ 	return NDIS_STATUS_SUCCESS;
+ }
+ 
+diff -ruN a/mt_wifi/hw_ctrl/hw_ctrl_npu_mcast.c b/mt_wifi/hw_ctrl/hw_ctrl_npu_mcast.c
+--- a/mt_wifi/hw_ctrl/hw_ctrl_npu_mcast.c	1970-01-01 08:00:00.000000000 +0800
++++ b/mt_wifi/hw_ctrl/hw_ctrl_npu_mcast.c	2026-12-08 16:33:04.659639115 +0800
+@@ -0,0 +1,477 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#include "rt_config.h"
++#include "hw_ctrl.h"
++#include "hw_ctrl/physical_device.h"
++#include "hw_ctrl/physical_device_api.h"
++#include "hw_ctrl_npu_mcast.h"
++
++#include <linux/atomic.h>
++#include <linux/etherdevice.h>
++#include <linux/in.h>
++#include <linux/moduleparam.h>
++#include <linux/mutex.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/workqueue.h>
++#include <net/ipv6.h>
++#include <net/mtk_hnat_mcast_wifi.h>
++
++#ifndef MT_WIFI_COMMON_SUPPORT
++#define mt_alloc_workqueue(fmt, flags, max_active) \
++	alloc_workqueue((fmt), (flags), (max_active))
++#endif
++
++#define HW_CTRL_NPU_MCAST_SHADOW_MAX	256
++#define HW_CTRL_NPU_MCAST_BSSID_MAX	64
++#define HW_CTRL_NPU_MCAST_WCID_MAX	1088
++
++static bool npu_mcast_m2u_en = true;
++static int npu_mcast_m2u_en_set(const char *val,
++				const struct kernel_param *kp);
++static const struct kernel_param_ops npu_mcast_m2u_en_ops = {
++	.set = npu_mcast_m2u_en_set,
++	.get = param_get_bool,
++};
++module_param_cb(npu_mcast_m2u_en, &npu_mcast_m2u_en_ops,
++		&npu_mcast_m2u_en, 0644);
++MODULE_PARM_DESC(npu_mcast_m2u_en,
++		 "Enable Stage-2 NPU Wi-Fi M2U multicast offload (single-radio WDMA0)");
++
++struct hw_ctrl_mcast_key {
++	bool is_ipv6;
++	union {
++		__be32 ip;
++		struct in6_addr ipv6;
++	} dst;
++};
++
++struct hw_ctrl_npu_mcast_entry {
++	bool used;
++	struct hw_ctrl_mcast_key grp;
++	u8 sta_mac[ETH_ALEN];
++	u16 hw_wcid;
++	u8 bssid;
++	int npu_grp_idx;
++};
++
++struct hw_ctrl_mcast_sta_del_work {
++	struct work_struct work;
++	u8 sta_mac[ETH_ALEN];
++	u16 hw_wcid;
++	u8 bssid;
++};
++
++static struct hw_ctrl_npu_mcast_entry shadow_tbl[HW_CTRL_NPU_MCAST_SHADOW_MAX];
++static u16 bss_refcnt[HW_CTRL_NPU_MCAST_BSSID_MAX];
++static DEFINE_SPINLOCK(npu_mcast_shadow_lock);
++static DEFINE_MUTEX(npu_mcast_op_mutex);
++static atomic_t shadow_active_cnt = ATOMIC_INIT(0);
++static struct workqueue_struct *mt_wifi_npu_mcast_wq;
++static bool npu_mcast_initialized;
++static bool npu_mcast_driver_registered;
++
++static bool hw_ctrl_npu_mcast_key_equal(const struct hw_ctrl_mcast_key *a,
++					const struct hw_ctrl_mcast_key *b)
++{
++	if (a->is_ipv6 != b->is_ipv6)
++		return false;
++	if (a->is_ipv6)
++		return ipv6_addr_equal(&a->dst.ipv6, &b->dst.ipv6);
++	return a->dst.ip == b->dst.ip;
++}
++
++static void hw_ctrl_npu_mcast_fill_client(struct hnat_wifi_mcast_client *wc,
++					  const struct hw_ctrl_mcast_key *key,
++					  const u8 *sta_mac, u16 hw_wcid,
++					  u8 bssid)
++{
++	memset(wc, 0, sizeof(*wc));
++	wc->is_ipv6 = key->is_ipv6;
++	if (key->is_ipv6)
++		memcpy(&wc->dst.ipv6, &key->dst.ipv6, sizeof(wc->dst.ipv6));
++	else
++		wc->dst.ip = key->dst.ip;
++	memcpy(wc->daddr, sta_mac, ETH_ALEN);
++	wc->wcid = hw_wcid;
++	wc->bssid = bssid;
++	wc->tid = 0;
++	wc->pqid = 0;
++	wc->amsdu_en = false;
++	wc->m2u_en = true;
++}
++
++static bool hw_ctrl_npu_mcast_decode_grp(const u8 *group_addr,
++					 struct hw_ctrl_mcast_key *key)
++{
++	static const u8 zero_prefix[12] = { 0 };
++	__be32 v4;
++
++	if (!group_addr || !key)
++		return false;
++
++	memset(key, 0, sizeof(*key));
++	if (!memcmp(group_addr, zero_prefix, sizeof(zero_prefix))) {
++		memcpy(&v4, group_addr + 12, sizeof(v4));
++		if (!ipv4_is_multicast(v4))
++			return false;
++		key->is_ipv6 = false;
++		key->dst.ip = v4;
++		return true;
++	}
++
++	if (!ipv6_addr_is_multicast((const struct in6_addr *)group_addr))
++		return false;
++
++	key->is_ipv6 = true;
++	memcpy(&key->dst.ipv6, group_addr, sizeof(key->dst.ipv6));
++	return true;
++}
++
++static bool hw_ctrl_npu_mcast_card_eligible(struct _RTMP_ADAPTER *pAd)
++{
++	if (!pAd || !pAd->physical_dev)
++		return false;
++
++#ifdef WHNAT_SUPPORT
++	if (!PD_GET_WHNAT_ENABLE(pAd->physical_dev))
++		return false;
++#else
++	return false;
++#endif
++
++	if (PD_GET_DEVICE_IDX(pAd->physical_dev) != 0)
++		return false;
++
++	if (physical_device_get_dev_num() != 1)
++		return false;
++
++	return true;
++}
++
++static int hw_ctrl_npu_mcast_get_group_info(u32 id, void *data)
++{
++	struct hnat_mcast_group_info *info = data;
++	int ret = -ENOENT;
++	int i;
++
++	if (id != HNAT_MCAST_INFO_IP || !info)
++		return -EINVAL;
++
++	spin_lock_bh(&npu_mcast_shadow_lock);
++	for (i = 0; i < HW_CTRL_NPU_MCAST_SHADOW_MAX; i++) {
++		const struct hw_ctrl_npu_mcast_entry *e = &shadow_tbl[i];
++
++		if (!e->used || e->npu_grp_idx != info->grp_id)
++			continue;
++
++		if (!e->grp.is_ipv6) {
++			info->gip.is_ipv4 = true;
++			info->gip.addr.ip = e->grp.dst.ip;
++		} else {
++			info->gip.is_ipv4 = false;
++			memcpy(&info->gip.addr.ipv6, &e->grp.dst.ipv6,
++			       sizeof(struct in6_addr));
++		}
++		ret = 0;
++		break;
++	}
++	spin_unlock_bh(&npu_mcast_shadow_lock);
++
++	return ret;
++}
++
++/* Caller must hold npu_mcast_op_mutex. */
++static void hw_ctrl_npu_mcast_evict_locked(bool match_all, u8 bssid,
++					   u16 hw_wcid, const u8 *sta_mac,
++					   const struct hw_ctrl_mcast_key *grp)
++{
++	struct hw_ctrl_npu_mcast_entry victim;
++	struct hnat_wifi_mcast_client wc;
++	bool found, drop_bss;
++	int i;
++
++	for (;;) {
++		found = false;
++		drop_bss = false;
++		spin_lock_bh(&npu_mcast_shadow_lock);
++		for (i = 0; i < HW_CTRL_NPU_MCAST_SHADOW_MAX; i++) {
++			const struct hw_ctrl_npu_mcast_entry *e = &shadow_tbl[i];
++
++			if (!e->used)
++				continue;
++			if (!match_all) {
++				if (e->bssid != bssid)
++					continue;
++				if (sta_mac && !ether_addr_equal(e->sta_mac, sta_mac))
++					continue;
++				if (hw_wcid != WCID_INVALID && e->hw_wcid != hw_wcid)
++					continue;
++				if (grp && !hw_ctrl_npu_mcast_key_equal(&e->grp, grp))
++					continue;
++			}
++
++			victim = *e;
++			memset(&shadow_tbl[i], 0, sizeof(shadow_tbl[i]));
++			atomic_dec(&shadow_active_cnt);
++			if (victim.bssid < HW_CTRL_NPU_MCAST_BSSID_MAX &&
++			    bss_refcnt[victim.bssid] > 0) {
++				bss_refcnt[victim.bssid]--;
++				if (bss_refcnt[victim.bssid] == 0)
++					drop_bss = true;
++			}
++			found = true;
++			break;
++		}
++		spin_unlock_bh(&npu_mcast_shadow_lock);
++
++		if (!found)
++			break;
++
++		hw_ctrl_npu_mcast_fill_client(&wc, &victim.grp, victim.sta_mac,
++					      victim.hw_wcid, victim.bssid);
++		(void)hnat_wifi_mcast_client_delete(&wc);
++		if (drop_bss)
++			(void)hnat_wifi_mcast_bss_set(victim.bssid, false);
++		if (grp)
++			break;
++	}
++}
++
++void hw_ctrl_npu_mcast_sync_dev_count(u32 dev_cnt)
++{
++	if (!READ_ONCE(npu_mcast_initialized))
++		return;
++
++	mutex_lock(&npu_mcast_op_mutex);
++	if (dev_cnt == 1 && READ_ONCE(npu_mcast_m2u_en)) {
++		if (!npu_mcast_driver_registered &&
++		    hnat_wifi_mcast_driver_register(hw_ctrl_npu_mcast_get_group_info) == 0)
++			npu_mcast_driver_registered = true;
++	} else {
++		if (npu_mcast_driver_registered) {
++			hnat_wifi_mcast_driver_unregister();
++			npu_mcast_driver_registered = false;
++		}
++		hw_ctrl_npu_mcast_evict_locked(true, 0, WCID_INVALID, NULL, NULL);
++	}
++	mutex_unlock(&npu_mcast_op_mutex);
++}
++
++static int npu_mcast_m2u_en_set(const char *val,
++				const struct kernel_param *kp)
++{
++	struct workqueue_struct *wq;
++	int ret;
++
++	ret = param_set_bool(val, kp);
++	if (ret)
++		return ret;
++
++	if (!READ_ONCE(npu_mcast_initialized))
++		return 0;
++
++	wq = READ_ONCE(mt_wifi_npu_mcast_wq);
++	if (wq)
++		mt_flush_workqueue(wq);
++
++	hw_ctrl_npu_mcast_sync_dev_count(physical_device_get_dev_num());
++	return 0;
++}
++
++void hw_ctrl_npu_mcast_entry_add(struct _RTMP_ADAPTER *pAd,
++				 struct _CR4_MCAST_ENTRY *mcast_info)
++{
++	struct hw_ctrl_mcast_key key;
++	struct hnat_wifi_mcast_client wc;
++	MAC_TABLE_ENTRY *pEntry;
++	STA_TR_ENTRY *tr_entry;
++	u16 hw_wcid = WCID_INVALID;
++	bool valid_sta = false, need_bss = false;
++	int slot = -1, i, ret;
++
++	if (!READ_ONCE(npu_mcast_initialized) ||
++	    !READ_ONCE(npu_mcast_m2u_en) ||
++	    !mcast_info ||
++	    !hnat_wifi_mcast_bridge_available() ||
++	    !hw_ctrl_npu_mcast_card_eligible(pAd))
++		return;
++
++	if (mcast_info->bss_idx >= HW_CTRL_NPU_MCAST_BSSID_MAX ||
++	    !is_valid_ether_addr(mcast_info->member_addr) ||
++	    !hw_ctrl_npu_mcast_decode_grp(mcast_info->group_addr, &key))
++		return;
++
++	NdisAcquireSpinLock(pAd->MacTabLock);
++	if (mcast_info->wcid && VALID_UCAST_ENTRY_WCID(pAd, mcast_info->wcid)) {
++		pEntry = entry_get(pAd, mcast_info->wcid);
++		tr_entry = tr_entry_get(pAd, mcast_info->wcid);
++		if (pEntry && tr_entry &&
++		    !IS_ENTRY_NONE(pEntry) &&
++		    IS_ENTRY_CLIENT(pEntry) &&
++#ifdef DOT11_EHT_BE
++		    !pEntry->mlo.mlo_en &&
++#endif
++		    tr_entry->HwWcid != WCID_INVALID &&
++		    tr_entry->HwWcid <= HW_CTRL_NPU_MCAST_WCID_MAX) {
++			hw_wcid = tr_entry->HwWcid;
++			valid_sta = true;
++		}
++	}
++	NdisReleaseSpinLock(pAd->MacTabLock);
++
++	if (!valid_sta)
++		return;
++
++	mutex_lock(&npu_mcast_op_mutex);
++	if (!hnat_wifi_mcast_bridge_available() ||
++	    !hw_ctrl_npu_mcast_card_eligible(pAd))
++		goto out_unlock;
++
++	if (!npu_mcast_driver_registered && READ_ONCE(npu_mcast_m2u_en)) {
++		if (hnat_wifi_mcast_driver_register(hw_ctrl_npu_mcast_get_group_info) == 0)
++			npu_mcast_driver_registered = true;
++	}
++
++	spin_lock_bh(&npu_mcast_shadow_lock);
++	for (i = 0; i < HW_CTRL_NPU_MCAST_SHADOW_MAX; i++) {
++		if (!shadow_tbl[i].used) {
++			if (slot < 0)
++				slot = i;
++			continue;
++		}
++		if (shadow_tbl[i].bssid == mcast_info->bss_idx &&
++		    ether_addr_equal(shadow_tbl[i].sta_mac,
++				     mcast_info->member_addr) &&
++		    hw_ctrl_npu_mcast_key_equal(&shadow_tbl[i].grp, &key)) {
++			spin_unlock_bh(&npu_mcast_shadow_lock);
++			goto out_unlock;
++		}
++	}
++	if (slot < 0) {
++		spin_unlock_bh(&npu_mcast_shadow_lock);
++		goto out_unlock;
++	}
++	need_bss = (bss_refcnt[mcast_info->bss_idx] == 0);
++	spin_unlock_bh(&npu_mcast_shadow_lock);
++
++	hw_ctrl_npu_mcast_fill_client(&wc, &key, mcast_info->member_addr,
++				      hw_wcid, mcast_info->bss_idx);
++
++	if (need_bss) {
++		ret = hnat_wifi_mcast_bss_set(mcast_info->bss_idx, true);
++		if (ret)
++			goto out_unlock;
++	}
++
++	ret = hnat_wifi_mcast_client_insert(&wc);
++	if (ret) {
++		if (need_bss)
++			(void)hnat_wifi_mcast_bss_set(mcast_info->bss_idx, false);
++		goto out_unlock;
++	}
++
++	spin_lock_bh(&npu_mcast_shadow_lock);
++	if (!shadow_tbl[slot].used) {
++		shadow_tbl[slot].used = true;
++		shadow_tbl[slot].grp = key;
++		memcpy(shadow_tbl[slot].sta_mac, mcast_info->member_addr,
++		       ETH_ALEN);
++		shadow_tbl[slot].hw_wcid = hw_wcid;
++		shadow_tbl[slot].bssid = mcast_info->bss_idx;
++		shadow_tbl[slot].npu_grp_idx = wc.npu_grp_idx;
++		bss_refcnt[mcast_info->bss_idx]++;
++		atomic_inc(&shadow_active_cnt);
++	}
++	spin_unlock_bh(&npu_mcast_shadow_lock);
++
++out_unlock:
++	mutex_unlock(&npu_mcast_op_mutex);
++}
++
++void hw_ctrl_npu_mcast_entry_del(struct _RTMP_ADAPTER *pAd,
++				 struct _CR4_MCAST_ENTRY *mcast_info)
++{
++	struct hw_ctrl_mcast_key key;
++
++	(void)pAd;
++	if (!READ_ONCE(npu_mcast_initialized) || !mcast_info)
++		return;
++
++	if (mcast_info->bss_idx >= HW_CTRL_NPU_MCAST_BSSID_MAX ||
++	    !is_valid_ether_addr(mcast_info->member_addr) ||
++	    !hw_ctrl_npu_mcast_decode_grp(mcast_info->group_addr, &key))
++		return;
++
++	mutex_lock(&npu_mcast_op_mutex);
++	hw_ctrl_npu_mcast_evict_locked(false, mcast_info->bss_idx, WCID_INVALID,
++				       mcast_info->member_addr, &key);
++	mutex_unlock(&npu_mcast_op_mutex);
++}
++
++static void hw_ctrl_npu_mcast_sta_del_work(struct work_struct *work)
++{
++	struct hw_ctrl_mcast_sta_del_work *w =
++		container_of(work, struct hw_ctrl_mcast_sta_del_work, work);
++
++	mutex_lock(&npu_mcast_op_mutex);
++	hw_ctrl_npu_mcast_evict_locked(false, w->bssid, w->hw_wcid,
++				       w->sta_mac, NULL);
++	mutex_unlock(&npu_mcast_op_mutex);
++
++	kfree(w);
++}
++
++void hw_ctrl_npu_mcast_sta_del_async(u8 bssid, u16 hw_wcid, const u8 *sta_mac)
++{
++	struct hw_ctrl_mcast_sta_del_work *w;
++	struct workqueue_struct *wq;
++
++	if (!READ_ONCE(npu_mcast_initialized) ||
++	    !atomic_read(&shadow_active_cnt) ||
++	    bssid >= HW_CTRL_NPU_MCAST_BSSID_MAX ||
++	    !sta_mac)
++		return;
++
++	wq = READ_ONCE(mt_wifi_npu_mcast_wq);
++	if (!wq)
++		return;
++
++	w = kzalloc(sizeof(*w), GFP_ATOMIC);
++	if (!w)
++		return;
++
++	INIT_WORK(&w->work, hw_ctrl_npu_mcast_sta_del_work);
++	w->bssid = bssid;
++	w->hw_wcid = hw_wcid;
++	memcpy(w->sta_mac, sta_mac, ETH_ALEN);
++	if (!queue_work(wq, &w->work))
++		kfree(w);
++}
++
++void hw_ctrl_npu_mcast_init(void)
++{
++	mt_wifi_npu_mcast_wq = mt_alloc_workqueue("mt_wifi_npu_mcast",
++						  WQ_UNBOUND, 1);
++	if (mt_wifi_npu_mcast_wq)
++		WRITE_ONCE(npu_mcast_initialized, true);
++}
++
++void hw_ctrl_npu_mcast_exit(void)
++{
++	struct workqueue_struct *wq;
++
++	WRITE_ONCE(npu_mcast_initialized, false);
++	wq = xchg(&mt_wifi_npu_mcast_wq, NULL);
++	if (wq) {
++		mt_flush_workqueue(wq);
++		mt_destroy_workqueue(wq);
++	}
++
++	mutex_lock(&npu_mcast_op_mutex);
++	if (npu_mcast_driver_registered) {
++		hnat_wifi_mcast_driver_unregister();
++		npu_mcast_driver_registered = false;
++	}
++	hw_ctrl_npu_mcast_evict_locked(true, 0, WCID_INVALID, NULL, NULL);
++	mutex_unlock(&npu_mcast_op_mutex);
++}
+diff -ruN a/mt_wifi/hw_ctrl/physical_device.c b/mt_wifi/hw_ctrl/physical_device.c
+--- a/mt_wifi/hw_ctrl/physical_device.c	2026-12-08 16:33:04.486028937 +0800
++++ b/mt_wifi/hw_ctrl/physical_device.c	2026-12-08 16:33:04.682008964 +0800
+@@ -21,6 +21,7 @@
+ 
+ */
+ #include	"rt_config.h"
++#include "hw_ctrl_npu_mcast.h"
+ 
+ /*******************************************************************************
+  *                           P R I V A T E   D A T A
+@@ -887,6 +888,7 @@
+ 
+ 	MTWF_PRINT("%s: add physical device obj %p, device(=%p), index(=%d), chip=(0x%x)!\n",
+ 		__func__, device_node, device->hw_dev, device->device_idx, device->chip_id);
++	hw_ctrl_npu_mcast_sync_dev_count(physical_device_get_dev_num());
+ 	return TRUE;
+ }
+ EXPORT_SYMBOL(physical_device_add_main_device);
+@@ -933,9 +935,21 @@
+ 	delEntryList(device_list, (RT_LIST_ENTRY *)device_node);
+ 	OS_SEM_UNLOCK(&physical_device_list_lock);
+ 	vfree(device_node);
++	hw_ctrl_npu_mcast_sync_dev_count(physical_device_get_dev_num());
+ 	return;
+ }
+ 
++u32 physical_device_get_dev_num(void)
++{
++	u32 cnt;
++
++	OS_SEM_LOCK(&physical_device_list_lock);
++	cnt = physical_device_list.size;
++	OS_SEM_UNLOCK(&physical_device_list_lock);
++
++	return cnt;
++}
++
+ /**
+  * @brief Add a MAC adapter to the device's MAC adapter list.
+  *
+diff -ruN a/mt_wifi/hw_ctrl/rules.mk b/mt_wifi/hw_ctrl/rules.mk
+--- a/mt_wifi/hw_ctrl/rules.mk	2026-11-25 07:54:13.516949679 +0800
++++ b/mt_wifi/hw_ctrl/rules.mk	2026-12-08 16:33:04.681706412 +0800
+@@ -22,6 +22,7 @@
+ 	$(HW_CTRL_PATH)/cmm_asic_mt_fw.o\
+ 	$(HW_CTRL_PATH)/hwifi_main.o\
+ 	$(HW_CTRL_PATH)/hw_ctrl.o\
++	$(HW_CTRL_PATH)/hw_ctrl_npu_mcast.o\
+ 	$(HW_CTRL_PATH)/physical_device.o\
+ 	$(HW_CTRL_PATH)/physical_device_thread.o\
+ 	$(HW_CTRL_PATH)/physical_device_workq.o\
+diff -ruN a/mt_wifi/include/hw_ctrl/physical_device.h b/mt_wifi/include/hw_ctrl/physical_device.h
+--- a/mt_wifi/include/hw_ctrl/physical_device.h	2026-12-08 16:33:04.486191288 +0800
++++ b/mt_wifi/include/hw_ctrl/physical_device.h	2026-12-08 16:33:04.681781932 +0800
+@@ -97,5 +97,7 @@
+ 	u8 Repeat,
+ 	char *timer_name);
+ 
++u32 physical_device_get_dev_num(void);
++
+ #endif  /* __PHYSICAL_DEVICE_H__ */
+ 
+diff -ruN a/mt_wifi/include/hw_ctrl_npu_mcast.h b/mt_wifi/include/hw_ctrl_npu_mcast.h
+--- a/mt_wifi/include/hw_ctrl_npu_mcast.h	1970-01-01 08:00:00.000000000 +0800
++++ b/mt_wifi/include/hw_ctrl_npu_mcast.h	2026-12-08 16:33:04.654906824 +0800
+@@ -0,0 +1,17 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __HW_CTRL_NPU_MCAST_H__
++#define __HW_CTRL_NPU_MCAST_H__
++
++struct _RTMP_ADAPTER;
++struct _CR4_MCAST_ENTRY;
++
++void hw_ctrl_npu_mcast_init(void);
++void hw_ctrl_npu_mcast_exit(void);
++void hw_ctrl_npu_mcast_sync_dev_count(u32 dev_cnt);
++void hw_ctrl_npu_mcast_entry_add(struct _RTMP_ADAPTER *pAd,
++				 struct _CR4_MCAST_ENTRY *mcast_info);
++void hw_ctrl_npu_mcast_entry_del(struct _RTMP_ADAPTER *pAd,
++				 struct _CR4_MCAST_ENTRY *mcast_info);
++void hw_ctrl_npu_mcast_sta_del_async(u8 bssid, u16 hw_wcid, const u8 *sta_mac);
++
++#endif /* __HW_CTRL_NPU_MCAST_H__ */
+diff -ruN a/mt_wifi/os/linux/rt_linux.c b/mt_wifi/os/linux/rt_linux.c
+--- a/mt_wifi/os/linux/rt_linux.c	2026-12-08 16:33:04.520509943 +0800
++++ b/mt_wifi/os/linux/rt_linux.c	2026-12-08 16:33:04.683368181 +0800
+@@ -24,6 +24,7 @@
+ #include <net/sch_generic.h>
+ #include "rt_os_net.h"
+ #include "rt_config.h"
++#include "hw_ctrl_npu_mcast.h"
+ #ifdef MEM_ALLOC_INFO_SUPPORT
+ #include "meminfo_list.h"
+ #endif /* MEM_ALLOC_INFO_SUPPORT */
+@@ -4100,6 +4101,7 @@
+ #endif /* !CONFIG_PROFILE_OFF */
+ 
+ 	physical_device_init();
++	hw_ctrl_npu_mcast_init();
+ #ifdef CONFIG_CONNINFRA_SUPPORT
+ 	conninfra_pwr_on(CONNDRV_TYPE_WIFI);
+ #endif /* CONFIG_CONNINFRA_SUPPORT */
+@@ -4149,6 +4151,7 @@
+ #ifdef CONFIG_CONNINFRA_SUPPORT
+ 	conninfra_pwr_off(CONNDRV_TYPE_WIFI);
+ #endif /* CONFIG_CONNINFRA_SUPPORT */
++	hw_ctrl_npu_mcast_exit();
+ 	physical_device_exit();
+ 
+ 	rt_profile_deinit();
