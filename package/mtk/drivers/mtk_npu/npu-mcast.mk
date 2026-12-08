@@ -21,6 +21,7 @@ define KernelPackage/npu-mcast
   KCONFIG:=
   DEPENDS:= \
 	kmod-npu \
+	kmod-mediatek_hnat \
 	+@MTK_NPU_MCAST
 endef
 
