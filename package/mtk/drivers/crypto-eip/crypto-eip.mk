@@ -89,6 +89,7 @@ define KernelPackage/crypto-eip-inline
 	kmod-crypto-eip-ddk-ctrl-app \
 	kmod-crypto-eip-ddk-engine \
 	+kmod-pce \
+	+crypto-eip-inline-fw \
 	PACKAGE_kmod-mediatek_hnat:kmod-mediatek_hnat
   FILES:=$(PKG_BUILD_DIR)/crypto-eip-inline.ko
   $(call AddDepends/crypto)
