@@ -121,6 +121,7 @@ MT7990_whnat()
 	eth_rx2=223
 	eth_rx3=224
 	usb_irq="204 205"
+	crypto_global=245
 	crypto_r0=246
 	crypto_r1=247
 	crypto_r2=248
@@ -137,6 +138,7 @@ MT7990_whnat()
 	wo1_irq=243
 	wo2_irq=244
 	wo3_irq=304
+	npu_tdma=228
 	npu_mbox=312
 	npu_wdt=313
 	has_wifi2_irq=""
@@ -149,10 +151,10 @@ MT7990_whnat()
 	# CPU#_RPS="add binding interface name here"
 	dbg "[MT7990_whnat]"
 	if [ "$num_of_wifi" = "0" ]; then
-		CPU0_AFFINITY="$wifi1_irq $eth_rx0 $crypto_r0"
+		CPU0_AFFINITY="$wifi1_irq $eth_rx0 $crypto_global $crypto_r0"
 		CPU1_AFFINITY="$wifi2_irq $eth_rx1 $crypto_r1"
 		CPU2_AFFINITY="$eth_tx $eth_rx2 $crypto_r2"
-		CPU3_AFFINITY="$eth_rx3 $usb_irq $crypto_r3 $npu_mbox $npu_wdt"
+		CPU3_AFFINITY="$eth_rx3 $usb_irq $crypto_r3 $npu_tdma $npu_mbox $npu_wdt"
 
 		CPU0_RPS=""
 		CPU1_RPS="$ethif1 $ethif2 $ethif3"
@@ -160,20 +162,20 @@ MT7990_whnat()
 		CPU3_RPS="$ethif1 $ethif2 $ethif3"
 	elif [ "$num_of_wifi" = "1" ]; then
 		if [ -z "$has_wifi2_irq" ] && [ -z "$has_wifi3_irq" ]; then
-			CPU0_AFFINITY="$eth_rx0 $crypto_r0"
+			CPU0_AFFINITY="$eth_rx0 $crypto_global $crypto_r0"
 			CPU1_AFFINITY="$wifi1_irq $eth_rx1 $crypto_r1"
 			CPU2_AFFINITY="$eth_tx $eth_rx2 $crypto_r2"
-			CPU3_AFFINITY="$wo1_irq $eth_rx3 $usb_irq $crypto_r3 $npu_mbox $npu_wdt"
+			CPU3_AFFINITY="$wo1_irq $eth_rx3 $usb_irq $crypto_r3 $npu_tdma $npu_mbox $npu_wdt"
 
 			CPU0_RPS="                $wifi1 $wifi1_apcli0 $wifi1_vifs"
 			CPU1_RPS="$ethif1 $ethif2 $ethif3"
 			CPU2_RPS="$ethif1 $ethif2 $ethif3"
 			CPU3_RPS="$ethif1 $ethif2 $ethif3 $wifi1 $wifi1_apcli0 $wifi1_vifs"
 		else
-			CPU0_AFFINITY="$wifi1_irq $eth_rx0 $crypto_r0"
+			CPU0_AFFINITY="$wifi1_irq $eth_rx0 $crypto_global $crypto_r0"
 			CPU1_AFFINITY="$wifi2_irq $eth_rx1 $crypto_r1"
 			CPU2_AFFINITY="$eth_tx $wo2_irq $eth_rx2 $crypto_r2"
-			CPU3_AFFINITY="$wo1_irq $eth_rx3 $usb_irq $crypto_r3 $npu_mbox $npu_wdt"
+			CPU3_AFFINITY="$wo1_irq $eth_rx3 $usb_irq $crypto_r3 $npu_tdma $npu_mbox $npu_wdt"
 
 			CPU0_RPS="                $wifi1 $wifi1_apcli0 $wifi1_vifs"
 			CPU1_RPS="$ethif1 $ethif2 $ethif3 $wifi1 $wifi1_apcli0 $wifi1_vifs"
@@ -182,20 +184,20 @@ MT7990_whnat()
 		fi
 	elif [ "$num_of_wifi" = "2" ]; then
 		if [ -z "$has_wifi2_irq" ] && [ -z "$has_wifi3_irq" ]; then
-			CPU0_AFFINITY="$eth_rx0 $crypto_r0"
+			CPU0_AFFINITY="$eth_rx0 $crypto_global $crypto_r0"
 			CPU1_AFFINITY="$wifi1_irq $eth_rx1 $crypto_r1"
 			CPU2_AFFINITY="$eth_tx $eth_rx2 $crypto_r2"
-			CPU3_AFFINITY="$wo1_irq $eth_rx3 $usb_irq $crypto_r3 $npu_mbox $npu_wdt"
+			CPU3_AFFINITY="$wo1_irq $eth_rx3 $usb_irq $crypto_r3 $npu_tdma $npu_mbox $npu_wdt"
 
 			CPU0_RPS="                $wifi1 $wifi2 $wifi1_apcli0 $wifi2_apcli0 $wifi1_vifs $wifi2_vifs"
 			CPU1_RPS="$ethif1 $ethif2 $ethif3"
 			CPU2_RPS="$ethif1 $ethif2 $ethif3"
 			CPU3_RPS="$ethif1 $ethif2 $ethif3 $wifi1 $wifi2 $wifi1_apcli0 $wifi2_apcli0 $wifi1_vifs $wifi2_vifs"
 		else
-			CPU0_AFFINITY="$wifi1_irq $eth_rx0 $crypto_r0"
+			CPU0_AFFINITY="$wifi1_irq $eth_rx0 $crypto_global $crypto_r0"
 			CPU1_AFFINITY="$wifi2_irq $eth_rx1 $crypto_r1"
 			CPU2_AFFINITY="$eth_tx $wo2_irq $eth_rx2 $crypto_r2"
-			CPU3_AFFINITY="$wo1_irq $eth_rx3 $usb_irq $crypto_r3 $npu_mbox $npu_wdt"
+			CPU3_AFFINITY="$wo1_irq $eth_rx3 $usb_irq $crypto_r3 $npu_tdma $npu_mbox $npu_wdt"
 
 			CPU0_RPS="                $wifi1 $wifi2 $wifi1_apcli0 $wifi2_apcli0 $wifi1_vifs $wifi2_vifs"
 			CPU1_RPS="$ethif1 $ethif2 $ethif3  $wifi1 $wifi2 $wifi1_apcli0 $wifi2_apcli0 $wifi1_vifs $wifi2_vifs"
@@ -203,10 +205,10 @@ MT7990_whnat()
 			CPU3_RPS="$ethif1 $ethif2 $ethif3"
 		fi
 	elif [ "$num_of_wifi" = "3" ]; then
-		CPU0_AFFINITY="$wifi1_irq $wo2_irq $eth_rx0 $crypto_r0"
+		CPU0_AFFINITY="$wifi1_irq $wo2_irq $eth_rx0 $crypto_global $crypto_r0"
 		CPU1_AFFINITY="$wifi2_irq $wo3_irq $eth_rx1 $crypto_r1"
 		CPU2_AFFINITY="$PCIe0 $wifi3_irq $eth_rx2 $crypto_r2"
-		CPU3_AFFINITY="$eth_tx $wo1_irq $eth_rx3 $usb_irq $crypto_r3 $npu_mbox $npu_wdt"
+		CPU3_AFFINITY="$eth_tx $wo1_irq $eth_rx3 $usb_irq $crypto_r3 $npu_tdma $npu_mbox $npu_wdt"
 
 		CPU0_RPS=""
 		CPU1_RPS="$ethif1 $ethif2 $wifi3 $wifi3_apcli0 $wifi3_vifs $ethif3"
