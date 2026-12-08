@@ -1,0 +1,130 @@
+diff -ruN a/crypto/proc.c b/crypto/proc.c
+--- a/crypto/proc.c	2026-12-08 15:25:38.811558492 +0800
++++ b/crypto/proc.c	2026-12-08 15:26:22.928176632 +0800
+@@ -16,6 +16,12 @@
+ #include <linux/rwsem.h>
+ #include <linux/proc_fs.h>
+ #include <linux/seq_file.h>
++#ifdef CONFIG_CRYPTO_STATS
++#include <crypto/aead.h>
++#include <crypto/hash.h>
++#include <crypto/skcipher.h>
++#include <linux/string.h>
++#endif
+ #include "internal.h"
+ 
+ static void *c_start(struct seq_file *m, loff_t *pos)
+@@ -95,12 +101,113 @@
+ 	.show		= c_show
+ };
+ 
++#ifdef CONFIG_CRYPTO_STATS
++static int crypto_stats_show(struct seq_file *m, void *v)
++{
++	u64 hw_eip_ops = 0, hw_eip_bytes = 0, hw_eip_errs = 0;
++	u64 arm64_ce_ops = 0, arm64_ce_bytes = 0, arm64_ce_errs = 0;
++	u64 sw_ops = 0, sw_bytes = 0, sw_errs = 0;
++	struct crypto_alg *alg;
++
++	down_read(&crypto_alg_sem);
++	list_for_each_entry(alg, &crypto_alg_list, cra_list) {
++		const char *drv = alg->cra_driver_name;
++		u64 ops = 0, bytes = 0, errs = 0;
++
++		if (alg->cra_flags & (CRYPTO_ALG_LARVAL | CRYPTO_ALG_DEAD |
++				      CRYPTO_ALG_DYING | CRYPTO_ALG_INTERNAL |
++				      CRYPTO_ALG_INSTANCE))
++			continue;
++
++		switch (alg->cra_flags & CRYPTO_ALG_TYPE_MASK) {
++		case CRYPTO_ALG_TYPE_AEAD: {
++			struct aead_alg *aead;
++
++			if (!alg->cra_type)
++				continue;
++			aead = container_of(alg, struct aead_alg, base);
++			ops = atomic64_read(&aead->stat.encrypt_cnt) +
++			      atomic64_read(&aead->stat.decrypt_cnt);
++			bytes = atomic64_read(&aead->stat.encrypt_tlen) +
++				atomic64_read(&aead->stat.decrypt_tlen);
++			errs = atomic64_read(&aead->stat.err_cnt);
++			break;
++		}
++		case CRYPTO_ALG_TYPE_SKCIPHER: {
++			struct skcipher_alg *skc;
++
++			if (!alg->cra_type)
++				continue;
++			skc = container_of(alg, struct skcipher_alg, base);
++			ops = atomic64_read(&skc->stat.encrypt_cnt) +
++			      atomic64_read(&skc->stat.decrypt_cnt);
++			bytes = atomic64_read(&skc->stat.encrypt_tlen) +
++				atomic64_read(&skc->stat.decrypt_tlen);
++			errs = atomic64_read(&skc->stat.err_cnt);
++			break;
++		}
++		case CRYPTO_ALG_TYPE_SHASH:
++		case CRYPTO_ALG_TYPE_AHASH: {
++			struct hash_alg_common *halg;
++
++			if (!alg->cra_type)
++				continue;
++			halg = __crypto_hash_alg_common(alg);
++			ops = atomic64_read(&halg->stat.hash_cnt);
++			bytes = atomic64_read(&halg->stat.hash_tlen);
++			errs = atomic64_read(&halg->stat.err_cnt);
++			break;
++		}
++		default:
++			continue;
++		}
++
++		if (!strncmp(drv, "crypto-eip", 10) || strstr(drv, "safexcel")) {
++			hw_eip_ops += ops;
++			hw_eip_bytes += bytes;
++			hw_eip_errs += errs;
++		} else if (strstr(drv, "-ce") || strstr(drv, "-neon") ||
++			   strstr(drv, "-arm64")) {
++			arm64_ce_ops += ops;
++			arm64_ce_bytes += bytes;
++			arm64_ce_errs += errs;
++		} else {
++			sw_ops += ops;
++			sw_bytes += bytes;
++			sw_errs += errs;
++		}
++	}
++	up_read(&crypto_alg_sem);
++
++	seq_printf(m, "hw_eip_ops: %llu\n", (unsigned long long)hw_eip_ops);
++	seq_printf(m, "hw_eip_bytes: %llu\n", (unsigned long long)hw_eip_bytes);
++	seq_printf(m, "hw_eip_errs: %llu\n", (unsigned long long)hw_eip_errs);
++	seq_printf(m, "arm64_ce_ops: %llu\n", (unsigned long long)arm64_ce_ops);
++	seq_printf(m, "arm64_ce_bytes: %llu\n", (unsigned long long)arm64_ce_bytes);
++	seq_printf(m, "arm64_ce_errs: %llu\n", (unsigned long long)arm64_ce_errs);
++	seq_printf(m, "sw_ops: %llu\n", (unsigned long long)sw_ops);
++	seq_printf(m, "sw_bytes: %llu\n", (unsigned long long)sw_bytes);
++	seq_printf(m, "sw_errs: %llu\n", (unsigned long long)sw_errs);
++	seq_printf(m, "total_hw_ops: %llu\n",
++		   (unsigned long long)(hw_eip_ops + arm64_ce_ops));
++	seq_printf(m, "total_hw_bytes: %llu\n",
++		   (unsigned long long)(hw_eip_bytes + arm64_ce_bytes));
++	return 0;
++}
++#endif /* CONFIG_CRYPTO_STATS */
++
+ void __init crypto_init_proc(void)
+ {
+ 	proc_create_seq("crypto", 0, NULL, &crypto_seq_ops);
++#ifdef CONFIG_CRYPTO_STATS
++	proc_create_single("crypto_stats", 0444, NULL, crypto_stats_show);
++#endif
+ }
+ 
+ void __exit crypto_exit_proc(void)
+ {
++#ifdef CONFIG_CRYPTO_STATS
++	remove_proc_entry("crypto_stats", NULL);
++#endif
+ 	remove_proc_entry("crypto", NULL);
+ }

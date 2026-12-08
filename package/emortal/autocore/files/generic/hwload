@@ -4,9 +4,17 @@
 
 STAT_FILE="${HWLOAD_STAT:-/proc/stat}"
 IRQ_FILE="${HWLOAD_INTERRUPTS:-/proc/interrupts}"
+UPTIME_FILE="${HWLOAD_UPTIME:-/proc/uptime}"
 HNAT_STATS="${HWLOAD_HNAT_STATS:-/sys/kernel/debug/hnat/hnat_stats}"
 WARP_ROOT="${HWLOAD_WARP_ROOT:-/proc/warp_ctrl}"
+NPU_DEV="${HWLOAD_NPU_DEV:-/sys/devices/platform/soc/9100000.npu}"
+CRYPTO_STATS_FILE="${HWLOAD_CRYPTO_STATS:-/proc/crypto_stats}"
+MTK_CRYPTO_STATS="${HWLOAD_MTK_CRYPTO_STATS:-/sys/kernel/debug/mtk_crypto/stats}"
+NPU_UTIL_FILE="${HWLOAD_NPU_UTIL:-/proc/npu/cpu-utilization}"
 STATE_FILE="${HWLOAD_STATE_FILE:-/tmp/hwload_cpu.stat}"
+IRQ_STATE_FILE="${HWLOAD_IRQ_STATE_FILE:-/tmp/hwload_irq.stat}"
+CRYPTO_STATE_FILE="${HWLOAD_CRYPTO_STATE_FILE:-/tmp/hwload_crypto.stat}"
+NPU_UTIL_CACHE_FILE="${HWLOAD_NPU_UTIL_CACHE:-/tmp/hwload_npu_util.stat}"
 
 read_cpu_sample() {
 	[ -r "$STAT_FILE" ] || return 1
@@ -22,9 +30,18 @@ read_cpu_sample() {
 	' "$STAT_FILE" 2>/dev/null
 }
 
+read_uptime() {
+	[ -r "$UPTIME_FILE" ] || return 1
+	awk '
+		NF >= 1 && $1 ~ /^[0-9]+(\.[0-9]+)?$/ {
+			print $1
+			exit
+		}
+	' "$UPTIME_FILE" 2>/dev/null
+}
+
 calc_cpu_pct() {
 	local sample total idle prev_total="" prev_idle="" prev_pct="" pct=""
-	local dt di
 
 	sample="$(read_cpu_sample)" || { printf '?'; return; }
 	set -- $sample
@@ -93,30 +110,111 @@ parse_irq_loads() {
 			for (; i <= NF; i++)
 				desc = (desc == "" ? $i : desc " " $i)
 			ldesc = tolower(desc)
-			if (ldesc ~ /(15600000\.crypto|eip197)/) {
+			if (ldesc ~ /(driver_197_ks|15600000\.crypto|eip197|10320000\.crypto|eip97|safexcel)/) {
 				crypto_found = 1
-				crypto_type = "EIP-197B"
 				crypto_sum += sum
-			} else if (ldesc ~ /(10320000\.crypto|eip97)/) {
-				crypto_found = 1
-				if (crypto_type == "")
-					crypto_type = "EIP-97"
-				crypto_sum += sum
-			} else if (ldesc ~ /safexcel/) {
-				crypto_found = 1
-				if (crypto_type == "")
-					crypto_type = "EIP"
-				crypto_sum += sum
-			}
-			if (ldesc ~ /(^|[^a-z0-9])(mtk[-_]wed|wed[0-9]*|mtk[-_]wo|warp[-_]?ccif|ccif[-_]?wo[-_]?isr|warp[0-9]*|wo[-_]mcu|mtk_wo)([^a-z0-9]|$)/) {
+			} else if (ldesc ~ /(9100000\.npu|(^|[^a-z0-9])(mtk[-_]npu|tops)([^a-z0-9]|$))/) {
+				npu_found = 1
+				npu_sum += sum
+			} else if (ldesc ~ /(^|[^a-z0-9])(mtk[-_]wed|wed[0-9]*|mtk[-_]wo|warp[-_]?ccif|ccif[-_]?wo[-_]?isr|warp[0-9]*|wo[-_]mcu|mtk_wo)([^a-z0-9]|$)/) {
 				wed_found = 1
 				wed_sum += sum
 			}
 		}
 		END {
-			printf "%d %s %.0f %d %.0f\n", crypto_found + 0, (crypto_type == "" ? "NONE" : crypto_type), crypto_sum + 0, wed_found + 0, wed_sum + 0
+			printf "%d %.0f %d %.0f %d %.0f\n",
+				crypto_found + 0, crypto_sum + 0,
+				npu_found + 0, npu_sum + 0,
+				wed_found + 0, wed_sum + 0
 		}
 	' "$IRQ_FILE" 2>/dev/null
+}
+
+calc_irq_rates() {
+	local cf="$1" csum="$2" nf="$3" nsum="$4" wf="$5" wsum="$6"
+	local ts_now prev_ts="" prev_c="" prev_n="" prev_w="" prev_cr="" prev_nr="" prev_wr=""
+	local had_state=0 rates_line cr=0 nr=0 wr=0 update=0 irq_sample=""
+
+	ts_now="$(read_uptime)" || { printf '%s %s %s 0 0 0\n' "$cf" "$nf" "$wf"; return; }
+
+	if [ -r "$IRQ_STATE_FILE" ]; then
+		read -r prev_ts prev_c prev_n prev_w prev_cr prev_nr prev_wr < "$IRQ_STATE_FILE" 2>/dev/null || true
+		case "$prev_ts" in
+			''|.*|*.|*[!0-9.]*|*.*.*) prev_ts="" ;;
+		esac
+		if [ -n "$prev_ts" ] && [ -n "$prev_c" ] && [ -n "$prev_n" ] && [ -n "$prev_w" ] && \
+		   [ -n "$prev_cr" ] && [ -n "$prev_nr" ] && [ -n "$prev_wr" ]; then
+			case "${prev_c}${prev_n}${prev_w}${prev_cr}${prev_nr}${prev_wr}" in
+				*[!0-9]*) prev_ts="" ;;
+				*) had_state=1 ;;
+			esac
+		fi
+	fi
+
+	if [ "$had_state" -eq 0 ]; then
+		prev_ts="$ts_now"
+		prev_c="$csum"
+		prev_n="$nsum"
+		prev_w="$wsum"
+		prev_cr=0
+		prev_nr=0
+		prev_wr=0
+		sleep 0.2 2>/dev/null || sleep 1
+		ts_now="$(read_uptime)" || ts_now="$prev_ts"
+		irq_sample="$(parse_irq_loads)"
+		if [ -n "$irq_sample" ]; then
+			set -- $irq_sample
+			cf="${1:-$cf}"
+			csum="${2:-$csum}"
+			nf="${3:-$nf}"
+			nsum="${4:-$nsum}"
+			wf="${5:-$wf}"
+			wsum="${6:-$wsum}"
+		fi
+	fi
+
+	rates_line="$(awk -v pts="$prev_ts" -v ts="$ts_now" \
+			-v pc="$prev_c" -v cs="$csum" \
+			-v pn="$prev_n" -v ns="$nsum" \
+			-v pw="$prev_w" -v ws="$wsum" \
+			-v pcr="$prev_cr" -v pnr="$prev_nr" -v pwr="$prev_wr" \
+			-v had="$had_state" '
+		BEGIN {
+			pts += 0; ts += 0
+			pc += 0; cs += 0
+			pn += 0; ns += 0
+			pw += 0; ws += 0
+			pcr += 0; pnr += 0; pwr += 0
+			dt = ts - pts
+			if (dt < 0) {
+				printf "0 0 0 1\n"
+			} else if (dt >= 0.10) {
+				cr = (cs >= pc) ? int(((cs - pc) / dt) + 0.5) : 0
+				nr = (ns >= pn) ? int(((ns - pn) / dt) + 0.5) : 0
+				wr = (ws >= pw) ? int(((ws - pw) / dt) + 0.5) : 0
+				printf "%d %d %d 1\n", cr, nr, wr
+			} else if (had == 0) {
+				printf "0 0 0 1\n"
+			} else {
+				printf "%d %d %d 0\n", pcr, pnr, pwr
+			}
+		}
+	' 2>/dev/null)"
+
+	if [ -n "$rates_line" ]; then
+		set -- $rates_line
+		cr="${1:-0}"
+		nr="${2:-0}"
+		wr="${3:-0}"
+		update="${4:-0}"
+	fi
+
+	if [ "$update" -eq 1 ]; then
+		printf '%s %s %s %s %s %s %s\n' "$ts_now" "$csum" "$nsum" "$wsum" "$cr" "$nr" "$wr" > "${IRQ_STATE_FILE}.$$" 2>/dev/null && \
+			mv -f "${IRQ_STATE_FILE}.$$" "$IRQ_STATE_FILE" 2>/dev/null || rm -f "${IRQ_STATE_FILE}.$$" 2>/dev/null
+	fi
+
+	printf '%s %s %s %s %s %s\n' "$cf" "$nf" "$wf" "$cr" "$nr" "$wr"
 }
 
 parse_ppe_stats() {
@@ -171,29 +269,246 @@ read_wo_state() {
 	fi
 }
 
+read_npu_state() {
+	if [ -r "$NPU_DEV/npu/mcu/fw_info" ]; then
+		printf 'Alive'
+	elif [ -d "$NPU_DEV" ]; then
+		printf 'Off'
+	fi
+}
+
+read_crypto_ops_sample() {
+	local has_cs=0 has_ms=0 cs_line="" ms_line=""
+	local eip=0 ce=0 pipe=0 la=0 xfrm=0
+
+	if [ -r "$CRYPTO_STATS_FILE" ]; then
+		cs_line="$(awk '
+			$1 == "hw_eip_ops:" { e = $2 + 0; seen = 1 }
+			$1 == "arm64_ce_ops:" { c = $2 + 0; seen = 1 }
+			END { if (seen) printf "%.0f %.0f\n", e + 0, c + 0 }
+		' "$CRYPTO_STATS_FILE" 2>/dev/null)"
+		if [ -n "$cs_line" ]; then
+			set -- $cs_line
+			eip="${1:-0}"
+			ce="${2:-0}"
+			has_cs=1
+		fi
+	fi
+
+	if [ -r "$MTK_CRYPTO_STATS" ]; then
+		ms_line="$(awk '
+			$1 == "hw_pipe_pkts:" { p = $2 + 0; seen = 1 }
+			$1 == "la_ops:" { l = $2 + 0; seen = 1 }
+			$1 == "xfrm_pkts:" { x = $2 + 0; seen = 1 }
+			END { if (seen) printf "%.0f %.0f %.0f\n", p + 0, l + 0, x + 0 }
+		' "$MTK_CRYPTO_STATS" 2>/dev/null)"
+		if [ -n "$ms_line" ]; then
+			set -- $ms_line
+			pipe="${1:-0}"
+			la="${2:-0}"
+			xfrm="${3:-0}"
+			has_ms=1
+		fi
+	fi
+
+	[ "$has_cs" -eq 1 ] || [ "$has_ms" -eq 1 ] || return 1
+
+	awk -v has_cs="$has_cs" -v eip="$eip" -v ce="$ce" \
+	    -v pipe="$pipe" -v la="$la" -v xfrm="$xfrm" '
+		BEGIN {
+			if (has_cs == 1) {
+				inline_pkts = (pipe > la) ? (pipe - la) : xfrm
+				total = eip + ce + inline_pkts
+			} else {
+				total = (pipe > 0) ? pipe : (la + xfrm)
+			}
+			printf "%.0f\n", total
+		}
+	' 2>/dev/null
+}
+
+calc_hw_crypto_ops_rate() {
+	local total_ops ts_now prev_ts="" prev_ops="" prev_rate=""
+	local had_state=0 rate_line="" rate=0 update=0
+
+	total_ops="$(read_crypto_ops_sample)" || return 0
+	ts_now="$(read_uptime)" || { printf '1 0\n'; return 0; }
+
+	if [ -r "$CRYPTO_STATE_FILE" ]; then
+		read -r prev_ts prev_ops prev_rate < "$CRYPTO_STATE_FILE" 2>/dev/null || true
+		case "$prev_ts" in
+			''|.*|*.|*[!0-9.]*|*.*.*) prev_ts="" ;;
+		esac
+		if [ -n "$prev_ts" ] && [ -n "$prev_ops" ] && [ -n "$prev_rate" ]; then
+			case "${prev_ops}${prev_rate}" in
+				*[!0-9]*) prev_ts="" ;;
+				*) had_state=1 ;;
+			esac
+		fi
+	fi
+
+	if [ "$had_state" -eq 0 ]; then
+		prev_ts="$ts_now"
+		prev_ops="$total_ops"
+		prev_rate=0
+		sleep 0.2 2>/dev/null || sleep 1
+		ts_now="$(read_uptime)" || ts_now="$prev_ts"
+		total_ops="$(read_crypto_ops_sample)" || total_ops="$prev_ops"
+	fi
+
+	rate_line="$(awk -v pts="$prev_ts" -v ts="$ts_now" \
+			-v po="$prev_ops" -v co="$total_ops" \
+			-v pr="$prev_rate" -v had="$had_state" '
+		BEGIN {
+			pts += 0; ts += 0
+			po += 0; co += 0; pr += 0
+			dt = ts - pts
+			if (dt < 0) {
+				printf "0 1\n"
+			} else if (dt >= 0.10) {
+				r = (co >= po) ? int(((co - po) / dt) + 0.5) : 0
+				printf "%d 1\n", r
+			} else if (had == 0) {
+				printf "0 1\n"
+			} else {
+				printf "%d 0\n", pr
+			}
+		}
+	' 2>/dev/null)"
+
+	if [ -n "$rate_line" ]; then
+		set -- $rate_line
+		rate="${1:-0}"
+		update="${2:-0}"
+	fi
+
+	if [ "$update" -eq 1 ]; then
+		printf '%s %s %s\n' "$ts_now" "$total_ops" "$rate" > "${CRYPTO_STATE_FILE}.$$" 2>/dev/null && \
+			mv -f "${CRYPTO_STATE_FILE}.$$" "$CRYPTO_STATE_FILE" 2>/dev/null || rm -f "${CRYPTO_STATE_FILE}.$$" 2>/dev/null
+	fi
+
+	printf '1 %s\n' "$rate"
+}
+
+read_npu_util_pct() {
+	local ts_now="" cache_ts="" cache_pct="" pct="" use_cache=0
+
+	[ -r "$NPU_UTIL_FILE" ] || return 0
+	ts_now="$(read_uptime)" || ts_now=""
+
+	if [ -n "$ts_now" ] && [ -r "$NPU_UTIL_CACHE_FILE" ]; then
+		read -r cache_ts cache_pct < "$NPU_UTIL_CACHE_FILE" 2>/dev/null || true
+		case "$cache_ts" in
+			''|.*|*.|*[!0-9.]*|*.*.*) cache_ts="" ;;
+		esac
+		case "$cache_pct" in
+			''|*[!0-9]*) cache_pct="" ;;
+		esac
+		if [ -n "$cache_ts" ] && [ -n "$cache_pct" ]; then
+			use_cache="$(awk -v cts="$cache_ts" -v now="$ts_now" '
+				BEGIN {
+					dt = now - cts
+					printf "%d\n", (dt >= 0 && dt < 3.0) ? 1 : 0
+				}
+			' 2>/dev/null)"
+			if [ "${use_cache:-0}" -eq 1 ]; then
+				printf '%s' "$cache_pct"
+				return 0
+			fi
+		fi
+	fi
+
+	pct="$(awk '
+		/^Core[0-9]+[[:space:]]+[0-9]+%/ {
+			val = $2
+			sub(/%.*/, "", val)
+			o_sum += (val + 0)
+			o_cnt++
+			next
+		}
+		/^CoreM[[:space:]]+[0-9]+%/ {
+			val = $2
+			sub(/%.*/, "", val)
+			m_sum += (val + 0)
+			m_cnt++
+		}
+		END {
+			if (o_cnt > 0)
+				p = int((o_sum + o_cnt / 2) / o_cnt)
+			else if (m_cnt > 0)
+				p = int((m_sum + m_cnt / 2) / m_cnt)
+			else
+				exit 1
+			if (p < 0) p = 0
+			if (p > 100) p = 100
+			printf "%d", p
+		}
+	' "$NPU_UTIL_FILE" 2>/dev/null)" || return 0
+
+	[ -n "$pct" ] || return 0
+
+	if [ -n "$ts_now" ]; then
+		printf '%s %s\n' "$ts_now" "$pct" > "${NPU_UTIL_CACHE_FILE}.$$" 2>/dev/null && \
+			mv -f "${NPU_UTIL_CACHE_FILE}.$$" "$NPU_UTIL_CACHE_FILE" 2>/dev/null || rm -f "${NPU_UTIL_CACHE_FILE}.$$" 2>/dev/null
+	fi
+
+	printf '%s' "$pct"
+}
+
 cpu_pct="$(calc_cpu_pct)"
 out="CPU: ${cpu_pct}%"
 
 irq_line="$(parse_irq_loads)"
 crypto_found=0
-crypto_label=""
 crypto_sum=0
+npu_found=0
+npu_sum=0
 wed_found=0
 wed_sum=0
+crypto_rate=0
+npu_rate=0
+wed_rate=0
+
 if [ -n "$irq_line" ]; then
 	set -- $irq_line
 	crypto_found="${1:-0}"
-	crypto_label="${2:-}"
-	crypto_sum="${3:-0}"
-	wed_found="${4:-0}"
-	wed_sum="${5:-0}"
+	crypto_sum="${2:-0}"
+	npu_found="${3:-0}"
+	npu_sum="${4:-0}"
+	wed_found="${5:-0}"
+	wed_sum="${6:-0}"
+	rates="$(calc_irq_rates "$crypto_found" "$crypto_sum" "$npu_found" "$npu_sum" "$wed_found" "$wed_sum")"
+	if [ -n "$rates" ]; then
+		set -- $rates
+		crypto_found="${1:-$crypto_found}"
+		npu_found="${2:-$npu_found}"
+		wed_found="${3:-$wed_found}"
+		crypto_rate="${4:-0}"
+		npu_rate="${5:-0}"
+		wed_rate="${6:-0}"
+	fi
 fi
 
-if [ "$crypto_found" -eq 1 ]; then
-	if [ -z "$crypto_label" ] || [ "$crypto_label" = "NONE" ]; then
-		crypto_label="EIP"
+hw_crypto_line="$(calc_hw_crypto_ops_rate)"
+if [ -n "$hw_crypto_line" ]; then
+	set -- $hw_crypto_line
+	if [ "${1:-0}" -eq 1 ]; then
+		out="${out}, HW Crypto: ${2:-0} ops/s"
 	fi
-	out="${out}, ${crypto_label}: ${crypto_sum}"
+elif [ "$crypto_found" -eq 1 ]; then
+	out="${out}, HW Crypto: ${crypto_rate}/s"
+fi
+
+npu_state="$(read_npu_state)"
+if [ "$npu_state" = "Alive" ] || { [ -z "$npu_state" ] && [ "$npu_found" -eq 1 ]; }; then
+	npu_util="$(read_npu_util_pct)"
+	if [ -n "$npu_util" ]; then
+		out="${out}, NPU: Alive ${npu_util}% (${npu_rate}/s)"
+	else
+		out="${out}, NPU: Alive (${npu_rate}/s)"
+	fi
+elif [ "$npu_state" = "Off" ]; then
+	out="${out}, NPU: Off"
 fi
 
 ppe_str="$(parse_ppe_stats)"
@@ -203,9 +518,9 @@ fi
 
 wo_state="$(read_wo_state)"
 if [ -n "$wo_state" ]; then
-	out="${out}, WED/WO: ${wo_state} (${wed_sum})"
+	out="${out}, WED/WO: ${wo_state} (${wed_rate}/s)"
 elif [ "$wed_found" -eq 1 ]; then
-	out="${out}, WED: ${wed_sum}"
+	out="${out}, WED: ${wed_rate}/s"
 fi
 
 printf '%s' "$out"
