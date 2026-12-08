@@ -1,0 +1,386 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: mtk_eth/mtk_hnat: add NPU antiflood tops_crsn verdict loop
+
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/nf_hnat_mtk.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/nf_hnat_mtk.h
+@@ -52,7 +52,7 @@
+ 	u32 cdrt : 8;
+ 	u32 is_decrypt : 1;
+ 	u32 is_pppoe : 1;
+-	u32 resv3 : 2;
++	u32 tops_verdict : 2;
+ 	u32 magic_tag_protect : 16;
+ } __packed;
+ #elif defined(CONFIG_MEDIATEK_NETSYS_RX_V2)
+@@ -121,6 +121,11 @@
+ #define skb_hnat_set_cdrt(skb, cdrt) ((skb_hnat_cdrt(skb)) = (cdrt))
+ #define skb_hnat_set_is_decrypt(skb, is_dec) ((skb_hnat_is_decrypt(skb)) = (is_dec))
+ #define skb_hnat_set_is_pppoe(skb, is_pppoe) ((skb_hnat_is_pppoe(skb)) = (is_pppoe))
++#define HNAT_TOPS_VERDICT_NONE	0
++#define HNAT_TOPS_VERDICT_PASS	1
++#define HNAT_TOPS_VERDICT_DROP	2
++#define skb_hnat_tops_verdict(skb) (((struct hnat_desc *)((skb)->head))->tops_verdict)
++#define skb_hnat_set_tops_verdict(skb, v) ((skb_hnat_tops_verdict(skb)) = (v))
+ #else /* !defined(CONFIG_MEDIATEK_NETSYS_V3) */
+ #define skb_hnat_tops(skb) (0)
+ #define skb_hnat_is_decap(skb) (0)
+@@ -134,6 +139,11 @@
+ #define skb_hnat_set_cdrt(skb, cdrt) do { } while (0)
+ #define skb_hnat_set_is_decrypt(skb, is_dec) do { } while (0)
+ #define skb_hnat_set_is_pppoe(skb, is_pppoe) do { } while (0)
++#define HNAT_TOPS_VERDICT_NONE	0
++#define HNAT_TOPS_VERDICT_PASS	1
++#define HNAT_TOPS_VERDICT_DROP	2
++#define skb_hnat_tops_verdict(skb) (0)
++#define skb_hnat_set_tops_verdict(skb, v) do { } while (0)
+ #endif /* defined(CONFIG_MEDIATEK_NETSYS_V3) */
+ #define skb_hnat_magic(skb) (((struct hnat_desc *)(skb->head))->magic)
+ #define skb_hnat_reason(skb) (((struct hnat_desc *)(skb->head))->crsn)
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -3057,14 +3057,22 @@
+ 			goto release_desc;
+ 
+ 		u8 tops_crsn = 0;
++		u8 tops_verdict = 0;
++		bool tops_mod_verdict = false;
+ 
+ 		if (mtk_is_netsys_v3_or_greater(eth)) {
+ 			struct net_device *(*get_tnl_dev)(u8 tops_crsn) =
+ 				READ_ONCE(mtk_get_tnl_dev);
+ 
+ 			tops_crsn = RX_DMA_GET_TOPS_CRSN(trxd.rxd6);
+-
+-			if (get_tnl_dev && tops_crsn) {
++			tops_mod_verdict = (tops_crsn >= 0x80 && tops_crsn <= 0xef);
++
++			if (tops_mod_verdict) {
++				if (tops_crsn == 0x82)
++					tops_verdict = 2; /* HNAT_TOPS_VERDICT_DROP */
++				else if (tops_crsn == 0x81)
++					tops_verdict = 1; /* HNAT_TOPS_VERDICT_PASS */
++			} else if (get_tnl_dev && tops_crsn) {
+ 				netdev = get_tnl_dev(tops_crsn);
+ 				if (IS_ERR(netdev))
+ 					netdev = NULL;
+@@ -3077,8 +3085,9 @@
+ 		/* NPU tunnel decap: CLS steers the packet to NPU, and NPU
+ 		 * forwards it to the PPE that matches the ingress GMAC
+ 		 * (source PSE port): GMAC1/2/3 -> PPE0/1/2.
++		 * Exclude NPU mod policy verdicts (0x80..0xEF).
+ 		 */
+-		if (tops_crsn && eth->soc->caps == MT7988_CAPS &&
++		if (tops_crsn && !tops_mod_verdict && eth->soc->caps == MT7988_CAPS &&
+ 		    mac < eth->soc->ppe_num)
+ 			ppe_idx = mac;
+ 
+@@ -3247,6 +3256,7 @@
+ 			skb_hnat_set_is_decap(skb, 0);
+ 			skb_hnat_set_is_decrypt(skb, (skb_hnat_cdrt(skb) ? 1 : 0));
+ 			skb_hnat_set_is_pppoe(skb, 0);
++			skb_hnat_set_tops_verdict(skb, tops_verdict);
+ 		}
+ 		
+ 	
+@@ -3285,7 +3295,10 @@
+ 		 */
+ 		if (eth->soc->caps == MT7988_CAPS) {
+ 			if (skb_hnat_reason(skb) == PKT_FWD_WITHOUT_PPE) {
+-				if (RX_DMA_GET_TOPS_ENTRY(trxd.rxd7) == TOPS_ENTRY_PPE_UN_HIT)
++				u8 tops_ent = RX_DMA_GET_TOPS_ENTRY(trxd.rxd7);
++
++				if (tops_ent == TOPS_ENTRY_PPE_UN_HIT ||
++				    tops_ent == 27)
+ 					skb_hnat_reason(skb) = UN_HIT;
+ 				else if (skb_hnat_entry(skb) != 0x7FFF)
+ 					skb_hnat_reason(skb) = HIT_UNBIND_RATE_REACH;
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -3212,6 +3212,251 @@
+ 			skb->dev->ifindex);
+ }
+ 
++static bool hnat_npu_antiflood = true;
++static unsigned int hnat_npu_antiflood_pps = 1000;
++static unsigned int hnat_npu_antiflood_dport = 0;
++static atomic64_t hnat_npu_antiflood_dropped = ATOMIC64_INIT(0);
++static DEFINE_MUTEX(hnat_npu_antiflood_lock);
++static bool hnat_npu_antiflood_synced;
++static unsigned long hnat_npu_antiflood_next_try;
++
++extern int mtk_npu_mod_sync_flag(u32 flag_bit, u32 param_val, bool enable);
++
++static int hnat_npu_antiflood_sync_now(bool enable)
++{
++	int (*fn)(u32 flag_bit, u32 param_val, bool enable);
++	u32 pps;
++	int ret;
++
++	mutex_lock(&hnat_npu_antiflood_lock);
++	fn = symbol_get(mtk_npu_mod_sync_flag);
++	if (!fn) {
++		WRITE_ONCE(hnat_npu_antiflood_synced, false);
++		mutex_unlock(&hnat_npu_antiflood_lock);
++		return -ENOENT;
++	}
++
++	pps = max_t(u32, READ_ONCE(hnat_npu_antiflood_pps), 1U);
++	ret = fn(BIT(1), pps, enable);
++	symbol_put(mtk_npu_mod_sync_flag);
++	WRITE_ONCE(hnat_npu_antiflood_synced, enable && ret == 0);
++	mutex_unlock(&hnat_npu_antiflood_lock);
++	return ret;
++}
++
++static void hnat_npu_antiflood_sync_work_fn(struct work_struct *work)
++{
++	hnat_npu_antiflood_sync_now(READ_ONCE(hnat_npu_antiflood));
++}
++static DECLARE_WORK(hnat_npu_antiflood_sync_work, hnat_npu_antiflood_sync_work_fn);
++
++static u8 hnat_npu_antiflood_get_tops_entry(const struct foe_entry *entry)
++{
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++	switch (entry->bfib1.pkt_type) {
++	case IPV4_HNAPT:
++	case IPV4_HNAT:
++		return entry->ipv4_hnapt.tops_entry;
++	case IPV4_DSLITE:
++		return entry->ipv4_dslite.tops_entry;
++	case IPV4_MAP_E:
++	case IPV4_MAP_T:
++		return entry->ipv4_mape.tops_entry;
++	case IPV6_3T_ROUTE:
++		return entry->ipv6_3t_route.tops_entry;
++	case IPV6_5T_ROUTE:
++		return entry->ipv6_5t_route.tops_entry;
++	case IPV6_6RD:
++		return entry->ipv6_6rd.tops_entry;
++	case IPV6_HNAPT:
++	case IPV6_HNAT:
++		return entry->ipv6_hnapt.tops_entry;
++	default:
++		return 0;
++	}
++#else
++	return 0;
++#endif
++}
++
++static void hnat_npu_antiflood_flush_entries(void)
++{
++	struct mtk_hnat *h = READ_ONCE(hnat_priv);
++	bool flushed = false;
++	u32 ppe_id, i;
++
++	if (!h)
++		return;
++
++	spin_lock_bh(&h->entry_lock);
++	for (ppe_id = 0; ppe_id < CFG_PPE_NUM; ppe_id++) {
++		if (!h->foe_table_cpu[ppe_id])
++			continue;
++		for (i = 0; i < h->foe_etry_num; i++) {
++			struct foe_entry *e = &h->foe_table_cpu[ppe_id][i];
++
++			if (!entry_hnat_is_bound(e))
++				continue;
++			if (hnat_npu_antiflood_get_tops_entry(e) == 27) {
++				__entry_delete(e);
++				flushed = true;
++			}
++		}
++	}
++	spin_unlock_bh(&h->entry_lock);
++
++	if (flushed) {
++		wmb();
++		hnat_cache_ebl(1);
++	}
++}
++
++static int hnat_npu_antiflood_set(const char *val, const struct kernel_param *kp)
++{
++	bool prev = READ_ONCE(hnat_npu_antiflood);
++	bool next;
++	int ret;
++
++	ret = kstrtobool(val, &next);
++	if (ret)
++		return ret;
++
++	WRITE_ONCE(hnat_npu_antiflood, next);
++	if (next) {
++		hnat_npu_antiflood_sync_now(true);
++	} else if (prev) {
++		WRITE_ONCE(hnat_npu_antiflood_synced, false);
++		hnat_npu_antiflood_sync_now(false);
++		hnat_npu_antiflood_flush_entries();
++	}
++
++	return 0;
++}
++
++static const struct kernel_param_ops hnat_npu_antiflood_ops = {
++	.set = hnat_npu_antiflood_set,
++	.get = param_get_bool,
++};
++module_param_cb(hnat_npu_antiflood, &hnat_npu_antiflood_ops,
++		&hnat_npu_antiflood, 0644);
++MODULE_PARM_DESC(hnat_npu_antiflood,
++		 "Enable NPU antiflood tops_crsn verdict enforcement (Wave 4C)");
++
++static int hnat_npu_antiflood_pps_set(const char *val,
++				      const struct kernel_param *kp)
++{
++	unsigned int pps;
++	int ret;
++
++	ret = kstrtouint(val, 0, &pps);
++	if (ret)
++		return ret;
++	if (!pps)
++		return -EINVAL;
++
++	WRITE_ONCE(hnat_npu_antiflood_pps, pps);
++	if (READ_ONCE(hnat_npu_antiflood))
++		hnat_npu_antiflood_sync_now(true);
++	return 0;
++}
++
++static const struct kernel_param_ops hnat_npu_antiflood_pps_ops = {
++	.set = hnat_npu_antiflood_pps_set,
++	.get = param_get_uint,
++};
++module_param_cb(hnat_npu_antiflood_pps, &hnat_npu_antiflood_pps_ops,
++		&hnat_npu_antiflood_pps, 0644);
++MODULE_PARM_DESC(hnat_npu_antiflood_pps,
++		 "Per-second aggregate threshold for NPU antiflood tops_entry=27 (default 1000)");
++
++module_param(hnat_npu_antiflood_dport, uint, 0644);
++MODULE_PARM_DESC(hnat_npu_antiflood_dport,
++		 "Opt-in UDP destination port steered to NPU tops_entry=27 (0=disabled)");
++
++static int hnat_npu_antiflood_dropped_get(char *buffer,
++					  const struct kernel_param *kp)
++{
++	return sysfs_emit(buffer, "%lld\n",
++			  (long long)atomic64_read(&hnat_npu_antiflood_dropped));
++}
++
++static const struct kernel_param_ops hnat_npu_antiflood_dropped_ops = {
++	.get = hnat_npu_antiflood_dropped_get,
++};
++module_param_cb(hnat_npu_antiflood_dropped, &hnat_npu_antiflood_dropped_ops,
++		NULL, 0444);
++MODULE_PARM_DESC(hnat_npu_antiflood_dropped,
++		 "Packets dropped by HNAT pre-routing on NPU antiflood verdict 0x82");
++
++static inline bool hnat_npu_antiflood_should_drop(struct sk_buff *skb)
++{
++	if (!READ_ONCE(hnat_npu_antiflood))
++		return false;
++
++	if (skb_hnat_tops_verdict(skb) == HNAT_TOPS_VERDICT_DROP) {
++		atomic64_inc(&hnat_npu_antiflood_dropped);
++		return true;
++	}
++
++	return false;
++}
++
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++static void hnat_npu_antiflood_maybe_steer(struct foe_entry *entry)
++{
++	unsigned int dport;
++
++	if (!READ_ONCE(hnat_npu_antiflood) || !entry || !entry->bfib1.udp)
++		return;
++
++	dport = READ_ONCE(hnat_npu_antiflood_dport);
++	if (!dport || dport > 65535U)
++		return;
++
++	if (!READ_ONCE(hnat_npu_antiflood_synced)) {
++		unsigned long next_try = READ_ONCE(hnat_npu_antiflood_next_try);
++
++		if (!next_try || time_after(jiffies, next_try)) {
++			WRITE_ONCE(hnat_npu_antiflood_next_try, jiffies + 2 * HZ);
++			schedule_work(&hnat_npu_antiflood_sync_work);
++		}
++		return;
++	}
++
++	switch (entry->bfib1.pkt_type) {
++	case IPV4_HNAPT:
++	case IPV4_HNAT:
++		if (!entry->ipv4_hnapt.tops_entry && !entry->ipv4_hnapt.cdrt_id &&
++		    entry->ipv4_hnapt.dport == dport) {
++			entry->ipv4_hnapt.tops_entry = 27;
++			entry->ipv4_hnapt.tport_id = NR_TDMA_QDMA_TPORT;
++		}
++		break;
++	case IPV6_5T_ROUTE:
++		if (!entry->ipv6_5t_route.tops_entry && !entry->ipv6_5t_route.cdrt_id &&
++		    entry->ipv6_5t_route.dport == dport) {
++			entry->ipv6_5t_route.tops_entry = 27;
++			entry->ipv6_5t_route.tport_id = NR_TDMA_QDMA_TPORT;
++		}
++		break;
++	case IPV6_HNAPT:
++	case IPV6_HNAT:
++		if (!entry->ipv6_hnapt.tops_entry && !entry->ipv6_hnapt.cdrt_id &&
++		    entry->ipv6_hnapt.dport == dport) {
++			entry->ipv6_hnapt.tops_entry = 27;
++			entry->ipv6_hnapt.tport_id = NR_TDMA_QDMA_TPORT;
++		}
++		break;
++	default:
++		break;
++	}
++}
++#else
++static inline void hnat_npu_antiflood_maybe_steer(struct foe_entry *entry)
++{
++}
++#endif
++
+ static inline bool mtk_tnl_foe_valid(struct sk_buff *skb);
+ 
+ static unsigned int
+@@ -3231,6 +3476,9 @@
+ 	
+ 	if (!is_magic_tag_valid(skb))
+ 		return NF_ACCEPT;
++
++	if (hnat_npu_antiflood_should_drop(skb))
++		goto drop;
+ 
+ 	if (!is_ppe_support_type(skb)) {
+ 		hnat_set_head_frags(state, skb, 1, hnat_set_alg);
+@@ -3398,6 +3646,9 @@
+ 
+ 	if (!is_magic_tag_valid(skb))
+ 		return NF_ACCEPT;
++
++	if (hnat_npu_antiflood_should_drop(skb))
++		goto drop;
+ 
+ 	if (!is_ppe_support_type(skb)) {
+ 		hnat_set_head_frags(state, skb, 1, hnat_set_alg);
+@@ -4162,6 +4413,7 @@
+ 		tport_id = NR_EIP197_QDMA_TPORT;
+ 		cdrt_id = skb_hnat_cdrt(skb);
+ 	} else {
++		hnat_npu_antiflood_maybe_steer(entry);
+ 		return;
+ 	}
+ 
+@@ -8063,6 +8315,7 @@
+ {
+ 	nf_unregister_net_hooks(&init_net, mtk_hnat_nf_ops, ARRAY_SIZE(mtk_hnat_nf_ops));
+ 	cancel_work_sync(&hnat_npu_ack_sync_work);
++	cancel_work_sync(&hnat_npu_antiflood_sync_work);
+ }
+ 
+ int whnat_adjust_nf_hooks(void)

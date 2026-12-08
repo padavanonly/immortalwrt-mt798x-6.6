@@ -1,0 +1,394 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mtk_hnat: add periodic elephant-flow QID demotion with 1->0 flush
+
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+@@ -14,6 +14,7 @@
+ 
+ #include <linux/atomic.h>
+ #include <linux/bitfield.h>
++#include <linux/bitmap.h>
+ #include <linux/device.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/delay.h>
+@@ -75,6 +76,358 @@
+ EXPORT_SYMBOL(mtk_tnl_decap_offloadable);
+ bool (*mtk_crypto_offloadable)(struct sk_buff *skb) = NULL;
+ EXPORT_SYMBOL(mtk_crypto_offloadable);
++
++static DEFINE_MUTEX(hnat_elephant_lock);
++#define HNAT_ELEPHANT_MAX_ENTRIES	(MAX_PPE_NUM * 32768U)
++static DECLARE_BITMAP(hnat_elephant_demoted_bits, HNAT_ELEPHANT_MAX_ENTRIES);
++static bool hnat_elephant_stopping;
++static bool hnat_elephant_demote = true;
++static unsigned long hnat_elephant_bytes = 20UL * 1024UL * 1024UL;
++static unsigned int hnat_elephant_qid = 1;
++static unsigned int hnat_elephant_interval_ms = 2000;
++static unsigned long hnat_elephant_demoted_cnt;
++static unsigned int hnat_elephant_ul_sqm_qid = 31;
++static unsigned int hnat_elephant_dl_sqm_qid = 63;
++
++module_param(hnat_elephant_bytes, ulong, 0644);
++MODULE_PARM_DESC(hnat_elephant_bytes,
++		 "Byte threshold before HNAT elephant-flow QID demotion (default 20 MiB)");
++module_param(hnat_elephant_qid, uint, 0644);
++MODULE_PARM_DESC(hnat_elephant_qid,
++		 "Target QDMA QID (<14) for demoted HNAT elephant flows (default 1)");
++module_param(hnat_elephant_interval_ms, uint, 0644);
++MODULE_PARM_DESC(hnat_elephant_interval_ms,
++		 "Periodic scan interval in ms for HNAT elephant flows (default 2000, min 200)");
++module_param(hnat_elephant_demoted_cnt, ulong, 0444);
++MODULE_PARM_DESC(hnat_elephant_demoted_cnt,
++		 "Cumulative count of HNAT elephant flows demoted to low QID");
++module_param(hnat_elephant_ul_sqm_qid, uint, 0644);
++MODULE_PARM_DESC(hnat_elephant_ul_sqm_qid,
++		 "Target QDMA SQM QID (16..31) for demoted UL elephant flows (default 31)");
++module_param(hnat_elephant_dl_sqm_qid, uint, 0644);
++MODULE_PARM_DESC(hnat_elephant_dl_sqm_qid,
++		 "Target QDMA SQM QID (48..63) for demoted DL elephant flows (default 63)");
++
++static bool hnat_elephant_foe_fields(struct foe_entry *entry,
++				     struct hnat_info_blk2 **iblk2_out,
++				     u8 *tops_out, u8 *cdrt_out, u8 *tport_out)
++{
++	struct hnat_info_blk2 *iblk2 = NULL;
++	u8 tops = 0, cdrt = 0, tport = 0;
++
++	switch (entry->bfib1.pkt_type) {
++	case IPV4_HNAPT:
++	case IPV4_HNAT:
++		iblk2 = &entry->ipv4_hnapt.iblk2;
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++		tops = entry->ipv4_hnapt.tops_entry;
++		cdrt = entry->ipv4_hnapt.cdrt_id;
++		tport = entry->ipv4_hnapt.tport_id;
++#endif
++		break;
++	case IPV4_DSLITE:
++		iblk2 = &entry->ipv4_dslite.iblk2;
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++		tops = entry->ipv4_dslite.tops_entry;
++		cdrt = entry->ipv4_dslite.cdrt_id;
++		tport = entry->ipv4_dslite.tport_id;
++#endif
++		break;
++	case IPV4_MAP_E:
++	case IPV4_MAP_T:
++		iblk2 = &entry->ipv4_mape.iblk2;
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++		tops = entry->ipv4_mape.tops_entry;
++		cdrt = entry->ipv4_mape.cdrt_id;
++		tport = entry->ipv4_mape.tport_id;
++#endif
++		break;
++	case IPV6_3T_ROUTE:
++		iblk2 = &entry->ipv6_3t_route.iblk2;
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++		tops = entry->ipv6_3t_route.tops_entry;
++		cdrt = entry->ipv6_3t_route.cdrt_id;
++		tport = entry->ipv6_3t_route.tport_id;
++#endif
++		break;
++	case IPV6_5T_ROUTE:
++		iblk2 = &entry->ipv6_5t_route.iblk2;
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++		tops = entry->ipv6_5t_route.tops_entry;
++		cdrt = entry->ipv6_5t_route.cdrt_id;
++		tport = entry->ipv6_5t_route.tport_id;
++#endif
++		break;
++	case IPV6_6RD:
++		iblk2 = &entry->ipv6_6rd.iblk2;
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++		tops = entry->ipv6_6rd.tops_entry;
++		cdrt = entry->ipv6_6rd.cdrt_id;
++		tport = entry->ipv6_6rd.tport_id;
++#endif
++		break;
++	case IPV6_HNAPT:
++	case IPV6_HNAT:
++		iblk2 = &entry->ipv6_hnapt.iblk2;
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++		tops = entry->ipv6_hnapt.tops_entry;
++		cdrt = entry->ipv6_hnapt.cdrt_id;
++		tport = entry->ipv6_hnapt.tport_id;
++#endif
++		break;
++	default:
++		return false;
++	}
++
++	*iblk2_out = iblk2;
++	*tops_out = tops;
++	*cdrt_out = cdrt;
++	*tport_out = tport;
++	return true;
++}
++
++static void hnat_elephant_set_tport_qdma(struct foe_entry *entry)
++{
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++	switch (entry->bfib1.pkt_type) {
++	case IPV4_HNAPT:
++	case IPV4_HNAT:
++		entry->ipv4_hnapt.tport_id = NR_QDMA_TPORT;
++		break;
++	case IPV4_DSLITE:
++		entry->ipv4_dslite.tport_id = NR_QDMA_TPORT;
++		break;
++	case IPV4_MAP_E:
++	case IPV4_MAP_T:
++		entry->ipv4_mape.tport_id = NR_QDMA_TPORT;
++		break;
++	case IPV6_3T_ROUTE:
++		entry->ipv6_3t_route.tport_id = NR_QDMA_TPORT;
++		break;
++	case IPV6_5T_ROUTE:
++		entry->ipv6_5t_route.tport_id = NR_QDMA_TPORT;
++		break;
++	case IPV6_6RD:
++		entry->ipv6_6rd.tport_id = NR_QDMA_TPORT;
++		break;
++	case IPV6_HNAPT:
++	case IPV6_HNAT:
++		entry->ipv6_hnapt.tport_id = NR_QDMA_TPORT;
++		break;
++	default:
++		break;
++	}
++#endif
++}
++
++static void hnat_elephant_work_fn(struct work_struct *work);
++static DECLARE_DELAYED_WORK(hnat_elephant_work, hnat_elephant_work_fn);
++
++static void hnat_elephant_work_fn(struct work_struct *work)
++{
++	struct mtk_hnat *h = READ_ONCE(hnat_priv);
++	unsigned int target_qid, ul_sqm_qid, dl_sqm_qid, interval_ms;
++	u64 threshold;
++	bool changed = false;
++	u32 ppe_id, i;
++
++	if (!h || READ_ONCE(hnat_elephant_stopping) ||
++	    !READ_ONCE(hnat_elephant_demote) ||
++	    !h->data || !h->data->per_flow_accounting)
++		return;
++
++	target_qid = READ_ONCE(hnat_elephant_qid);
++	if (target_qid >= 14)
++		target_qid = 1;
++
++	ul_sqm_qid = clamp_t(unsigned int, READ_ONCE(hnat_elephant_ul_sqm_qid),
++			     16U, 31U);
++	dl_sqm_qid = clamp_t(unsigned int, READ_ONCE(hnat_elephant_dl_sqm_qid),
++			     48U, 63U);
++
++	interval_ms = clamp_t(unsigned int, READ_ONCE(hnat_elephant_interval_ms),
++			      200U, 60000U);
++	threshold = (u64)READ_ONCE(hnat_elephant_bytes);
++
++	for (ppe_id = 0; ppe_id < CFG_PPE_NUM && ppe_id < MAX_PPE_NUM; ppe_id++) {
++		u32 max_idx = min_t(u32, h->foe_etry_num, 32768U);
++
++		if (!h->foe_table_cpu[ppe_id])
++			continue;
++
++		for (i = 0; i < max_idx; i++) {
++			struct hnat_accounting snap = { 0 };
++			struct foe_entry *entry;
++			struct hnat_info_blk2 *iblk2;
++			u8 tops, cdrt, tport;
++			u32 bit = ppe_id * 32768U + i;
++
++			if ((i & 255U) == 0U)
++				cond_resched();
++
++			if (READ_ONCE(hnat_elephant_stopping) ||
++			    !READ_ONCE(hnat_elephant_demote))
++				goto out_resched;
++
++			entry = &h->foe_table_cpu[ppe_id][i];
++			{
++				union {
++					struct hnat_bind_info_blk bfib1;
++					u32 raw;
++				} blk1;
++
++				blk1.raw = READ_ONCE(entry->ipv4_hnapt.info_blk1);
++				if (blk1.bfib1.state != BIND) {
++					if (test_bit(bit, hnat_elephant_demoted_bits))
++						clear_bit(bit, hnat_elephant_demoted_bits);
++					continue;
++				}
++			}
++
++			if (test_bit(bit, hnat_elephant_demoted_bits))
++				continue;
++
++			/* Sample MIB strictly outside entry_lock */
++			if (hnat_get_count_snapshot(h, ppe_id, i, &snap) != 0)
++				continue;
++
++			if (snap.bytes < threshold)
++				continue;
++
++			spin_lock_bh(&h->entry_lock);
++			if (READ_ONCE(hnat_elephant_stopping) ||
++			    !h->foe_table_cpu[ppe_id]) {
++				spin_unlock_bh(&h->entry_lock);
++				goto out_resched;
++			}
++			entry = &h->foe_table_cpu[ppe_id][i];
++			if (!entry_hnat_is_bound(entry) || is_hnat_pre_filled(entry)) {
++				spin_unlock_bh(&h->entry_lock);
++				continue;
++			}
++			if (!hnat_elephant_foe_fields(entry, &iblk2, &tops, &cdrt, &tport)) {
++				spin_unlock_bh(&h->entry_lock);
++				continue;
++			}
++			if (!iblk2 || iblk2->mcast || iblk2->winfoi ||
++			    tops != 0 || cdrt != 0 ||
++			    (tport != 0 && tport != NR_QDMA_TPORT) ||
++			    (iblk2->dp != NR_GMAC1_PORT &&
++			     iblk2->dp != NR_GMAC2_PORT &&
++			     iblk2->dp != NR_GMAC3_PORT)) {
++				spin_unlock_bh(&h->entry_lock);
++				continue;
++			}
++			{
++				u32 cur_qid = iblk2->qid;
++				unsigned int demote_qid;
++
++				if (cur_qid >= 17 && cur_qid <= 30)
++					demote_qid = ul_sqm_qid;
++				else if (cur_qid >= 49 && cur_qid <= 62)
++					demote_qid = dl_sqm_qid;
++				else if (cur_qid < 14)
++					demote_qid = target_qid;
++				else {
++					spin_unlock_bh(&h->entry_lock);
++					continue;
++				}
++				if (cur_qid == demote_qid) {
++					spin_unlock_bh(&h->entry_lock);
++					continue;
++				}
++				iblk2->qid = demote_qid;
++				iblk2->fqos = 1;
++			}
++			hnat_elephant_set_tport_qdma(entry);
++			__set_bit(bit, hnat_elephant_demoted_bits);
++			hnat_elephant_demoted_cnt++;
++			changed = true;
++			spin_unlock_bh(&h->entry_lock);
++		}
++	}
++
++out_resched:
++	if (changed) {
++		wmb();
++		hnat_cache_ebl(1);
++	}
++
++	if (READ_ONCE(hnat_elephant_demote) && !READ_ONCE(hnat_elephant_stopping))
++		schedule_delayed_work(&hnat_elephant_work,
++				      msecs_to_jiffies(interval_ms));
++}
++
++static void hnat_elephant_flush_demoted(void)
++{
++	struct mtk_hnat *h = READ_ONCE(hnat_priv);
++	bool flushed = false;
++	u32 bit;
++
++	if (!h) {
++		bitmap_zero(hnat_elephant_demoted_bits, HNAT_ELEPHANT_MAX_ENTRIES);
++		return;
++	}
++
++	spin_lock_bh(&h->entry_lock);
++	for_each_set_bit(bit, hnat_elephant_demoted_bits, HNAT_ELEPHANT_MAX_ENTRIES) {
++		u32 ppe_id = bit / 32768U;
++		u32 idx = bit % 32768U;
++		struct foe_entry *entry;
++
++		if (ppe_id >= CFG_PPE_NUM || idx >= h->foe_etry_num ||
++		    !h->foe_table_cpu[ppe_id])
++			continue;
++
++		entry = &h->foe_table_cpu[ppe_id][idx];
++		if (entry_hnat_is_bound(entry)) {
++			__entry_delete(entry);
++			flushed = true;
++		}
++	}
++	bitmap_zero(hnat_elephant_demoted_bits, HNAT_ELEPHANT_MAX_ENTRIES);
++	spin_unlock_bh(&h->entry_lock);
++
++	if (flushed) {
++		wmb();
++		hnat_cache_ebl(1);
++	}
++}
++
++static int hnat_elephant_demote_set(const char *val, const struct kernel_param *kp)
++{
++	bool prev, next;
++	int ret;
++
++	ret = kstrtobool(val, &next);
++	if (ret)
++		return ret;
++
++	mutex_lock(&hnat_elephant_lock);
++	prev = READ_ONCE(hnat_elephant_demote);
++	WRITE_ONCE(hnat_elephant_demote, next);
++
++	if (prev && !next) {
++		cancel_delayed_work_sync(&hnat_elephant_work);
++		hnat_elephant_flush_demoted();
++	} else if (!prev && next) {
++		if (READ_ONCE(hnat_priv) && !READ_ONCE(hnat_elephant_stopping))
++			schedule_delayed_work(&hnat_elephant_work,
++					      msecs_to_jiffies(200));
++	}
++	mutex_unlock(&hnat_elephant_lock);
++
++	return 0;
++}
++
++static const struct kernel_param_ops hnat_elephant_demote_ops = {
++	.set = hnat_elephant_demote_set,
++	.get = param_get_bool,
++};
++module_param_cb(hnat_elephant_demote, &hnat_elephant_demote_ops,
++		&hnat_elephant_demote, 0644);
++MODULE_PARM_DESC(hnat_elephant_demote,
++		 "Enable periodic HNAT elephant-flow QID demotion (Wave 4C)");
+ 
+ static void hnat_sma_build_entry(struct timer_list *t)
+ {
+@@ -2343,6 +2696,12 @@
+ 		rtnl_unlock();
+ 	}
+ 
++	WRITE_ONCE(hnat_elephant_stopping, false);
++	bitmap_zero(hnat_elephant_demoted_bits, HNAT_ELEPHANT_MAX_ENTRIES);
++	if (READ_ONCE(hnat_elephant_demote))
++		schedule_delayed_work(&hnat_elephant_work,
++				      msecs_to_jiffies(2000));
++
+ 	return 0;
+ 
+ err_out:
+@@ -2378,6 +2737,8 @@
+ 	struct map46 *m, *next;
+ 	int i;
+ 
++	WRITE_ONCE(hnat_elephant_stopping, true);
++	cancel_delayed_work_sync(&hnat_elephant_work);
+ 	hnat_stop_ppe_occupancy(hnat_priv, true);
+ 	mtk_flow_multitier_unregister_ops(&mtk_hnat_multitier_ops);
+ 	hnat_deinit_debugfs(hnat_priv);

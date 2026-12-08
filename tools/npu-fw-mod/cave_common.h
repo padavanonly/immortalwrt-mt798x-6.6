@@ -38,7 +38,8 @@
 #define NPU_MOD_FLAG_RING5_ACTIVE	(1u << 2)
 
 #define NPU_MOD_DEFAULT_ACK_QID		13u
-#define NPU_MOD_MAX_QID_NON_NPU		13u
+#define NPU_MOD_MAX_QID			63u
+#define NPU_MOD_QID_IS_VALID(q)		((q) <= NPU_MOD_MAX_QID && (q) != 14u && (q) != 15u)
 #define NPU_MOD_DEFAULT_FLOOD_PPS	1000u
 
 struct npu_mbox_msg {
@@ -125,7 +126,7 @@ static uint32_t npu_mod_read_prefctl(void)
 	return v;
 }
 
-__attribute__((noinline, section(".text.mod_helpers")))
+__attribute__((noinline, section(".text.mod_helper_init")))
 static void npu_mod_ensure_state_init(volatile struct npu_mod_state *st)
 {
 	if (st->magic != NPU_MOD_STATE_MAGIC) {
@@ -136,7 +137,7 @@ static void npu_mod_ensure_state_init(volatile struct npu_mod_state *st)
 	}
 }
 
-__attribute__((noinline, section(".text.mod_helpers")))
+__attribute__((noinline, section(".text.mod_helper_sum")))
 static uint32_t npu_mod_sum_field(volatile struct npu_mod_state *st, uint32_t base_val, uint32_t off)
 {
 	uint32_t sum = base_val;
@@ -152,7 +153,7 @@ static uint32_t npu_mod_sum_field(volatile struct npu_mod_state *st, uint32_t ba
 
 #define npu_offsetof(type, member) ((uint32_t)__builtin_offsetof(type, member))
 
-__attribute__((noinline, section(".text.mod_helpers")))
+__attribute__((noinline, section(".text.mod_helper_cfg")))
 static uint32_t npu_mod_handle_config(volatile struct npu_mod_state *st,
 				      struct npu_mbox_msg *msg)
 {
@@ -177,10 +178,10 @@ static uint32_t npu_mod_handle_config(volatile struct npu_mod_state *st,
 	}
 
 	if (sub == 1u) {
-		if (val > NPU_MOD_MAX_QID_NON_NPU) {
+		if (!NPU_MOD_QID_IS_VALID(val)) {
 			msg->msg1 = 0xdead0084u;
 			msg->msg2 = val;
-			msg->msg3 = NPU_MOD_MAX_QID_NON_NPU;
+			msg->msg3 = NPU_MOD_MAX_QID;
 			msg->msg4 = old_flags;
 			return 4u;
 		}
@@ -231,7 +232,7 @@ static uint32_t npu_mod_handle_config(volatile struct npu_mod_state *st,
 	return 4u;
 }
 
-__attribute__((noinline, section(".text.mod_helpers")))
+__attribute__((noinline, section(".text.mod_helper_stats")))
 static uint32_t npu_mod_handle_stats(volatile struct npu_mod_state *st,
 				     struct npu_mbox_msg *msg)
 {
