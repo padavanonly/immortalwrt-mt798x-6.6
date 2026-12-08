@@ -55,7 +55,7 @@ define KernelPackage/npu
   KCONFIG:=
   DEFAULT:=n
   DEPENDS:= \
-	@(TARGET_mediatek_filogic||TARGET_mediatek_filogic_hwifi||TARGET_mediatek_filogic_hwifi_a73||TARGET_mediatek_mt7988) \
+	@(TARGET_mediatek_filogic_hwifi||TARGET_mediatek_filogic_hwifi_a73) \
 	+kmod-pce \
 	+@KERNEL_RELAY \
 	+@MTK_NPU
@@ -67,6 +67,9 @@ ifeq ($(CONFIG_MTK_NPU_PPTP),y)
 endif
 ifeq ($(CONFIG_MTK_NPU_GRETAP),y)
   DEPENDS+= +kmod-gre
+ifeq ($(CONFIG_IPV6),y)
+  DEPENDS+= +kmod-gre6
+endif
 endif
 ifeq ($(CONFIG_MTK_NPU_L2TP_V2),y)
   DEPENDS+= +kmod-l2tp +kmod-pppol2tp
@@ -102,6 +105,9 @@ define KernelPackage/npu-autoload
   DEPENDS:= \
 	kmod-npu \
 	+kmod-pce-autoload
+ifeq ($(CONFIG_MTK_NPU_REBB_SUPPORT),y)
+  DEPENDS+= +npu-rebb-fw
+endif
 endef
 
 define KernelPackage/npu-autoload/description

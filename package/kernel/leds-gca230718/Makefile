@@ -20,7 +20,7 @@ define KernelPackage/leds-gca230718
   FILES:= \
 	$(PKG_BUILD_DIR)/leds-gca230718.ko
   AUTOLOAD:=$(call AutoProbe,leds-gca230718,1)
-  DEPENDS:=@TARGET_mediatek_filogic
+  DEPENDS:=@(TARGET_mediatek_filogic||TARGET_mediatek_filogic_mtwifi)
 endef
 
 define KernelPackage/leds-gca230718/description

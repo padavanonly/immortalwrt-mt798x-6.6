@@ -6,6 +6,7 @@ PKG_VERSION:=1
 PKG_RELEASE:=1
 
 PKG_CONFIG_DEPENDS:= \
+	CONFIG_TARGET_mediatek_filogic \
 	CONFIG_TARGET_mediatek_filogic_hwifi \
 	CONFIG_TARGET_mediatek_filogic_hwifi_a73 \
 	CONFIG_WARP_CHIPSET
@@ -35,7 +36,7 @@ $(eval $(call KernelPackage,mt798x-2p5g-phy))
 define Package/mt798x-2p5g-phy-firmware-internal
   SECTION:=firmware
   CATEGORY:=Firmware
-  DEPENDS:=@(TARGET_mediatek_filogic_hwifi||TARGET_mediatek_filogic_hwifi_a73)
+  DEPENDS:=@(TARGET_mediatek_filogic||TARGET_mediatek_filogic_hwifi||TARGET_mediatek_filogic_hwifi_a73)
   CONFLICTS:=mt7988-2p5g-phy-firmware
   TITLE:=MT798x 2.5Gphy firmware's internal version
 endef
@@ -54,6 +55,10 @@ define Package/mt798x-2p5g-phy-firmware-internal/install
 		$(INSTALL_DIR) $(1)/lib/firmware/mediatek/mt7988; \
 		cp ./files/mt7988/i2p5ge-phy-pmb.bin $(1)/lib/firmware/mediatek/mt7988/; \
 	elif [ "$(CONFIG_WARP_CHIPSET)" = "mt7987" ]; then \
+		$(INSTALL_DIR) $(1)/lib/firmware/mediatek/mt7987; \
+		cp ./files/mt7987/i2p5ge-phy-pmb.bin $(1)/lib/firmware/mediatek/mt7987/; \
+		cp ./files/mt7987/i2p5ge-phy-DSPBitTb.bin $(1)/lib/firmware/mediatek/mt7987/; \
+	elif [ "$(CONFIG_TARGET_mediatek_filogic)" = "y" ]; then \
 		$(INSTALL_DIR) $(1)/lib/firmware/mediatek/mt7987; \
 		cp ./files/mt7987/i2p5ge-phy-pmb.bin $(1)/lib/firmware/mediatek/mt7987/; \
 		cp ./files/mt7987/i2p5ge-phy-DSPBitTb.bin $(1)/lib/firmware/mediatek/mt7987/; \

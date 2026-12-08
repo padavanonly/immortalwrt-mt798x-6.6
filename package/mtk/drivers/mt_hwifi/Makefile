@@ -166,7 +166,7 @@ endef
 define KernelPackage/connac_if
 	CATEGORY:=MTK Properties
 	TITLE:=MediaTek HWIFI CONNAC3/5 interface layer driver
-	DEPENDS:=kmod-mt_hwifi
+	DEPENDS:=kmod-mt_hwifi kmod-mt_wifi7
 	FILES+=$(PKG_BUILD_DIR)/wlan_hwifi/connac_if.ko
 	AUTOLOAD:=$(call AutoLoad,63,connac_if)
 	SUBMENU:=Drivers
@@ -203,7 +203,7 @@ endef
 define KernelPackage/mt7990
 	CATEGORY:=MTK Properties
 	TITLE:=MediaTek HWIFI MT7990 driver
-	DEPENDS:=kmod-mt_hwifi
+	DEPENDS:=kmod-mt_hwifi +kmod-mt_wifi_cmn
 	FILES+=$(PKG_BUILD_DIR)/wlan_hwifi/mt7990.ko
 	MODPARAMS.mt7990:=option_type=$(CONFIG_MTK_HWIFI_MT7990_OPTION_TYPE) \
 			  rro_enable=$(CONFIG_MTK_HWIFI_MT7990_RRO_SUPPORT) \
@@ -253,7 +253,7 @@ endef
 define KernelPackage/mt7992
 	CATEGORY:=MTK Properties
 	TITLE:=MediaTek HWIFI MT7992 driver
-	DEPENDS:=kmod-mt_hwifi
+	DEPENDS:=kmod-mt_hwifi +kmod-mt_wifi_cmn
 	FILES+=$(PKG_BUILD_DIR)/wlan_hwifi/mt7992.ko
 	MODPARAMS.mt7992:=option_type=$(CONFIG_MTK_HWIFI_MT7992_OPTION_TYPE) \
 			  rro_mode=$(CONFIG_MTK_HWIFI_MT7992_RRO_MODE) \
