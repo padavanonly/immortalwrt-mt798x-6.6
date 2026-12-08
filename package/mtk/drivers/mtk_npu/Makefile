@@ -8,7 +8,8 @@ include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=mtk_npu
 PKG_RELEASE:=1
-PKG_FILE_DEPENDS:=$(CURDIR)/src/
+PKG_FILE_DEPENDS:=$(CURDIR)/src/ \
+	$(if $(CONFIG_PACKAGE_npu-rebb-mod-fw),$(TOPDIR)/tools/npu-fw-mod/)
 
 include $(INCLUDE_DIR)/package.mk
 include $(INCLUDE_DIR)/package-defaults.mk

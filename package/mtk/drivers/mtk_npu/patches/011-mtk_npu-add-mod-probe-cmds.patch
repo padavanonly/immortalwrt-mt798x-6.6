@@ -1,0 +1,286 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mtk_npu: add mod_probe cmds 0x84..0x88, SRAM bounds, and config sync
+
+diff -ruN a/firmware.c b/firmware.c
+--- a/firmware.c	2026-12-08 16:29:11.462153967 +0800
++++ b/firmware.c	2026-12-08 17:28:19.132908526 +0800
+@@ -123,6 +123,8 @@
+ };
+ 
+ static struct npu_fw_info npu_fw_infos[__NPU_ROLE_TYPE_MAX];
++static u16 npu_mod_fw_flags[__NPU_ROLE_TYPE_MAX];
++#define NPU_FW_MOD_FLAGS		0x4d31
+ 
+ #if !defined(CONFIG_MTK_NPU_SECURE_FW)
+ static struct npu_boot_config npu_boot_configs[] = {
+@@ -292,7 +294,11 @@
+ 	int ret = 0;
+ 	u8 i;
+ 
++	memset(part, 0, sizeof(*part));
++
+ 	for (i = 0; i < FW_NUM_PARTS(fw); i++) {
++		u32 psize, max_psize = 0;
++
+ 		/* get part hdr */
+ 		phdr = (struct npu_fw_part_hdr *)FW_PART_HDR(fw, i);
+ 		if (phdr->part_type >= __NPU_PART_TYPE_MAX) {
+@@ -300,12 +306,32 @@
+ 			return -EBADF;
+ 		}
+ 
++		psize = le32_to_cpu(phdr->size);
++		if (phdr->part_type == NPU_PART_TYPE_IRAM0 ||
++		    phdr->part_type == NPU_PART_TYPE_DRAM0)
++			max_psize = CORE_M_XTCM_LEN;
++		else if (phdr->part_type == NPU_PART_TYPE_L2SRAM)
++			max_psize = L2SRAM_COM_LEN;
++
++		if (max_psize && psize > max_psize) {
++			NPU_ERR("part %u size 0x%x exceeds SRAM bound 0x%x\n",
++				phdr->part_type, psize, max_psize);
++			return -E2BIG;
++		}
++
+ 		part->hdr[phdr->part_type] = phdr;
+ 
+ 		/* get part payload */
+ 		part->payload[phdr->part_type] = FW_DATA(fw) + part_off;
+ 
+-		part_off += ALIGN(le32_to_cpu(phdr->size), PAYLOAD_ALIGNMENT);
++		part_off += ALIGN(psize, PAYLOAD_ALIGNMENT);
++	}
++
++	if (!part->hdr[NPU_PART_TYPE_IRAM0] ||
++	    !part->hdr[NPU_PART_TYPE_DRAM0] ||
++	    !part->hdr[NPU_PART_TYPE_L2SRAM]) {
++		NPU_ERR("firmware missing mandatory IRAM0/DRAM0/L2SRAM part\n");
++		return -EBADF;
+ 	}
+ 
+ 	return ret;
+@@ -719,6 +745,8 @@
+ 		goto err_out;
+ 	}
+ 
++	WRITE_ONCE(npu_mod_fw_flags[FW_ROLE(tfw)], le16_to_cpu(tfw->hdr.flags));
++
+ 	mtk_npu_fw_get_built_date(FW_ROLE(tfw), &tm);
+ 
+ 	NPU_NOTICE("NPU Load Firmware: %s\n", fw_path);
+@@ -764,8 +792,21 @@
+ }
+ #endif /* defined(CONFIG_MTK_NPU_CORE_DEBUG) */
+ 
++bool mtk_npu_mod_fw_active(enum npu_role_type rtype)
++{
++	if (rtype >= __NPU_ROLE_TYPE_MAX)
++		return false;
++
++	return READ_ONCE(npu_mod_fw_flags[rtype]) == NPU_FW_MOD_FLAGS;
++}
++EXPORT_SYMBOL(mtk_npu_mod_fw_active);
++
+ void mtk_npu_fw_clean_up(void)
+ {
++	enum npu_role_type rtype;
++
++	for (rtype = NPU_ROLE_TYPE_MGMT; rtype < __NPU_ROLE_TYPE_MAX; rtype++)
++		WRITE_ONCE(npu_mod_fw_flags[rtype], 0);
+ 	mtk_npu_fw_put_info();
+ }
+ 
+diff -ruN a/inc/npu/firmware.h b/inc/npu/firmware.h
+--- a/inc/npu/firmware.h	2026-12-07 23:15:27.226130120 +0800
++++ b/inc/npu/firmware.h	2026-12-08 17:28:19.132779775 +0800
+@@ -27,5 +27,6 @@
+ 
+ int mtk_npu_fw_bring_up_default_cores(void);
+ void mtk_npu_fw_clean_up(void);
++bool mtk_npu_mod_fw_active(enum npu_role_type rtype);
+ int mtk_npu_fw_init(struct platform_device *pdev);
+ #endif /* _NPU_FW_H_ */
+diff -ruN a/inc/npu/misc.h b/inc/npu/misc.h
+--- a/inc/npu/misc.h	2026-12-08 16:29:11.473109727 +0800
++++ b/inc/npu/misc.h	2026-12-08 17:28:19.132987026 +0800
+@@ -19,6 +19,15 @@
+ #define MISC_CMD_TYPE_MOD_READ32	0x81
+ #define MISC_CMD_TYPE_MOD_STAT_ECHO	0x82
+ #define MISC_CMD_TYPE_MOD_TELEMETRY	0x83
++#define MISC_CMD_TYPE_MOD_CONFIG	0x84
++#define MISC_CMD_TYPE_MOD_STATS		0x85
++#define MISC_CMD_TYPE_MOD_RING5_INIT	0x86
++#define MISC_CMD_TYPE_MOD_RING5_RUN	0x87
++#define MISC_CMD_TYPE_MOD_RING5_RESET	0x88
++
++#define NPU_MOD_FLAG_ACK_PRIO		BIT(0)
++#define NPU_MOD_FLAG_ANTIFLOOD		BIT(1)
++#define NPU_MOD_FLAG_RING5_ACTIVE	BIT(2)
+ 
+ enum misc_cmd_type {
+ 	MISC_CMD_TYPE_NULL,
+@@ -51,6 +60,7 @@
+ struct mailbox_msg;
+ int mtk_npu_misc_mod_probe(enum core_id core, u32 cmd, u32 arg1, u32 arg2,
+ 			   struct mailbox_msg *resp);
++int mtk_npu_mod_sync_flag(u32 flag_bit, u32 param_val, bool enable);
+ int mtk_npu_misc_init(struct platform_device *pdev);
+ void mtk_npu_misc_deinit(struct platform_device *pdev);
+ #endif /* _NPU_MISC_H_ */
+diff -ruN a/misc.c b/misc.c
+--- a/misc.c	2026-12-08 16:29:11.473253638 +0800
++++ b/misc.c	2026-12-08 17:28:19.133053437 +0800
+@@ -6,9 +6,11 @@
+  */
+ 
+ #include <linux/errno.h>
++#include <linux/mutex.h>
+ #include <linux/string.h>
+ 
+ #include "npu/internal.h"
++#include "npu/firmware.h"
+ #include "npu/mcu.h"
+ #include "npu/misc.h"
+ #include "npu/mbox.h"
+@@ -171,7 +173,7 @@
+ 	if (!resp)
+ 		return -EINVAL;
+ 
+-	if (cmd < MISC_CMD_TYPE_MOD_PING || cmd > MISC_CMD_TYPE_MOD_TELEMETRY)
++	if (cmd < MISC_CMD_TYPE_MOD_PING || cmd > MISC_CMD_TYPE_MOD_RING5_RESET)
+ 		return -EINVAL;
+ 
+ 	if (core >= CORE_MAX)
+@@ -199,6 +201,100 @@
+ 	return -EINVAL;
+ }
+ 
++static DEFINE_MUTEX(mod_sync_lock);
++static u32 mod_sync_desired_flags;
++static u32 mod_sync_desired_ack_qid = 13;
++static u32 mod_sync_desired_antiflood_pps = 1000;
++static bool mod_sync_touched;
++
++static int mtk_npu_mod_send_cfg(enum core_id core, u32 sub, u32 val)
++{
++	struct mailbox_msg resp = { 0 };
++	int ret;
++
++	ret = mtk_npu_misc_mod_probe(core, MISC_CMD_TYPE_MOD_CONFIG, sub, val, &resp);
++	if (ret)
++		return ret;
++	if (resp.msg1 != 0x4d4f4431u)
++		return -EIO;
++	return 0;
++}
++
++static int mtk_npu_mod_sync_push_locked(void)
++{
++	enum core_id core;
++	int ret;
++
++	if (!mtk_npu_mcu_alive())
++		return -EAGAIN;
++
++	if (!mtk_npu_mod_fw_active(NPU_ROLE_TYPE_CLUSTER))
++		return -EOPNOTSUPP;
++
++	for (core = CORE_OFFLOAD_0; core < CORE_OFFLOAD_NUM; core++) {
++		ret = mtk_npu_mod_send_cfg(core, 1, mod_sync_desired_ack_qid);
++		if (ret)
++			return ret;
++		ret = mtk_npu_mod_send_cfg(core, 2, mod_sync_desired_antiflood_pps);
++		if (ret)
++			return ret;
++		ret = mtk_npu_mod_send_cfg(core, 0, mod_sync_desired_flags);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
++int mtk_npu_mod_sync_flag(u32 flag_bit, u32 param_val, bool enable)
++{
++	int ret;
++
++	if (flag_bit & ~(NPU_MOD_FLAG_ACK_PRIO | NPU_MOD_FLAG_ANTIFLOOD))
++		return -EINVAL;
++
++	if ((flag_bit & NPU_MOD_FLAG_ACK_PRIO) &&
++	    (param_val > 63 || param_val == 14 || param_val == 15))
++		return -EINVAL;
++
++	mutex_lock(&mod_sync_lock);
++	if (flag_bit & NPU_MOD_FLAG_ACK_PRIO)
++		mod_sync_desired_ack_qid = param_val;
++	if ((flag_bit & NPU_MOD_FLAG_ANTIFLOOD) && param_val > 0)
++		mod_sync_desired_antiflood_pps = param_val;
++
++	if (enable)
++		mod_sync_desired_flags |= flag_bit;
++	else
++		mod_sync_desired_flags &= ~flag_bit;
++
++	mod_sync_touched = true;
++	ret = mtk_npu_mod_sync_push_locked();
++	mutex_unlock(&mod_sync_lock);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(mtk_npu_mod_sync_flag);
++
++static int mtk_npu_misc_init_pre_leave(struct mcu_state_notifier *notifier)
++{
++	int ret = 0;
++
++	mutex_lock(&mod_sync_lock);
++	if (mod_sync_touched || mod_sync_desired_flags)
++		ret = mtk_npu_mod_sync_push_locked();
++	mutex_unlock(&mod_sync_lock);
++
++	if (ret && ret != -EOPNOTSUPP)
++		NPU_NOTICE("mod_sync replay on NPU init returned %d\n", ret);
++
++	return 0;
++}
++
++static struct mcu_state_notifier mtk_npu_misc_init_notifier = {
++	.pre_leave = mtk_npu_misc_init_pre_leave,
++};
++
+ int mtk_npu_misc_init(struct platform_device *pdev)
+ {
+ 	enum core_id core;
+@@ -214,6 +310,9 @@
+ 			goto err_out;
+ 	}
+ 
++	mtk_npu_mcu_state_notifier_register(MCU_STATE_TYPE_INIT,
++					     &mtk_npu_misc_init_notifier);
++
+ 	return ret;
+ 
+ err_out:
+@@ -229,6 +328,9 @@
+ {
+ 	enum core_id core;
+ 
++	mtk_npu_mcu_state_notifier_unregister(MCU_STATE_TYPE_INIT,
++					       &mtk_npu_misc_init_notifier);
++
+ 	for (core = CORE_OFFLOAD_0; core < CORE_OFFLOAD_NUM; core++)
+ 		unregister_mbox_dev(MBOX_SEND, &offload_send_mbox_dev[core]);
+ 
+diff -ruN a/sysfs.c b/sysfs.c
+--- a/sysfs.c	2026-12-08 16:29:11.473392649 +0800
++++ b/sysfs.c	2026-12-08 17:28:19.133104117 +0800
+@@ -217,7 +217,7 @@
+ 
+ 	if (!st.valid)
+ 		return scnprintf(buf, PAGE_SIZE,
+-				 "usage: echo \"<mgmt|0..3> <0x80|0x81|0x82|0x83> [arg1] [arg2]\" > mod_probe\n");
++				 "usage: echo \"<mgmt|0..3> <0x80..0x88> [arg1] [arg2]\" > mod_probe\n");
+ 
+ 	return scnprintf(buf, PAGE_SIZE,
+ 			 "core=%s cmd=0x%02x arg1=0x%08x arg2=0x%08x rc=%d msg1=0x%08x msg2=0x%08x msg3=0x%08x msg4=0x%08x\n",
