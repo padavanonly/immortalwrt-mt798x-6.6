@@ -1,0 +1,966 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mtk_npu: add outer IPv6 tunnel offload support and fix ABI/union bugs
+
+--- a/Makefile
++++ b/Makefile
+@@ -41,6 +41,7 @@
+ npu-y += protocol/mac/eth.o
+ npu-y += protocol/mac/ppp.o
+ npu-y += protocol/network/ip.o
++npu-y += protocol/network/ipv6.o
+ npu-y += protocol/transport/udp.o
+ npu-$(CONFIG_MTK_NPU_GRETAP) += protocol/tunnel/gre/gretap.o
+ npu-$(CONFIG_MTK_NPU_L2TP_V2) += protocol/tunnel/l2tp/l2tpv2.o
+--- a/inc/npu/npu_params.h
++++ b/inc/npu/npu_params.h
+@@ -26,6 +26,7 @@
+ #define DEBUG_PROTO_LEN		(21)
+ #define DEBUG_PROTO_ETH		"eth"
+ #define DEBUG_PROTO_IP		"ipv4"
++#define DEBUG_PROTO_IPV6	"ipv6"
+ #define DEBUG_PROTO_UDP		"udp"
+ #define DEBUG_PROTO_GRETAP	"gretap"
+ #define DEBUG_PROTO_L2TP_V2	"l2tpv2"
+--- a/inc/npu/tunnel.h
++++ b/inc/npu/tunnel.h
+@@ -187,6 +187,7 @@
+ 
+ struct npu_tnl_offload_ops {
+ 	bool (*tnl_is_encrypted_offloadable)(struct sk_buff *skb);
++	void (*tnl_flush_one_ppe_tnl_no_lock)(struct npu_tnl_info *tnl_info);
+ };
+ 
+ static inline bool tnl_info_decap_is_enable(struct npu_tnl_info *tnl_info)
+@@ -242,6 +243,7 @@
+ void mtk_npu_tnl_info_restore_all(void);
+ void mtk_npu_tnl_info_match_netdev_and_down(struct net_device *ndev,
+ 		void (*ndev_down_handler)(struct npu_tnl_info *tnl_info));
++void mtk_npu_tnl_info_flush_af_and_down(enum npu_network_type af, u8 proto);
+ 
+ int mtk_npu_tnl_offload_init(struct platform_device *pdev);
+ int mtk_npu_tnl_offload_post_init(struct platform_device *pdev);
+--- a/protocol/inc/npu/protocol/network/ipv6_params.h
++++ b/protocol/inc/npu/protocol/network/ipv6_params.h
+@@ -11,13 +11,13 @@
+ #include <linux/types.h>
+ #include <uapi/linux/in6.h>
+ 
+-/* TODO: structure alignment... */
++/* Binary ABI matched to stock TOPS firmware (unpacked 44B -> 96B npu_tnl_params) */
+ struct npu_ipv6_params {
+ 	struct in6_addr sip;
+ 	struct in6_addr dip;
+-	u8 tc;
+ 	u32 fl;
+ 	u16 p_len;
++	u8 tc;
+ 	u8 proto;
+ 	u8 h_lim;
+ };
+--- a/protocol/inc/npu/protocol/network/ipv6.h
++++ b/protocol/inc/npu/protocol/network/ipv6.h
+@@ -28,4 +28,14 @@
+ 		ipp->dip.in6_u.u6_addr32[0] ^ ipp->dip.in6_u.u6_addr32[1] ^
+ 		ipp->dip.in6_u.u6_addr32[2] ^ ipp->dip.in6_u.u6_addr32[3]);
+ }
++
++bool mtk_npu_ipv6_tnl_offload_enabled(u8 l4_proto);
++int mtk_npu_ipv6_encap_param_setup(
++			struct sk_buff *skb,
++			struct npu_params *params,
++			int (*tnl_encap_param_setup)(struct sk_buff *skb,
++						     struct npu_params *params));
++int mtk_npu_ipv6_decap_param_setup(struct sk_buff *skb, struct npu_params *params);
++int mtk_npu_ipv6_debug_param_setup(const char *buf, int *ofs, struct npu_params *params);
++void mtk_npu_ipv6_param_dump(struct seq_file *s, struct npu_params *params);
+ #endif /* _NPU_IPV6_H_ */
+--- /dev/null
++++ b/protocol/network/ipv6.c
+@@ -0,0 +1,271 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Copyright (c) 2026 MediaTek / OpenWrt Contributors
++ */
++
++#include <linux/build_bug.h>
++#include <linux/if_pppox.h>
++#include <linux/inet.h>
++#include <linux/moduleparam.h>
++#include <net/dsfield.h>
++#include <net/ipv6.h>
++
++#if IS_ENABLED(CONFIG_NET_MEDIATEK_HNAT)
++#include <mtk_hnat/nf_hnat_mtk.h>
++#define npu_v6_skb_is_pppoe(skb)	skb_hnat_is_pppoe(skb)
++#else
++#define npu_v6_skb_is_pppoe(skb)	skb_tnl_is_pppoe(skb)
++#endif
++
++#include "npu/internal.h"
++#include "npu/tunnel.h"
++
++#include "npu/protocol/network/ipv6.h"
++#include "npu/protocol/transport/udp.h"
++
++static bool ipv6_tnl_offload = true;
++static bool ipv6_udp_tnl_offload;
++
++static int ipv6_tnl_offload_set(const char *val, const struct kernel_param *kp)
++{
++	bool prev = READ_ONCE(ipv6_tnl_offload);
++	bool next;
++	int ret;
++
++	ret = kstrtobool(val, &next);
++	if (ret)
++		return ret;
++
++	WRITE_ONCE(ipv6_tnl_offload, next);
++	if (prev && !next)
++		mtk_npu_tnl_info_flush_af_and_down(NPU_NETWORK_IPV6, 0);
++
++	return 0;
++}
++
++static const struct kernel_param_ops ipv6_tnl_offload_ops = {
++	.set = ipv6_tnl_offload_set,
++	.get = param_get_bool,
++};
++module_param_cb(ipv6_tnl_offload, &ipv6_tnl_offload_ops, &ipv6_tnl_offload, 0644);
++MODULE_PARM_DESC(ipv6_tnl_offload,
++		 "Enable NPU outer-IPv6 tunnel offload (GRETAP default ON)");
++
++static int ipv6_udp_tnl_offload_set(const char *val,
++				    const struct kernel_param *kp)
++{
++	bool prev = READ_ONCE(ipv6_udp_tnl_offload);
++	bool next;
++	int ret;
++
++	ret = kstrtobool(val, &next);
++	if (ret)
++		return ret;
++
++	WRITE_ONCE(ipv6_udp_tnl_offload, next);
++	if (prev && !next)
++		mtk_npu_tnl_info_flush_af_and_down(NPU_NETWORK_IPV6, IPPROTO_UDP);
++
++	return 0;
++}
++
++static const struct kernel_param_ops ipv6_udp_tnl_offload_ops = {
++	.set = ipv6_udp_tnl_offload_set,
++	.get = param_get_bool,
++};
++module_param_cb(ipv6_udp_tnl_offload, &ipv6_udp_tnl_offload_ops,
++		&ipv6_udp_tnl_offload, 0644);
++MODULE_PARM_DESC(ipv6_udp_tnl_offload,
++		 "Enable outer-IPv6 UDP tunnels (VxLAN6/L2TPv2-6, gated OFF pending wire TX_DMA_CHKSUM_V2 check)");
++
++bool mtk_npu_ipv6_tnl_offload_enabled(u8 l4_proto)
++{
++	if (!READ_ONCE(ipv6_tnl_offload))
++		return false;
++
++	if (l4_proto == IPPROTO_GRE)
++		return true;
++
++	if (l4_proto == IPPROTO_UDP)
++		return READ_ONCE(ipv6_udp_tnl_offload);
++
++	return false;
++}
++EXPORT_SYMBOL(mtk_npu_ipv6_tnl_offload_enabled);
++
++static inline u32 npu_ipv6_extract_fl(const struct ipv6hdr *ip6)
++{
++	return ((u32)(ip6->flow_lbl[0] & 0x0f) << 16) |
++	       ((u32)ip6->flow_lbl[1] << 8) |
++	       (u32)ip6->flow_lbl[2];
++}
++
++int mtk_npu_ipv6_encap_param_setup(
++			struct sk_buff *skb,
++			struct npu_params *params,
++			int (*tnl_encap_param_setup)(struct sk_buff *skb,
++						     struct npu_params *params))
++{
++	struct npu_ipv6_params *ipp = &params->network.ipv6;
++	struct ipv6hdr *ip6;
++	struct ipv6hdr ip6h;
++	int ret;
++
++	BUILD_BUG_ON(offsetof(struct npu_tnl_params, params.network.ipv6.sip) != 20);
++	BUILD_BUG_ON(offsetof(struct npu_tnl_params, params.network.ipv6.dip) != 36);
++	BUILD_BUG_ON(offsetof(struct npu_tnl_params, params.network.ipv6.fl) != 52);
++	BUILD_BUG_ON(offsetof(struct npu_tnl_params, params.network.ipv6.p_len) != 56);
++	BUILD_BUG_ON(offsetof(struct npu_tnl_params, params.network.ipv6.tc) != 58);
++	BUILD_BUG_ON(offsetof(struct npu_tnl_params, params.network.ipv6.proto) != 59);
++	BUILD_BUG_ON(offsetof(struct npu_tnl_params, params.network.ipv6.h_lim) != 60);
++	BUILD_BUG_ON(offsetof(struct npu_tnl_params, params.network.type) != 64);
++	BUILD_BUG_ON(sizeof(struct npu_tnl_params) != 96);
++
++	ip6 = skb_header_pointer(skb, 0, sizeof(struct ipv6hdr), &ip6h);
++	if (unlikely(!ip6))
++		return -EINVAL;
++
++	if (unlikely(ip6->version != 6))
++		return -EINVAL;
++
++	if (!mtk_npu_ipv6_tnl_offload_enabled(ip6->nexthdr))
++		return -EOPNOTSUPP;
++
++	params->network.type = NPU_NETWORK_IPV6;
++
++	ipp->sip = ip6->saddr;
++	ipp->dip = ip6->daddr;
++	ipp->fl = npu_ipv6_extract_fl(ip6);
++	ipp->p_len = ntohs(ip6->payload_len);
++	ipp->tc = ipv6_get_dsfield(ip6);
++	ipp->proto = ip6->nexthdr;
++	ipp->h_lim = ip6->hop_limit;
++
++	skb_pull(skb, sizeof(struct ipv6hdr));
++
++	switch (ip6->nexthdr) {
++	case IPPROTO_UDP:
++		ret = mtk_npu_udp_encap_param_setup(skb,
++						     params,
++						     tnl_encap_param_setup);
++		break;
++	case IPPROTO_GRE:
++		ret = tnl_encap_param_setup(skb, params);
++		break;
++	default:
++		ret = -EINVAL;
++		break;
++	}
++
++	skb_push(skb, sizeof(struct ipv6hdr));
++
++	return ret;
++}
++EXPORT_SYMBOL(mtk_npu_ipv6_encap_param_setup);
++
++int mtk_npu_ipv6_decap_param_setup(struct sk_buff *skb, struct npu_params *params)
++{
++	struct npu_ipv6_params *ipp;
++	struct ipv6hdr *ip6;
++	struct ipv6hdr ip6h;
++	int need;
++	int ret;
++
++	need = sizeof(struct ipv6hdr) + sizeof(struct ethhdr) +
++	       (npu_v6_skb_is_pppoe(skb) ? PPPOE_SES_HLEN : 0);
++	if (unlikely(skb_headroom(skb) < need))
++		return -EINVAL;
++
++	skb_push(skb, sizeof(struct ipv6hdr));
++	ip6 = skb_header_pointer(skb, 0, sizeof(struct ipv6hdr), &ip6h);
++	if (unlikely(!ip6 || ip6->version != 6)) {
++		ret = -EINVAL;
++		goto out;
++	}
++
++	if (!mtk_npu_ipv6_tnl_offload_enabled(ip6->nexthdr)) {
++		ret = -EOPNOTSUPP;
++		goto out;
++	}
++
++	params->network.type = NPU_NETWORK_IPV6;
++
++	ipp = &params->network.ipv6;
++	ipp->sip = ip6->daddr;
++	ipp->dip = ip6->saddr;
++	ipp->fl = npu_ipv6_extract_fl(ip6);
++	ipp->p_len = ntohs(ip6->payload_len);
++	ipp->tc = ipv6_get_dsfield(ip6);
++	ipp->proto = ip6->nexthdr;
++	ipp->h_lim = 128;
++
++	ret = mtk_npu_mac_decap_param_setup(skb, params);
++
++out:
++	skb_pull(skb, sizeof(struct ipv6hdr));
++
++	return ret;
++}
++EXPORT_SYMBOL(mtk_npu_ipv6_decap_param_setup);
++
++static int npu_ipv6_debug_param_fetch_ip6(const char *buf, int *ofs,
++					  struct in6_addr *addr)
++{
++	char str[INET6_ADDRSTRLEN] = {0};
++	int nchar = 0;
++
++	if (sscanf(buf + *ofs, "%45s %n", str, &nchar) != 1)
++		return -EPERM;
++
++	if (!in6_pton(str, -1, addr->s6_addr, -1, NULL))
++		return -EINVAL;
++
++	*ofs += nchar;
++
++	return 0;
++}
++
++int mtk_npu_ipv6_debug_param_setup(const char *buf, int *ofs, struct npu_params *params)
++{
++	char proto[DEBUG_PROTO_LEN] = {0};
++	int ret;
++
++	params->network.type = NPU_NETWORK_IPV6;
++	params->network.ipv6.h_lim = 128;
++
++	ret = npu_ipv6_debug_param_fetch_ip6(buf, ofs, &params->network.ipv6.sip);
++	if (ret)
++		return ret;
++
++	ret = npu_ipv6_debug_param_fetch_ip6(buf, ofs, &params->network.ipv6.dip);
++	if (ret)
++		return ret;
++
++	ret = mtk_npu_debug_param_proto_peek(buf, *ofs, proto);
++	if (ret < 0)
++		return ret;
++
++	if (!strcmp(proto, DEBUG_PROTO_UDP)) {
++		params->network.ipv6.proto = IPPROTO_UDP;
++		*ofs += ret;
++		ret = mtk_npu_udp_debug_param_setup(buf, ofs, params);
++	} else if (!strcmp(proto, DEBUG_PROTO_GRETAP)) {
++		params->network.ipv6.proto = IPPROTO_GRE;
++		ret = 0;
++	} else {
++		ret = -EINVAL;
++	}
++
++	return ret;
++}
++EXPORT_SYMBOL(mtk_npu_ipv6_debug_param_setup);
++
++void mtk_npu_ipv6_param_dump(struct seq_file *s, struct npu_params *params)
++{
++	struct npu_ipv6_params *ipp = &params->network.ipv6;
++
++	seq_puts(s, "\tNetwork Type: IPv6 ");
++	seq_printf(s, "sip: %pI6c dip: %pI6c nexthdr: 0x%02x tc: 0x%02x fl: 0x%05x h_lim: %03u\n",
++		   &ipp->sip, &ipp->dip, ipp->proto, ipp->tc, ipp->fl, ipp->h_lim);
++}
++EXPORT_SYMBOL(mtk_npu_ipv6_param_dump);
+--- a/protocol/mac/eth.c
++++ b/protocol/mac/eth.c
+@@ -10,6 +10,7 @@
+ 
+ #include "npu/protocol/mac/eth.h"
+ #include "npu/protocol/network/ip.h"
++#include "npu/protocol/network/ipv6.h"
+ 
+ #include <mtk_eth_soc.h>
+ #if IS_ENABLED(CONFIG_NET_MEDIATEK_HNAT)
+@@ -106,8 +107,7 @@
+ 	 * either has contrusted ethernet header with IP
+ 	 * or the packet is going to do xfrm encryption
+ 	 */
+-	if ((ntohs(eth->h_proto) == ETH_P_IP) ||
+-	     mtk_npu_tnl_is_encrypted_offloadable(skb)) {
++	if (ntohs(eth->h_proto) == ETH_P_IP) {
+ 		ret = mtk_npu_ip_encap_param_setup(skb,
+ 						   params,
+ 						   tnl_encap_param_setup);
+@@ -117,6 +117,38 @@
+ 		return ret;
+ 	}
+ 
++	if (ntohs(eth->h_proto) == ETH_P_IPV6) {
++		ret = mtk_npu_ipv6_encap_param_setup(skb,
++						     params,
++						     tnl_encap_param_setup);
++		if (!ret)
++			inc_eth_statistic_encap_success(params->tunnel.type);
++
++		return ret;
++	}
++
++	if (mtk_npu_tnl_is_encrypted_offloadable(skb)) {
++		u8 ver = 0;
++		const u8 *vp = skb_header_pointer(skb, 0, sizeof(ver), &ver);
++
++		if (vp && (*vp >> 4) == 6) {
++			params->mac.eth.h_proto = htons(ETH_P_IPV6);
++			ret = mtk_npu_ipv6_encap_param_setup(skb,
++							     params,
++							     tnl_encap_param_setup);
++		} else {
++			if (!params->mac.eth.h_proto)
++				params->mac.eth.h_proto = htons(ETH_P_IP);
++			ret = mtk_npu_ip_encap_param_setup(skb,
++							   params,
++							   tnl_encap_param_setup);
++		}
++		if (!ret)
++			inc_eth_statistic_encap_success(params->tunnel.type);
++
++		return ret;
++	}
++
+ 	NPU_NOTICE("eth proto not support, proto: 0x%x\n",
+ 		    ntohs(eth->h_proto));
+ 	inc_eth_statistic_encap_unsupport_proto(params->tunnel.type);
+@@ -129,6 +161,11 @@
+ 	struct ethhdr *eth;
+ 	struct ethhdr ethh;
+ 	int ret = 0;
++
++	if (unlikely(skb_headroom(skb) <
++		     sizeof(struct ethhdr) +
++		     (npu_skb_is_pppoe(skb) ? PPPOE_SES_HLEN : 0)))
++		return -EINVAL;
+ 
+ 	skb_push(skb, sizeof(struct ethhdr));
+ 	if (npu_skb_is_pppoe(skb))
+@@ -141,8 +178,14 @@
+ 		goto out;
+ 	}
+ 
+-	if (unlikely(ntohs(eth->h_proto) != ETH_P_IP &&
+-		     ntohs(eth->h_proto) != ETH_P_PPP_SES)) {
++	if (unlikely(ntohs(eth->h_proto) != ETH_P_PPP_SES &&
++		     ((params->network.type == NPU_NETWORK_IPV6 &&
++		       ntohs(eth->h_proto) != ETH_P_IPV6) ||
++		      (params->network.type == NPU_NETWORK_IP &&
++		       ntohs(eth->h_proto) != ETH_P_IP) ||
++		      (params->network.type == NPU_NETWORK_NONE &&
++		       ntohs(eth->h_proto) != ETH_P_IP &&
++		       ntohs(eth->h_proto) != ETH_P_IPV6)))) {
+ 		NPU_NOTICE("eth proto not support, proto: 0x%x\n",
+ 			    ntohs(eth->h_proto));
+ 		ret = -EINVAL;
+@@ -208,6 +251,9 @@
+ 	if (!strcmp(proto, DEBUG_PROTO_IP)) {
+ 		params->mac.eth.h_proto = htons(ETH_P_IP);
+ 		ret = mtk_npu_ip_debug_param_setup(buf, ofs, params);
++	} else if (!strcmp(proto, DEBUG_PROTO_IPV6)) {
++		params->mac.eth.h_proto = htons(ETH_P_IPV6);
++		ret = mtk_npu_ipv6_debug_param_setup(buf, ofs, params);
+ 	} else {
+ 		ret = -EINVAL;
+ 	}
+--- a/protocol/mac/ppp.c
++++ b/protocol/mac/ppp.c
+@@ -19,7 +19,8 @@
+ 		return false;
+ 
+ 	return (ppp->addr == PPP_ALLSTATIONS &&
+-		ppp->ctrl == PPP_UI && ntohs(ppp->proto) == PPP_IP);
++		ppp->ctrl == PPP_UI &&
++		(ntohs(ppp->proto) == PPP_IP || ntohs(ppp->proto) == PPP_IPV6));
+ }
+ 
+ bool mtk_npu_ppp_valid(struct sk_buff *skb)
+--- a/npu_params.c
++++ b/npu_params.c
+@@ -5,10 +5,14 @@
+  * Author: Ren-Ting Wang <ren-ting.wang@mediatek.com>
+  */
+ 
++#include <linux/ppp_defs.h>
++#include <net/ipv6.h>
++
+ #include "npu/npu_params.h"
+ 
+ #include "npu/protocol/mac/eth.h"
+ #include "npu/protocol/network/ip.h"
++#include "npu/protocol/network/ipv6.h"
+ #include "npu/protocol/transport/udp.h"
+ 
+ int
+@@ -42,7 +46,27 @@
+ int mtk_npu_network_decap_param_setup(struct sk_buff *skb,
+ 				      struct npu_params *params)
+ {
+-	/* TODO: IPv6 */
++	u8 expected_proto;
++
++	if (params->network.type == NPU_NETWORK_IPV6)
++		return mtk_npu_ipv6_decap_param_setup(skb, params);
++	if (params->network.type == NPU_NETWORK_IP)
++		return mtk_npu_ip_decap_param_setup(skb, params);
++
++	expected_proto = (params->transport.type == NPU_TRANSPORT_UDP) ?
++			 IPPROTO_UDP : IPPROTO_GRE;
++
++	if (skb_headroom(skb) >= sizeof(struct ipv6hdr) + sizeof(struct ethhdr)) {
++		const struct ipv6hdr *ip6 =
++			(const struct ipv6hdr *)(skb->data - sizeof(struct ipv6hdr));
++		__be16 l2_proto =
++			*(__be16 *)(skb->data - sizeof(struct ipv6hdr) - sizeof(__be16));
++
++		if (ip6->version == 6 && ip6->nexthdr == expected_proto &&
++		    (l2_proto == htons(ETH_P_IPV6) || l2_proto == htons(PPP_IPV6)))
++			return mtk_npu_ipv6_decap_param_setup(skb, params);
++	}
++
+ 	return mtk_npu_ip_decap_param_setup(skb, params);
+ }
+ 
+@@ -98,6 +122,8 @@
+ {
+ 	if (params->network.type == NPU_NETWORK_IP)
+ 		mtk_npu_ip_param_dump(s, params);
++	else if (params->network.type == NPU_NETWORK_IPV6)
++		mtk_npu_ipv6_param_dump(s, params);
+ }
+ 
+ void mtk_npu_transport_param_dump(struct seq_file *s, struct npu_params *params)
+@@ -124,7 +150,11 @@
+ 			n1->ip.proto == n2->ip.proto &&
+ 			n1->ip.tos == n2->ip.tos);
+ 
+-	/* TODO: support IPv6 */
++	if (n1->type == NPU_NETWORK_IPV6)
++		return (ipv6_addr_equal(&n1->ipv6.sip, &n2->ipv6.sip) &&
++			ipv6_addr_equal(&n1->ipv6.dip, &n2->ipv6.dip) &&
++			n1->ipv6.proto == n2->ipv6.proto);
++
+ 	return false;
+ }
+ 
+--- a/protocol/tunnel/gre/gretap.c
++++ b/protocol/tunnel/gre/gretap.c
+@@ -11,8 +11,11 @@
+ #include <pce/netsys.h>
+ #include <pce/pce.h>
+ 
++#include <linux/ipv6.h>
++
+ #include "npu/internal.h"
+ #include "npu/netsys.h"
++#include "npu/protocol/network/ipv6.h"
+ #include "npu/protocol/tunnel/gre/gretap.h"
+ #include "npu/tunnel.h"
+ 
+@@ -105,6 +108,13 @@
+ 
+ static int gretap_tnl_encap_param_setup(struct sk_buff *skb, struct npu_params *params)
+ {
++	struct gre_base_hdr *pgre;
++	struct gre_base_hdr greh;
++
++	pgre = skb_header_pointer(skb, 0, sizeof(struct gre_base_hdr), &greh);
++	if (unlikely(!pgre || pgre->flags || ntohs(pgre->protocol) != ETH_P_TEB))
++		return -EINVAL;
++
+ 	params->tunnel.type = NPU_TUNNEL_GRETAP;
+ 	inc_gretap_statistic_encap_success();
+ 
+@@ -122,7 +132,13 @@
+ 		return -EAGAIN;
+ 	}
+ 
+-	if (strcmp(skb->dev->rtnl_link_ops->kind, "gretap")) {
++	if (!strcmp(skb->dev->rtnl_link_ops->kind, "gretap")) {
++		params->network.type = NPU_NETWORK_IP;
++	} else if (!strcmp(skb->dev->rtnl_link_ops->kind, "ip6gretap")) {
++		if (!mtk_npu_ipv6_tnl_offload_enabled(IPPROTO_GRE))
++			return -EAGAIN;
++		params->network.type = NPU_NETWORK_IPV6;
++	} else {
+ 		inc_gretap_statistic_decap_invalid_link_ops_kind();
+ 		return -EAGAIN;
+ 	}
+@@ -135,7 +151,7 @@
+ 		goto out;
+ 	}
+ 
+-	if (unlikely(ntohs(pgre->protocol) != ETH_P_TEB)) {
++	if (unlikely(pgre->flags || ntohs(pgre->protocol) != ETH_P_TEB)) {
+ 		NPU_NOTICE("gre: %p protocol unmatched, proto: 0x%x\n",
+ 			    pgre, ntohs(pgre->protocol));
+ 		ret = -EINVAL;
+@@ -166,29 +182,41 @@
+ 
+ static bool gretap_tnl_decap_offloadable(struct sk_buff *skb)
+ {
+-	struct iphdr iph;
+-	struct iphdr *ip;
++	struct ipv6hdr ip6h, *ip6;
++	struct iphdr iph, *ip;
+ 	struct gre_base_hdr *pgre;
+ 	struct gre_base_hdr greh;
+-	int nh_off;
++	int nh_off, l4_off;
+ 
+ 	nh_off = skb_network_offset(skb);
+ 	if (unlikely(nh_off < 0))
+ 		return false;
+ 
+ 	ip = skb_header_pointer(skb, nh_off, sizeof(iph), &iph);
+-	if (unlikely(!ip || ip->version != 4 || ip->ihl < 5))
+-		return false;
+-
+-	if (ip->protocol != IPPROTO_GRE)
+-		return false;
+-
+-	pgre = skb_header_pointer(skb, nh_off + ip->ihl * 4,
++	if (unlikely(!ip))
++		return false;
++
++	if (ip->version == 4) {
++		if (unlikely(ip->ihl < 5 || ip->protocol != IPPROTO_GRE))
++			return false;
++		l4_off = nh_off + ip->ihl * 4;
++	} else if (ip->version == 6) {
++		ip6 = skb_header_pointer(skb, nh_off, sizeof(ip6h), &ip6h);
++		if (unlikely(!ip6 || ip6->version != 6 || ip6->nexthdr != IPPROTO_GRE))
++			return false;
++		if (!mtk_npu_ipv6_tnl_offload_enabled(IPPROTO_GRE))
++			return false;
++		l4_off = nh_off + sizeof(struct ipv6hdr);
++	} else {
++		return false;
++	}
++
++	pgre = skb_header_pointer(skb, l4_off,
+ 				  sizeof(struct gre_base_hdr), &greh);
+ 	if (unlikely(!pgre))
+ 		return false;
+ 
+-	return ntohs(pgre->protocol) == ETH_P_TEB;
++	return !pgre->flags && ntohs(pgre->protocol) == ETH_P_TEB;
+ }
+ 
+ static void gretap_tnl_param_dump(struct seq_file *s, struct npu_params *params)
+--- a/protocol/tunnel/vxlan/vxlan.c
++++ b/protocol/tunnel/vxlan/vxlan.c
+@@ -12,8 +12,11 @@
+ #include <pce/netsys.h>
+ #include <pce/pce.h>
+ 
++#include <linux/ipv6.h>
++
+ #include "npu/internal.h"
+ #include "npu/netsys.h"
++#include "npu/protocol/network/ipv6.h"
+ #include "npu/protocol/transport/udp.h"
+ #include "npu/protocol/tunnel/vxlan/vxlan.h"
+ #include "npu/tunnel.h"
+@@ -230,6 +233,7 @@
+ {
+ 	struct udphdr *udp;
+ 	struct udphdr udph;
++	struct ipv6hdr *ip6, ip6h;
+ 	struct iphdr *ip;
+ 	struct iphdr iph;
+ 	int nh_off, l4_off;
+@@ -239,13 +243,23 @@
+ 		return false;
+ 
+ 	ip = skb_header_pointer(skb, nh_off, sizeof(iph), &iph);
+-	if (unlikely(!ip || ip->version != 4 || ip->ihl < 5))
+-		return false;
+-
+-	if (ip->protocol != IPPROTO_UDP)
+-		return false;
+-
+-	l4_off = nh_off + ip->ihl * 4;
++	if (unlikely(!ip))
++		return false;
++
++	if (ip->version == 4) {
++		if (unlikely(ip->ihl < 5 || ip->protocol != IPPROTO_UDP))
++			return false;
++		l4_off = nh_off + ip->ihl * 4;
++	} else if (ip->version == 6) {
++		ip6 = skb_header_pointer(skb, nh_off, sizeof(ip6h), &ip6h);
++		if (unlikely(!ip6 || ip6->version != 6 || ip6->nexthdr != IPPROTO_UDP))
++			return false;
++		if (!mtk_npu_ipv6_tnl_offload_enabled(IPPROTO_UDP))
++			return false;
++		l4_off = nh_off + sizeof(struct ipv6hdr);
++	} else {
++		return false;
++	}
+ 	udp = skb_header_pointer(skb, l4_off, sizeof(struct udphdr), &udph);
+ 	if (!udp || ntohs(udp->dest) != UDP_VXLAN_PORT)
+ 		return false;
+--- a/protocol/tunnel/l2tp/l2tpv2.c
++++ b/protocol/tunnel/l2tp/l2tpv2.c
+@@ -16,8 +16,11 @@
+ #include <pce/netsys.h>
+ #include <pce/pce.h>
+ 
++#include <linux/ipv6.h>
++
+ #include "npu/internal.h"
+ #include "npu/netsys.h"
++#include "npu/protocol/network/ipv6.h"
+ #include "npu/protocol/mac/ppp.h"
+ #include "npu/protocol/transport/udp.h"
+ #include "npu/protocol/tunnel/l2tp/l2tpv2.h"
+@@ -153,6 +156,8 @@
+ 	l2tpp->dl_sid = htons(session->session_id);
+ 	l2tpp->ul_tid = htons(tunnel->peer_tunnel_id);
+ 	l2tpp->ul_sid = htons(session->peer_session_id);
++	if (tunnel->sock && tunnel->sock->sk_family == AF_INET6)
++		params->network.type = NPU_NETWORK_IPV6;
+ out:
+ 	sock_put(sk);
+ 
+@@ -279,9 +284,14 @@
+ {
+ 	struct iphdr *ip;
+ 	u16 hdrflags;
++	u32 inner_len;
+ 	int ret = 0;
+ 
+ 	ip = ip_hdr(skb);
++	if (ip->version == 6)
++		inner_len = sizeof(struct ipv6hdr) + ntohs(ipv6_hdr(skb)->payload_len);
++	else
++		inner_len = ntohs(ip->tot_len);
+ 
+ 	/* ppp */
+ 	skb_push(skb, sizeof(struct ppp_hdr));
+@@ -292,7 +302,7 @@
+ 	}
+ 
+ 	/* l2tp */
+-	hdrflags = l2tpv2_tnl_decap_param_valid(skb, ntohs(ip->tot_len));
++	hdrflags = l2tpv2_tnl_decap_param_valid(skb, inner_len);
+ 	if (!hdrflags) {
+ 		ret = -EINVAL;
+ 		inc_l2tpv2_statistic_decap_offload_invalid();
+@@ -412,6 +422,7 @@
+ 	struct l2tp_flag_hdr l2tph;
+ 	struct udphdr udph;
+ 	struct udphdr *udp;
++	struct ipv6hdr ip6h, *ip6;
+ 	struct iphdr iph;
+ 	struct iphdr *ip;
+ 	int nh_off, l4_off, l2tp_off;
+@@ -422,13 +433,23 @@
+ 		return false;
+ 
+ 	ip = skb_header_pointer(skb, nh_off, sizeof(iph), &iph);
+-	if (unlikely(!ip || ip->version != 4 || ip->ihl < 5))
++	if (unlikely(!ip))
+ 		return false;
+ 
+-	if (ip->protocol != IPPROTO_UDP)
++	if (ip->version == 4) {
++		if (unlikely(ip->ihl < 5 || ip->protocol != IPPROTO_UDP))
++			return false;
++		l4_off = nh_off + ip->ihl * 4;
++	} else if (ip->version == 6) {
++		ip6 = skb_header_pointer(skb, nh_off, sizeof(ip6h), &ip6h);
++		if (unlikely(!ip6 || ip6->version != 6 || ip6->nexthdr != IPPROTO_UDP))
++			return false;
++		if (!mtk_npu_ipv6_tnl_offload_enabled(IPPROTO_UDP))
++			return false;
++		l4_off = nh_off + sizeof(struct ipv6hdr);
++	} else {
+ 		return false;
+-
+-	l4_off = nh_off + ip->ihl * 4;
++	}
+ 	udp = skb_header_pointer(skb, l4_off, sizeof(udph), &udph);
+ 	if (!udp || udp->dest != htons(UDP_L2TP_PORT))
+ 		return false;
+--- a/tnl_offload.c
++++ b/tnl_offload.c
+@@ -1048,6 +1048,34 @@
+ }
+ EXPORT_SYMBOL(mtk_npu_tnl_info_match_netdev_and_down);
+ 
++void mtk_npu_tnl_info_flush_af_and_down(enum npu_network_type af, u8 proto)
++{
++	struct npu_tnl_info *tnl_info;
++	unsigned long flag;
++	u32 bkt;
++
++	spin_lock_irqsave(&npu_tnl.tbl_lock, flag);
++
++	hash_for_each(npu_tnl.ht, bkt, tnl_info, hlist) {
++		spin_lock(&tnl_info->lock);
++
++		if (tnl_info->cache.params.network.type == af &&
++		    (!proto ||
++		     (af == NPU_NETWORK_IPV6 &&
++		      tnl_info->cache.params.network.ipv6.proto == proto))) {
++			if (npu_tnl.ops && npu_tnl.ops->tnl_flush_one_ppe_tnl_no_lock)
++				npu_tnl.ops->tnl_flush_one_ppe_tnl_no_lock(tnl_info);
++			if (!(tnl_info->status & TNL_STA_DELETING))
++				mtk_npu_tnl_info_delete_no_lock(tnl_info);
++		}
++
++		spin_unlock(&tnl_info->lock);
++	}
++
++	spin_unlock_irqrestore(&npu_tnl.tbl_lock, flag);
++}
++EXPORT_SYMBOL(mtk_npu_tnl_info_flush_af_and_down);
++
+ static int mtk_npu_tnl_info_invalidate_by_cls(struct cls_entry *cls)
+ {
+ 	struct npu_tnl_info *tnl_info;
+--- a/npu-nf_hnat/tnl-offload.c
++++ b/npu-nf_hnat/tnl-offload.c
+@@ -24,6 +24,9 @@
+ #include "npu/misc.h"
+ #include "npu/netsys.h"
+ 
++#include <linux/ipv6.h>
++
++#include "npu/protocol/network/ipv6.h"
+ #include "npu/protocol/tunnel/gre/gretap.h"
+ #include "npu/protocol/tunnel/l2tp/l2tpv2.h"
+ #include "npu/protocol/tunnel/pptp/pptp.h"
+@@ -382,20 +385,34 @@
+ 						     struct npu_tnl_params *old,
+ 						     struct npu_tnl_params *new)
+ {
++	u16 max_mtu = tnl_type->max_mtu;
++
++	if (new->params.network.type == NPU_NETWORK_IPV6 && max_mtu > 20)
++		max_mtu -= 20;
++
+ 	new->flag |= old->flag;
+ 	new->cls_entry = old->cls_entry;
+ 	if (old->cdrt_idx)
+ 		new->cdrt_idx = old->cdrt_idx;
+ 
+ 	/* restore mtu if old parameter already setup */
+-	if (old->params.mtu && old->params.mtu != tnl_type->max_mtu)
++	if (old->params.mtu && old->params.mtu != max_mtu)
+ 		new->params.mtu = old->params.mtu;
+ 	else
+-		new->params.mtu = tnl_type->max_mtu;
+-
+-	/* we can only get ttl from encapsulation */
+-	if (new->params.network.ip.ttl == 128 && old->params.network.ip.ttl != 0)
+-		new->params.network.ip.ttl = old->params.network.ip.ttl;
++		new->params.mtu = max_mtu;
++
++	/* we can only get ttl / hop_limit from encapsulation */
++	if (new->params.network.type == NPU_NETWORK_IP) {
++		if (new->params.network.ip.ttl == 128 &&
++		    old->params.network.ip.ttl != 0)
++			new->params.network.ip.ttl = old->params.network.ip.ttl;
++	} else if (new->params.network.type == NPU_NETWORK_IPV6) {
++		if (new->params.network.ipv6.h_lim == 128 &&
++		    old->params.network.ipv6.h_lim != 0)
++			new->params.network.ipv6.h_lim = old->params.network.ipv6.h_lim;
++		if (!new->params.network.ipv6.fl && old->params.network.ipv6.fl)
++			new->params.network.ipv6.fl = old->params.network.ipv6.fl;
++	}
+ 
+ 	/* call tunnel specific restore callback */
+ 	if (tnl_type->tnl_param_restore)
+@@ -455,9 +472,12 @@
+ {
+ 	struct flow_offload_hw_path hw_path = { 0 };
+ 	struct npu_tnl_type *tnl_type;
++	struct ipv6hdr _ip6h;
++	const struct ipv6hdr *ip6h;
+ 	struct iphdr _iph;
+ 	const struct iphdr *iph;
+-	int nh_off;
++	int nh_off, l4_off;
++	u8 l4_proto;
+ 	u32 offload_tnl_type_num;
+ 	u32 cnt;
+ 	u32 i;
+@@ -473,22 +493,37 @@
+ 		return false;
+ 
+ 	iph = skb_header_pointer(skb, nh_off, sizeof(_iph), &_iph);
+-	/* TODO: currently decap only support ipv4 */
+-	if (unlikely(!iph || iph->version != 4 || iph->ihl < 5))
++	if (unlikely(!iph))
+ 		return false;
+ 
++	if (iph->version == 4) {
++		if (unlikely(iph->ihl < 5))
++			return false;
++		l4_proto = iph->protocol;
++		l4_off = nh_off + iph->ihl * 4;
++	} else if (iph->version == 6) {
++		ip6h = skb_header_pointer(skb, nh_off, sizeof(_ip6h), &_ip6h);
++		if (unlikely(!ip6h || ip6h->version != 6))
++			return false;
++		l4_proto = ip6h->nexthdr;
++		l4_off = nh_off + sizeof(struct ipv6hdr);
++		if (!mtk_npu_ipv6_tnl_offload_enabled(l4_proto))
++			return false;
++	} else {
++		return false;
++	}
++
+ 	/* Fast-reject non-tunnel L4 packets before ndo_flow_offload_check() */
+-	if (iph->protocol == IPPROTO_UDP) {
++	if (l4_proto == IPPROTO_UDP) {
+ 		struct udphdr _uh;
+ 		const struct udphdr *uh;
+ 
+-		uh = skb_header_pointer(skb, nh_off + iph->ihl * 4,
+-					sizeof(_uh), &_uh);
++		uh = skb_header_pointer(skb, l4_off, sizeof(_uh), &_uh);
+ 		if (!uh ||
+ 		    !(uh->dest == htons(UDP_L2TP_PORT) ||
+ 		      uh->dest == htons(UDP_VXLAN_PORT)))
+ 			return false;
+-	} else if (iph->protocol != IPPROTO_GRE) {
++	} else if (l4_proto != IPPROTO_GRE) {
+ 		return false;
+ 	}
+ 
+@@ -760,6 +795,7 @@
+ 
+ static struct npu_tnl_offload_ops nf_hnat_tnl_ops = {
+ 	.tnl_is_encrypted_offloadable = mtk_npu_nf_hnat_tnl_is_encrypted_offloadable,
++	.tnl_flush_one_ppe_tnl_no_lock = mtk_npu_tnl_info_flush_one_ppe_tnl_no_lock,
+ };
+ 
+ int mtk_npu_nf_hnat_tnl_offload_init(void)
+--- a/npu-flow/tnl-offload.c
++++ b/npu-flow/tnl-offload.c
+@@ -144,18 +144,32 @@
+ 						  struct npu_tnl_params *old,
+ 						  struct npu_tnl_params *new)
+ {
++	u16 max_mtu = tnl_type->max_mtu;
++
++	if (new->params.network.type == NPU_NETWORK_IPV6 && max_mtu > 20)
++		max_mtu -= 20;
++
+ 	new->flag |= old->flag;
+ 	new->cls_entry = old->cls_entry;
+ 
+ 	/* restore mtu if old parameter already setup */
+-	if (old->params.mtu && old->params.mtu != tnl_type->max_mtu)
++	if (old->params.mtu && old->params.mtu != max_mtu)
+ 		new->params.mtu = old->params.mtu;
+ 	else
+-		new->params.mtu = tnl_type->max_mtu;
+-
+-	/* we can only get ttl from encapsulation */
+-	if (new->params.network.ip.ttl == 128 && old->params.network.ip.ttl != 0)
+-		new->params.network.ip.ttl = old->params.network.ip.ttl;
++		new->params.mtu = max_mtu;
++
++	/* we can only get ttl / hop_limit from encapsulation */
++	if (new->params.network.type == NPU_NETWORK_IP) {
++		if (new->params.network.ip.ttl == 128 &&
++		    old->params.network.ip.ttl != 0)
++			new->params.network.ip.ttl = old->params.network.ip.ttl;
++	} else if (new->params.network.type == NPU_NETWORK_IPV6) {
++		if (new->params.network.ipv6.h_lim == 128 &&
++		    old->params.network.ipv6.h_lim != 0)
++			new->params.network.ipv6.h_lim = old->params.network.ipv6.h_lim;
++		if (!new->params.network.ipv6.fl && old->params.network.ipv6.fl)
++			new->params.network.ipv6.fl = old->params.network.ipv6.fl;
++	}
+ 
+ 	/* call tunnel specific restore callback */
+ 	if (tnl_type->tnl_param_restore)
