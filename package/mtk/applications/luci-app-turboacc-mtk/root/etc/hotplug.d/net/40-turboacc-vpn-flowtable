@@ -17,12 +17,27 @@ is_vpn_iface() {
 	return 1
 }
 
+is_txqlen_only_iface() {
+	case "$1" in
+	utun*|Meta*) return 0 ;;
+	esac
+	return 1
+}
+
 tune_vpn_iface() {
 	local dev="$1"
 	local qlen_file qlen
+	local flowtable_eligible=0 txqlen_eligible=0
 
 	[ -n "$dev" ] && [ -d "$SYS_NET/$dev" ] || return 0
-	is_vpn_iface "$dev" || return 0
+	if is_vpn_iface "$dev"; then
+		flowtable_eligible=1
+		txqlen_eligible=1
+	elif is_txqlen_only_iface "$dev"; then
+		txqlen_eligible=1
+	fi
+
+	[ "$txqlen_eligible" -eq 1 ] || return 0
 
 	qlen_file="$SYS_NET/$dev/tx_queue_len"
 	if [ -r "$qlen_file" ]; then
@@ -37,7 +52,7 @@ tune_vpn_iface() {
 		esac
 	fi
 
-	if "$NFT_BIN" list flowtable inet fw4 ft >/dev/null 2>&1; then
+	if [ "$flowtable_eligible" -eq 1 ] && "$NFT_BIN" list flowtable inet fw4 ft >/dev/null 2>&1; then
 		"$NFT_BIN" add element inet fw4 ft "{ \"$dev\" }" >/dev/null 2>&1 || true
 	fi
 }

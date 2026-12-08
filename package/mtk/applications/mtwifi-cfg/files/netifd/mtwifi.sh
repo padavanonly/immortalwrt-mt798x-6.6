@@ -173,6 +173,7 @@ drv_mtwifi_setup() {
 	wireless_set_up
 
 	mtwifi_unlock
+	[ -x /sbin/smp.sh ] && SMP_FORCE=1 /sbin/smp.sh >/dev/null 2>&1 || true
 }
 
 drv_mtwifi_teardown() {
