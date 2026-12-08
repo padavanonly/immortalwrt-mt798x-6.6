@@ -114,6 +114,7 @@ MT7990_whnat()
 	#Physical IRQ# setting
 	PCIe0=
 	eth_tx=229
+	eth_fe3=231
 
 	#Ethernet RSS feature enables 4 Rx rings
 	eth_rx0=221
@@ -153,7 +154,7 @@ MT7990_whnat()
 	if [ "$num_of_wifi" = "0" ]; then
 		CPU0_AFFINITY="$wifi1_irq $eth_rx0 $crypto_global $crypto_r0"
 		CPU1_AFFINITY="$wifi2_irq $eth_rx1 $crypto_r1"
-		CPU2_AFFINITY="$eth_tx $eth_rx2 $crypto_r2"
+		CPU2_AFFINITY="$eth_tx $eth_fe3 $eth_rx2 $crypto_r2"
 		CPU3_AFFINITY="$eth_rx3 $usb_irq $crypto_r3 $npu_tdma $npu_mbox $npu_wdt"
 
 		CPU0_RPS=""
@@ -162,10 +163,10 @@ MT7990_whnat()
 		CPU3_RPS="$ethif1 $ethif2 $ethif3"
 	elif [ "$num_of_wifi" = "1" ]; then
 		if [ -z "$has_wifi2_irq" ] && [ -z "$has_wifi3_irq" ]; then
-			CPU0_AFFINITY="$eth_rx0 $crypto_global $crypto_r0"
+			CPU0_AFFINITY="$wo1_irq $eth_rx0 $crypto_global $crypto_r0"
 			CPU1_AFFINITY="$wifi1_irq $eth_rx1 $crypto_r1"
-			CPU2_AFFINITY="$eth_tx $eth_rx2 $crypto_r2"
-			CPU3_AFFINITY="$wo1_irq $eth_rx3 $usb_irq $crypto_r3 $npu_tdma $npu_mbox $npu_wdt"
+			CPU2_AFFINITY="$eth_tx $eth_fe3 $eth_rx2 $crypto_r2 $npu_tdma $npu_mbox $npu_wdt"
+			CPU3_AFFINITY="$eth_rx3 $usb_irq $crypto_r3"
 
 			CPU0_RPS="                $wifi1 $wifi1_apcli0 $wifi1_vifs"
 			CPU1_RPS="$ethif1 $ethif2 $ethif3"
@@ -174,7 +175,7 @@ MT7990_whnat()
 		else
 			CPU0_AFFINITY="$wifi1_irq $eth_rx0 $crypto_global $crypto_r0"
 			CPU1_AFFINITY="$wifi2_irq $eth_rx1 $crypto_r1"
-			CPU2_AFFINITY="$eth_tx $wo2_irq $eth_rx2 $crypto_r2"
+			CPU2_AFFINITY="$eth_tx $eth_fe3 $wo2_irq $eth_rx2 $crypto_r2"
 			CPU3_AFFINITY="$wo1_irq $eth_rx3 $usb_irq $crypto_r3 $npu_tdma $npu_mbox $npu_wdt"
 
 			CPU0_RPS="                $wifi1 $wifi1_apcli0 $wifi1_vifs"
@@ -184,10 +185,10 @@ MT7990_whnat()
 		fi
 	elif [ "$num_of_wifi" = "2" ]; then
 		if [ -z "$has_wifi2_irq" ] && [ -z "$has_wifi3_irq" ]; then
-			CPU0_AFFINITY="$eth_rx0 $crypto_global $crypto_r0"
+			CPU0_AFFINITY="$wo1_irq $eth_rx0 $crypto_global $crypto_r0"
 			CPU1_AFFINITY="$wifi1_irq $eth_rx1 $crypto_r1"
-			CPU2_AFFINITY="$eth_tx $eth_rx2 $crypto_r2"
-			CPU3_AFFINITY="$wo1_irq $eth_rx3 $usb_irq $crypto_r3 $npu_tdma $npu_mbox $npu_wdt"
+			CPU2_AFFINITY="$eth_tx $eth_fe3 $eth_rx2 $crypto_r2 $npu_tdma $npu_mbox $npu_wdt"
+			CPU3_AFFINITY="$eth_rx3 $usb_irq $crypto_r3"
 
 			CPU0_RPS="                $wifi1 $wifi2 $wifi1_apcli0 $wifi2_apcli0 $wifi1_vifs $wifi2_vifs"
 			CPU1_RPS="$ethif1 $ethif2 $ethif3"
@@ -196,7 +197,7 @@ MT7990_whnat()
 		else
 			CPU0_AFFINITY="$wifi1_irq $eth_rx0 $crypto_global $crypto_r0"
 			CPU1_AFFINITY="$wifi2_irq $eth_rx1 $crypto_r1"
-			CPU2_AFFINITY="$eth_tx $wo2_irq $eth_rx2 $crypto_r2"
+			CPU2_AFFINITY="$eth_tx $eth_fe3 $wo2_irq $eth_rx2 $crypto_r2"
 			CPU3_AFFINITY="$wo1_irq $eth_rx3 $usb_irq $crypto_r3 $npu_tdma $npu_mbox $npu_wdt"
 
 			CPU0_RPS="                $wifi1 $wifi2 $wifi1_apcli0 $wifi2_apcli0 $wifi1_vifs $wifi2_vifs"
@@ -207,7 +208,7 @@ MT7990_whnat()
 	elif [ "$num_of_wifi" = "3" ]; then
 		CPU0_AFFINITY="$wifi1_irq $wo2_irq $eth_rx0 $crypto_global $crypto_r0"
 		CPU1_AFFINITY="$wifi2_irq $wo3_irq $eth_rx1 $crypto_r1"
-		CPU2_AFFINITY="$PCIe0 $wifi3_irq $eth_rx2 $crypto_r2"
+		CPU2_AFFINITY="$PCIe0 $wifi3_irq $eth_fe3 $eth_rx2 $crypto_r2"
 		CPU3_AFFINITY="$eth_tx $wo1_irq $eth_rx3 $usb_irq $crypto_r3 $npu_tdma $npu_mbox $npu_wdt"
 
 		CPU0_RPS=""
@@ -228,6 +229,7 @@ MT7986_whnat()
 	#Physical IRQ# setting
 	PCIe0=
 	eth_tx=229
+	eth_fe3=231
 	eth_rx0=221
 	eth_rx1=222
 	eth_rx2=223
@@ -301,6 +303,7 @@ MT7986()
 	#Physical IRQ# setting
 	PCIe0=
 	eth_tx=229
+	eth_fe3=231
 	eth_rx0=221
 	eth_rx1=222
 	eth_rx2=223
@@ -368,6 +371,7 @@ MT7986_dbdc1()
 	#Physical IRQ# setting
 	PCIe0=
 	eth_tx=229
+	eth_fe3=231
 	eth_rx0=221
 	eth_rx1=222
 	eth_rx2=223
@@ -416,6 +420,7 @@ MT7981_whnat()
 	#Physical IRQ# setting
 	PCIe0=
 	eth_tx=229
+	eth_fe3=231
 	eth_rx0=221
 	eth_rx1=222
 	eth_rx2=223
@@ -473,6 +478,7 @@ MT7981()
 	#Physical IRQ# setting
 	PCIe0=
 	eth_tx=229
+	eth_fe3=231
 	eth_rx0=221
 	eth_rx1=222
 	eth_rx2=223
@@ -524,6 +530,7 @@ MT7981_dbdc1()
 	#Physical IRQ# setting
 	PCIe0=
 	eth_tx=229
+	eth_fe3=231
 	eth_rx0=221
 	eth_rx1=222
 	eth_rx2=223
@@ -1189,7 +1196,7 @@ _now_s=""
 _has_smp_lock=0
 if [ -z "$1" ] && mkdir -p /tmp/run 2>/dev/null; then
 	if command -v flock >/dev/null 2>&1; then
-		exec 9>"$SMP_LOCK_FILE" && flock -w 2 9 || exit 0
+		exec 9>"$SMP_LOCK_FILE" && flock -w 10 9 || exit 0
 		_has_smp_lock=1
 	else
 		_try=0
@@ -1228,7 +1235,7 @@ if [ -z "$1" ] && mkdir -p /tmp/run 2>/dev/null; then
 	[ -r "$SMP_STAMP_FILE" ] && _last_s="$(cat "$SMP_STAMP_FILE" 2>/dev/null)"
 	case "$_now_s:$_last_s" in
 		[0-9]*:[0-9]*)
-			if [ $((_now_s - _last_s)) -lt 2 ]; then
+			if [ "${SMP_FORCE:-0}" != "1" ] && [ $((_now_s - _last_s)) -lt 2 ]; then
 				dbg "# debounced duplicate smp.sh call (${_now_s}s)"
 				exit 0
 			fi

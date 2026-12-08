@@ -47,10 +47,14 @@ write_sysfs_if_changed() {
 	echo "$target" > "$path" 2>/dev/null || true
 }
 
+IS_VIRT_EVENT=0
 if [ "${SUBSYSTEM:-}" = "net" ]; then
 	case "${INTERFACE:-}" in
-		eth0|eth0.*|eth1|eth1.*|eth2|eth2.*|hnat|hnat.*|lo|br-*|lan*|wan*|ra*|rax*|rai*|apcli*|wds*|phy*)
+		eth0|eth0.*|eth1|eth1.*|eth2|eth2.*|hnat|hnat.*|lo|br-*|lan*|wan*|ra*|rax*|rai*|apcli*|wds*|phy*|tunl*)
 			exit 0
+			;;
+		zt*|utun*|tun*|wg*|Meta*|tailscale*|easytier*)
+			IS_VIRT_EVENT=1
 			;;
 		usb*|wwan*|rmnet*|qmimux*|mhi_hwip*|mhi_*|eth*)
 			DRV_CHK="$(readlink -f "${SYS_NET_ROOT}/${INTERFACE}/device/driver" 2>/dev/null)"
@@ -65,7 +69,9 @@ fi
 NPROCS="$(grep -c "^processor.*:" "${PROC_ROOT}/cpuinfo")"
 [ "$NPROCS" -gt 1 ] || exit 0
 
-[ -f "$MTK_SMP_INIT" ] && "$MTK_SMP_INIT" restart
+if [ "$IS_VIRT_EVENT" -eq 0 ] && [ -f "$MTK_SMP_INIT" ]; then
+	"$MTK_SMP_INIT" restart
+fi
 
 PS_MODE="$(uci -q get network.@globals[0].packet_steering 2>/dev/null)"
 [ -n "$PS_MODE" ] || PS_MODE="2"
@@ -73,10 +79,12 @@ EXT_FLOW="4096"
 
 if [ "$PS_MODE" = "0" ]; then
 	EXT_RPS="0"
+	VIRT_RPS="0"
 	EXT_FLOW="0"
 elif [ "$PS_MODE" = "2" ]; then
 	FULL_MASK=$(((1 << NPROCS) - 1))
 	CAND="$FULL_MASK"
+	VIRT_CAND="$FULL_MASK"
 	if [ "$NPROCS" -ge 4 ]; then
 		XHCI_IRQ="$(awk '/xhci/{sub(":","",$1); print $1; exit}' "${PROC_ROOT}/interrupts" 2>/dev/null)"
 		if [ -n "$XHCI_IRQ" ] && [ -r "${PROC_ROOT}/irq/${XHCI_IRQ}/smp_affinity_list" ]; then
@@ -102,18 +110,26 @@ elif [ "$PS_MODE" = "2" ]; then
 						if [ "$TMP_MASK" -ne 0 ]; then
 							CAND="$TMP_MASK"
 						fi
+						VTMP_MASK=$((VIRT_CAND & ~(1 << WED_CPU)))
+						if [ $((VTMP_MASK & (VTMP_MASK - 1))) -ne 0 ]; then
+							VIRT_CAND="$VTMP_MASK"
+						fi
 					fi
 					;;
 			esac
 		done
 	fi
 	EXT_RPS="$(printf '%x' "$CAND")"
+	VIRT_RPS="$(printf '%x' "$VIRT_CAND")"
 elif [ "$NPROCS" -ge 4 ]; then
 	EXT_RPS="c"
+	VIRT_RPS="c"
 elif [ "$NPROCS" -gt 2 ]; then
 	EXT_RPS="6"
+	VIRT_RPS="6"
 else
 	EXT_RPS="1"
+	VIRT_RPS="1"
 fi
 
 SOCK_FLOW_PATH="${PROC_ROOT}/sys/net/core/rps_sock_flow_entries"
@@ -131,7 +147,15 @@ for IFACE in "${SYS_NET_ROOT}"/*; do
 	IFNAME_PREFIX="${INTERFACE%%[0-9]*}"
 
 	case "$INTERFACE" in
-		eth0|eth0.*|eth1|eth1.*|eth2|eth2.*|hnat|lo|br-*|lan*|wan*)
+		eth0|eth0.*|eth1|eth1.*|eth2|eth2.*|hnat|lo|br-*|lan*|wan*|tunl*)
+			continue
+			;;
+		zt*|utun*|tun*|wg*|Meta*|tailscale*|easytier*)
+			for q in "${SYS_NET_ROOT}/${INTERFACE}/queues"/rx-*; do
+				[ -d "$q" ] || continue
+				write_sysfs_if_changed "${q}/rps_cpus" "$VIRT_RPS" hex
+				write_sysfs_if_changed "${q}/rps_flow_cnt" "$EXT_FLOW" uint
+			done
 			continue
 			;;
 	esac
