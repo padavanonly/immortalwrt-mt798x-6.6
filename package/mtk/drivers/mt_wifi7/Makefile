@@ -403,7 +403,7 @@ endef
 define KernelPackage/mt_wifi7-mt7992-be5040
 $(call KernelPackage/mt_wifi7)
   TITLE+= (MT7992 BE5040 iPAiLNA)
-  DEPENDS:=@(TARGET_mediatek_filogic_hwifi||TARGET_mediatek_filogic_hwifi_a73) +blkid +kmod-mt_wifi_cmn +kmod-mediatek_hnat +kmod-warp-mt7987 +wifi-dats-mt7992
+  DEPENDS:=@TARGET_mediatek_filogic_hwifi +blkid +kmod-mt_wifi_cmn +kmod-mediatek_hnat +kmod-warp-mt7987 +wifi-dats-mt7992
   FILES:=$(PKG_BUILD_DIR)/mt_wifi_ap/mt_wifi.ko
   AUTOLOAD:=$(call AutoLoad,61,mt_wifi)
   VARIANT:=mt7992-be5040
