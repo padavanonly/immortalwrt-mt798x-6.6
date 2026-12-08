@@ -1,0 +1,691 @@
+diff --git a/ddk-wrapper.c b/ddk-wrapper.c
+index 88ac4d4..aef79fd 100644
+--- a/ddk-wrapper.c
++++ b/ddk-wrapper.c
+@@ -2008,15 +2008,15 @@ bool crypto_hmac_precompute(SABuilder_Auth_t AuthAlgo,
+ 
+ 	switch (AuthAlgo) {
+ 	case SAB_AUTH_HMAC_MD5:
+-		atfm = crypto_alloc_ahash("md5-generic", 0, 0);
++		atfm = crypto_alloc_ahash("md5", 0, 0);
+ 		digestsize = 16;
+ 		break;
+ 	case SAB_AUTH_HMAC_SHA1:
+-		atfm = crypto_alloc_ahash("sha1-generic", 0, 0);
++		atfm = crypto_alloc_ahash("sha1", 0, 0);
+ 		digestsize = 20;
+ 		break;
+ 	case SAB_AUTH_HMAC_SHA2_224:
+-		atfm = crypto_alloc_ahash("sha224-generic", 0, 0);
++		atfm = crypto_alloc_ahash("sha224", 0, 0);
+ 		/*
+ 		 * The final hash size of sha224 is 28 bytes, but for intermediate calculate
+ 		 * the digest size is same as sha256, so it's 32 bytes.
+@@ -2024,16 +2024,16 @@ bool crypto_hmac_precompute(SABuilder_Auth_t AuthAlgo,
+ 		digestsize = 32;
+ 		break;
+ 	case SAB_AUTH_HMAC_SHA2_256:
+-		atfm = crypto_alloc_ahash("sha256-generic", 0, 0);
++		atfm = crypto_alloc_ahash("sha256", 0, 0);
+ 		digestsize = 32;
+ 		break;
+ 	case SAB_AUTH_HMAC_SHA2_384:
+-		atfm = crypto_alloc_ahash("sha384-generic", 0, 0);
++		atfm = crypto_alloc_ahash("sha384", 0, 0);
+ 		/* As sha224, the digest size of sha384 is the size of sha512 */
+ 		digestsize = 64;
+ 		break;
+ 	case SAB_AUTH_HMAC_SHA2_512:
+-		atfm = crypto_alloc_ahash("sha512-generic", 0, 0);
++		atfm = crypto_alloc_ahash("sha512", 0, 0);
+ 		digestsize = 64;
+ 		break;
+ 	default:
+diff --git a/inc/crypto-eip/lookaside.h b/inc/crypto-eip/lookaside.h
+index 3a455b4..1589008 100644
+--- a/inc/crypto-eip/lookaside.h
++++ b/inc/crypto-eip/lookaside.h
+@@ -31,7 +31,8 @@
+ 
+ #define EIP197_DEFAULT_RING_SIZE 512
+ #define MTK_CRYPTO_BATCH_SIZE 64
+-#define MTK_CRYPTO_PRIORITY 1500
++#define MTK_CRYPTO_PRIORITY 300
++#define MTK_CRYPTO_SYNC_PRIORITY 150
+ #define EIP197_AEAD_TYPE_IPSEC_ESP 3
+ #define EIP197_AEAD_TYPE_IPSEC_ESP_GMAC 4
+ #define EIP197_AEAD_IPSEC_IV_SIZE 8
+@@ -82,6 +83,9 @@ extern struct mtk_crypto_alg_template mtk_crypto_hmac_sha256_cbc_des;
+ extern struct mtk_crypto_alg_template mtk_crypto_hmac_sha384_cbc_des;
+ extern struct mtk_crypto_alg_template mtk_crypto_hmac_sha512_cbc_des;
+ extern struct mtk_crypto_alg_template mtk_crypto_hmac_sha1_ctr_aes;
++extern struct mtk_crypto_alg_template mtk_crypto_hmac_sha224_ctr_aes;
++extern struct mtk_crypto_alg_template mtk_crypto_hmac_sha256_ctr_aes;
++extern struct mtk_crypto_alg_template mtk_crypto_hmac_sha512_ctr_aes;
+ extern struct mtk_crypto_alg_template mtk_crypto_gcm;
+ extern struct mtk_crypto_alg_template mtk_crypto_rfc4106_gcm;
+ extern struct mtk_crypto_alg_template mtk_crypto_rfc4543_gcm;
+@@ -154,6 +158,7 @@ enum mtk_crypto_alg_type {
+ 
+ struct mtk_crypto_alg_template {
+ 	struct mtk_crypto_priv *priv;
++	bool registered;
+ 	enum mtk_crypto_alg_type type;
+ 	union {
+ 		struct skcipher_alg skcipher;
+@@ -212,6 +217,7 @@ struct mtk_crypto_cipher_req {
+ 	enum mtk_crypto_cipher_direction direction;
+ 	int nr_src;
+ 	int nr_dst;
++	struct aead_request *fback_subreq;
+ };
+ 
+ struct mtk_crypto_cipher_ctx {
+diff --git a/init.c b/init.c
+index 24f3ed7..3b9f7af 100644
+--- a/init.c
++++ b/init.c
+@@ -49,6 +49,16 @@ struct device *crypto_dev;
+ struct mtk_crypto_priv *priv;
+ 
+ #if defined(CONFIG_CRYPTO_MTK_DDK_LOOKASIDE)
++static int sync_prio = MTK_CRYPTO_SYNC_PRIORITY;
++module_param(sync_prio, int, 0444);
++MODULE_PARM_DESC(sync_prio,
++		 "Priority for EIP-197 basic ciphers, hashes, and gcm(aes) (default 150, below A73 CE)");
++
++static int aead_prio = MTK_CRYPTO_PRIORITY;
++module_param(aead_prio, int, 0444);
++MODULE_PARM_DESC(aead_prio,
++		 "Priority for EIP-197 IPsec/ESP combined AEADs (default 300)");
++
+ static struct mtk_crypto_alg_template *mtk_crypto_algs[] = {
+ 	&mtk_crypto_cbc_aes,
+ 	&mtk_crypto_ecb_aes,
+@@ -90,44 +100,117 @@ static struct mtk_crypto_alg_template *mtk_crypto_algs[] = {
+ 	&mtk_crypto_hmac_sha256_cbc_des,
+ 	&mtk_crypto_hmac_sha384_cbc_des,
+ 	&mtk_crypto_hmac_sha512_cbc_des,
+-	//&mtk_crypto_hmac_sha1_ctr_aes, /* no testcase, todo */
+-	//&mtk_crypto_hmac_sha256_ctr_aes, /* no testcase, todo */
++	&mtk_crypto_hmac_sha1_ctr_aes,
++	&mtk_crypto_hmac_sha224_ctr_aes,
++	&mtk_crypto_hmac_sha256_ctr_aes,
++	&mtk_crypto_hmac_sha512_ctr_aes,
+ 	&mtk_crypto_gcm,
+ 	&mtk_crypto_rfc4106_gcm,
+ 	&mtk_crypto_rfc4543_gcm,
+ 	&mtk_crypto_rfc4309_ccm,
+ };
+ 
++/* EIP-96 OPTIONS bit mapping from eip96_level0.h & Linux safexcel.h */
++#define EIP96_CAP_AES		BIT(12)
++#define EIP96_CAP_AES_FB	BIT(13)
++#define EIP96_CAP_DES		BIT(15)
++#define EIP96_CAP_MD5		BIT(22)
++#define EIP96_CAP_SHA1		BIT(23)
++#define EIP96_CAP_SHA256	BIT(25)
++#define EIP96_CAP_SHA512	BIT(26)
++#define EIP96_CAP_XCBC		BIT(27)
++#define EIP96_CAP_CBCMAC_ALL	BIT(29)
++#define EIP96_CAP_GHASH		BIT(30)
++
++static bool mtk_crypto_alg_hw_supported(const char *name, u32 funcs)
++{
++	u32 req = 0;
++
++	if (strstr(name, "aes"))
++		req |= EIP96_CAP_AES;
++	if (strstr(name, "cfb") || strstr(name, "ofb"))
++		req |= EIP96_CAP_AES_FB;
++	if (strstr(name, "des"))
++		req |= EIP96_CAP_DES;
++	if (strstr(name, "md5"))
++		req |= EIP96_CAP_MD5;
++	if (strstr(name, "sha1"))
++		req |= EIP96_CAP_SHA1;
++	if (strstr(name, "sha224") || strstr(name, "sha256"))
++		req |= EIP96_CAP_SHA256;
++	if (strstr(name, "sha384") || strstr(name, "sha512"))
++		req |= EIP96_CAP_SHA512;
++	if (strstr(name, "xcbc"))
++		req |= EIP96_CAP_XCBC;
++	if (strstr(name, "cmac") || strstr(name, "ccm"))
++		req |= EIP96_CAP_CBCMAC_ALL;
++	if (strstr(name, "gcm") || strstr(name, "rfc4106") || strstr(name, "rfc4543"))
++		req |= EIP96_CAP_GHASH;
++
++	return (funcs & req) == req;
++}
++
+ static int mtk_crypto_register_algorithms(struct mtk_crypto_priv *priv)
+ {
+-	int i;
+-	int j;
+-	int ret;
++	u32 funcs = mtk_ddk_supported_funcs_get();
++	int i, j, ret = 0, reg_cnt = 0, skip_cnt = 0;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(mtk_crypto_algs); i++) {
+-		mtk_crypto_algs[i]->priv = priv;
++		struct mtk_crypto_alg_template *t = mtk_crypto_algs[i];
++		const char *name;
++
++		t->priv = priv;
++		t->registered = false;
++		if (t->type == MTK_CRYPTO_ALG_TYPE_SKCIPHER) {
++			name = t->alg.skcipher.base.cra_name;
++			t->alg.skcipher.base.cra_priority = sync_prio;
++		} else if (t->type == MTK_CRYPTO_ALG_TYPE_AEAD) {
++			name = t->alg.aead.base.cra_name;
++			/* Combined/IPsec AEADs keep higher priority; gcm(aes) follows sync_prio */
++			if (strcmp(name, "gcm(aes)") == 0)
++				t->alg.aead.base.cra_priority = sync_prio;
++			else
++				t->alg.aead.base.cra_priority = aead_prio;
++		} else {
++			name = t->alg.ahash.halg.base.cra_name;
++			t->alg.ahash.halg.base.cra_priority = sync_prio;
++		}
+ 
+-		if (mtk_crypto_algs[i]->type == MTK_CRYPTO_ALG_TYPE_SKCIPHER)
+-			ret = crypto_register_skcipher(&mtk_crypto_algs[i]->alg.skcipher);
+-		else if (mtk_crypto_algs[i]->type == MTK_CRYPTO_ALG_TYPE_AEAD)
+-			ret = crypto_register_aead(&mtk_crypto_algs[i]->alg.aead);
++		if (!mtk_crypto_alg_hw_supported(name, funcs)) {
++			skip_cnt++;
++			continue;
++		}
++
++		if (t->type == MTK_CRYPTO_ALG_TYPE_SKCIPHER)
++			ret = crypto_register_skcipher(&t->alg.skcipher);
++		else if (t->type == MTK_CRYPTO_ALG_TYPE_AEAD)
++			ret = crypto_register_aead(&t->alg.aead);
+ 		else
+-			ret = crypto_register_ahash(&mtk_crypto_algs[i]->alg.ahash);
++			ret = crypto_register_ahash(&t->alg.ahash);
+ 
+ 		if (ret)
+ 			goto fail;
++
++		t->registered = true;
++		reg_cnt++;
+ 	}
+ 
++	CRYPTO_INFO("crypto-eip lookaside registered %d algos (skipped %d unsupported, caps=0x%08x, sync_prio=%d, aead_prio=%d)\n",
++		    reg_cnt, skip_cnt, funcs, sync_prio, aead_prio);
++
+ 	return 0;
+ 
+ fail:
+ 	for (j = 0; j < i; j++) {
++		if (!mtk_crypto_algs[j]->registered)
++			continue;
+ 		if (mtk_crypto_algs[j]->type == MTK_CRYPTO_ALG_TYPE_SKCIPHER)
+ 			crypto_unregister_skcipher(&mtk_crypto_algs[j]->alg.skcipher);
+ 		else if (mtk_crypto_algs[j]->type == MTK_CRYPTO_ALG_TYPE_AEAD)
+ 			crypto_unregister_aead(&mtk_crypto_algs[j]->alg.aead);
+ 		else
+ 			crypto_unregister_ahash(&mtk_crypto_algs[j]->alg.ahash);
++		mtk_crypto_algs[j]->registered = false;
+ 	}
+ 
+ 	return ret;
+@@ -138,12 +221,15 @@ static void mtk_crypto_unregister_algorithms(void)
+ 	int i;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(mtk_crypto_algs); i++) {
++		if (!mtk_crypto_algs[i]->registered)
++			continue;
+ 		if (mtk_crypto_algs[i]->type == MTK_CRYPTO_ALG_TYPE_SKCIPHER)
+ 			crypto_unregister_skcipher(&mtk_crypto_algs[i]->alg.skcipher);
+ 		else if (mtk_crypto_algs[i]->type == MTK_CRYPTO_ALG_TYPE_AEAD)
+ 			crypto_unregister_aead(&mtk_crypto_algs[i]->alg.aead);
+ 		else
+ 			crypto_unregister_ahash(&mtk_crypto_algs[i]->alg.ahash);
++		mtk_crypto_algs[i]->registered = false;
+ 	}
+ }
+ 
+diff --git a/lookaside-cipher.c b/lookaside-cipher.c
+index 6769210..59e1148 100644
+--- a/lookaside-cipher.c
++++ b/lookaside-cipher.c
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include <linux/bitops.h>
++#include <linux/version.h>
+ #include <crypto/aes.h>
+ #include <crypto/authenc.h>
+ #include <crypto/gcm.h>
+@@ -314,11 +315,17 @@ static int mtk_crypto_queue_req(struct crypto_async_request *base,
+ 
+ static int mtk_crypto_decrypt(struct skcipher_request *req)
+ {
++	if (!req->cryptlen)
++		return 0;
++
+ 	return mtk_crypto_queue_req(&req->base, skcipher_request_ctx(req), MTK_CRYPTO_DECRYPT);
+ }
+ 
+ static int mtk_crypto_encrypt(struct skcipher_request *req)
+ {
++	if (!req->cryptlen)
++		return 0;
++
+ 	return mtk_crypto_queue_req(&req->base, skcipher_request_ctx(req), MTK_CRYPTO_ENCRYPT);
+ }
+ 
+@@ -350,6 +357,11 @@ static void mtk_crypto_skcipher_cra_exit(struct crypto_tfm *tfm)
+ {
+ 	struct mtk_crypto_cipher_ctx *ctx = crypto_tfm_ctx(tfm);
+ 
++	if (ctx->fback) {
++		crypto_free_aead(ctx->fback);
++		ctx->fback = NULL;
++	}
++
+ 	if (ctx->enc.sa_handle) {
+ 		crypto_free_sa(ctx->enc.sa_handle, ctx->base.ring);
+ 		ctx->enc.sa_handle = NULL;
+@@ -743,17 +755,81 @@ struct mtk_crypto_alg_template mtk_crypto_ecb_des3_ede = {
+ 	},
+ };
+ 
++#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0))
++static void mtk_crypto_aead_fback_done(void *data, int err)
++{
++	struct aead_request *orig = data;
++#else
++static void mtk_crypto_aead_fback_done(struct crypto_async_request *areq, int err)
++{
++	struct aead_request *orig = areq->data;
++#endif
++	struct mtk_crypto_cipher_req *creq = aead_request_ctx(orig);
++	struct aead_request *subreq = creq->fback_subreq;
++
++	if (err != -EINPROGRESS) {
++		creq->fback_subreq = NULL;
++		aead_request_free(subreq);
++	}
++
++	local_bh_disable();
++	crypto_request_complete(&orig->base, err);
++	local_bh_enable();
++}
++
++static int mtk_crypto_aead_fback(struct aead_request *req, bool encrypt)
++{
++	struct crypto_aead *tfm = crypto_aead_reqtfm(req);
++	struct mtk_crypto_cipher_ctx *ctx = crypto_aead_ctx(tfm);
++	struct mtk_crypto_cipher_req *creq = aead_request_ctx(req);
++	struct aead_request *subreq;
++	unsigned int authsize = crypto_aead_authsize(tfm);
++	int ret;
++
++	if (!ctx->fback)
++		return -EINVAL;
++
++	if (crypto_aead_authsize(ctx->fback) != authsize) {
++		ret = crypto_aead_setauthsize(ctx->fback, authsize);
++		if (ret)
++			return ret;
++	}
++
++	subreq = aead_request_alloc(ctx->fback, GFP_ATOMIC);
++	if (!subreq)
++		return -ENOMEM;
++
++	creq->fback_subreq = subreq;
++	aead_request_set_callback(subreq, req->base.flags,
++				  mtk_crypto_aead_fback_done, req);
++	aead_request_set_crypt(subreq, req->src, req->dst, req->cryptlen, req->iv);
++	aead_request_set_ad(subreq, req->assoclen);
++	ret = encrypt ? crypto_aead_encrypt(subreq) : crypto_aead_decrypt(subreq);
++	if (ret != -EINPROGRESS && ret != -EBUSY) {
++		creq->fback_subreq = NULL;
++		aead_request_free(subreq);
++	}
++	return ret;
++}
++
+ static int mtk_crypto_aead_encrypt(struct aead_request *req)
+ {
+ 	struct mtk_crypto_cipher_req *creq = aead_request_ctx(req);
+ 
++	if (!req->cryptlen)
++		return mtk_crypto_aead_fback(req, true);
++
+ 	return mtk_crypto_queue_req(&req->base, creq, MTK_CRYPTO_ENCRYPT);
+ }
+ 
+ static int mtk_crypto_aead_decrypt(struct aead_request *req)
+ {
++	struct crypto_aead *tfm = crypto_aead_reqtfm(req);
+ 	struct mtk_crypto_cipher_req *creq = aead_request_ctx(req);
+ 
++	if (req->cryptlen <= crypto_aead_authsize(tfm))
++		return mtk_crypto_aead_fback(req, false);
++
+ 	return mtk_crypto_queue_req(&req->base, creq, MTK_CRYPTO_DECRYPT);
+ }
+ 
+@@ -783,7 +859,10 @@ static int mtk_crypto_aead_cra_init(struct crypto_tfm *tfm)
+ 	ctx->enc.valid = 0;
+ 	ctx->dec.valid = 0;
+ 	spin_lock_init(&ctx->sa_lock);
+-
++	ctx->fback = crypto_alloc_aead(crypto_tfm_alg_name(tfm), 0,
++				       CRYPTO_ALG_NEED_FALLBACK);
++	if (IS_ERR(ctx->fback))
++		ctx->fback = NULL;
+ 
+ 	return 0;
+ }
+@@ -813,6 +892,12 @@ static int mtk_crypto_aead_setkey(struct crypto_aead *ctfm, const u8 *key, unsig
+ 	if (unlikely(crypto_authenc_extractkeys(&keys, key, len)))
+ 		goto badkey;
+ 
++	if (ctx->fback) {
++		err = crypto_aead_setkey(ctx->fback, key, len);
++		if (unlikely(err))
++			goto badkey;
++	}
++
+ 	if (ctx->mode == MTK_CRYPTO_MODE_CTR) {
+ 		if (unlikely(keys.enckeylen < CTR_RFC3686_NONCE_SIZE))
+ 			goto badkey;
+@@ -919,6 +1004,7 @@ struct mtk_crypto_alg_template mtk_crypto_hmac_sha1_cbc_aes = {
+ 			.cra_priority = MTK_CRYPTO_PRIORITY,
+ 			.cra_flags = CRYPTO_ALG_ASYNC |
+ 				     CRYPTO_ALG_ALLOCATES_MEMORY |
++				     CRYPTO_ALG_NEED_FALLBACK |
+ 				     CRYPTO_ALG_KERN_DRIVER_ONLY,
+ 			.cra_blocksize = AES_BLOCK_SIZE,
+ 			.cra_ctxsize = sizeof(struct mtk_crypto_cipher_ctx),
+@@ -954,6 +1040,7 @@ struct mtk_crypto_alg_template mtk_crypto_hmac_sha224_cbc_aes = {
+ 			.cra_priority = MTK_CRYPTO_PRIORITY,
+ 			.cra_flags = CRYPTO_ALG_ASYNC |
+ 				     CRYPTO_ALG_ALLOCATES_MEMORY |
++				     CRYPTO_ALG_NEED_FALLBACK |
+ 				     CRYPTO_ALG_KERN_DRIVER_ONLY,
+ 			.cra_blocksize = AES_BLOCK_SIZE,
+ 			.cra_ctxsize = sizeof(struct mtk_crypto_cipher_ctx),
+@@ -989,6 +1076,7 @@ struct mtk_crypto_alg_template mtk_crypto_hmac_sha256_cbc_aes = {
+ 			.cra_priority = MTK_CRYPTO_PRIORITY,
+ 			.cra_flags = CRYPTO_ALG_ASYNC |
+ 				     CRYPTO_ALG_ALLOCATES_MEMORY |
++				     CRYPTO_ALG_NEED_FALLBACK |
+ 				     CRYPTO_ALG_KERN_DRIVER_ONLY,
+ 			.cra_blocksize = AES_BLOCK_SIZE,
+ 			.cra_ctxsize = sizeof(struct mtk_crypto_cipher_ctx),
+@@ -1024,6 +1112,7 @@ struct mtk_crypto_alg_template mtk_crypto_hmac_sha384_cbc_aes = {
+ 			.cra_priority = MTK_CRYPTO_PRIORITY,
+ 			.cra_flags = CRYPTO_ALG_ASYNC |
+ 				     CRYPTO_ALG_ALLOCATES_MEMORY |
++				     CRYPTO_ALG_NEED_FALLBACK |
+ 				     CRYPTO_ALG_KERN_DRIVER_ONLY,
+ 			.cra_blocksize = AES_BLOCK_SIZE,
+ 			.cra_ctxsize = sizeof(struct mtk_crypto_cipher_ctx),
+@@ -1059,6 +1148,7 @@ struct mtk_crypto_alg_template mtk_crypto_hmac_sha512_cbc_aes = {
+ 			.cra_priority = MTK_CRYPTO_PRIORITY,
+ 			.cra_flags = CRYPTO_ALG_ASYNC |
+ 				     CRYPTO_ALG_ALLOCATES_MEMORY |
++				     CRYPTO_ALG_NEED_FALLBACK |
+ 				     CRYPTO_ALG_KERN_DRIVER_ONLY,
+ 			.cra_blocksize = AES_BLOCK_SIZE,
+ 			.cra_ctxsize = sizeof(struct mtk_crypto_cipher_ctx),
+@@ -1094,6 +1184,7 @@ struct mtk_crypto_alg_template mtk_crypto_hmac_md5_cbc_aes = {
+ 			.cra_priority = MTK_CRYPTO_PRIORITY,
+ 			.cra_flags = CRYPTO_ALG_ASYNC |
+ 				     CRYPTO_ALG_ALLOCATES_MEMORY |
++				     CRYPTO_ALG_NEED_FALLBACK |
+ 				     CRYPTO_ALG_KERN_DRIVER_ONLY,
+ 			.cra_blocksize = AES_BLOCK_SIZE,
+ 			.cra_ctxsize = sizeof(struct mtk_crypto_cipher_ctx),
+@@ -1129,6 +1220,7 @@ struct mtk_crypto_alg_template mtk_crypto_hmac_sha1_cbc_des3_ede = {
+ 			.cra_priority = MTK_CRYPTO_PRIORITY,
+ 			.cra_flags = CRYPTO_ALG_ASYNC |
+ 				     CRYPTO_ALG_ALLOCATES_MEMORY |
++				     CRYPTO_ALG_NEED_FALLBACK |
+ 				     CRYPTO_ALG_KERN_DRIVER_ONLY,
+ 			.cra_blocksize = DES3_EDE_BLOCK_SIZE,
+ 			.cra_ctxsize = sizeof(struct mtk_crypto_cipher_ctx),
+@@ -1164,6 +1256,7 @@ struct mtk_crypto_alg_template mtk_crypto_hmac_sha224_cbc_des3_ede = {
+ 			.cra_priority = MTK_CRYPTO_PRIORITY,
+ 			.cra_flags = CRYPTO_ALG_ASYNC |
+ 				     CRYPTO_ALG_ALLOCATES_MEMORY |
++				     CRYPTO_ALG_NEED_FALLBACK |
+ 				     CRYPTO_ALG_KERN_DRIVER_ONLY,
+ 			.cra_blocksize = DES3_EDE_BLOCK_SIZE,
+ 			.cra_ctxsize = sizeof(struct mtk_crypto_cipher_ctx),
+@@ -1199,6 +1292,7 @@ struct mtk_crypto_alg_template mtk_crypto_hmac_sha256_cbc_des3_ede = {
+ 			.cra_priority = MTK_CRYPTO_PRIORITY,
+ 			.cra_flags = CRYPTO_ALG_ASYNC |
+ 				     CRYPTO_ALG_ALLOCATES_MEMORY |
++				     CRYPTO_ALG_NEED_FALLBACK |
+ 				     CRYPTO_ALG_KERN_DRIVER_ONLY,
+ 			.cra_blocksize = DES3_EDE_BLOCK_SIZE,
+ 			.cra_ctxsize = sizeof(struct mtk_crypto_cipher_ctx),
+@@ -1234,6 +1328,7 @@ struct mtk_crypto_alg_template mtk_crypto_hmac_sha384_cbc_des3_ede = {
+ 			.cra_priority = MTK_CRYPTO_PRIORITY,
+ 			.cra_flags = CRYPTO_ALG_ASYNC |
+ 				     CRYPTO_ALG_ALLOCATES_MEMORY |
++				     CRYPTO_ALG_NEED_FALLBACK |
+ 				     CRYPTO_ALG_KERN_DRIVER_ONLY,
+ 			.cra_blocksize = DES3_EDE_BLOCK_SIZE,
+ 			.cra_ctxsize = sizeof(struct mtk_crypto_cipher_ctx),
+@@ -1269,6 +1364,7 @@ struct mtk_crypto_alg_template mtk_crypto_hmac_sha512_cbc_des3_ede = {
+ 			.cra_priority = MTK_CRYPTO_PRIORITY,
+ 			.cra_flags = CRYPTO_ALG_ASYNC |
+ 				     CRYPTO_ALG_ALLOCATES_MEMORY |
++				     CRYPTO_ALG_NEED_FALLBACK |
+ 				     CRYPTO_ALG_KERN_DRIVER_ONLY,
+ 			.cra_blocksize = DES3_EDE_BLOCK_SIZE,
+ 			.cra_ctxsize = sizeof(struct mtk_crypto_cipher_ctx),
+@@ -1304,6 +1400,7 @@ struct mtk_crypto_alg_template mtk_crypto_hmac_md5_cbc_des3_ede = {
+ 			.cra_priority = MTK_CRYPTO_PRIORITY,
+ 			.cra_flags = CRYPTO_ALG_ASYNC |
+ 				     CRYPTO_ALG_ALLOCATES_MEMORY |
++				     CRYPTO_ALG_NEED_FALLBACK |
+ 				     CRYPTO_ALG_KERN_DRIVER_ONLY,
+ 			.cra_blocksize = DES3_EDE_BLOCK_SIZE,
+ 			.cra_ctxsize = sizeof(struct mtk_crypto_cipher_ctx),
+@@ -1339,6 +1436,7 @@ struct mtk_crypto_alg_template mtk_crypto_hmac_sha1_cbc_des = {
+ 			.cra_priority = MTK_CRYPTO_PRIORITY,
+ 			.cra_flags = CRYPTO_ALG_ASYNC |
+ 				     CRYPTO_ALG_ALLOCATES_MEMORY |
++				     CRYPTO_ALG_NEED_FALLBACK |
+ 				     CRYPTO_ALG_KERN_DRIVER_ONLY,
+ 			.cra_blocksize = DES_BLOCK_SIZE,
+ 			.cra_ctxsize = sizeof(struct mtk_crypto_cipher_ctx),
+@@ -1374,6 +1472,7 @@ struct mtk_crypto_alg_template mtk_crypto_hmac_sha224_cbc_des = {
+ 			.cra_priority = MTK_CRYPTO_PRIORITY,
+ 			.cra_flags = CRYPTO_ALG_ASYNC |
+ 				     CRYPTO_ALG_ALLOCATES_MEMORY |
++				     CRYPTO_ALG_NEED_FALLBACK |
+ 				     CRYPTO_ALG_KERN_DRIVER_ONLY,
+ 			.cra_blocksize = DES_BLOCK_SIZE,
+ 			.cra_ctxsize = sizeof(struct mtk_crypto_cipher_ctx),
+@@ -1409,6 +1508,7 @@ struct mtk_crypto_alg_template mtk_crypto_hmac_sha256_cbc_des = {
+ 			.cra_priority = MTK_CRYPTO_PRIORITY,
+ 			.cra_flags = CRYPTO_ALG_ASYNC |
+ 				     CRYPTO_ALG_ALLOCATES_MEMORY |
++				     CRYPTO_ALG_NEED_FALLBACK |
+ 				     CRYPTO_ALG_KERN_DRIVER_ONLY,
+ 			.cra_blocksize = DES_BLOCK_SIZE,
+ 			.cra_ctxsize = sizeof(struct mtk_crypto_cipher_ctx),
+@@ -1444,6 +1544,7 @@ struct mtk_crypto_alg_template mtk_crypto_hmac_sha384_cbc_des = {
+ 			.cra_priority = MTK_CRYPTO_PRIORITY,
+ 			.cra_flags = CRYPTO_ALG_ASYNC |
+ 				     CRYPTO_ALG_ALLOCATES_MEMORY |
++				     CRYPTO_ALG_NEED_FALLBACK |
+ 				     CRYPTO_ALG_KERN_DRIVER_ONLY,
+ 			.cra_blocksize = DES_BLOCK_SIZE,
+ 			.cra_ctxsize = sizeof(struct mtk_crypto_cipher_ctx),
+@@ -1479,6 +1580,7 @@ struct mtk_crypto_alg_template mtk_crypto_hmac_sha512_cbc_des = {
+ 			.cra_priority = MTK_CRYPTO_PRIORITY,
+ 			.cra_flags = CRYPTO_ALG_ASYNC |
+ 				     CRYPTO_ALG_ALLOCATES_MEMORY |
++				     CRYPTO_ALG_NEED_FALLBACK |
+ 				     CRYPTO_ALG_KERN_DRIVER_ONLY,
+ 			.cra_blocksize = DES_BLOCK_SIZE,
+ 			.cra_ctxsize = sizeof(struct mtk_crypto_cipher_ctx),
+@@ -1513,6 +1615,7 @@ struct mtk_crypto_alg_template mtk_crypto_hmac_sha1_ctr_aes = {
+ 			.cra_priority = MTK_CRYPTO_PRIORITY,
+ 			.cra_flags = CRYPTO_ALG_ASYNC |
+ 				     CRYPTO_ALG_ALLOCATES_MEMORY |
++				     CRYPTO_ALG_NEED_FALLBACK |
+ 				     CRYPTO_ALG_KERN_DRIVER_ONLY,
+ 			.cra_blocksize = 1,
+ 			.cra_ctxsize = sizeof(struct mtk_crypto_cipher_ctx),
+@@ -1547,6 +1650,7 @@ struct mtk_crypto_alg_template mtk_crypto_hmac_sha256_ctr_aes = {
+ 			.cra_priority = MTK_CRYPTO_PRIORITY,
+ 			.cra_flags = CRYPTO_ALG_ASYNC |
+ 				     CRYPTO_ALG_ALLOCATES_MEMORY |
++				     CRYPTO_ALG_NEED_FALLBACK |
+ 				     CRYPTO_ALG_KERN_DRIVER_ONLY,
+ 			.cra_blocksize = 1,
+ 			.cra_ctxsize = sizeof(struct mtk_crypto_cipher_ctx),
+@@ -1581,6 +1685,7 @@ struct mtk_crypto_alg_template mtk_crypto_hmac_sha224_ctr_aes = {
+ 			.cra_priority = MTK_CRYPTO_PRIORITY,
+ 			.cra_flags = CRYPTO_ALG_ASYNC |
+ 				     CRYPTO_ALG_ALLOCATES_MEMORY |
++				     CRYPTO_ALG_NEED_FALLBACK |
+ 				     CRYPTO_ALG_KERN_DRIVER_ONLY,
+ 			.cra_blocksize = 1,
+ 			.cra_ctxsize = sizeof(struct mtk_crypto_cipher_ctx),
+@@ -1615,6 +1720,7 @@ struct mtk_crypto_alg_template mtk_crypto_hmac_sha512_ctr_aes = {
+ 			.cra_priority = MTK_CRYPTO_PRIORITY,
+ 			.cra_flags = CRYPTO_ALG_ASYNC |
+ 				     CRYPTO_ALG_ALLOCATES_MEMORY |
++				     CRYPTO_ALG_NEED_FALLBACK |
+ 				     CRYPTO_ALG_KERN_DRIVER_ONLY,
+ 			.cra_blocksize = 1,
+ 			.cra_ctxsize = sizeof(struct mtk_crypto_cipher_ctx),
+@@ -1635,6 +1741,12 @@ static int mtk_crypto_aead_gcm_setkey(struct crypto_aead *ctfm, const u8 *key,
+ 	u32 hashkey[AES_BLOCK_SIZE >> 2];
+ 	int ret, i;
+ 
++	if (ctx->fback && ctx->aead != EIP197_AEAD_TYPE_IPSEC_ESP) {
++		ret = crypto_aead_setkey(ctx->fback, key, len);
++		if (ret)
++			return ret;
++	}
++
+ 	ret = aes_expandkey(&aes, key, len);
+ 	if (ret) {
+ 		memzero_explicit(&aes, sizeof(aes));
+@@ -1679,14 +1791,26 @@ static int mtk_crypto_aead_gcm_cra_init(struct crypto_tfm *tfm)
+ 	ctx->mode = MTK_CRYPTO_MODE_GCM;
+ 
+ 	ctx->hkaes = crypto_alloc_cipher("aes", 0, 0);
+-	return PTR_ERR_OR_ZERO(ctx->hkaes);
++	if (IS_ERR(ctx->hkaes)) {
++		int err = PTR_ERR(ctx->hkaes);
++
++		ctx->hkaes = NULL;
++		if (ctx->fback) {
++			crypto_free_aead(ctx->fback);
++			ctx->fback = NULL;
++		}
++		return err;
++	}
++
++	return 0;
+ }
+ 
+ static void mtk_crypto_aead_gcm_cra_exit(struct crypto_tfm *tfm)
+ {
+ 	struct mtk_crypto_cipher_ctx *ctx = crypto_tfm_ctx(tfm);
+ 
+-	crypto_free_cipher(ctx->hkaes);
++	if (ctx->hkaes)
++		crypto_free_cipher(ctx->hkaes);
+ 	mtk_crypto_aead_cra_exit(tfm);
+ }
+ 
+@@ -1711,6 +1835,7 @@ struct mtk_crypto_alg_template mtk_crypto_gcm = {
+ 			.cra_priority = MTK_CRYPTO_PRIORITY,
+ 			.cra_flags = CRYPTO_ALG_ASYNC |
+ 				     CRYPTO_ALG_ALLOCATES_MEMORY |
++				     CRYPTO_ALG_NEED_FALLBACK |
+ 				     CRYPTO_ALG_KERN_DRIVER_ONLY,
+ 			.cra_blocksize = 1,
+ 			.cra_ctxsize = sizeof(struct mtk_crypto_cipher_ctx),
+@@ -1728,6 +1853,12 @@ static int mtk_crypto_rfc4106_gcm_setkey(struct crypto_aead *ctfm, const u8 *key
+ 	struct crypto_tfm *tfm = crypto_aead_tfm(ctfm);
+ 	struct mtk_crypto_cipher_ctx *ctx = crypto_tfm_ctx(tfm);
+ 
++	if (ctx->fback) {
++		int ret = crypto_aead_setkey(ctx->fback, key, len);
++		if (ret)
++			return ret;
++	}
++
+ 	/* last 4 bytes of key are the nonce! */
+ 	ctx->nonce = *(u32 *)(key + len - CTR_RFC3686_NONCE_SIZE);
+ 
+@@ -1778,6 +1909,7 @@ struct mtk_crypto_alg_template mtk_crypto_rfc4106_gcm = {
+ 			.cra_priority = MTK_CRYPTO_PRIORITY,
+ 			.cra_flags = CRYPTO_ALG_ASYNC |
+ 					CRYPTO_ALG_ALLOCATES_MEMORY |
++					CRYPTO_ALG_NEED_FALLBACK |
+ 					CRYPTO_ALG_KERN_DRIVER_ONLY,
+ 			.cra_blocksize = 1,
+ 			.cra_ctxsize = sizeof(struct mtk_crypto_cipher_ctx),
+@@ -1825,6 +1957,7 @@ struct mtk_crypto_alg_template mtk_crypto_rfc4543_gcm = {
+ 			.cra_priority = MTK_CRYPTO_PRIORITY,
+ 			.cra_flags = CRYPTO_ALG_ASYNC |
+ 					CRYPTO_ALG_ALLOCATES_MEMORY |
++					CRYPTO_ALG_NEED_FALLBACK |
+ 					CRYPTO_ALG_KERN_DRIVER_ONLY,
+ 			.cra_blocksize = 1,
+ 			.cra_ctxsize = sizeof(struct mtk_crypto_cipher_ctx),
+@@ -1874,6 +2007,12 @@ static int mtk_crypto_rfc4309_ccm_setkey(struct crypto_aead *ctfm, const u8 *key
+ 	struct crypto_tfm *tfm = crypto_aead_tfm(ctfm);
+ 	struct mtk_crypto_cipher_ctx *ctx = crypto_tfm_ctx(tfm);
+ 
++	if (ctx->fback) {
++		int ret = crypto_aead_setkey(ctx->fback, key, len);
++		if (ret)
++			return ret;
++	}
++
+ 	*(u8 *) &ctx->nonce = 3;
+ 	memcpy((u8 *) &ctx->nonce + 1, key + len -
+ 			EIP197_AEAD_IPSEC_CCM_NONCE_SIZE,
+@@ -1900,22 +2039,18 @@ static int mtk_crypto_rfc4309_ccm_setauthsize(struct crypto_aead *tfm,
+ 
+ static int mtk_crypto_rfc4309_ccm_encrypt(struct aead_request *req)
+ {
+-	struct mtk_crypto_cipher_req *creq = aead_request_ctx(req);
+-
+ 	if (req->assoclen != 16 && req->assoclen != 20)
+ 		return -EINVAL;
+ 
+-	return mtk_crypto_queue_req(&req->base, creq, MTK_CRYPTO_ENCRYPT);
++	return mtk_crypto_aead_encrypt(req);
+ }
+ 
+ static int mtk_crypto_rfc4309_ccm_decrypt(struct aead_request *req)
+ {
+-	struct mtk_crypto_cipher_req *creq = aead_request_ctx(req);
+-
+ 	if (req->assoclen != 16 && req->assoclen != 20)
+ 		return -EINVAL;
+ 
+-	return mtk_crypto_queue_req(&req->base, creq, MTK_CRYPTO_DECRYPT);
++	return mtk_crypto_aead_decrypt(req);
+ }
+ 
+ static int mtk_crypto_aead_ccm_cra_init(struct crypto_tfm *tfm)
+@@ -1955,6 +2090,7 @@ struct mtk_crypto_alg_template mtk_crypto_rfc4309_ccm = {
+ 			.cra_priority = MTK_CRYPTO_PRIORITY,
+ 			.cra_flags = CRYPTO_ALG_ASYNC |
+ 					CRYPTO_ALG_ALLOCATES_MEMORY |
++					CRYPTO_ALG_NEED_FALLBACK |
+ 					CRYPTO_ALG_KERN_DRIVER_ONLY,
+ 			.cra_blocksize = 1,
+ 			.cra_ctxsize = sizeof(struct mtk_crypto_cipher_ctx),

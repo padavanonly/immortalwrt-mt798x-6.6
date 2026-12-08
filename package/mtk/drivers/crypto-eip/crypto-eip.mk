@@ -41,7 +41,6 @@ define KernelPackage/crypto-eip
   SUBMENU:=Drivers
   TITLE:= EIP-197 Crypto Engine Driver
   DEFAULT:=n
-  CONFLICTS:=kmod-crypto-hw-safexcel
   KCONFIG:= \
 	CONFIG_CRYPTO_HW=y \
 	CONFIG_CRYPTO_AUTHENC=y \
@@ -102,7 +101,27 @@ endef
 define KernelPackage/crypto-eip-inline/install
 	$(INSTALL_DIR) $(1)/etc/uci-defaults
 	$(INSTALL_BIN) ./files/99-crypto-eip-strongswan-offload $(1)/etc/uci-defaults/99-crypto-eip-strongswan-offload
+ifneq ($(filter y m,$(CONFIG_CRYPTO_EIP_COEXIST_SAFEXCEL) $(CONFIG_PACKAGE_kmod-crypto-hw-safexcel)),)
+	$(INSTALL_DIR) $(1)/usr/sbin
+	$(INSTALL_BIN) ./files/crypto-mode $(1)/usr/sbin/crypto-mode
+	$(INSTALL_BIN) ./files/01-crypto-eip-coexist $(1)/etc/uci-defaults/01-crypto-eip-coexist
+endif
 endef
+
+ifneq ($(filter y m,$(CONFIG_CRYPTO_EIP_COEXIST_SAFEXCEL) $(CONFIG_PACKAGE_kmod-crypto-hw-safexcel)),)
+ifeq ($(CONFIG_PACKAGE_kmod-crypto-eip-autoload),y)
+define Package/kmod-crypto-eip-inline/postinst
+#!/bin/sh
+MOD_CONF="$${IPKG_INSTROOT}/etc/modules.conf"
+mkdir -p "$${IPKG_INSTROOT}/etc"
+[ -f "$$MOD_CONF" ] || touch "$$MOD_CONF"
+if ! grep -qsE '^[[:space:]]*blacklist[[:space:]]+(crypto_safexcel|crypto-safexcel|crypto-eip-inline|crypto_eip_inline)([[:space:]]|$$)' "$$MOD_CONF"; then
+	echo "blacklist crypto_safexcel" >> "$$MOD_CONF"
+fi
+exit 0
+endef
+endif
+endif
 
 define KernelPackage/crypto-eip-autoload
   CATEGORY:=MTK Properties
