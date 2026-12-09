@@ -93,6 +93,10 @@ static struct uloop_timeout timer;
 static uint32_t sequence, generation;
 static uint64_t dump_started, sampled, started;
 static bool incomplete;
+/* flow_overflow: a flow was skipped for lack of table space since the last
+ * completed dump. coverage_gap: the table has not covered every flow, so a
+ * flow seen for the first time cannot be tied to a known period. */
+static bool flow_overflow, coverage_gap;
 static bool dumping, initialized;
 static const char *failure = "warming_up";
 static struct blob_buf result;
@@ -241,6 +245,9 @@ static void reset_sampler(const char *reason)
 		ct_fd.fd = -1;
 	}
 	incomplete = true;
+	if (flow_overflow)
+		coverage_gap = true;
+	flow_overflow = false;
 	avl_for_each_element(&hosts, h, avl) {
 		h->warm = h->ready = h->missing = false;
 		h->bytes[0] = h->bytes[1] = 0;
@@ -477,26 +484,52 @@ static bool router_destination(const struct address *address)
 	return false;
 }
 
+/* Owners of a flow with no measured delta must not publish a ready rate. */
+static void mark_flow_missing(struct client *src, struct client *dst)
+{
+	struct client *side[2] = { src, dst };
+	for (int i = 0; i < 2; i++) {
+		struct host *h;
+		if (!side[i])
+			continue;
+		side[i]->missing = true;
+		h = get_host(side[i]->mac, false);
+		if (h)
+			h->missing = true;
+	}
+}
+
+/* A flow that cannot get a baseline (table full or no memory) is skipped, not
+ * fatal: the dump keeps going so connection counts stay published and the
+ * baselines of tracked flows survive. Its owners miss part of this round, so
+ * their rates are held back and the totals are marked incomplete. */
+static void skip_flow(struct client *src, struct client *dst)
+{
+	flow_overflow = true;
+	incomplete = true;
+	mark_flow_missing(src, dst);
+}
+
 /* Single-pass parser combining connection counting and byte delta accounting. */
-static bool handle_conntrack_entry(struct nlmsghdr *nlh, bool do_count, bool do_flow)
+static void handle_conntrack_entry(struct nlmsghdr *nlh, bool do_count, bool do_flow)
 {
 	struct nfgenmsg *msg = NLMSG_DATA(nlh);
 	struct flow_key key = {0};
 	struct flow *f;
 	struct client *src, *dst;
 	uint64_t bytes[2], delta[2] = {0};
-	bool known;
+	bool known, baseline_only = false;
 	bool destroyed = (nlh->nlmsg_type & 0xff) == IPCTNL_MSG_CT_DELETE;
 	if (nlh->nlmsg_len < NLMSG_LENGTH(sizeof(*msg)) ||
 	    (msg->nfgen_family != AF_INET && msg->nfgen_family != AF_INET6))
-		return true;
+		return;
 	void *data = (char *)msg + NLMSG_ALIGN(sizeof(*msg));
 	size_t len = nlh->nlmsg_len - NLMSG_LENGTH(sizeof(*msg));
 	struct nlattr *orig = attr_find(data, len, CTA_TUPLE_ORIG);
 	struct nlattr *reply = attr_find(data, len, CTA_TUPLE_REPLY);
 	if (!tuple_address(orig, msg->nfgen_family, true, &key.src) ||
 	    !tuple_address(reply, msg->nfgen_family, true, &key.reply_src))
-		return true;
+		return;
 	src = avl_find_element(&clients, &key.src, src, avl);
 	/* reply.src identifies the internal destination of a DNAT connection. */
 	dst = avl_find_element(&clients, &key.reply_src, dst, avl);
@@ -516,20 +549,20 @@ static bool handle_conntrack_entry(struct nlmsghdr *nlh, bool do_count, bool do_
 	}
 
 	if (!do_flow)
-		return true;
+		return;
 
 	struct nlattr *proto = nested(orig, CTA_TUPLE_PROTO);
 	if (!tuple_address(orig, msg->nfgen_family, false, &key.dst) ||
 	    !attr_copy(nested(proto, CTA_PROTO_NUM), &key.protocol, 1) ||
 	    !attr_copy(attr_find(data, len, CTA_ID), &key.id, 4))
-		return true;
+		return;
 	attr_copy(nested(proto, CTA_PROTO_SRC_PORT), &key.sport, 2);
 	attr_copy(nested(proto, CTA_PROTO_DST_PORT), &key.dport, 2);
 	attr_copy(attr_find(data, len, CTA_ZONE), &key.zone, 2);
 	f = avl_find_element(&flows, &key, f, avl);
 	known = f != NULL;
 	if (!src && !dst && !f)
-		return true;
+		return;
 	if (!counter_value(attr_find(data, len, CTA_COUNTERS_ORIG), &bytes[0]) ||
 	    !counter_value(attr_find(data, len, CTA_COUNTERS_REPLY), &bytes[1])) {
 		struct host *sh = src ? get_host(src->mac, false) : (f ? get_host(f->owner[0], false) : NULL);
@@ -539,14 +572,18 @@ static bool handle_conntrack_entry(struct nlmsghdr *nlh, bool do_count, bool do_
 		if (sh) sh->missing = true;
 		if (dh) dh->missing = true;
 		incomplete = true;
-		return true;
+		return;
 	}
 	if (!f) {
-		if (flows.count >= MAX_FLOWS)
-			return false;
-		f = calloc(1, sizeof(*f));
-		if (!f)
-			return false;
+		if (flows.count >= MAX_FLOWS || !(f = calloc(1, sizeof(*f)))) {
+			skip_flow(src, dst);
+			return;
+		}
+		/* While coverage is incomplete the counter of a first-seen flow may
+		 * hold traffic from before it was tracked: record it as the baseline. */
+		baseline_only = coverage_gap;
+		if (baseline_only)
+			mark_flow_missing(src, dst);
 		f->key = key;
 		if (src) memcpy(f->owner[0], src->mac, 6);
 		if (dst) memcpy(f->owner[1], dst->mac, 6);
@@ -557,10 +594,10 @@ static bool handle_conntrack_entry(struct nlmsghdr *nlh, bool do_count, bool do_
 	/* A dump record can be queued before a destroy notification is delivered.
 	 * Keep tombstones for two rounds to avoid counting that old record twice. */
 	if (f->destroyed)
-		return true;
+		return;
 	for (int i = 0; i < 2; i++) {
 		/* A counter reset starts a new baseline; never subtract unsigned values. */
-		if (bytes[i] >= f->bytes[i])
+		if (!baseline_only && bytes[i] >= f->bytes[i])
 			delta[i] = bytes[i] - f->bytes[i];
 		f->bytes[i] = bytes[i];
 	}
@@ -572,7 +609,6 @@ static bool handle_conntrack_entry(struct nlmsghdr *nlh, bool do_count, bool do_
 		f->destroyed = true;
 		state_dirty = true;
 	}
-	return true;
 }
 
 /* Weight by actual elapsed time, not an average of rounded sample rates. */
@@ -649,6 +685,8 @@ static void finish_dump(void)
 			free(f);
 		}
 	}
+	coverage_gap = flow_overflow;
+	flow_overflow = false;
 	sampled = now;
 	dumping = false;
 	failure = NULL;
@@ -701,15 +739,8 @@ static void receive_conntrack(struct uloop_fd *fd, unsigned int events)
 				continue;
 			bool do_count = response && (nlh->nlmsg_type & 0xff) == IPCTNL_MSG_CT_NEW;
 			bool do_flow = response || (nlh->nlmsg_type & 0xff) == IPCTNL_MSG_CT_DELETE;
-			if (do_count || do_flow) {
-				if (!handle_conntrack_entry(nlh, do_count, do_flow)) {
-					reset_sampler("flow_limit");
-					/* Drop baselines only at capacity, allowing a later smaller dump
-					 * to recover. Cold clients will establish a fresh baseline. */
-					clear_flows();
-					return;
-				}
-			}
+			if (do_count || do_flow)
+				handle_conntrack_entry(nlh, do_count, do_flow);
 		}
 	}
 }
