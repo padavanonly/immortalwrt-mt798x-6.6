@@ -14,9 +14,9 @@
 
 include $(TOPDIR)/rules.mk
 
-PKG_NAME:=rpcd-mod-mtk-clients
+PKG_NAME:=rpcd-mod-clients
 PKG_VERSION:=1.0
-PKG_RELEASE:=4
+PKG_RELEASE:=7
 PKG_MAINTAINER:=coolsnowwolf <coolsnowwolf@gmail.com>
 
 PKG_LICENSE:=Apache-2.0
@@ -38,25 +38,26 @@ define Build/Prepare
 	$(CP) ./src/* $(PKG_BUILD_DIR)/
 endef
 
-define Package/rpcd-mod-mtk-clients
+define Package/rpcd-mod-clients
   SECTION:=libs
   CATEGORY:=Libraries
   TITLE:=Per-client conntrack rate and webprobe rpcd plugin (LEDE port)
+  CONFLICTS:=rpcd-mod-mtk-clients
   DEPENDS:=+rpcd +libubox +libubus +libuci +libnl-tiny +kmod-nf-conntrack-netlink
 endef
 
-define Package/rpcd-mod-mtk-clients/description
+define Package/rpcd-mod-clients/description
   Standalone rpcd plugin providing ubus objects luci.client-rates and
   luci.client-web ported from coolsnowwolf/luci without modifying feeds/luci.
   Original author: coolsnowwolf <coolsnowwolf@gmail.com>
 endef
 
-define Package/rpcd-mod-mtk-clients/install
+define Package/rpcd-mod-clients/install
 	$(INSTALL_DIR) $(1)/usr/lib/rpcd
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/mtk_clients.so $(1)/usr/lib/rpcd/
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/clients.so $(1)/usr/lib/rpcd/
 endef
 
-define Package/rpcd-mod-mtk-clients/postinst
+define Package/rpcd-mod-clients/postinst
 #!/bin/sh
 if [ -z "$$IPKG_INSTROOT" ]; then
 	[ -x /etc/init.d/rpcd ] && /etc/init.d/rpcd reload >/dev/null 2>&1 || true
@@ -64,4 +65,4 @@ fi
 exit 0
 endef
 
-$(eval $(call BuildPackage,rpcd-mod-mtk-clients))
+$(eval $(call BuildPackage,rpcd-mod-clients))

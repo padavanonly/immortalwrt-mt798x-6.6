@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
- * Client discovery helpers and rpcd plugin entry for rpcd-mod-mtk-clients.
+ * Client discovery helpers and rpcd plugin entry for rpcd-mod-clients.
  * Derived from rpcd-mod-luci/src/luci.c:
  *   Copyright (C) 2019 Jo-Philipp Wich <jo@mein.io>
  *   Original-Author (traffic/webprobe discovery hooks): coolsnowwolf <coolsnowwolf@gmail.com>
@@ -37,7 +37,7 @@
 #include <uci.h>
 #include <rpcd/plugin.h>
 
-#include "mtk_clients.h"
+#include "clients.h"
 
 struct discover_context {
 	struct avl_tree avl;
@@ -384,7 +384,7 @@ lease_open(void)
 }
 
 bool
-mtk_discover_leases_changed(void)
+clients_discover_leases_changed(void)
 {
 	static uint64_t last_sig;
 	static bool has_sig;
@@ -1059,7 +1059,7 @@ out:
 }
 
 void
-mtk_dhcp4_clients(void (*add)(const struct in_addr *, const unsigned char *))
+clients_dhcp4_clients(void (*add)(const struct in_addr *, const unsigned char *))
 {
 	struct lease_entry *lease;
 
@@ -1073,7 +1073,7 @@ mtk_dhcp4_clients(void (*add)(const struct in_addr *, const unsigned char *))
 
 /* Discover accounting identities without DNS lookups or browser requests. */
 void
-mtk_traffic_discover(void (*add)(int, const void *, const unsigned char *))
+clients_traffic_discover(void (*add)(int, const void *, const unsigned char *))
 {
 	struct discover_context dctx = { 0 };
 	struct host_hint *hint, *next;
@@ -1113,14 +1113,14 @@ mtk_traffic_discover(void (*add)(int, const void *, const unsigned char *))
 }
 
 static int
-mtk_clients_plugin_init(const struct rpc_daemon_ops *o, struct ubus_context *ctx)
+clients_plugin_init(const struct rpc_daemon_ops *o, struct ubus_context *ctx)
 {
-	int ret = mtk_traffic_init(ctx);
+	int ret = clients_traffic_init(ctx);
 	if (!ret)
-		ret = mtk_webprobe_init(ctx);
+		ret = clients_webprobe_init(ctx);
 	return ret;
 }
 
 struct rpc_plugin rpc_plugin = {
-	.init = mtk_clients_plugin_init
+	.init = clients_plugin_init
 };

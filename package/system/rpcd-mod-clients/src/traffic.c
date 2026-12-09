@@ -10,7 +10,7 @@
  *   e853b2b146ac0aceac0788b93ad0049e65f1a9d0
  *   d7d7e0849df0892541f86186dbde61c99056bf1a
  */
-#include "mtk_clients.h"
+#include "clients.h"
 /* Read-only conntrack accounting, including ECM/NSS synchronized counters. */
 #include <arpa/inet.h>
 #include <errno.h>
@@ -214,7 +214,7 @@ static void discover_clients(void)
 {
 	struct binding *b, *next;
 	avl_init(&bindings, address_cmp, false, NULL);
-	mtk_traffic_discover(stage_binding);
+	clients_traffic_discover(stage_binding);
 	avl_for_each_element_safe(&bindings, b, avl, next) {
 		bind_client(b->address.family, b->address.bytes, b->mac);
 		avl_delete(&bindings, &b->avl);
@@ -763,7 +763,7 @@ static void sample_timer(struct uloop_timeout *t)
 		return;
 	}
 	uint64_t disc_interval = ui_active ? DISCOVER_ACTIVE_MS : DISCOVER_IDLE_MS;
-	if (!last_discover || now - last_discover >= disc_interval || mtk_discover_leases_changed()) {
+	if (!last_discover || now - last_discover >= disc_interval || clients_discover_leases_changed()) {
 		discover_clients();
 		last_discover = now;
 	}
@@ -921,7 +921,7 @@ static int get_rates(struct ubus_context *ctx, struct ubus_object *obj,
 	return 0;
 }
 
-int mtk_traffic_init(struct ubus_context *ctx)
+int clients_traffic_init(struct ubus_context *ctx)
 {
 	static const struct ubus_method methods[] = { UBUS_METHOD("get", get_rates, policy) };
 	static struct ubus_object_type type = UBUS_OBJECT_TYPE("luci-client-rates", methods);
