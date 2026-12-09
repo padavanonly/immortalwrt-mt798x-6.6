@@ -151,6 +151,8 @@ define Device/hiveton-h5000m
 	kmod-gpio-button-hotplug kmod-leds-gpio kmod-hwmon-pwmfan luci-light luci-app-fancontrol \
 	e2fsprogs f2fsck mkf2fs blkid \
 	kmod-usb3 luci-app-modem sms-tool quectel-CM-5G kmod-usb-acm kmod-usb-net kmod-usb-net-cdc-ether kmod-usb-net-cdc-mbim kmod-usb-net-cdc-ncm kmod-usb-net-huawei-cdc-ncm kmod-usb-net-qmi-wwan kmod-qmi_wwan_q kmod-qmi_wwan_f kmod-usb-net-rndis kmod-usb-serial kmod-usb-serial-option kmod-usb-serial-qualcomm kmod-usb-serial-wwan kmod-usb-wdm
+  DEVICE_PACKAGES += luci-app-online-hosts luci-app-ntp-redirect \
+	luci-i18n-online-hosts-zh-cn luci-i18n-ntp-redirect-zh-cn
   SUPPORTED_DEVICES += hiveton,h5000m
   IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
 endef

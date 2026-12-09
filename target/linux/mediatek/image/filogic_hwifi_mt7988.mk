@@ -52,6 +52,8 @@ define Device/bananapi_bpi-r4
   DEVICE_DTS := mt7988a-bananapi-bpi-r4
   DEVICE_DTS_CONFIG := config-mt7988a-bananapi-bpi-r4
   $(call Device/bananapi_bpi-r4-common)
+  DEVICE_PACKAGES += luci-app-online-hosts luci-app-ntp-redirect \
+	luci-i18n-online-hosts-zh-cn luci-i18n-ntp-redirect-zh-cn
 endef
 TARGET_DEVICES += bananapi_bpi-r4
 
@@ -292,6 +294,8 @@ define Device/tplink_tl-7dr7299-v1
 	mt7988-wo-firmware kmod-phy-rtl8261d kmod-switch-rtl837x swconfig kmod-sfp kmod-usb3 automount \
 	mtk-qos luci-app-mtk-qos luci-app-turboacc-mtk cpufreq luci-app-cpufreq $(MTK_WIFI7_MT7992_BE7200_PKGS) \
 	kmod-gpio-button-hotplug kmod-leds-gpio luci-light luci-app-sfp-info
+  DEVICE_PACKAGES += luci-app-online-hosts luci-app-ntp-redirect \
+	luci-i18n-online-hosts-zh-cn luci-i18n-ntp-redirect-zh-cn
   KERNEL_LOADADDR := 0x48000000
   UBINIZE_OPTS := -E 5
   BLOCKSIZE := 128k
@@ -319,6 +323,8 @@ define Device/tplink_tl-7dr7299-v1-dsa
 	mt7988-wo-firmware kmod-phy-rtl8261d-backport kmod-rtl8372n-dsa kmod-sfp kmod-usb3 automount \
 	mtk-qos luci-app-mtk-qos luci-app-turboacc-mtk cpufreq luci-app-cpufreq $(MTK_WIFI7_MT7992_BE7200_PKGS) \
 	kmod-gpio-button-hotplug kmod-leds-gpio luci-light luci-app-sfp-info
+  DEVICE_PACKAGES += luci-app-online-hosts luci-app-ntp-redirect \
+	luci-i18n-online-hosts-zh-cn luci-i18n-ntp-redirect-zh-cn
   KERNEL_LOADADDR := 0x48000000
   UBINIZE_OPTS := -E 5
   BLOCKSIZE := 128k
