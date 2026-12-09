@@ -11,45 +11,61 @@
 'require network';
 
 function invokeIncludesLoad(includes) {
-	var tasks = [], has_load = false;
+	var tasks = [];
 
 	for (var i = 0; i < includes.length; i++) {
-		if (typeof(includes[i].load) == 'function') {
-			tasks.push(includes[i].load().catch(L.bind(function() {
-				this.failed = true;
-			}, includes[i])));
+		var include = includes[i];
 
-			has_load = true;
+		if (typeof(include.load) == 'function') {
+			tasks.push(Promise.resolve().then(L.bind(function() {
+				return this.load();
+			}, include)).then(function(value) {
+				return { ok: true, value: value };
+			}, function(error) {
+				return { ok: false, error: error };
+			}));
 		}
 		else {
-			tasks.push(null);
+			tasks.push(Promise.resolve({ ok: true, value: null }));
 		}
 	}
 
-	return has_load ? Promise.all(tasks) : Promise.resolve(null);
+	return Promise.all(tasks);
 }
 
 function startPolling(includes, containers) {
+	var registered = false;
 	var step = function() {
-		return network.flushCache().then(function() {
+		return Promise.resolve().then(function() {
+			return network.flushCache();
+		}).catch(function() {
+			/* A cache flush failure must not stop independent include refreshes. */
+			return null;
+		}).then(function() {
 			return invokeIncludesLoad(includes);
 		}).then(function(results) {
 			for (var i = 0; i < includes.length; i++) {
 				var content = null;
 
-				if (includes[i].failed)
+				if (!results[i].ok)
 					continue;
 
-				if (typeof(includes[i].render) == 'function')
-					content = includes[i].render(results ? results[i] : null);
-				else if (includes[i].content != null)
-					content = includes[i].content;
+				try {
+					if (typeof(includes[i].render) == 'function')
+						content = includes[i].render(results[i].value);
+					else if (includes[i].content != null)
+						content = includes[i].content;
 
-				if (content != null) {
-					containers[i].parentNode.style.display = '';
-					containers[i].parentNode.classList.add('fade-in');
+					if (content != null) {
+						containers[i].parentNode.style.display = '';
+						containers[i].parentNode.classList.add('fade-in');
 
-					dom.content(containers[i], content);
+						dom.content(containers[i], content);
+					}
+				}
+				catch (e) {
+					/* Keep one broken include from blocking the remaining sections. */
+					continue;
 				}
 			}
 
@@ -58,11 +74,17 @@ function startPolling(includes, containers) {
 				ssi.style.display = '';
 				ssi.classList.add('fade-in');
 			}
+		}).catch(function() {
+			/* Keep the poll step live after an unexpected per-cycle failure. */
+			return null;
 		});
 	};
 
 	return step().then(function() {
-		poll.add(step);
+		if (!registered) {
+			registered = true;
+			poll.add(step);
+		}
 	});
 }
 
