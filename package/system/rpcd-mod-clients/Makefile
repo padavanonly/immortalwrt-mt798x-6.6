@@ -16,7 +16,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=rpcd-mod-clients
 PKG_VERSION:=1.0
-PKG_RELEASE:=5
+PKG_RELEASE:=9
 PKG_MAINTAINER:=coolsnowwolf <coolsnowwolf@gmail.com>
 
 PKG_LICENSE:=Apache-2.0
@@ -52,8 +52,14 @@ define Package/rpcd-mod-clients/description
   Original author: coolsnowwolf <coolsnowwolf@gmail.com>
 endef
 
+define Package/rpcd-mod-clients/conffiles
+/etc/config/clients
+endef
+
 define Package/rpcd-mod-clients/install
 	$(INSTALL_DIR) $(1)/usr/lib/rpcd
+	$(INSTALL_DIR) $(1)/etc/config
+	$(INSTALL_CONF) ./files/clients.config $(1)/etc/config/clients
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/clients.so $(1)/usr/lib/rpcd/
 endef
 

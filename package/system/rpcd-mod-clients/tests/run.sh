@@ -35,4 +35,15 @@ cc -std=gnu11 -O1 -g -Wall -Wno-unused-function -ffunction-sections -fdata-secti
 for n in 32767 32768 32769; do
 	"$out/traffic_table_test" "$n"
 done
+
+# discover.c is built against the real libnl-tiny sources; the staging
+# netlink/ directory must not be on the include path, it shadows <errno.h>.
+nl=$(ls -d "$TOPDIR"/build_dir/target-*/libnl-tiny-* | head -n1)
+cc -std=gnu11 -O1 -g -Wall -Wno-unused-function -D'assert(x)=((void)(x))' \
+	-I"$here/../src" -I"$inc" -I"$inc/libnl-tiny" -I"$inc/libubox" -I"$nl/include" -I"$nl" \
+	-o "$out/neighbor_snapshot_test" "$here/neighbor_snapshot_test.c" \
+	"$nl"/attr.c "$nl"/msg.c "$nl"/nl.c "$nl"/socket.c "$nl"/handlers.c "$nl"/error.c \
+	"$nl"/cache.c "$nl"/object.c "$nl"/cache_mngt.c \
+	"$ubox/avl.c" "$ubox/avl-cmp.c" -Wl,--unresolved-symbols=ignore-all
+"$out/neighbor_snapshot_test"
 "$out/traffic_table_test" --lifecycle

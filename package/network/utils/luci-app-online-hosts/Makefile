@@ -20,7 +20,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-online-hosts
-PKG_RELEASE:=4
+PKG_RELEASE:=6
 PKG_LICENSE:=Apache-2.0
 PKG_MAINTAINER:=coolsnowwolf <coolsnowwolf@gmail.com>
 

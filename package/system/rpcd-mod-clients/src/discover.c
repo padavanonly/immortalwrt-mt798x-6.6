@@ -14,8 +14,10 @@
 
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <errno.h>
 #include <net/if.h>
 #include <netinet/ether.h>
+#include <poll.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -26,6 +28,7 @@
 
 #include <linux/rtnetlink.h>
 #include <netlink/attr.h>
+#include <netlink/errno.h>
 #include <netlink/msg.h>
 #include <netlink/socket.h>
 
@@ -39,11 +42,30 @@
 
 #include "clients.h"
 
+enum discover_dump_status {
+	DISCOVER_DUMP_PENDING,
+	DISCOVER_DUMP_COMPLETE,
+	DISCOVER_DUMP_FAILED,
+	DISCOVER_DUMP_TIMEOUT,
+	DISCOVER_DUMP_INTERRUPTED,
+	DISCOVER_DUMP_OVERRUN,
+	DISCOVER_DUMP_MALFORMED,
+	DISCOVER_DUMP_INCOMPLETE,
+	DISCOVER_DUMP_TRUNCATED,
+	DISCOVER_DUMP_SCOPE,
+	DISCOVER_DUMP_SCOPE_CHANGED,
+	DISCOVER_DUMP_NOMEM
+};
+
 struct discover_context {
 	struct avl_tree avl;
-	int pending;
 	int wan_ifindices[64];
 	size_t n_wan_ifindices;
+	int lan_ifindices[64];
+	size_t n_lan_ifindices;
+	bool lan_scope_ready;
+	enum discover_dump_status dump_status;
+	uint64_t dump_deadline;
 };
 
 struct host_hint {
@@ -150,6 +172,8 @@ static void strip_colon(char *str)
 #define DISCOVER_CFG_CACHE_MS 30000ULL
 #define DISCOVER_MAX_LEASEFILES 16
 #define DISCOVER_MAX_WAN_IFNAMES 64
+#define DISCOVER_MAX_LAN_IFNAMES 64
+#define DISCOVER_MAX_EXTRA_ZONES 8
 
 struct cached_leasefile {
 	char path[256];
@@ -217,6 +241,17 @@ static struct {
 	uint64_t ts;
 	bool valid;
 } wan_cache = { };
+
+static struct {
+	char ifnames[DISCOVER_MAX_LAN_IFNAMES][IFNAMSIZ];
+	size_t count;
+	struct discover_file_sig net_sig;
+	struct discover_file_sig fw_sig;
+	struct discover_file_sig cfg_sig;
+	uint64_t ts;
+	bool complete;
+	bool valid;
+} lan_cache = { };
 
 static uint64_t discover_now_ms(void)
 {
@@ -578,20 +613,70 @@ host_hint_addr_avl_cmp(const void *k1, const void *k2, void *ptr)
 	return memcmp(&a1->addr, &a2->addr, sizeof(a1->addr));
 }
 
+static bool discover_dump_check(struct discover_context *dctx, struct nlmsghdr *hdr);
+
 static int
 nl_cb_done(struct nl_msg *msg, void *arg)
 {
 	struct discover_context *dctx = arg;
-	dctx->pending = 0;
+	struct nlmsghdr *hdr = nlmsg_hdr(msg);
+	int error = 0;
+
+	if (discover_dump_check(dctx, hdr))
+		return NL_STOP;
+	if (hdr->nlmsg_len > NLMSG_LENGTH(0) &&
+	    hdr->nlmsg_len < NLMSG_LENGTH(sizeof(error))) {
+		dctx->dump_status = DISCOVER_DUMP_MALFORMED;
+		return NL_STOP;
+	}
+	if (hdr->nlmsg_len >= NLMSG_LENGTH(sizeof(error))) {
+		memcpy(&error, nlmsg_data(hdr), sizeof(error));
+		if (error) {
+			dctx->dump_status = DISCOVER_DUMP_FAILED;
+			return NL_STOP;
+		}
+	}
+	dctx->dump_status = DISCOVER_DUMP_COMPLETE;
 	return NL_STOP;
 }
-
 static int
 nl_cb_error(struct sockaddr_nl *nla, struct nlmsgerr *err, void *arg)
 {
 	struct discover_context *dctx = arg;
-	dctx->pending = 0;
+	dctx->dump_status = DISCOVER_DUMP_FAILED;
 	return NL_STOP;
+}
+
+static int
+nl_cb_overrun(struct nl_msg *msg, void *arg)
+{
+	struct discover_context *dctx = arg;
+	dctx->dump_status = DISCOVER_DUMP_OVERRUN;
+	return NL_STOP;
+}
+
+static int
+nl_cb_invalid(struct nl_msg *msg, void *arg)
+{
+	struct discover_context *dctx = arg;
+	dctx->dump_status = DISCOVER_DUMP_MALFORMED;
+	return NL_STOP;
+}
+
+static bool
+discover_dump_check(struct discover_context *dctx, struct nlmsghdr *hdr)
+{
+	if (dctx->dump_status != DISCOVER_DUMP_PENDING)
+		return true;
+	if (dctx->dump_deadline && discover_now_ms() >= dctx->dump_deadline) {
+		dctx->dump_status = DISCOVER_DUMP_TIMEOUT;
+		return true;
+	}
+	if (hdr && (hdr->nlmsg_flags & NLM_F_DUMP_INTR)) {
+		dctx->dump_status = DISCOVER_DUMP_INTERRUPTED;
+		return true;
+	}
+	return false;
 }
 
 static struct host_hint *
@@ -920,6 +1005,349 @@ discover_is_wan_ifindex(const struct discover_context *dctx, int ifindex)
 }
 
 static bool
+discover_lan_cache_add_name(const char *ifname)
+{
+	if (!ifname || !*ifname || strlen(ifname) >= IFNAMSIZ ||
+	    !strcmp(ifname, ".") || !strcmp(ifname, "..") || strchr(ifname, '/'))
+		return false;
+
+	for (size_t i = 0; i < lan_cache.count; i++)
+		if (!strcmp(lan_cache.ifnames[i], ifname))
+			return true;
+
+	if (lan_cache.count >= ARRAY_SIZE(lan_cache.ifnames))
+		return false;
+
+	snprintf(lan_cache.ifnames[lan_cache.count++], IFNAMSIZ, "%s", ifname);
+	return true;
+}
+
+static const char *
+discover_lan_device_ref(struct uci_context *uci, struct uci_package *net_pkg,
+		       const char *ref)
+{
+	struct uci_section *s;
+	struct uci_ptr ptr = { 0 };
+	char path[128];
+
+	if (!ref || ref[0] != '@' || !ref[1] || strchr(ref, '/') ||
+	    strlen(ref) >= sizeof(path) - sizeof("network..name"))
+		return NULL;
+
+	if (strchr(ref, '[')) {
+		if (strncmp(ref, "@device[", sizeof("@device[") - 1) ||
+		    ref[strlen(ref) - 1] != ']')
+			return NULL;
+		snprintf(path, sizeof(path), "network.%s.name", ref);
+		if (uci_lookup_ptr(uci, &ptr, path, true) || !ptr.o ||
+		    ptr.o->type != UCI_TYPE_STRING)
+			return NULL;
+		return ptr.o->v.string;
+	}
+
+	s = uci_lookup_section(uci, net_pkg, ref + 1);
+	if (!s || strcmp(s->type, "device"))
+		return NULL;
+
+	return uci_lookup_option_string(uci, s, "name");
+}
+
+static bool
+discover_lan_add_name_token(struct uci_context *uci, struct uci_package *net_pkg,
+			    const char *token)
+{
+	const char *ifname = token;
+
+	if (token && token[0] == '@')
+		ifname = discover_lan_device_ref(uci, net_pkg, token);
+
+	return discover_lan_cache_add_name(ifname);
+}
+
+static bool
+discover_lan_add_name_tokens(struct uci_context *uci, struct uci_package *net_pkg,
+			     const char *value, bool *added)
+{
+	char buf[256], *tok, *saveptr = NULL;
+	bool complete = true;
+
+	if (!value || !*value || strlen(value) >= sizeof(buf))
+		return false;
+
+	snprintf(buf, sizeof(buf), "%s", value);
+	for (tok = strtok_r(buf, " \t\r\n", &saveptr); tok;
+	     tok = strtok_r(NULL, " \t\r\n", &saveptr)) {
+		*added = true;
+		if (!discover_lan_add_name_token(uci, net_pkg, tok))
+			complete = false;
+	}
+
+	return complete;
+}
+
+static bool
+discover_lan_add_name_option(struct uci_context *uci, struct uci_package *net_pkg,
+			     struct uci_option *o, bool *added)
+{
+	bool complete = true;
+
+	if (!o)
+		return true;
+
+	if (o->type == UCI_TYPE_STRING)
+		return discover_lan_add_name_tokens(uci, net_pkg, o->v.string, added);
+
+	if (o->type != UCI_TYPE_LIST)
+		return false;
+
+	struct uci_element *e;
+	uci_foreach_element(&o->v.list, e) {
+		*added = true;
+		if (!discover_lan_add_name_token(uci, net_pkg, e->name))
+			complete = false;
+	}
+
+	return complete;
+}
+
+static bool
+discover_lan_add_network(struct uci_context *uci, struct uci_package *net_pkg,
+			 const char *ifname)
+{
+	struct uci_section *s = uci_lookup_section(uci, net_pkg, ifname);
+	const char *opts[] = { "device", "ifname" };
+	bool added = false, complete = true;
+
+	if (!s || strcmp(s->type, "interface"))
+		return false;
+
+	for (size_t i = 0; i < ARRAY_SIZE(opts); i++) {
+		struct uci_option *o = uci_lookup_option(uci, s, opts[i]);
+		if (!discover_lan_add_name_option(uci, net_pkg, o, &added))
+			complete = false;
+	}
+
+	return complete && added;
+}
+
+static bool
+discover_lan_add_network_tokens(struct uci_context *uci, struct uci_package *net_pkg,
+				struct uci_option *o, bool *added)
+{
+	char buf[256], *tok, *saveptr = NULL;
+	bool complete = true;
+
+	if (!o)
+		return true;
+
+	if (o->type == UCI_TYPE_STRING) {
+		if (!o->v.string || strlen(o->v.string) >= sizeof(buf))
+			return false;
+		snprintf(buf, sizeof(buf), "%s", o->v.string);
+		for (tok = strtok_r(buf, " \t\r\n", &saveptr); tok;
+		     tok = strtok_r(NULL, " \t\r\n", &saveptr)) {
+			*added = true;
+			if (!discover_lan_add_network(uci, net_pkg, tok))
+				complete = false;
+		}
+		return complete;
+	}
+
+	if (o->type != UCI_TYPE_LIST)
+		return false;
+
+	struct uci_element *e;
+	uci_foreach_element(&o->v.list, e) {
+		*added = true;
+		if (!discover_lan_add_network(uci, net_pkg, e->name))
+			complete = false;
+	}
+
+	return complete;
+}
+
+static bool
+discover_refresh_lan_names(void)
+{
+	uint64_t now = discover_now_ms();
+	struct discover_file_sig net_sig = discover_stat_sig("/etc/config/network");
+	struct discover_file_sig fw_sig = discover_stat_sig("/etc/config/firewall");
+	struct discover_file_sig cfg_sig = discover_stat_sig("/etc/config/clients");
+	bool any_present = net_sig.present || fw_sig.present;
+	bool same = lan_cache.valid &&
+		(any_present
+		 ? (discover_file_sig_eq(&net_sig, &lan_cache.net_sig) &&
+		    discover_file_sig_eq(&fw_sig, &lan_cache.fw_sig) &&
+		    discover_file_sig_eq(&cfg_sig, &lan_cache.cfg_sig))
+		 : (!lan_cache.net_sig.present && !lan_cache.fw_sig.present &&
+		    now - lan_cache.ts < DISCOVER_CFG_CACHE_MS));
+	struct uci_context *uci;
+	struct uci_package *net_pkg = NULL, *fw_pkg = NULL;
+	struct uci_element *e;
+	bool found_zone = false, added = false, complete = true;
+	char extra[DISCOVER_MAX_EXTRA_ZONES][64];
+	bool extra_seen[DISCOVER_MAX_EXTRA_ZONES] = { false };
+	size_t n_extra = 0;
+
+	if (same && (lan_cache.complete || now - lan_cache.ts < DISCOVER_CFG_CACHE_MS))
+		return lan_cache.complete;
+
+	lan_cache.valid = false;
+	lan_cache.complete = false;
+	lan_cache.count = 0;
+	uci = uci_alloc_context();
+	if (!uci)
+		return false;
+	if (uci_load(uci, "network", &net_pkg) || !net_pkg ||
+	    uci_load(uci, "firewall", &fw_pkg) || !fw_pkg)
+		complete = false;
+
+	if (complete) {
+		/*
+		 * Optional extra zones: /etc/config/clients, section type
+		 * "neighbors", list "zone". Missing file means lan only.
+		 */
+		struct uci_package *cfg_pkg = NULL;
+
+		if (!uci_load(uci, "clients", &cfg_pkg) && cfg_pkg) {
+			uci_foreach_element(&cfg_pkg->sections, e) {
+				struct uci_section *cs = uci_to_section(e);
+				struct uci_option *zl;
+				struct uci_element *ze;
+
+				if (strcmp(cs->type, "neighbors"))
+					continue;
+				zl = uci_lookup_option(uci, cs, "zone");
+				if (!zl || zl->type != UCI_TYPE_LIST)
+					continue;
+				uci_foreach_element(&zl->v.list, ze) {
+					if (!strcmp(ze->name, "lan"))
+						continue;
+					if (n_extra >= DISCOVER_MAX_EXTRA_ZONES ||
+					    strlen(ze->name) >= sizeof(extra[0])) {
+						complete = false;
+						continue;
+					}
+					snprintf(extra[n_extra++], sizeof(extra[0]), "%s", ze->name);
+				}
+			}
+		}
+	}
+
+	if (complete) {
+		uci_foreach_element(&fw_pkg->sections, e) {
+			struct uci_section *s = uci_to_section(e);
+			struct uci_option *network, *device;
+			bool zone_added = false;
+			const char *name;
+
+			if (strcmp(s->type, "zone"))
+				continue;
+			name = uci_lookup_option_string(uci, s, "name");
+			bool is_lan, is_extra = false;
+
+			if (!name)
+				continue;
+			is_lan = !strcmp(name, "lan");
+			for (size_t i = 0; !is_lan && i < n_extra; i++)
+				if (!strcmp(name, extra[i])) {
+					extra_seen[i] = true;
+					is_extra = true;
+				}
+			if (!is_lan && !is_extra)
+				continue;
+			if (is_lan) {
+				if (found_zone) {
+					complete = false;
+					break;
+				}
+				found_zone = true;
+			}
+			network = uci_lookup_option(uci, s, "network");
+			device = uci_lookup_option(uci, s, "device");
+			if (!discover_lan_add_network_tokens(uci, net_pkg, network, &zone_added))
+				complete = false;
+			if (!discover_lan_add_name_option(uci, net_pkg, device, &zone_added))
+				complete = false;
+			if (!zone_added)
+				complete = false;
+			added |= zone_added;
+		}
+	}
+
+	uci_free_context(uci);
+	for (size_t i = 0; i < n_extra; i++)
+		if (!extra_seen[i])
+			complete = false;
+	if (!found_zone || !added || !lan_cache.count)
+		complete = false;
+
+	lan_cache.net_sig = net_sig;
+	lan_cache.fw_sig = fw_sig;
+	lan_cache.cfg_sig = cfg_sig;
+	lan_cache.ts = now;
+	lan_cache.complete = complete;
+	lan_cache.valid = true;
+	return complete;
+}
+
+static bool
+discover_add_lan_ifindex(struct discover_context *dctx, int ifindex)
+{
+	if (ifindex <= 0)
+		return false;
+
+	for (size_t i = 0; i < dctx->n_lan_ifindices; i++)
+		if (dctx->lan_ifindices[i] == ifindex)
+			return true;
+
+	if (dctx->n_lan_ifindices >= ARRAY_SIZE(dctx->lan_ifindices))
+		return false;
+
+	dctx->lan_ifindices[dctx->n_lan_ifindices++] = ifindex;
+	return true;
+}
+
+static bool
+discover_populate_lan_ifindices(struct discover_context *dctx)
+{
+	bool complete = discover_refresh_lan_names();
+
+	dctx->n_lan_ifindices = 0;
+	dctx->lan_scope_ready = false;
+	if (!complete)
+		return false;
+
+	for (size_t i = 0; i < lan_cache.count; i++) {
+		unsigned int idx = discover_lookup_ifindex(lan_cache.ifnames[i]);
+		if (!idx || !discover_add_lan_ifindex(dctx, (int)idx))
+			complete = false;
+	}
+
+	dctx->lan_scope_ready = complete && dctx->n_lan_ifindices > 0;
+	for (size_t i = 1; i < dctx->n_lan_ifindices; i++) {
+		int value = dctx->lan_ifindices[i];
+		size_t j = i;
+		while (j && dctx->lan_ifindices[j - 1] > value) {
+			dctx->lan_ifindices[j] = dctx->lan_ifindices[j - 1];
+			j--;
+		}
+		dctx->lan_ifindices[j] = value;
+	}
+	return dctx->lan_scope_ready;
+}
+
+static bool
+discover_is_lan_ifindex(const struct discover_context *dctx, int ifindex)
+{
+	for (size_t i = 0; i < dctx->n_lan_ifindices; i++)
+		if (dctx->lan_ifindices[i] == ifindex)
+			return true;
+
+	return false;
+}
+
+static bool
 valid_neigh_addr(int af, const void *dst)
 {
 	if (af == AF_INET) {
@@ -957,11 +1385,15 @@ nl_cb_dump_neigh(struct nl_msg *msg, void *arg)
 	struct host_hint *hint;
 	struct ether_addr ea;
 
-	dctx->pending = !!(hdr->nlmsg_flags & NLM_F_MULTI);
+	if (discover_dump_check(dctx, hdr))
+		return NL_STOP;
 
-	if (hdr->nlmsg_type != RTM_NEWNEIGH ||
-	    !nlmsg_valid_hdr(hdr, (int)sizeof(*nd)))
+	if (hdr->nlmsg_type != RTM_NEWNEIGH)
 		return NL_SKIP;
+	if (!nlmsg_valid_hdr(hdr, (int)sizeof(*nd))) {
+		dctx->dump_status = DISCOVER_DUMP_MALFORMED;
+		return NL_STOP;
+	}
 
 	nd = nlmsg_data(hdr);
 	if (nd->ndm_family != AF_INET && nd->ndm_family != AF_INET6)
@@ -973,8 +1405,10 @@ nl_cb_dump_neigh(struct nl_msg *msg, void *arg)
 	if (!(nd->ndm_state & (NUD_REACHABLE | NUD_STALE | NUD_DELAY | NUD_PROBE | NUD_PERMANENT)))
 		return NL_SKIP;
 
-	if (nlmsg_parse(hdr, sizeof(*nd), tb, NDA_MAX, NULL) < 0)
-		return NL_SKIP;
+	if (nlmsg_parse(hdr, sizeof(*nd), tb, NDA_MAX, NULL) < 0) {
+		dctx->dump_status = DISCOVER_DUMP_MALFORMED;
+		return NL_STOP;
+	}
 
 	if (!tb[NDA_LLADDR] || nla_len(tb[NDA_LLADDR]) < (int)sizeof(*mac) ||
 	    !tb[NDA_DST] || nla_len(tb[NDA_DST]) < (nd->ndm_family == AF_INET ? 4 : 16))
@@ -998,6 +1432,8 @@ nl_cb_dump_neigh(struct nl_msg *msg, void *arg)
 
 static struct nl_sock *persist_nl_sock = NULL;
 
+#define NEIGH_DUMP_TIMEOUT_MS 1000ULL
+
 static void __attribute__((destructor))
 discover_cleanup(void)
 {
@@ -1007,47 +1443,121 @@ discover_cleanup(void)
 	}
 }
 
-static void
-discover_host_hints_nl(struct discover_context *dctx)
+/* Dump the kernel neighbour table once and feed each valid entry to cb_fn.
+ * The persistent netlink socket is shared by every caller. */
+static enum discover_dump_status
+discover_neigh_dump(struct discover_context *dctx, int (*cb_fn)(struct nl_msg *, void *))
 {
 	struct nl_msg *msg = NULL;
 	struct nl_cb *cb = NULL;
 	struct ndmsg ndm = { };
 	bool reset_sock = false;
+	struct pollfd pfd;
+	int ret;
+
+	dctx->dump_status = DISCOVER_DUMP_PENDING;
+	dctx->dump_deadline = discover_now_ms() + NEIGH_DUMP_TIMEOUT_MS;
 
 	if (!persist_nl_sock) {
 		persist_nl_sock = nl_socket_alloc();
-		if (!persist_nl_sock)
+		if (!persist_nl_sock) {
+			dctx->dump_status = DISCOVER_DUMP_FAILED;
 			goto out;
+		}
+		reset_sock = true;
 		if (nl_connect(persist_nl_sock, NETLINK_ROUTE)) {
-			reset_sock = true;
+			dctx->dump_status = DISCOVER_DUMP_FAILED;
 			goto out;
 		}
 	}
+	nl_socket_disable_auto_ack(persist_nl_sock);
+	if (nl_socket_set_nonblocking(persist_nl_sock) < 0) {
+		dctx->dump_status = DISCOVER_DUMP_FAILED;
+		reset_sock = true;
+		goto out;
+	}
 	cb = nl_cb_alloc(NL_CB_DEFAULT);
-	if (!cb)
+	if (!cb) {
+		dctx->dump_status = DISCOVER_DUMP_FAILED;
 		goto out;
+	}
 	msg = nlmsg_alloc_simple(RTM_GETNEIGH, NLM_F_REQUEST | NLM_F_DUMP);
-	if (!msg)
+	if (!msg) {
+		dctx->dump_status = DISCOVER_DUMP_FAILED;
 		goto out;
+	}
 
-	nlmsg_append(msg, &ndm, sizeof(ndm), 0);
-	nl_cb_set(cb, NL_CB_VALID, NL_CB_CUSTOM, nl_cb_dump_neigh, dctx);
-	nl_cb_set(cb, NL_CB_FINISH, NL_CB_CUSTOM, nl_cb_done, dctx);
-	nl_cb_err(cb, NL_CB_CUSTOM, nl_cb_error, dctx);
+	if (nlmsg_append(msg, &ndm, sizeof(ndm), 0) < 0) {
+		dctx->dump_status = DISCOVER_DUMP_FAILED;
+		goto out;
+	}
+	if (nl_cb_set(cb, NL_CB_VALID, NL_CB_CUSTOM, cb_fn, dctx) < 0 ||
+	    nl_cb_set(cb, NL_CB_FINISH, NL_CB_CUSTOM, nl_cb_done, dctx) < 0 ||
+	    nl_cb_set(cb, NL_CB_OVERRUN, NL_CB_CUSTOM, nl_cb_overrun, dctx) < 0 ||
+	    nl_cb_set(cb, NL_CB_INVALID, NL_CB_CUSTOM, nl_cb_invalid, dctx) < 0 ||
+	    nl_cb_err(cb, NL_CB_CUSTOM, nl_cb_error, dctx) < 0) {
+		dctx->dump_status = DISCOVER_DUMP_FAILED;
+		goto out;
+	}
 
-	dctx->pending = 1;
 	reset_sock = true;
-	if (nl_send_auto_complete(persist_nl_sock, msg) < 0)
+	if (nl_send_auto_complete(persist_nl_sock, msg) < 0) {
+		dctx->dump_status = DISCOVER_DUMP_FAILED;
 		goto out;
-	while (dctx->pending) {
-		if (nl_recvmsgs(persist_nl_sock, cb) < 0)
+	}
+	pfd.fd = nl_socket_get_fd(persist_nl_sock);
+	pfd.events = POLLIN;
+	pfd.revents = 0;
+	if (pfd.fd < 0) {
+		dctx->dump_status = DISCOVER_DUMP_FAILED;
+		goto out;
+	}
+
+	while (dctx->dump_status == DISCOVER_DUMP_PENDING) {
+		uint64_t now = discover_now_ms();
+		int timeout;
+
+		if (now >= dctx->dump_deadline) {
+			dctx->dump_status = DISCOVER_DUMP_TIMEOUT;
+			break;
+		}
+		timeout = (int)(dctx->dump_deadline - now);
+		pfd.revents = 0;
+		ret = poll(&pfd, 1, timeout);
+		if (ret < 0) {
+			if (errno == EINTR)
+				continue;
+			dctx->dump_status = DISCOVER_DUMP_FAILED;
+			break;
+		}
+		if (!ret) {
+			dctx->dump_status = DISCOVER_DUMP_TIMEOUT;
+			break;
+		}
+		if (pfd.revents & POLLIN) {
+			ret = nl_recvmsgs(persist_nl_sock, cb);
+			if (ret < 0 && ret != -NLE_AGAIN &&
+			    dctx->dump_status == DISCOVER_DUMP_PENDING)
+				dctx->dump_status = DISCOVER_DUMP_FAILED;
+		} else if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+			dctx->dump_status = DISCOVER_DUMP_FAILED;
+		} else {
+			dctx->dump_status = DISCOVER_DUMP_FAILED;
+		}
+		if (discover_now_ms() >= dctx->dump_deadline &&
+		    dctx->dump_status == DISCOVER_DUMP_PENDING) {
+			dctx->dump_status = DISCOVER_DUMP_TIMEOUT;
+			break;
+		}
+		if (dctx->dump_status != DISCOVER_DUMP_PENDING)
 			break;
 	}
-	if (!dctx->pending)
+	if (dctx->dump_status == DISCOVER_DUMP_COMPLETE)
 		reset_sock = false;
 
 out:
+	if (dctx->dump_status == DISCOVER_DUMP_PENDING)
+		dctx->dump_status = DISCOVER_DUMP_FAILED;
 	if (reset_sock && persist_nl_sock) {
 		nl_socket_free(persist_nl_sock);
 		persist_nl_sock = NULL;
@@ -1056,6 +1566,292 @@ out:
 		nl_cb_put(cb);
 	if (msg)
 		nlmsg_free(msg);
+	return dctx->dump_status;
+}
+
+static void
+discover_host_hints_nl(struct discover_context *dctx)
+{
+	(void)discover_neigh_dump(dctx, nl_cb_dump_neigh);
+}
+
+/*
+ * Read-only neighbour snapshot for the Online Hosts page.
+ *
+ * Unlike the host hints above, state and interface survive here, so a host
+ * that only has SLAAC/NDP entries can be shown and judged online without a
+ * lease. WAN neighbours are left out. One snapshot is shared by every page
+ * and poller for NEIGH_SNAP_TTL_MS; if a refresh fails the previous
+ * snapshot is returned flagged stale together with its age.
+ */
+#define NEIGH_SNAP_MAX		4096
+#define NEIGH_SNAP_TTL_MS	1500ULL
+#define NEIGH_SNAP_RETRY_MS	3000ULL
+#define NEIGH_VALID_STATES	(NUD_REACHABLE | NUD_STALE | NUD_DELAY | NUD_PROBE | NUD_PERMANENT)
+
+struct neigh_entry {
+	int ifindex;
+	uint8_t family, state;
+	uint8_t addr[16];
+	uint8_t mac[6];
+};
+
+struct neigh_ctx {
+	struct discover_context d;	/* must stay first: nl_cb_done/error cast arg */
+	struct neigh_entry *entries;
+	size_t n, skipped;
+	bool truncated;
+};
+
+static struct neigh_entry *neigh_snap;
+static size_t neigh_snap_n, neigh_snap_skipped;
+static bool neigh_snap_valid;
+static uint64_t neigh_snap_taken, neigh_last_attempt;
+static enum discover_dump_status neigh_last_status = DISCOVER_DUMP_FAILED;
+static int neigh_snap_ifindices[64];
+static size_t neigh_snap_ifindex_count;
+static struct blob_buf neigh_result;
+
+static int
+nl_cb_snapshot_neigh(struct nl_msg *msg, void *arg)
+{
+	struct neigh_ctx *nctx = arg;
+	struct nlmsghdr *hdr = nlmsg_hdr(msg);
+	const struct ndmsg *nd;
+	struct nlattr *tb[NDA_MAX + 1];
+	struct neigh_entry *e;
+	size_t alen;
+	static const uint8_t zero_mac[ETH_ALEN];
+	const uint8_t *mac, *dst;
+
+	if (discover_dump_check(&nctx->d, hdr))
+		return NL_STOP;
+
+	if (hdr->nlmsg_type != RTM_NEWNEIGH)
+		return NL_SKIP;
+	if (!nlmsg_valid_hdr(hdr, (int)sizeof(*nd))) {
+		nctx->d.dump_status = DISCOVER_DUMP_MALFORMED;
+		return NL_STOP;
+	}
+
+	nd = nlmsg_data(hdr);
+	if (nd->ndm_family != AF_INET && nd->ndm_family != AF_INET6)
+		return NL_SKIP;
+	if (!discover_is_lan_ifindex(&nctx->d, nd->ndm_ifindex))
+		return NL_SKIP;
+	if (!(nd->ndm_state & NEIGH_VALID_STATES))
+		return NL_SKIP;
+	if (nlmsg_parse(hdr, sizeof(*nd), tb, NDA_MAX, NULL) < 0) {
+		nctx->d.dump_status = DISCOVER_DUMP_MALFORMED;
+		return NL_STOP;
+	}
+
+	alen = nd->ndm_family == AF_INET ? 4 : 16;
+	/* The stream itself parsed fine here. A record that does not describe
+	 * an Ethernet neighbour (a tunnel device with a 4 or 16 byte link
+	 * address, or no link address at all) says nothing about the other
+	 * records: count it and keep reading instead of discarding the dump. */
+	if (!tb[NDA_DST] || nla_len(tb[NDA_DST]) != (int)alen ||
+	    !tb[NDA_LLADDR] || nla_len(tb[NDA_LLADDR]) != ETH_ALEN) {
+		nctx->skipped++;
+		return NL_SKIP;
+	}
+	dst = nla_data(tb[NDA_DST]);
+	mac = nla_data(tb[NDA_LLADDR]);
+
+	if (!memcmp(mac, zero_mac, ETH_ALEN) || (mac[0] & 1))
+		return NL_SKIP;
+	if (nd->ndm_family == AF_INET) {
+		uint32_t ip, host_ip;
+		memcpy(&ip, dst, sizeof(ip));
+		host_ip = ntohl(ip);
+		if (ip == INADDR_ANY || ip == INADDR_BROADCAST ||
+		    (host_ip >> 24) == 127 || IN_MULTICAST(host_ip))
+			return NL_SKIP;
+	} else {
+		const struct in6_addr *ip6 = (const void *)dst;
+		/* Link-local entries still prove the MAC is on the link. */
+		if (IN6_IS_ADDR_UNSPECIFIED(ip6) || IN6_IS_ADDR_LOOPBACK(ip6) ||
+		    IN6_IS_ADDR_MULTICAST(ip6))
+			return NL_SKIP;
+	}
+
+	if (nctx->n >= NEIGH_SNAP_MAX) {
+		nctx->truncated = true;
+		return NL_SKIP;
+	}
+	e = &nctx->entries[nctx->n++];
+	memset(e, 0, sizeof(*e));
+	e->ifindex = nd->ndm_ifindex;
+	e->family = nd->ndm_family;
+	e->state = nd->ndm_state;
+	memcpy(e->addr, dst, alen);
+	memcpy(e->mac, mac, ETH_ALEN);
+	return NL_SKIP;
+}
+
+static const char *
+neigh_state_name(unsigned int state)
+{
+	if (state & NUD_PERMANENT) return "permanent";
+	if (state & NUD_REACHABLE) return "reachable";
+	if (state & NUD_STALE) return "stale";
+	if (state & NUD_DELAY) return "delay";
+	if (state & NUD_PROBE) return "probe";
+	if (state & NUD_INCOMPLETE) return "incomplete";
+	if (state & NUD_FAILED) return "failed";
+	return "other";
+}
+
+static enum discover_dump_status
+neigh_snapshot_refresh(const struct discover_context *scope)
+{
+	struct neigh_ctx nctx = { .d = *scope };
+	enum discover_dump_status status;
+
+	nctx.entries = calloc(NEIGH_SNAP_MAX, sizeof(*nctx.entries));
+	avl_init(&nctx.d.avl, avl_strcmp, false, NULL);
+	if (!nctx.entries)
+		return DISCOVER_DUMP_NOMEM;
+	status = discover_neigh_dump(&nctx.d, nl_cb_snapshot_neigh);
+	if (status == DISCOVER_DUMP_COMPLETE && nctx.truncated)
+		status = DISCOVER_DUMP_TRUNCATED;
+	if (status != DISCOVER_DUMP_COMPLETE) {
+		free(nctx.entries);
+		return status;
+	}
+	free(neigh_snap);
+	neigh_snap = nctx.entries;
+	neigh_snap_n = nctx.n;
+	neigh_snap_skipped = nctx.skipped;
+	neigh_snap_valid = true;
+	neigh_snap_taken = discover_now_ms();
+	memcpy(neigh_snap_ifindices, scope->lan_ifindices,
+	       scope->n_lan_ifindices * sizeof(neigh_snap_ifindices[0]));
+	neigh_snap_ifindex_count = scope->n_lan_ifindices;
+	return DISCOVER_DUMP_COMPLETE;
+}
+
+static void
+neigh_snapshot_invalidate(void)
+{
+	free(neigh_snap);
+	neigh_snap = NULL;
+	neigh_snap_n = 0;
+	neigh_snap_skipped = 0;
+	neigh_snap_valid = false;
+	neigh_snap_ifindex_count = 0;
+}
+
+static bool
+neigh_snapshot_scope_matches(const struct discover_context *scope)
+{
+	return neigh_snap_valid && scope->n_lan_ifindices == neigh_snap_ifindex_count &&
+	       !memcmp(scope->lan_ifindices, neigh_snap_ifindices,
+		       scope->n_lan_ifindices * sizeof(neigh_snap_ifindices[0]));
+}
+
+static const char *
+neigh_status_name(enum discover_dump_status status)
+{
+	switch (status) {
+	case DISCOVER_DUMP_COMPLETE: return "ok";
+	case DISCOVER_DUMP_TIMEOUT: return "timeout";
+	case DISCOVER_DUMP_INTERRUPTED: return "interrupted";
+	case DISCOVER_DUMP_OVERRUN: return "overrun";
+	case DISCOVER_DUMP_MALFORMED: return "malformed";
+	case DISCOVER_DUMP_INCOMPLETE: return "incomplete";
+	case DISCOVER_DUMP_TRUNCATED: return "truncated";
+	case DISCOVER_DUMP_SCOPE: return "scope_unavailable";
+	case DISCOVER_DUMP_SCOPE_CHANGED: return "scope_changed";
+	case DISCOVER_DUMP_NOMEM: return "no_memory";
+	default: return "netlink_error";
+	}
+}
+
+static int
+neighbors_get(struct ubus_context *ctx, struct ubus_object *obj,
+	      struct ubus_request_data *req, const char *method,
+	      struct blob_attr *msg)
+{
+	uint64_t now = discover_now_ms();
+	uint64_t age;
+	struct discover_context scope = { 0 };
+	bool scope_ready, scope_changed = false, expired, ok, stale;
+	void *list;
+
+	scope_ready = discover_populate_lan_ifindices(&scope);
+	if (!scope_ready) {
+		scope_changed = neigh_snap_valid;
+		neigh_snapshot_invalidate();
+		neigh_last_status = DISCOVER_DUMP_SCOPE;
+		neigh_last_attempt = now;
+	} else {
+		if (neigh_snap_valid && !neigh_snapshot_scope_matches(&scope)) {
+			scope_changed = true;
+			neigh_snapshot_invalidate();
+			neigh_last_status = DISCOVER_DUMP_SCOPE_CHANGED;
+			neigh_last_attempt = 0;
+		}
+
+		expired = !neigh_snap_valid || now - neigh_snap_taken >= NEIGH_SNAP_TTL_MS;
+		if (expired && (neigh_last_status == DISCOVER_DUMP_COMPLETE ||
+			!neigh_last_attempt || now - neigh_last_attempt >= NEIGH_SNAP_RETRY_MS)) {
+			neigh_last_attempt = now;
+			neigh_last_status = neigh_snapshot_refresh(&scope);
+		}
+	}
+
+	now = discover_now_ms();
+	age = neigh_snap_valid ? now - neigh_snap_taken : 0;
+	ok = neigh_snap_valid && age < NEIGH_SNAP_TTL_MS &&
+	     neigh_last_status == DISCOVER_DUMP_COMPLETE;
+	stale = neigh_snap_valid && !ok;
+
+	blob_buf_init(&neigh_result, 0);
+	blobmsg_add_u8(&neigh_result, "ok", ok);
+	blobmsg_add_u8(&neigh_result, "stale", stale);
+	blobmsg_add_u8(&neigh_result, "truncated", neigh_last_status == DISCOVER_DUMP_TRUNCATED);
+	blobmsg_add_u32(&neigh_result, "skipped_records", neigh_snap_valid ? (uint32_t)neigh_snap_skipped : 0);
+	blobmsg_add_u8(&neigh_result, "scope_changed", scope_changed);
+	blobmsg_add_string(&neigh_result, "status",
+			ok ? "ok" : neigh_status_name(neigh_last_status));
+	blobmsg_add_u32(&neigh_result, "age_ms", age > UINT32_MAX ? UINT32_MAX : (uint32_t)age);
+	list = blobmsg_open_array(&neigh_result, "neighbors");
+	for (size_t i = 0; neigh_snap_valid && i < neigh_snap_n; i++) {
+		const struct neigh_entry *e = &neigh_snap[i];
+		char ifname[IF_NAMESIZE] = "", addr[INET6_ADDRSTRLEN], macstr[18];
+		void *row;
+
+		if (!if_indextoname(e->ifindex, ifname))
+			continue;
+		if (!inet_ntop(e->family, e->addr, addr, sizeof(addr)))
+			continue;
+		snprintf(macstr, sizeof(macstr), "%02X:%02X:%02X:%02X:%02X:%02X",
+			 e->mac[0], e->mac[1], e->mac[2], e->mac[3], e->mac[4], e->mac[5]);
+		row = blobmsg_open_table(&neigh_result, NULL);
+		blobmsg_add_string(&neigh_result, "ifname", ifname);
+		blobmsg_add_u32(&neigh_result, "family", e->family == AF_INET ? 4 : 6);
+		blobmsg_add_string(&neigh_result, "address", addr);
+		blobmsg_add_string(&neigh_result, "mac", macstr);
+		blobmsg_add_string(&neigh_result, "state", neigh_state_name(e->state));
+		blobmsg_add_u8(&neigh_result, "valid", !!(e->state & NEIGH_VALID_STATES));
+		blobmsg_close_table(&neigh_result, row);
+	}
+	blobmsg_close_array(&neigh_result, list);
+	ubus_send_reply(ctx, req, neigh_result.head);
+	return 0;
+}
+
+static int
+clients_neighbors_init(struct ubus_context *ctx)
+{
+	static const struct ubus_method methods[] = { UBUS_METHOD_NOARG("get", neighbors_get) };
+	static struct ubus_object_type type = UBUS_OBJECT_TYPE("luci-client-neighbors", methods);
+	static struct ubus_object object = { .name = "luci.client-neighbors", .type = &type,
+		.methods = methods, .n_methods = 1 };
+
+	return ubus_add_object(ctx, &object);
 }
 
 void
@@ -1118,6 +1914,8 @@ clients_plugin_init(const struct rpc_daemon_ops *o, struct ubus_context *ctx)
 	int ret = clients_traffic_init(ctx);
 	if (!ret)
 		ret = clients_webprobe_init(ctx);
+	if (!ret)
+		ret = clients_neighbors_init(ctx);
 	return ret;
 }
 
