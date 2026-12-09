@@ -7,6 +7,7 @@
 'require uci';
 'require form';
 'require network';
+'require validation';
 'require firewall';
 'require tools.widgets as widgets';
 
@@ -40,6 +41,73 @@ function notifyDismissible(title, body, cls) {
 	}
 	return msg;
 }
+
+/* ASSOCIATED-HOST-HELPERS-BEGIN */
+function normalizeAssociatedIPv6(address) {
+	var text = String(address || '').trim().replace(/\/\d+$/, ''),
+	    words = validation.parseIPv6(text);
+
+	if (!words)
+		return null;
+
+	var first = words[0], scope;
+
+	if ((first & 0xe000) == 0x2000 || (first & 0xfe00) == 0xfc00)
+		scope = 0;
+	else if ((first & 0xffc0) == 0xfe80)
+		scope = 1;
+	else
+		return null;
+
+	return {
+		key: words.map(function(word) { return word.toString(16); }).join(':'),
+		address: text,
+		scope: scope
+	};
+}
+
+function addAssociatedIPv6Candidates(entry, addresses) {
+	L.toArray(addresses).forEach(function(address) {
+		var candidate = normalizeAssociatedIPv6(address);
+
+		if (candidate == null || entry.ipv6Seen[candidate.key])
+			return;
+
+		entry.ipv6Seen[candidate.key] = true;
+		entry.ipv6.push(candidate);
+	});
+}
+
+function preferredAssociatedIPv6(candidates) {
+	var displayable = [], linkLocal = [];
+
+	(candidates || []).forEach(function(candidate) {
+		if (candidate.scope == 0)
+			displayable.push(candidate.address);
+		else if (candidate.scope == 1)
+			linkLocal.push(candidate.address);
+	});
+
+	return displayable.length ? displayable : linkLocal;
+}
+
+function renderAssociatedHost(name, ipv4, ipv6s) {
+	var addresses = (ipv4 ? [ String(ipv4) ] : []).concat(ipv6s || []),
+	    addressText = addresses.join(', ');
+
+	if (!name)
+		return E('span', { 'class': 'assoclist-host-addresses', 'style': 'display:block;overflow-wrap:anywhere' },
+			document.createTextNode(addressText || '?'));
+
+	var children = [ E('span', { 'class': 'assoclist-host-name', 'style': 'display:block;overflow-wrap:anywhere' }, document.createTextNode(name)) ];
+
+	if (addressText)
+		children.push(E('span', { 'class': 'assoclist-host-addresses', 'style': 'display:block;overflow-wrap:anywhere' },
+			document.createTextNode('(' + addressText + ')')));
+
+	return E('span', {}, children);
+}
+/* ASSOCIATED-HOST-HELPERS-END */
 
 function is_mtwifi_device(device_name) {
 	return (typeof(device_name) == 'string' &&
@@ -819,22 +887,22 @@ return view.extend({
 			if (!mac)
 				return;
 			var key = String(mac).toUpperCase(),
-			    cur = hostMap[key] || (hostMap[key] = {});
+			    cur = hostMap[key] || (hostMap[key] = { ipv6: [], ipv6Seen: Object.create(null) });
 			if (!cur.name && name && name != '*')
 				cur.name = name;
 			if (!cur.ipv4 && ipv4)
 				cur.ipv4 = ipv4;
-			if (!cur.ipv6 && ipv6)
-				cur.ipv6 = ipv6;
+			addAssociatedIPv6Candidates(cur, ipv6);
 		};
 
 		if (hosts && hosts.hosts) {
 			Object.keys(hosts.hosts).forEach(function(mac) {
+				var h = hosts.hosts[mac] || {};
 				mergeHostEntry(
 					mac,
 					hosts.getHostnameByMACAddr(mac),
 					hosts.getIPAddrByMACAddr(mac),
-					hosts.getIP6AddrByMACAddr(mac)
+					[].concat(L.toArray(h.ip6addrs || h.ipv6), L.toArray(hosts.getIP6AddrByMACAddr(mac)))
 				);
 			});
 		}
@@ -846,27 +914,23 @@ return view.extend({
 
 		(Array.isArray(leasesData.dhcp6_leases) ? leasesData.dhcp6_leases : []).forEach(function(lease) {
 			if (lease)
-				mergeHostEntry(lease.macaddr, lease.hostname, null, L.toArray(lease.ip6addrs || lease.ip6addr)[0] || null);
+				mergeHostEntry(lease.macaddr, lease.hostname, null, lease.ip6addrs || lease.ip6addr);
 		});
 
 		for (var i = 0; i < data[3].length; i++) {
 			var bss = data[3][i],
 			    macKey = String(bss.mac || '').toUpperCase(),
-			    entry = hostMap[macKey] || {},
+			    entry = hostMap[macKey] || { ipv6: [] },
 			    name = (hosts ? hosts.getHostnameByMACAddr(bss.mac) : null) || entry.name || null,
 			    ipv4 = (hosts ? hosts.getIPAddrByMACAddr(bss.mac) : null) || entry.ipv4 || null,
-			    ipv6 = (hosts ? hosts.getIP6AddrByMACAddr(bss.mac) : null) || entry.ipv6 || null;
+			    ipv6s = preferredAssociatedIPv6(entry.ipv6);
+
+			if (name == '*')
+				name = null;
 
 			var hint = '-';
 			if (bss.network.getMode() == 'ap')
-			{
-				if (name && ipv4 && ipv6)
-					hint = '%s <span class="hide-xs">(%s, %s)</span>'.format(name, ipv4, ipv6);
-				else if (name && (ipv4 || ipv6))
-					hint = '%s <span class="hide-xs">(%s)</span>'.format(name, ipv4 || ipv6);
-				else
-					hint = name || ipv4 || ipv6 || '?';
-			}
+				hint = renderAssociatedHost(name, ipv4, ipv6s);
 
 			var timestr = '-';
 			if (bss.connected_time > 0)
