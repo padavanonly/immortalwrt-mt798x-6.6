@@ -13,7 +13,7 @@
 'require form';
 'require tools.widgets as widgets';
 
-var callRcList, callRcInit, callTimezone,
+var callRcList, callRcInit, callNtpRestart, callTimezone,
     callGetLocaltime, callSetLocaltime, CBILocalTime;
 
 callRcList = rpc.declare({
@@ -33,6 +33,13 @@ callRcInit = rpc.declare({
 	method: 'init',
 	params: [ 'name', 'action' ],
 	expect: { result: false }
+});
+
+callNtpRestart = rpc.declare({
+	object: 'rc',
+	method: 'init',
+	params: [ 'name', 'action' ],
+	reject: true
 });
 
 callGetLocaltime = rpc.declare({
@@ -88,23 +95,108 @@ function isLanRedirectCompatible(iface) {
 	return iface == 'lan';
 }
 
+/* NTP-REDIRECT-HELPERS-BEGIN */
+function ntpRedirectRule() {
+	var r = uci.get('firewall', ntpRedirectSection);
+
+	return (r != null && r['.type'] == 'redirect') ? r : null;
+}
+
+/* This package owns only its original rule shape plus the optional fw4
+ * family and enabled switches. Ignore UCI metadata such as .name/.type. */
+function isPackageNtpRedirect(r) {
+	if (r == null || r['.type'] != 'redirect')
+		return false;
+
+	var expected = {
+		name: 'Redirect NTP requests',
+		src: 'lan',
+		proto: 'udp',
+		src_dport: '123',
+		dest_port: '123',
+		target: 'DNAT'
+	};
+	var allowed = Object.keys(expected).concat([ 'family', 'enabled' ]);
+
+	for (var option in expected)
+		if (r[option] !== expected[option])
+			return false;
+
+	for (var option in r) {
+		if (option.charAt(0) == '.')
+			continue;
+
+		if (allowed.indexOf(option) < 0)
+			return false;
+	}
+
+	if (r.family != null && [ 'any', 'ipv4', 'ipv6' ].indexOf(r.family) < 0)
+		return false;
+
+	if (r.enabled != null && [ '0', '1' ].indexOf(String(r.enabled)) < 0)
+		return false;
+
+	return true;
+}
+
+function ntpRedirectEnabled(r) {
+	return isPackageNtpRedirect(r) && String(r.enabled) != '0';
+}
+
+function hasNtpRedirectNameCollision() {
+	var r = uci.get('firewall', ntpRedirectSection);
+
+	return r != null && !isPackageNtpRedirect(r);
+}
+
 function removeNtpRedirect() {
-	if (uci.get('firewall', ntpRedirectSection) != null)
+	if (isPackageNtpRedirect(uci.get('firewall', ntpRedirectSection)))
 		uci.remove('firewall', ntpRedirectSection);
 }
 
 function setNtpRedirect() {
-	if (uci.get('firewall', ntpRedirectSection)?.['.type'] != 'redirect') {
-		removeNtpRedirect();
+	var r = uci.get('firewall', ntpRedirectSection);
+
+	if (r == null) {
 		uci.add('firewall', 'redirect', ntpRedirectSection);
+		uci.set('firewall', ntpRedirectSection, 'name', 'Redirect NTP requests');
+		uci.set('firewall', ntpRedirectSection, 'src', 'lan');
+		uci.set('firewall', ntpRedirectSection, 'proto', 'udp');
+		uci.set('firewall', ntpRedirectSection, 'src_dport', '123');
+		uci.set('firewall', ntpRedirectSection, 'dest_port', '123');
+		uci.set('firewall', ntpRedirectSection, 'target', 'DNAT');
+		uci.set('firewall', ntpRedirectSection, 'family', 'any');
+		return;
 	}
 
-	uci.set('firewall', ntpRedirectSection, 'name', 'Redirect NTP requests');
-	uci.set('firewall', ntpRedirectSection, 'src', 'lan');
-	uci.set('firewall', ntpRedirectSection, 'proto', 'udp');
-	uci.set('firewall', ntpRedirectSection, 'src_dport', '123');
-	uci.set('firewall', ntpRedirectSection, 'dest_port', '123');
-	uci.set('firewall', ntpRedirectSection, 'target', 'DNAT');
+	/* Same-named custom rule: do not rewrite it. An explicit family such as
+	 * ipv4 on a package rule is kept as the user chose it. */
+	if (!isPackageNtpRedirect(r))
+		return;
+
+	if (!ntpRedirectEnabled(r))
+		uci.unset('firewall', ntpRedirectSection, 'enabled');
+}
+
+/* Rules written by older versions carry no family and fw4 turns that into
+ * an IPv4-only redirect. Complete only enabled package rules, and only from
+ * an explicit save after the form has been parsed. */
+function upgradeLegacyNtpRedirect() {
+	var r = uci.get('firewall', ntpRedirectSection);
+
+	if (isPackageNtpRedirect(r) && ntpRedirectEnabled(r) && r.family == null)
+		uci.set('firewall', ntpRedirectSection, 'family', 'any');
+}
+/* NTP-REDIRECT-HELPERS-END */
+
+function requestNtpRestart(action) {
+	return callNtpRestart('sysntpd', action).then(function() {
+		ui.addNotification(_('NTP client restart'), E('p', _('sysntpd %s request completed. Time synchronization is not verified; the client uses saved upstream settings, and unsaved changes are not applied.').format(action)), 'info');
+	}, function(err) {
+		var message = err && err.message ? err.message : String(err);
+
+		ui.addNotification(_('NTP client restart'), E('p', _('sysntpd %s request failed: %s').format(action, message)), 'error');
+	});
 }
 
 CBILocalTime = form.DummyValue.extend({
@@ -129,10 +221,10 @@ CBILocalTime = form.DummyValue.extend({
 				this.ntpd_support ? E('button', {
 					'class': 'cbi-button cbi-button-apply',
 					'click': ui.createHandlerFn(this, function() {
-						return callRcInit('sysntpd', 'restart');
+						return requestNtpRestart('restart');
 					}),
 					'disabled': (this.readonly != null) ? this.readonly : this.map.readonly
-				}, _('Sync with NTP-Server')) : ''
+				}, _('Restart NTP client')) : ''
 			])
 		]);
 	},
@@ -383,8 +475,22 @@ return view.extend({
 				return isLanRedirectCompatible(iface);
 			};
 			o.cfgvalue = function(section_id) {
-				return (uci.get('firewall', ntpRedirectSection)?.['.type'] == 'redirect' &&
+				return (ntpRedirectEnabled(ntpRedirectRule()) &&
 				        isLanRedirectCompatible(uci.get('system', 'ntp', 'interface'))) ? '1' : '0';
+			};
+			o.readonly = hasNtpRedirectNameCollision();
+			var renderRedirectWidget = o.renderWidget;
+			o.renderWidget = function(section_id, option_id, cfgvalue) {
+				var widget = renderRedirectWidget.apply(this, arguments);
+
+				if (!hasNtpRedirectNameCollision())
+					return widget;
+
+				return E('div', {}, [
+					widget,
+					E('div', { 'class': 'alert-message warning' },
+						_('The reserved firewall section "ntp_redirect" is used by a custom rule. LuCI leaves it unchanged; rename it to enable this option.'))
+				]);
 			};
 			o.write = function(section_id, value) {
 				var en = this.section.formvalue(section_id, 'enabled');
@@ -412,6 +518,14 @@ return view.extend({
 				return uci.get('system', 'ntp', 'server');
 			};
 		}
+
+		var saveMap = m.save;
+		m.save = function(cb, silent) {
+			return saveMap.call(this, function() {
+				upgradeLegacyNtpRedirect();
+				return cb ? cb.apply(this, arguments) : null;
+			}, silent);
+		};
 
 		return m.render().then(function(mapEl) {
 			poll.add(function() {
