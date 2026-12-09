@@ -1,0 +1,19 @@
+#!/bin/sh
+# Make a legacy package-owned NTP redirect rule dual-stack after an upgrade.
+# Only an enabled rule that matches the package template exactly and has no
+# family is touched; anything else is left as the user wrote it.
+S=firewall.ntp_redirect
+[ "$(uci -q get $S)" = "redirect" ] || exit 0
+[ -z "$(uci -q get $S.family)" ] || exit 0
+case "$(uci -q get $S.enabled)" in 0|no|off|false|disabled) exit 0;; esac
+[ "$(uci -q get $S.name)" = "Redirect NTP requests" ] || exit 0
+[ "$(uci -q get $S.src)" = lan ] || exit 0
+[ "$(uci -q get $S.proto)" = udp ] || exit 0
+[ "$(uci -q get $S.src_dport)" = 123 ] || exit 0
+[ "$(uci -q get $S.dest_port)" = 123 ] || exit 0
+[ "$(uci -q get $S.target)" = DNAT ] || exit 0
+extra=$(uci -q show $S | sed -n "s/^$S\.\([a-z_]*\)=.*/\1/p" \
+	| grep -vxE 'name|src|proto|src_dport|dest_port|target|enabled')
+[ -z "$extra" ] || exit 0
+uci -q set $S.family=any && uci -q commit firewall
+exit 0
