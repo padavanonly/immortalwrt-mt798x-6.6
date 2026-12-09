@@ -5,7 +5,7 @@
  * Path: libs/rpcd-mod-luci/src/webprobe.c
  * Cherry-picked commit: 725ddc051fe44eac07cf39b70708e24bf1539bcc
  */
-#include "mtk_clients.h"
+#include "clients.h"
 /* Bounded, asynchronous TCP reachability checks for current DHCPv4 leases. */
 #include <arpa/inet.h>
 #include <errno.h>
@@ -212,7 +212,7 @@ static void web_refresh(struct uloop_timeout *timeout)
 		return;
 	}
 	web_generation++;
-	mtk_dhcp4_clients(web_add_client);
+	clients_dhcp4_clients(web_add_client);
 	avl_for_each_element_safe(&web_clients, client, avl, next) {
 		if (client->generation != web_generation) {
 			web_cancel_client(client);
@@ -258,7 +258,7 @@ static int web_get(struct ubus_context *ctx, struct ubus_object *object,
 	return 0;
 }
 
-int mtk_webprobe_init(struct ubus_context *ctx)
+int clients_webprobe_init(struct ubus_context *ctx)
 {
 	static const struct ubus_method methods[] = { UBUS_METHOD_NOARG("get", web_get) };
 	static struct ubus_object_type type = UBUS_OBJECT_TYPE("luci-client-web", methods);
