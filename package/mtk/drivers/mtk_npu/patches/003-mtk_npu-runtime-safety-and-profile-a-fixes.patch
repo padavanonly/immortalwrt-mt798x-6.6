@@ -1,0 +1,721 @@
+--- a/debugfs.c
++++ b/debugfs.c
+@@ -129,7 +129,10 @@
+ 	int nchar = 0;
+ 	int ret = 0;
+ 
+-	if (count > sizeof(buf))
++	if (!count)
++		return 0;
++
++	if (count >= sizeof(buf))
+ 		return -ENOMEM;
+ 
+ 	if (copy_from_user(buf, buffer, count))
+--- a/init.c
++++ b/init.c
+@@ -52,11 +52,17 @@
+ {
+ 	int ret = 0;
+ 
++	ret = mtk_npu_debugfs_init(pdev);
++	if (ret) {
++		NPU_ERR("npu debugfs init failed: %d\n", ret);
++		return ret;
++	}
++
+ 	/* TODO */
+ 	ret = mtk_npu_logger_init(pdev);
+ 	if (ret) {
+ 		NPU_ERR("logger init failed: %d\n", ret);
+-		return ret;
++		goto err_debugfs_deinit;
+ 	}
+ 
+ 	/* kick core */
+@@ -69,7 +75,7 @@
+ 	ret = mtk_npu_tnl_offload_post_init(pdev);
+ 	if (ret) {
+ 		NPU_ERR("tnl offload post init failed: %d\n", ret);
+-		goto err_logger_deinit;
++		goto err_mcu_tear_down;
+ 	}
+ 
+ 	ret = mtk_npu_netevent_register(pdev);
+@@ -115,23 +121,14 @@
+ 		goto err_thermal_deinit;
+ 	}
+ 
+-	ret = mtk_npu_debugfs_init(pdev);
+-	if (ret) {
+-		NPU_ERR("npu debugfs init failed: %d\n", ret);
+-		goto err_procfs_deinit;
+-	}
+-
+ 	ret = mtk_npu_trm_fs_init();
+ 	if (ret) {
+ 		NPU_ERR("trm init failed: %d\n", ret);
+-		goto err_debugfs_deinit;
++		goto err_procfs_deinit;
+ 	}
+ 
+ 	return ret;
+ 
+-err_debugfs_deinit:
+-	mtk_npu_debugfs_deinit(pdev);
+-
+ err_procfs_deinit:
+ 	mtk_npu_procfs_deinit(pdev);
+ 
+@@ -159,6 +156,9 @@
+ err_logger_deinit:
+ 	mtk_npu_logger_deinit(pdev);
+ 
++err_debugfs_deinit:
++	mtk_npu_debugfs_deinit(pdev);
++
+ 	return ret;
+ }
+ 
+@@ -269,8 +269,6 @@
+ {
+ 	mtk_npu_trm_fs_deinit();
+ 
+-	mtk_npu_debugfs_deinit(pdev);
+-
+ 	mtk_npu_procfs_deinit(pdev);
+ 
+ 	mtk_npu_thermal_deinit(pdev);
+@@ -289,6 +287,8 @@
+ 
+ 	mtk_npu_logger_deinit(pdev);
+ 
++	mtk_npu_debugfs_deinit(pdev);
++
+ 	mtk_npu_misc_deinit(pdev);
+ 
+ 	mtk_npu_tnl_offload_deinit(pdev);
+--- a/logger.c
++++ b/logger.c
+@@ -7,10 +7,12 @@
+ 
+ #include <linux/debugfs.h>
+ #include <linux/delay.h>
++#include <linux/fs.h>
+ #include <linux/io.h>
+ #include <linux/platform_device.h>
+ #include <linux/relay.h>
+ #include <linux/slab.h>
++#include <linux/uaccess.h>
+ #include <linux/workqueue.h>
+ 
+ #include "npu/debugfs.h"
+@@ -61,6 +63,7 @@
+ struct npu_logger {
+ 	struct npu_logger_mgmt mgmt;
+ 	struct npu_logger_offload offload;
++	struct dentry *ctrl_file;
+ 	void __iomem *base;
+ 	u8 state;
+ };
+@@ -434,6 +437,50 @@
+ 	return 0;
+ }
+ 
++static ssize_t logger_debugfs_read(struct file *file, char __user *buf,
++				   size_t count, loff_t *ppos)
++{
++	const char *state = mtk_npu_logger_is_running() ? "ON" : "OFF";
++
++	return simple_read_from_buffer(buf, count, ppos, state, strlen(state));
++}
++
++static ssize_t logger_debugfs_write(struct file *file, const char __user *buf,
++				    size_t count, loff_t *ppos)
++{
++	char cmd[8];
++	size_t len;
++
++	if (!count)
++		return 0;
++
++	if (count >= sizeof(cmd))
++		return -EINVAL;
++
++	if (copy_from_user(cmd, buf, count))
++		return -EFAULT;
++
++	cmd[count] = '\0';
++	len = strcspn(cmd, "\r\n");
++	cmd[len] = '\0';
++
++	if (!strcmp(cmd, "ON"))
++		mtk_npu_logger_enable();
++	else if (!strcmp(cmd, "OFF"))
++		mtk_npu_logger_disable();
++	else
++		return -EINVAL;
++
++	return count;
++}
++
++static const struct file_operations logger_debugfs_fops = {
++	.open = simple_open,
++	.read = logger_debugfs_read,
++	.write = logger_debugfs_write,
++	.llseek = default_llseek,
++};
++
+ static int mtk_npu_logger_fs_init(void)
+ {
+ 	static struct rchan_callbacks relay_cb = {
+@@ -465,14 +512,28 @@
+ 		}
+ 	}
+ 
++	if (!logger.ctrl_file) {
++		logger.ctrl_file = debugfs_create_file("logger", 0644,
++						       npu_debugfs_root, NULL,
++						       &logger_debugfs_fops);
++		if (IS_ERR(logger.ctrl_file)) {
++			ret = PTR_ERR(logger.ctrl_file);
++			logger.ctrl_file = NULL;
++			goto err_close_offload_relay;
++		}
++	}
++
+ 	relay_reset(logger.mgmt.info.relay);
+ 	relay_reset(logger.offload.info.relay);
+ 
+ 	return ret;
+ 
++err_close_offload_relay:
++	relay_close(logger.offload.info.relay);
++	logger.offload.info.relay = NULL;
++
+ err_close_mgmt_relay:
+ 	relay_close(logger.mgmt.info.relay);
+-
+ 	logger.mgmt.info.relay = NULL;
+ 
+ 	return ret;
+@@ -480,8 +541,18 @@
+ 
+ static void mtk_npu_logger_fs_deinit(void)
+ {
+-	relay_close(logger.mgmt.info.relay);
+-	relay_close(logger.offload.info.relay);
++	debugfs_remove(logger.ctrl_file);
++	logger.ctrl_file = NULL;
++
++	if (logger.mgmt.info.relay) {
++		relay_close(logger.mgmt.info.relay);
++		logger.mgmt.info.relay = NULL;
++	}
++
++	if (logger.offload.info.relay) {
++		relay_close(logger.offload.info.relay);
++		logger.offload.info.relay = NULL;
++	}
+ }
+ 
+ static int mtk_npu_logger_mbox_register(void)
+--- a/netsys.c
++++ b/netsys.c
+@@ -30,6 +30,7 @@
+ 
+ struct netsys_hw {
+ 	struct mtk_eth *eth;
++	struct platform_device *eth_pdev;
+ 	void __iomem *base;
+ 	u32 ppe_num;
+ 	bool dsa_mode;
+@@ -172,22 +173,26 @@
+ 
+ 	if (!eth_pdev->dev.driver) {
+ 		ret = -EFAULT;
+-		goto out;
++		goto put_eth_pdev;
+ 	}
+ 
+ 	if (of_address_to_resource(fe_mem, 0, &res)) {
+ 		ret = -ENXIO;
+-		goto out;
++		goto put_eth_pdev;
+ 	}
+ 
+ 	netsys.base = devm_ioremap(&pdev->dev, res.start, resource_size(&res));
+ 	if (!netsys.base) {
+ 		ret = -ENOMEM;
+-		goto out;
++		goto put_eth_pdev;
+ 	}
+ 
++	netsys.eth_pdev = eth_pdev;
+ 	netsys.eth = platform_get_drvdata(eth_pdev);
++	goto out;
+ 
++put_eth_pdev:
++	put_device(&eth_pdev->dev);
+ out:
+ 	of_node_put(fe_mem);
+ 
+@@ -223,13 +228,26 @@
+ 	return 0;
+ }
+ 
++static void mtk_npu_netsys_base_deinit(void)
++{
++	if (netsys.eth_pdev) {
++		put_device(&netsys.eth_pdev->dev);
++		netsys.eth_pdev = NULL;
++	}
++	netsys.eth = NULL;
++}
++
+ static void mtk_npu_netsys_dsa_mode_init(struct platform_device *pdev)
+ {
+ 	struct device_node *node;
+ 
+-	node = of_find_node_by_name(NULL, "switch");
+-	if (node)
+-		netsys.dsa_mode = true;
++	for_each_node_by_name(node, "switch") {
++		if (of_device_is_available(node)) {
++			netsys.dsa_mode = true;
++			of_node_put(node);
++			break;
++		}
++	}
+ }
+ 
+ int mtk_npu_netsys_init(struct platform_device *pdev)
+@@ -241,14 +259,18 @@
+ 		return ret;
+ 
+ 	ret = mtk_npu_netsys_ppe_num_init(pdev);
+-	if (ret)
++	if (ret) {
++		mtk_npu_netsys_base_deinit();
+ 		return ret;
++	}
+ 
+ 	mtk_npu_netsys_dsa_mode_init(pdev);
+ 
+ 	ret = mtk_trm_hw_config_register(TRM_NETSYS, &netsys_trm_hw_cfg);
+-	if (ret)
++	if (ret) {
++		mtk_npu_netsys_base_deinit();
+ 		return ret;
++	}
+ 
+ 	return ret;
+ }
+@@ -256,4 +278,5 @@
+ void mtk_npu_netsys_deinit(struct platform_device *pdev)
+ {
+ 	mtk_trm_hw_config_unregister(TRM_NETSYS, &netsys_trm_hw_cfg);
++	mtk_npu_netsys_base_deinit();
+ }
+--- a/npu-nf_hnat/init.c
++++ b/npu-nf_hnat/init.c
+@@ -49,22 +49,42 @@
+ 	if (!res) {
+ 		/* for legacy NPU name, should be removed after openwrt-21.02 deprecated */
+ 		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "tops-base");
+-		if (!res)
+-			return -ENXIO;
++		if (!res) {
++			ret = -ENXIO;
++			goto err_put_dev;
++		}
+ 	}
+ 
+-	npu_nf_hnat.base = devm_ioremap(&pdev->dev, res->start, resource_size(res));
+-	if (!npu_nf_hnat.base)
+-		return -ENOMEM;
++	npu_nf_hnat.base = ioremap(res->start, resource_size(res));
++	if (!npu_nf_hnat.base) {
++		ret = -ENOMEM;
++		goto err_put_dev;
++	}
+ 
+ 	npu_nf_hnat.dev = &pdev->dev;
++	goto out;
+ 
++err_put_dev:
++	put_device(&pdev->dev);
+ out:
+ 	of_node_put(node);
+ 
+ 	return ret;
+ }
+ 
++static void mtk_npu_nf_hnat_device_deinit(void)
++{
++	if (npu_nf_hnat.base) {
++		iounmap(npu_nf_hnat.base);
++		npu_nf_hnat.base = NULL;
++	}
++
++	if (npu_nf_hnat.dev) {
++		put_device(npu_nf_hnat.dev);
++		npu_nf_hnat.dev = NULL;
++	}
++}
++
+ static int __init mtk_npu_nf_hnat_init(void)
+ {
+ 	int ret = 0;
+@@ -75,7 +95,7 @@
+ 
+ 	ret = mtk_npu_nf_hnat_tnl_offload_init();
+ 	if (ret)
+-		return ret;
++		goto err_device_deinit;
+ 
+ 	ret = mtk_npu_nf_hnat_net_event_init();
+ 	if (ret)
+@@ -93,6 +113,9 @@
+ err_tnl_offload_deinit:
+ 	mtk_npu_nf_hnat_tnl_offload_deinit();
+ 
++err_device_deinit:
++	mtk_npu_nf_hnat_device_deinit();
++
+ 	return ret;
+ }
+ 
+@@ -103,6 +126,8 @@
+ 	mtk_npu_nf_hnat_net_event_deinit();
+ 
+ 	mtk_npu_nf_hnat_tnl_offload_deinit();
++
++	mtk_npu_nf_hnat_device_deinit();
+ }
+ 
+ module_init(mtk_npu_nf_hnat_init);
+--- a/npu-nf_hnat/tnl-offload.c
++++ b/npu-nf_hnat/tnl-offload.c
+@@ -210,28 +210,66 @@
+ 		CLS_DESC_DATA(&tcls->cls->cdesc, tport_idx, 2);
+ }
+ 
++static bool mtk_npu_nf_hnat_is_tdma_tport(u32 tport_id)
++{
++	return tport_id == NR_TDMA_TPORT ||
++	       tport_id == NR_TDMA_QDMA_TPORT ||
++	       tport_id == NR_TDMA_EIP197_TPORT ||
++	       tport_id == NR_TDMA_EIP197_QDMA_TPORT;
++}
++
+ static void mtk_npu_nf_hnat_flush_ppe_tnl_entry(struct foe_entry *entry, u32 tnl_idx)
+ {
+ 	u32 bind_tnl_idx;
++	u32 tops_entry;
++	u32 tport_id;
+ 
+ 	if (unlikely(!entry))
+ 		return;
+ 
+ 	switch (entry->bfib1.pkt_type) {
+ 	case IPV4_HNAPT:
+-		if (entry->ipv4_hnapt.tport_id != NR_TDMA_TPORT
+-		    &&  entry->ipv4_hnapt.tport_id != NR_TDMA_QDMA_TPORT)
+-			return;
+-
+-		bind_tnl_idx = entry->ipv4_hnapt.tops_entry - __NPU_TUNNEL_TYPE_MAX;
+-
++	case IPV4_HNAT:
++		tport_id = entry->ipv4_hnapt.tport_id;
++		tops_entry = entry->ipv4_hnapt.tops_entry;
++		break;
++	case IPV4_DSLITE:
++		tport_id = entry->ipv4_dslite.tport_id;
++		tops_entry = entry->ipv4_dslite.tops_entry;
++		break;
++	case IPV4_MAP_E:
++	case IPV4_MAP_T:
++		tport_id = entry->ipv4_mape.tport_id;
++		tops_entry = entry->ipv4_mape.tops_entry;
++		break;
++	case IPV6_3T_ROUTE:
++		tport_id = entry->ipv6_3t_route.tport_id;
++		tops_entry = entry->ipv6_3t_route.tops_entry;
++		break;
++	case IPV6_5T_ROUTE:
++		tport_id = entry->ipv6_5t_route.tport_id;
++		tops_entry = entry->ipv6_5t_route.tops_entry;
++		break;
++	case IPV6_6RD:
++		tport_id = entry->ipv6_6rd.tport_id;
++		tops_entry = entry->ipv6_6rd.tops_entry;
++		break;
++	case IPV6_HNAPT:
++	case IPV6_HNAT:
++		tport_id = entry->ipv6_hnapt.tport_id;
++		tops_entry = entry->ipv6_hnapt.tops_entry;
+ 		break;
+ 	default:
+ 		return;
+ 	}
+ 
++	if (!mtk_npu_nf_hnat_is_tdma_tport(tport_id) ||
++	    tops_entry < __NPU_TUNNEL_TYPE_MAX)
++		return;
++
++	bind_tnl_idx = tops_entry - __NPU_TUNNEL_TYPE_MAX;
+ 	/* unexpected tunnel index */
+-	if (bind_tnl_idx >= __NPU_TUNNEL_TYPE_MAX)
++	if (bind_tnl_idx >= CONFIG_NPU_TNL_NUM)
+ 		return;
+ 
+ 	if (tnl_idx == __NPU_TUNNEL_TYPE_MAX || tnl_idx == bind_tnl_idx)
+@@ -408,7 +446,7 @@
+ 	if (unlikely(!mtk_npu_mcu_alive())) {
+ 		skb_mark_unbind(skb);
+ 		inc_tnl_hnat_decap_offloadable_statistic_fail();
+-		return -EAGAIN;
++		return false;
+ 	}
+ 
+ 	/* skb should not carry npu here */
+@@ -697,16 +735,23 @@
+ 
+ 	mtk_npu_vxlan_init();
+ 
+-	mtk_tnl_encap_offload = mtk_npu_tnl_encap_offload;
+-	mtk_tnl_decap_offload = mtk_npu_tnl_decap_offload;
+-	mtk_tnl_decap_offloadable = mtk_npu_tnl_decap_offloadable;
+-	mtk_get_tnl_dev = mtk_npu_get_tnl_dev;
++	WRITE_ONCE(mtk_tnl_encap_offload, mtk_npu_tnl_encap_offload);
++	WRITE_ONCE(mtk_tnl_decap_offload, mtk_npu_tnl_decap_offload);
++	WRITE_ONCE(mtk_tnl_decap_offloadable, mtk_npu_tnl_decap_offloadable);
++	WRITE_ONCE(mtk_get_tnl_dev, mtk_npu_get_tnl_dev);
+ 
+ 	return 0;
+ }
+ 
+ void mtk_npu_nf_hnat_tnl_offload_deinit(void)
+ {
++	WRITE_ONCE(mtk_tnl_encap_offload, NULL);
++	WRITE_ONCE(mtk_tnl_decap_offload, NULL);
++	WRITE_ONCE(mtk_tnl_decap_offloadable, NULL);
++	WRITE_ONCE(mtk_get_tnl_dev, NULL);
++
++	synchronize_net();
++
+ 	mtk_npu_gretap_deinit();
+ 
+ 	mtk_npu_l2tpv2_deinit();
+@@ -715,11 +760,6 @@
+ 
+ 	mtk_npu_vxlan_deinit();
+ 
+-	mtk_tnl_encap_offload = NULL;
+-	mtk_tnl_decap_offload = NULL;
+-	mtk_tnl_decap_offloadable = NULL;
+-	mtk_get_tnl_dev = NULL;
+-
+ 	mtk_npu_tnl_info_flush_all_ppe_tnl();
+ 
+ 	mtk_npu_mcu_state_notifier_unregister(MCU_STATE_TYPE_NETSTOP, &mcu_netstop_notifier);
+--- a/protocol/mac/eth.c
++++ b/protocol/mac/eth.c
+@@ -23,7 +23,7 @@
+ {
+ 	struct npu_tnl_type *tnl_type;
+ 
+-	if (mtk_npu_tnl_statistic_is_enabled())
++	if (!mtk_npu_tnl_statistic_is_enabled())
+ 		return;
+ 
+ 	tnl_type = mtk_npu_tnl_type_get_by_idx(type);
+@@ -37,7 +37,7 @@
+ {
+ 	struct npu_tnl_type *tnl_type;
+ 
+-	if (mtk_npu_tnl_statistic_is_enabled())
++	if (!mtk_npu_tnl_statistic_is_enabled())
+ 		return;
+ 
+ 	tnl_type = mtk_npu_tnl_type_get_by_idx(type);
+@@ -51,7 +51,7 @@
+ {
+ 	struct npu_tnl_type *tnl_type;
+ 
+-	if (mtk_npu_tnl_statistic_is_enabled())
++	if (!mtk_npu_tnl_statistic_is_enabled())
+ 		return;
+ 
+ 	tnl_type = mtk_npu_tnl_type_get_by_idx(type);
+@@ -65,7 +65,7 @@
+ {
+ 	struct npu_tnl_type *tnl_type;
+ 
+-	if (mtk_npu_tnl_statistic_is_enabled())
++	if (!mtk_npu_tnl_statistic_is_enabled())
+ 		return;
+ 
+ 	tnl_type = mtk_npu_tnl_type_get_by_idx(type);
+@@ -79,7 +79,7 @@
+ {
+ 	struct npu_tnl_type *tnl_type;
+ 
+-	if (mtk_npu_tnl_statistic_is_enabled())
++	if (!mtk_npu_tnl_statistic_is_enabled())
+ 		return;
+ 
+ 	tnl_type = mtk_npu_tnl_type_get_by_idx(type);
+--- a/protocol/network/ip.c
++++ b/protocol/network/ip.c
+@@ -15,7 +15,7 @@
+ {
+ 	struct npu_tnl_type *tnl_type;
+ 
+-	if (mtk_npu_tnl_statistic_is_enabled())
++	if (!mtk_npu_tnl_statistic_is_enabled())
+ 		return;
+ 
+ 	tnl_type = mtk_npu_tnl_type_get_by_idx(type);
+@@ -29,7 +29,7 @@
+ {
+ 	struct npu_tnl_type *tnl_type;
+ 
+-	if (mtk_npu_tnl_statistic_is_enabled())
++	if (!mtk_npu_tnl_statistic_is_enabled())
+ 		return;
+ 
+ 	tnl_type = mtk_npu_tnl_type_get_by_idx(type);
+@@ -43,7 +43,7 @@
+ {
+ 	struct npu_tnl_type *tnl_type;
+ 
+-	if (mtk_npu_tnl_statistic_is_enabled())
++	if (!mtk_npu_tnl_statistic_is_enabled())
+ 		return;
+ 
+ 	tnl_type = mtk_npu_tnl_type_get_by_idx(type);
+@@ -57,7 +57,7 @@
+ {
+ 	struct npu_tnl_type *tnl_type;
+ 
+-	if (mtk_npu_tnl_statistic_is_enabled())
++	if (!mtk_npu_tnl_statistic_is_enabled())
+ 		return;
+ 
+ 	tnl_type = mtk_npu_tnl_type_get_by_idx(type);
+@@ -71,7 +71,7 @@
+ {
+ 	struct npu_tnl_type *tnl_type;
+ 
+-	if (mtk_npu_tnl_statistic_is_enabled())
++	if (!mtk_npu_tnl_statistic_is_enabled())
+ 		return;
+ 
+ 	tnl_type = mtk_npu_tnl_type_get_by_idx(type);
+@@ -85,7 +85,7 @@
+ {
+ 	struct npu_tnl_type *tnl_type;
+ 
+-	if (mtk_npu_tnl_statistic_is_enabled())
++	if (!mtk_npu_tnl_statistic_is_enabled())
+ 		return;
+ 
+ 	tnl_type = mtk_npu_tnl_type_get_by_idx(type);
+--- a/protocol/transport/udp.c
++++ b/protocol/transport/udp.c
+@@ -14,7 +14,7 @@
+ {
+ 	struct npu_tnl_type *tnl_type;
+ 
+-	if (mtk_npu_tnl_statistic_is_enabled())
++	if (!mtk_npu_tnl_statistic_is_enabled())
+ 		return;
+ 
+ 	tnl_type = mtk_npu_tnl_type_get_by_idx(type);
+@@ -28,7 +28,7 @@
+ {
+ 	struct npu_tnl_type *tnl_type;
+ 
+-	if (mtk_npu_tnl_statistic_is_enabled())
++	if (!mtk_npu_tnl_statistic_is_enabled())
+ 		return;
+ 
+ 	tnl_type = mtk_npu_tnl_type_get_by_idx(type);
+@@ -42,7 +42,7 @@
+ {
+ 	struct npu_tnl_type *tnl_type;
+ 
+-	if (mtk_npu_tnl_statistic_is_enabled())
++	if (!mtk_npu_tnl_statistic_is_enabled())
+ 		return;
+ 
+ 	tnl_type = mtk_npu_tnl_type_get_by_idx(type);
+@@ -56,7 +56,7 @@
+ {
+ 	struct npu_tnl_type *tnl_type;
+ 
+-	if (mtk_npu_tnl_statistic_is_enabled())
++	if (!mtk_npu_tnl_statistic_is_enabled())
+ 		return;
+ 
+ 	tnl_type = mtk_npu_tnl_type_get_by_idx(type);
+--- a/thermal.c
++++ b/thermal.c
+@@ -120,8 +120,11 @@
+ 								  NULL,
+ 								  &npu_cdev_ops);
+ 	if (IS_ERR(npu_cooling_dev)) {
+-		NPU_ERR("register cooling device failed(%ld)\n", PTR_ERR(npu_cooling_dev));
+-		return PTR_ERR(npu_cooling_dev);
++		int err = PTR_ERR(npu_cooling_dev);
++
++		npu_cooling_dev = NULL;
++		NPU_ERR("register cooling device failed(%d)\n", err);
++		return err;
+ 	}
+ 
+ 	return 0;
+@@ -129,5 +132,6 @@
+ 
+ void mtk_npu_thermal_deinit(struct platform_device *pdev)
+ {
+-	thermal_cooling_device_unregister(npu_cooling_dev);
++	/* unregistered automatically via devm */
++	npu_cooling_dev = NULL;
+ }
+--- a/trm-fs.c
++++ b/trm-fs.c
+@@ -131,6 +131,9 @@
+ 	struct proc_dir_entry *entry;
+ 	int ret = 0;
+ 
++	if (!npu_debugfs_root)
++		return -ENOMEM;
++
+ 	entry = proc_create("cpu-utilization", S_IFREG | 0444,
+ 			    npu_proc_root, &cpu_utilization_fops);
+ 	if (!entry)
+@@ -141,8 +144,10 @@
+ 				   RLY_DUMP_SUBBUF_SZ,
+ 				   RLY_DUMP_SUBBUF_NUM,
+ 				   &relay_cb, NULL);
+-		if (!relay)
++		if (!relay) {
++			remove_proc_entry("cpu-utilization", npu_proc_root);
+ 			return -EINVAL;
++		}
+ 	}
+ 
+ 	relay_reset(relay);
+@@ -153,5 +158,8 @@
+ void mtk_npu_trm_fs_deinit(void)
+ {
+ 	remove_proc_entry("cpu-utilization", npu_proc_root);
+-	relay_close(relay);
++	if (relay) {
++		relay_close(relay);
++		relay = NULL;
++	}
+ }

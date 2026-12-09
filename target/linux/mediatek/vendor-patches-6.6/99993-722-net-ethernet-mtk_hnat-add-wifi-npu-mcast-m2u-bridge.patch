@@ -1,0 +1,311 @@
+diff -ruN a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_mcast.c b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_mcast.c
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_mcast.c	2026-12-08 16:08:27.741476770 +0800
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_mcast.c	2026-12-08 16:18:38.302289353 +0800
+@@ -9,6 +9,7 @@
+ #include <linux/mutex.h>
+ #include <linux/netlink.h>
+ #include <linux/rtnetlink.h>
++#include <linux/rwsem.h>
+ #include <linux/timer.h>
+ #include <net/dsa.h>
+ #include <net/netfilter/nf_flow_table.h>
+@@ -23,10 +24,15 @@
+ MODULE_PARM_DESC(mcast_auto_enable,
+ 		 "Auto-enable HNAT multicast hook when npu-mcast registers ops");
+ 
+-bool hnat_mcast_wifi_offload_ready(void)
+-{
+-	return false;
+-}
++static bool wifi_mcast_offload = true;
++module_param(wifi_mcast_offload, bool, 0644);
++MODULE_PARM_DESC(wifi_mcast_offload,
++		 "Enable Wi-Fi M2U NPU multicast offload when bridge is active");
++
++static DECLARE_RWSEM(hnat_wifi_bridge_rwsem);
++static const struct hnat_npu_wifi_mcast_bridge_ops *hnat_wifi_bridge_ops;
++
++static DECLARE_RWSEM(hnat_wifi_driver_rwsem);
+ 
+ bool hnat_mcast_is_non_mtk_dsa_dev(const struct net_device *dev)
+ {
+@@ -64,6 +70,99 @@
+ 
+ static int (*mtk_wifi_mcast_get_group_info)(u32 id, void *data);
+ 
++bool hnat_mcast_wifi_offload_ready(void)
++{
++	return READ_ONCE(wifi_mcast_offload) &&
++	       hnat_npu_mcast_active() &&
++	       READ_ONCE(hnat_wifi_bridge_ops) != NULL &&
++	       READ_ONCE(mtk_wifi_mcast_get_group_info) != NULL;
++}
++
++int hnat_wifi_mcast_bridge_register(const struct hnat_npu_wifi_mcast_bridge_ops *ops)
++{
++	int ret = 0;
++
++	if (!ops || !ops->client_insert || !ops->client_delete || !ops->bss_set)
++		return -EINVAL;
++
++	down_write(&hnat_wifi_bridge_rwsem);
++	if (hnat_wifi_bridge_ops)
++		ret = -EBUSY;
++	else
++		WRITE_ONCE(hnat_wifi_bridge_ops, ops);
++	up_write(&hnat_wifi_bridge_rwsem);
++
++	return ret;
++}
++EXPORT_SYMBOL(hnat_wifi_mcast_bridge_register);
++
++void hnat_wifi_mcast_bridge_unregister(const struct hnat_npu_wifi_mcast_bridge_ops *ops)
++{
++	down_write(&hnat_wifi_bridge_rwsem);
++	if (!ops || hnat_wifi_bridge_ops == ops)
++		WRITE_ONCE(hnat_wifi_bridge_ops, NULL);
++	up_write(&hnat_wifi_bridge_rwsem);
++}
++EXPORT_SYMBOL(hnat_wifi_mcast_bridge_unregister);
++
++bool hnat_wifi_mcast_bridge_available(void)
++{
++	return READ_ONCE(wifi_mcast_offload) &&
++	       READ_ONCE(hnat_wifi_bridge_ops) != NULL;
++}
++EXPORT_SYMBOL(hnat_wifi_mcast_bridge_available);
++
++int hnat_wifi_mcast_client_insert(struct hnat_wifi_mcast_client *client)
++{
++	const struct hnat_npu_wifi_mcast_bridge_ops *ops;
++	int ret = -ENODEV;
++
++	if (!client)
++		return -EINVAL;
++
++	down_read(&hnat_wifi_bridge_rwsem);
++	ops = hnat_wifi_bridge_ops;
++	if (READ_ONCE(wifi_mcast_offload) && ops && ops->client_insert)
++		ret = ops->client_insert(client);
++	up_read(&hnat_wifi_bridge_rwsem);
++
++	return ret;
++}
++EXPORT_SYMBOL(hnat_wifi_mcast_client_insert);
++
++int hnat_wifi_mcast_client_delete(const struct hnat_wifi_mcast_client *client)
++{
++	const struct hnat_npu_wifi_mcast_bridge_ops *ops;
++	int ret = -ENODEV;
++
++	if (!client)
++		return -EINVAL;
++
++	down_read(&hnat_wifi_bridge_rwsem);
++	ops = hnat_wifi_bridge_ops;
++	if (ops && ops->client_delete)
++		ret = ops->client_delete(client);
++	up_read(&hnat_wifi_bridge_rwsem);
++
++	return ret;
++}
++EXPORT_SYMBOL(hnat_wifi_mcast_client_delete);
++
++int hnat_wifi_mcast_bss_set(u8 bssid, bool enable)
++{
++	const struct hnat_npu_wifi_mcast_bridge_ops *ops;
++	int ret = -ENODEV;
++
++	down_read(&hnat_wifi_bridge_rwsem);
++	ops = hnat_wifi_bridge_ops;
++	if ((!enable || READ_ONCE(wifi_mcast_offload)) && ops && ops->bss_set)
++		ret = ops->bss_set(bssid, enable);
++	up_read(&hnat_wifi_bridge_rwsem);
++
++	return ret;
++}
++EXPORT_SYMBOL(hnat_wifi_mcast_bss_set);
++
+ #define BMP_IS_SINGLE_PORT(pse_bmp)  (hweight32(pse_bmp) == 1)
+ 
+ enum hnat_mcast_npu_op_kind {
+@@ -2101,14 +2200,18 @@
+ 	int ppe_id = INVLD_IDX, foe_idx = INVLD_IDX;
+ 	int ret;
+ 
++	down_read(&hnat_wifi_driver_rwsem);
+ 	wifi_fn = READ_ONCE(mtk_wifi_mcast_get_group_info);
+-	if (!wifi_fn)
++	if (!wifi_fn) {
++		up_read(&hnat_wifi_driver_rwsem);
+ 		return;
++	}
+ 
+ 	memset(&key, 0, sizeof(key));
+ 	memset(&grp_info, 0, sizeof(grp_info));
+ 	grp_info.grp_id = grp_id;
+ 	ret = wifi_fn(HNAT_MCAST_INFO_IP, &grp_info);
++	up_read(&hnat_wifi_driver_rwsem);
+ 	if (ret) {
+ 		pr_info(" Get group:%d from wifi fail\n", grp_id);
+ 		return;
+@@ -2253,16 +2356,52 @@
+ 
+ int hnat_register_wifi_info_hook(int (*hook_func)(u32 id, void *data))
+ {
+-	if (READ_ONCE(mtk_wifi_mcast_get_group_info))
+-		return -EEXIST;
++	int ret = 0;
+ 
+-	WRITE_ONCE(mtk_wifi_mcast_get_group_info, hook_func);
+-	return 0;
++	if (!hook_func)
++		return -EINVAL;
++
++	down_write(&hnat_wifi_driver_rwsem);
++	if (mtk_wifi_mcast_get_group_info)
++		ret = -EEXIST;
++	else
++		WRITE_ONCE(mtk_wifi_mcast_get_group_info, hook_func);
++	up_write(&hnat_wifi_driver_rwsem);
++
++	return ret;
+ }
+ EXPORT_SYMBOL(hnat_register_wifi_info_hook);
+ 
+ void hnat_unregister_wifi_info_hook(void)
+ {
++	down_write(&hnat_wifi_driver_rwsem);
+ 	WRITE_ONCE(mtk_wifi_mcast_get_group_info, NULL);
++	up_write(&hnat_wifi_driver_rwsem);
+ }
+ EXPORT_SYMBOL(hnat_unregister_wifi_info_hook);
++
++int hnat_wifi_mcast_driver_register(int (*get_group_info)(u32 id, void *data))
++{
++	int ret = 0;
++
++	if (!get_group_info)
++		return -EINVAL;
++
++	down_write(&hnat_wifi_driver_rwsem);
++	if (mtk_wifi_mcast_get_group_info == get_group_info)
++		ret = 0;
++	else if (mtk_wifi_mcast_get_group_info)
++		ret = -EBUSY;
++	else
++		WRITE_ONCE(mtk_wifi_mcast_get_group_info, get_group_info);
++	up_write(&hnat_wifi_driver_rwsem);
++
++	return ret;
++}
++EXPORT_SYMBOL(hnat_wifi_mcast_driver_register);
++
++void hnat_wifi_mcast_driver_unregister(void)
++{
++	hnat_unregister_wifi_info_hook();
++}
++EXPORT_SYMBOL(hnat_wifi_mcast_driver_unregister);
+diff -ruN a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_mcast.h b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_mcast.h
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_mcast.h	2026-12-08 16:08:27.741846332 +0800
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_mcast.h	2026-12-08 16:18:38.301983081 +0800
+@@ -14,6 +14,7 @@
+ #include <linux/rwlock.h>
+ #include <linux/types.h>
+ #include <linux/workqueue.h>
++#include <net/mtk_hnat_mcast_wifi.h>
+ 
+ struct br_mdb_entry;
+ struct net_device;
+@@ -124,26 +125,6 @@
+ 	u32 npu_grp_idx;
+ };
+ 
+-enum hnat_mcast_info_id {
+-	HNAT_MCAST_INFO_IP = 0,
+-	HNAT_MCAST_INFO_MAC = 1,
+-};
+-
+-struct hnat_mcast_group_ip {
+-	bool is_ipv4;
+-	union {
+-		__be32 ip;
+-		struct in6_addr ipv6;
+-	} addr;
+-};
+-
+-struct hnat_mcast_group_info {
+-	int grp_id;
+-	struct hnat_mcast_group_ip gip;
+-	u8 grp_mac[ETH_ALEN];
+-	u8 *extr_info;
+-};
+-
+ enum hnat_npu_mcast_dest {
+ 	HNAT_NPU_MCAST_DEST_SWITCH = 1,
+ 	HNAT_NPU_MCAST_DEST_LAN,	/* pse 15 eth2 gdm3 */
+diff -ruN a/include/net/mtk_hnat_mcast_wifi.h b/include/net/mtk_hnat_mcast_wifi.h
+--- a/include/net/mtk_hnat_mcast_wifi.h	1970-01-01 08:00:00.000000000 +0800
++++ b/include/net/mtk_hnat_mcast_wifi.h	2026-12-08 16:18:38.283718607 +0800
+@@ -0,0 +1,61 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _NET_MTK_HNAT_MCAST_WIFI_H
++#define _NET_MTK_HNAT_MCAST_WIFI_H
++
++#include <linux/if_ether.h>
++#include <linux/in6.h>
++#include <linux/types.h>
++
++enum hnat_mcast_info_id {
++	HNAT_MCAST_INFO_IP = 0,
++	HNAT_MCAST_INFO_MAC = 1,
++};
++
++struct hnat_mcast_group_ip {
++	bool is_ipv4;
++	union {
++		__be32 ip;
++		struct in6_addr ipv6;
++	} addr;
++};
++
++struct hnat_mcast_group_info {
++	int grp_id;
++	struct hnat_mcast_group_ip gip;
++	u8 grp_mac[ETH_ALEN];
++	u8 *extr_info;
++};
++
++struct hnat_wifi_mcast_client {
++	bool is_ipv6;
++	union {
++		__be32 ip;
++		struct in6_addr ipv6;
++	} dst;
++	u8 daddr[ETH_ALEN];
++	u16 wcid;
++	u8 bssid;
++	u8 tid;
++	u8 pqid;
++	bool amsdu_en;
++	bool m2u_en;
++	int npu_grp_idx;
++};
++
++struct hnat_npu_wifi_mcast_bridge_ops {
++	int (*client_insert)(struct hnat_wifi_mcast_client *client);
++	int (*client_delete)(const struct hnat_wifi_mcast_client *client);
++	int (*bss_set)(u8 bssid, bool enable);
++};
++
++int hnat_wifi_mcast_bridge_register(const struct hnat_npu_wifi_mcast_bridge_ops *ops);
++void hnat_wifi_mcast_bridge_unregister(const struct hnat_npu_wifi_mcast_bridge_ops *ops);
++bool hnat_wifi_mcast_bridge_available(void);
++int hnat_wifi_mcast_client_insert(struct hnat_wifi_mcast_client *client);
++int hnat_wifi_mcast_client_delete(const struct hnat_wifi_mcast_client *client);
++int hnat_wifi_mcast_bss_set(u8 bssid, bool enable);
++
++int hnat_wifi_mcast_driver_register(int (*get_group_info)(u32 id, void *data));
++void hnat_wifi_mcast_driver_unregister(void);
++
++#endif /* _NET_MTK_HNAT_MCAST_WIFI_H */

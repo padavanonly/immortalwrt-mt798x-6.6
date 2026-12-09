@@ -9,7 +9,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=qmi_wwan_q
 PKG_VERSION:=3.0
-PKG_RELEASE:=2
+PKG_RELEASE:=5
 
 include $(INCLUDE_DIR)/kernel.mk
 include $(INCLUDE_DIR)/package.mk
@@ -19,7 +19,7 @@ define KernelPackage/qmi_wwan_q
   TITLE:=Quectel Linux USB QMI WWAN Driver
   DEPENDS:=+kmod-usb-net +kmod-usb-wdm
   FILES:=$(PKG_BUILD_DIR)/qmi_wwan_q.ko
-  AUTOLOAD:=$(call AutoLoad,81,qmi_wwan_q)
+  AUTOLOAD:=$(call AutoLoad,50,qmi_wwan_q)
 endef
 
 define KernelPackage/qmi_wwan_q/description
@@ -36,6 +36,7 @@ MAKE_OPTS:= \
 define Build/Prepare
 	mkdir -p $(PKG_BUILD_DIR)
 	$(CP) ./src/* $(PKG_BUILD_DIR)/
+	$(Build/Patch)
 endef
 
 define Build/Compile

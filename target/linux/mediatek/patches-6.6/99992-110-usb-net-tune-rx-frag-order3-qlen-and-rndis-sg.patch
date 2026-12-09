@@ -1,0 +1,214 @@
+diff -ruN --no-dereference u_a/drivers/net/usb/cdc_ncm.c u_b/drivers/net/usb/cdc_ncm.c
+--- a/drivers/net/usb/cdc_ncm.c	2026-11-26 15:18:29.945760950 +0800
++++ b/drivers/net/usb/cdc_ncm.c	2026-11-27 03:53:44.516095026 +0800
+@@ -62,10 +62,10 @@
+ module_param(prefer_mbim, bool, 0644);
+ MODULE_PARM_DESC(prefer_mbim, "Prefer MBIM setting on dual NCM/MBIM functions");
+ 
+-static uint __read_mostly rx_frag_thresh = 2048;
++static uint __read_mostly rx_frag_thresh = 512;
+ module_param(rx_frag_thresh, uint, 0644);
+ MODULE_PARM_DESC(rx_frag_thresh,
+-		 "Minimum packet length for NCM RX page-frag header split (default 2048; min 144, 0=off)");
++		 "Minimum packet length for NCM RX page-frag header split (default 512; min 144, 0=off)");
+ 
+ static void cdc_ncm_txpath_bh(struct tasklet_struct *t);
+ static void cdc_ncm_tx_timeout_start(struct cdc_ncm_ctx *ctx);
+@@ -426,10 +426,26 @@
+ 		if (usbnet_write_cmd(dev, USB_CDC_SET_NTB_INPUT_SIZE,
+ 				     USB_TYPE_CLASS | USB_DIR_OUT
+ 				     | USB_RECIP_INTERFACE,
+-				     0, iface_no, &dwNtbInMaxSize, 4) < 0)
+-			dev_dbg(&dev->intf->dev, "Setting NTB Input Size failed\n");
+-		else
++				     0, iface_no, &dwNtbInMaxSize, 4) < 0) {
++			if (val != CDC_NCM_NTB_DEF_SIZE_RX && ctx->rx_max > 32768) {
++				u32 fb = min_t(u32, CDC_NCM_NTB_DEF_SIZE_RX,
++					       le32_to_cpu(ctx->ncm_parm.dwNtbInMaxSize));
++				__le32 dwFallback = cpu_to_le32(fb);
++
++				if (fb != ctx->rx_max &&
++				    usbnet_write_cmd(dev, USB_CDC_SET_NTB_INPUT_SIZE,
++						     USB_TYPE_CLASS | USB_DIR_OUT
++						     | USB_RECIP_INTERFACE,
++						     0, iface_no, &dwFallback, 4) >= 0)
++					ctx->rx_max = fb;
++				else
++					dev_dbg(&dev->intf->dev, "Setting NTB Input Size failed\n");
++			} else {
++				dev_dbg(&dev->intf->dev, "Setting NTB Input Size failed\n");
++			}
++		} else {
+ 			ctx->rx_max = val;
++		}
+ 	}
+ 
+ 	/* usbnet use these values for sizing rx queues */
+@@ -470,7 +486,6 @@
+ 	}
+ 
+ 	dev->hard_mtu = ctx->tx_max;
+-	dev->rx_urb_size = 32*1024;
+ 	/* max qlen depend on hard_mtu and rx_urb_size */
+ 	usbnet_update_max_qlen(dev);
+ 
+@@ -713,8 +728,8 @@
+ 	u32 def_rx, def_tx, cap_rx, cap_tx;
+ 
+ 	if (dev->udev->speed >= USB_SPEED_SUPER) {
+-		cap_rx = 32768U;
+-		cap_tx = 32768U;
++		cap_rx = 31 * 1024U;
++		cap_tx = 31 * 1024U;
+ 	} else {
+ 		cap_rx = CDC_NCM_NTB_DEF_SIZE_RX;
+ 		cap_tx = CDC_NCM_NTB_DEF_SIZE_TX;
+@@ -992,7 +1007,6 @@
+ 	/* must handle MTU changes */
+ 	dev->net->netdev_ops = &cdc_ncm_netdev_ops;
+ 	dev->net->max_mtu = cdc_ncm_max_dgram_size(dev) - cdc_ncm_eth_hlen(dev);
+-	dev->rx_urb_size = 32*1024;
+ 	if (!cdc_ncm_comm_intf_is_mbim(ctx->control->cur_altsetting)) {
+ 		dev->net->features |= NETIF_F_SG;
+ 		dev->net->hw_features |= NETIF_F_SG;
+diff -ruN --no-dereference u_a/drivers/net/usb/qmi_wwan.c u_b/drivers/net/usb/qmi_wwan.c
+--- a/drivers/net/usb/qmi_wwan.c	2026-11-26 15:18:29.936445586 +0800
++++ b/drivers/net/usb/qmi_wwan.c	2026-11-27 03:53:44.516579848 +0800
+@@ -22,6 +22,11 @@
+ #include <linux/usb/cdc-wdm.h>
+ #include <linux/u64_stats_sync.h>
+ 
++static uint __read_mostly rx_frag_thresh = 512;
++module_param(rx_frag_thresh, uint, 0644);
++MODULE_PARM_DESC(rx_frag_thresh,
++		 "Minimum packet length for QMAP RX page-frag header split (default 512; min 144, 0=off)");
++
+ /* This driver supports wwan (3G/LTE/?) devices using a vendor
+  * specific management protocol called Qualcomm MSM Interface (QMI) -
+  * in addition to the more common AT commands over serial interface
+@@ -222,7 +227,11 @@
+ 		}
+ 
+ 		headroom = max_t(unsigned int, LL_MAX_HEADER, 48U);
+-		if (skb->head_frag && !skb_is_nonlinear(skb) && pkt_len > 2048) {
++		{
++			unsigned int thresh = READ_ONCE(rx_frag_thresh);
++
++			if (skb->head_frag && !skb_is_nonlinear(skb) &&
++			    thresh >= 144 && pkt_len > thresh) {
+ 			struct page *head_page = virt_to_head_page(skb->head);
+ 			unsigned int frag_len = pkt_len - 128;
+ 
+@@ -236,12 +245,13 @@
+ 					(const u8 *)(pkt_ptr + 128) -
+ 					(const u8 *)page_address(head_page),
+ 					frag_len, SKB_DATA_ALIGN(frag_len));
+-		} else {
+-			skbn = netdev_alloc_skb(net, pkt_len + headroom);
+-			if (!skbn)
+-				return 0;
+-			skb_reserve(skbn, headroom);
+-			skb_put_data(skbn, pkt_ptr, pkt_len);
++			} else {
++				skbn = netdev_alloc_skb(net, pkt_len + headroom);
++				if (!skbn)
++					return 0;
++				skb_reserve(skbn, headroom);
++				skb_put_data(skbn, pkt_ptr, pkt_len);
++			}
+ 		}
+ 
+ 		/* Raw IP packets don't have a MAC header, but other subsystems
+@@ -890,7 +900,7 @@
+ 	}
+ 	dev->net->netdev_ops = &qmi_wwan_netdev_ops;
+ 	dev->net->sysfs_groups[0] = &qmi_wwan_sysfs_attr_group;
+-	dev->rx_urb_size = 32*1024;
++	dev->rx_urb_size = 31 * 1024;
+ 	if (!status && usb_device_no_sg_constraint(dev->udev)) {
+ 		dev->can_dma_sg = 1;
+ 		dev->net->features |= NETIF_F_SG;
+diff -ruN --no-dereference u_a/drivers/net/usb/rndis_host.c u_b/drivers/net/usb/rndis_host.c
+--- a/drivers/net/usb/rndis_host.c	2026-11-26 15:18:29.022848615 +0800
++++ b/drivers/net/usb/rndis_host.c	2026-11-27 03:53:44.516867349 +0800
+@@ -347,9 +347,9 @@
+ 	dev->rx_urb_size &= ~(dev->maxpacket - 1);
+ 	if (dev->driver_info->flags & FLAG_WWAN) {
+ 		if (dev->udev->speed >= USB_SPEED_SUPER)
+-			dev->rx_urb_size = 32 * 1024;
++			dev->rx_urb_size = 31 * 1024;
+ 		else if (dev->udev->speed == USB_SPEED_HIGH)
+-			dev->rx_urb_size = 16 * 1024;
++			dev->rx_urb_size = 15 * 1024;
+ 	}
+ 	u.init->max_transfer_size = cpu_to_le32(dev->rx_urb_size);
+ 
+@@ -444,6 +444,12 @@
+ 	}
+ 
+ 	retval = 0;
++	if (dev->driver_info->tx_fixup == rndis_tx_fixup &&
++	    usb_device_no_sg_constraint(dev->udev)) {
++		dev->can_dma_sg = 1;
++		net->features |= NETIF_F_SG;
++		net->hw_features |= NETIF_F_SG;
++	}
+ 
+ 	kfree(u.buf);
+ 	return retval;
+@@ -574,9 +580,9 @@
+ 		if (unlikely((sizeof *hdr) <= room))
+ 			goto fill;
+ 
+-		/* enough room, but needs to be readjusted? */
++		/* enough room, but needs to be readjusted (linear SKBs only)? */
+ 		room += skb_tailroom(skb);
+-		if (likely((sizeof *hdr) <= room)) {
++		if (!skb_is_nonlinear(skb) && likely((sizeof *hdr) <= room)) {
+ 			skb->data = memmove(skb->head + sizeof *hdr,
+ 					    skb->data, len);
+ 			skb_set_tail_pointer(skb, len);
+@@ -584,6 +590,9 @@
+ 		}
+ 	}
+ 
++	if (skb_cow_head(skb, sizeof *hdr) == 0)
++		goto fill;
++
+ 	/* create a new skb, with the correct size (and tailpad) */
+ 	skb2 = skb_copy_expand(skb, sizeof *hdr, 1, flags);
+ 	dev_kfree_skb_any(skb);
+@@ -682,10 +691,6 @@
+ 	USB_INTERFACE_INFO(USB_CLASS_MISC, 1, 1),
+ 	.driver_info = (unsigned long) &rndis_poll_status_info,
+ }, {
+-	/* RNDIS for tethering */
+-	USB_INTERFACE_INFO(USB_CLASS_WIRELESS_CONTROLLER, 1, 3),
+-	.driver_info = (unsigned long) &rndis_info,
+-}, {
+ 	/* Quectel EG060V rndis device */
+ 	USB_DEVICE_AND_INTERFACE_INFO(0x2c7c, 0x6004,
+ 				      USB_CLASS_WIRELESS_CONTROLLER, 1, 3),
+@@ -716,6 +721,10 @@
+ 				      USB_CLASS_WIRELESS_CONTROLLER, 1, 3),
+ 	.driver_info = (unsigned long) &asr_rndis_info,
+ }, {
++	/* RNDIS for tethering */
++	USB_INTERFACE_INFO(USB_CLASS_WIRELESS_CONTROLLER, 1, 3),
++	.driver_info = (unsigned long) &rndis_info,
++}, {
+ 	/* Novatel Verizon USB730L */
+ 	USB_INTERFACE_INFO(USB_CLASS_MISC, 4, 1),
+ 	.driver_info = (unsigned long) &rndis_info,
+diff -ruN --no-dereference u_a/drivers/net/usb/usbnet.c u_b/drivers/net/usb/usbnet.c
+--- a/drivers/net/usb/usbnet.c	2026-11-26 15:18:29.939456484 +0800
++++ b/drivers/net/usb/usbnet.c	2026-11-27 03:53:44.516968800 +0800
+@@ -379,7 +379,7 @@
+ 		 * save memory, and iperf tests show 2.5ms qlen can
+ 		 * work well
+ 		 */
+-		dev->rx_qlen = 5 * MAX_QUEUE_MEMORY / dev->rx_urb_size;
++		dev->rx_qlen = 10 * MAX_QUEUE_MEMORY / dev->rx_urb_size;
+ 		dev->tx_qlen = 5 * MAX_QUEUE_MEMORY / dev->hard_mtu;
+ 		break;
+ 	default:

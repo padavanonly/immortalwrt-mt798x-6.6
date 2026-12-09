@@ -1,0 +1,1050 @@
+--- a/mt_wifi/embedded/ap/ap_data.c	2026-11-27 03:42:06.863732090 +0800
++++ b/mt_wifi/embedded/ap/ap_data.c	2026-11-27 03:42:08.260271712 +0800
+@@ -323,6 +323,8 @@
+ 		vlan_id = CFG80211_IsVlanPkt(pkt);
+ 		vg_info = CFG80211_GetVlanInfoByVlanid(wdev, vlan_id);
+ 		if (vlan_id > 0 && vg_info) {
++			if (skb_ensure_writable(skb, MAC_ADDR_LEN * 2 + VLAN_HLEN) != 0)
++				return FALSE;
+ 			/* substitute wcid with vlan bmc_wcid */
+ 			wcid = vg_info->vlan_tr_tb_idx;
+ 
+@@ -371,7 +373,9 @@
+ 					vlan_id = vlan_id & 0x0FFF; /* 12 bit */
+ 					if (vlan_id != entry->vlan_id)
+ 						return FALSE;
+-					pSrcBuf -= LENGTH_802_3;
++					if (skb_ensure_writable(RTPKT_TO_OSPKT(pkt), LENGTH_802_3 + VLAN_HLEN) != 0)
++						return FALSE;
++					pSrcBuf = GET_OS_PKT_DATAPTR(pkt);
+ 					memmove(pSrcBuf + 4, pSrcBuf, 12);
+ 					skb_pull(pkt, 4);
+ 				}
+@@ -487,6 +491,9 @@
+ #endif
+ 
+ 	/*  ethertype check is not offload to mcu for fragment frame*/
++	if (frag_nums > 1 && skb_linearize(RTPKT_TO_OSPKT(pkt)) != 0)
++		return FALSE;
++
+ 	if ((frag_nums > 1)
+ #ifdef PER_PKT_CTRL_FOR_CTMR
+ 		|| pAd->PerPktCtrlEnable
+@@ -613,7 +620,9 @@
+ 					vlan_id = vlan_id & 0x0FFF; /* 12 bit */
+ 					if (vlan_id != entry->vlan_id)
+ 						return FALSE;
+-					pSrcBuf -= LENGTH_802_3;
++					if (skb_ensure_writable(RTPKT_TO_OSPKT(pkt), LENGTH_802_3 + VLAN_HLEN) != 0)
++						return FALSE;
++					pSrcBuf = GET_OS_PKT_DATAPTR(pkt);
+ 					memmove(pSrcBuf + 4, pSrcBuf, 12);
+ 					skb_pull(pkt, 4);
+ 				}
+--- a/mt_wifi/embedded/common/cmm_mac_pci.c	2026-11-27 03:42:06.861616770 +0800
++++ b/mt_wifi/embedded/common/cmm_mac_pci.c	2026-11-27 03:42:08.260513244 +0800
+@@ -315,6 +315,20 @@
+ 		}
+ 	} else {
+ 		INT dot11_meta_hdr_len, tx_hw_hdr_len;
++
++		if (tx_blk->pPacket && skb_is_nonlinear(RTPKT_TO_OSPKT(tx_blk->pPacket))) {
++			struct sk_buff *skb = RTPKT_TO_OSPKT(tx_blk->pPacket);
++			UINT32 delta = (UINT32)(tx_blk->pSrcBufData - tx_blk->pSrcBufHeader);
++
++			if (skb_linearize(skb) != 0) {
++				if ((tx_blk->FragIdx == TX_FRAG_ID_NO) || (tx_blk->FragIdx == TX_FRAG_ID_LAST))
++					RELEASE_NDIS_PACKET(pAd, tx_blk->pPacket, NDIS_STATUS_FAILURE);
++				return NDIS_STATUS_FAILURE;
++			}
++			tx_blk->pSrcBufHeader = skb->data;
++			tx_blk->pSrcBufData = skb->data + delta;
++			tx_blk->SrcBufLen = (skb->len > delta) ? (skb->len - delta) : 0;
++		}
+ 		PNDIS_PACKET pkt;
+ 		NDIS_STATUS status;
+ 		UCHAR *dot11_hdr;
+@@ -752,7 +766,15 @@
+ 	pTxD->SDPtr0 = dma_cb->DmaBuf.AllocPa;
+ 	pTxD->SDLen0 = dma_cb->DmaBuf.AllocSize;
+ 	pTxD->SDPtr1 = dma_cb->PacketPa;
+-	pTxD->SDLen1 = cap->CtParseLen;
++	if (pTxBlk->pPacket && pTxBlk->pSrcBufData) {
++		struct sk_buff *skb = RTPKT_TO_OSPKT(pTxBlk->pPacket);
++		UINT32 head_avail = (skb_tail_pointer(skb) > pTxBlk->pSrcBufData) ?
++				    (UINT32)(skb_tail_pointer(skb) - pTxBlk->pSrcBufData) : pTxBlk->SrcBufLen;
++
++		pTxD->SDLen1 = min_t(UINT32, cap->CtParseLen, head_avail);
++	} else {
++		pTxD->SDLen1 = cap->CtParseLen;
++	}
+ 	pTxD->LastSec0 = !(pTxD->SDLen1);
+ #ifdef CTXD_SCATTER_AND_GATHER
+ 	if (hif->main_hif_chip->max_ctxd_agg_num > 1) {
+@@ -778,7 +800,7 @@
+ 
+ 	/* flush dcache if no consistent memory is supported */
+ 	RTMP_DCACHE_FLUSH(dma_cb->DmaBuf.AllocPa, pTxD->SDLen0);
+-	RTMP_DCACHE_FLUSH(pTxBlk->pSrcBufData, pTxBlk->SrcBufLen);
++	RTMP_DCACHE_FLUSH(pTxBlk->pSrcBufData, pTxD->SDLen1);
+ 	RTMP_DCACHE_FLUSH(dma_cb->AllocPa, RXD_SIZE);
+ 
+ 	INC_RING_INDEX(TxIdx, tx_ring_size);
+--- a/mt_wifi/embedded/common/token.c	2026-11-27 03:42:06.859701390 +0800
++++ b/mt_wifi/embedded/common/token.c	2026-11-27 03:42:08.259436359 +0800
+@@ -43,8 +43,17 @@
+ 			entry = &que->pkt_token[idx];
+ 
+ 			if (entry && entry->pkt_buf) {
++				UINT8 fi;
++				struct device *pdev = ((POS_COOKIE)(pAd->OS_Cookie))->pDev;
++
+ 				PCI_UNMAP_SINGLE(pAd, entry->pkt_phy_addr,
+-								 entry->pkt_len, RTMP_PCI_DMA_TODEVICE);
++						 entry->pkt_len, RTMP_PCI_DMA_TODEVICE);
++				for (fi = 0; fi < entry->frag_cnt && fi < (MAX_BUF_NUM_PER_PKT - 1); fi++) {
++					if (entry->frag_pa[fi] && entry->frag_len[fi])
++						dma_unmap_page(pdev, (dma_addr_t)entry->frag_pa[fi],
++							       entry->frag_len[fi], DMA_TO_DEVICE);
++				}
++				entry->frag_cnt = 0;
+ 
+ 				RELEASE_NDIS_PACKET(pktTokenCb->pAd, entry->pkt_buf, NDIS_STATUS_FAILURE);
+ 			}
+@@ -328,8 +337,21 @@
+ 					return pkt_buf;
+ 				}
+ 
+-				entry->pkt_buf = NULL;
+-				PCI_UNMAP_SINGLE(pAd, entry->pkt_phy_addr, entry->pkt_len, RTMP_PCI_DMA_TODEVICE);
++				{
++					UINT8 fi;
++					struct device *pdev = ((POS_COOKIE)(pAd->OS_Cookie))->pDev;
++
++					entry->pkt_buf = NULL;
++					PCI_UNMAP_SINGLE(pAd, entry->pkt_phy_addr, entry->pkt_len, RTMP_PCI_DMA_TODEVICE);
++					for (fi = 0; fi < entry->frag_cnt && fi < (MAX_BUF_NUM_PER_PKT - 1); fi++) {
++						if (entry->frag_pa[fi] && entry->frag_len[fi])
++							dma_unmap_page(pdev, (dma_addr_t)entry->frag_pa[fi],
++								       entry->frag_len[fi], DMA_TO_DEVICE);
++						entry->frag_pa[fi] = 0;
++						entry->frag_len[fi] = 0;
++					}
++					entry->frag_cnt = 0;
++				}
+ 				{
+ 					INT16 next_tail;
+ 
+@@ -364,14 +386,17 @@
+ }
+ 
+ 
+-UINT16 token_tx_enq(
++UINT16 token_tx_enq_sg(
+ 	RTMP_ADAPTER *pAd,
+ 	struct token_tx_pkt_queue *que,
+ 	PNDIS_PACKET pkt,
+ 	UCHAR type,
+ 	UINT16 wcid,
+ 	NDIS_PHYSICAL_ADDRESS pkt_phy_addr,
+-	size_t pkt_len)
++	size_t pkt_len,
++	const UINT32 *frag_pa,
++	const UINT16 *frag_len,
++	UINT8 frag_cnt)
+ {
+ 	RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
+ 	UINT32 idx = 0, token = que->pkt_tkid_invalid;
+@@ -379,6 +404,8 @@
+ 	STA_TR_ENTRY *tr_entry = &pAd->tr_ctl.tr_entry[wcid];
+ 	UINT32 band_idx = 0;
+ 
++	BUILD_BUG_ON(sizeof(struct token_tx_pkt_entry) > 64);
++
+ 	RTMP_SEM_LOCK(&que->enq_lock);
+ 
+ 	if (que->token_inited == TRUE) {
+@@ -393,7 +420,15 @@
+ 				entry = &que->pkt_token[token - cap->tkn_info.band0_token_cnt];
+ 
+ 			if (entry->pkt_buf) {
++				UINT8 fi;
++				struct device *pdev = ((POS_COOKIE)(pAd->OS_Cookie))->pDev;
++
+ 				PCI_UNMAP_SINGLE(pAd, entry->pkt_phy_addr, entry->pkt_len, RTMP_PCI_DMA_TODEVICE);
++				for (fi = 0; fi < entry->frag_cnt && fi < (MAX_BUF_NUM_PER_PKT - 1); fi++) {
++					if (entry->frag_pa[fi] && entry->frag_len[fi])
++						dma_unmap_page(pdev, (dma_addr_t)entry->frag_pa[fi],
++							       entry->frag_len[fi], DMA_TO_DEVICE);
++				}
+ 				RELEASE_NDIS_PACKET(pAd, entry->pkt_buf, NDIS_STATUS_FAILURE);
+ 			}
+ 
+@@ -401,7 +436,16 @@
+ 			entry->wcid = wcid;
+ 			entry->Type = type;
+ 			entry->pkt_phy_addr = pkt_phy_addr;
+-			entry->pkt_len = pkt_len;
++			entry->pkt_len = (UINT16)pkt_len;
++			entry->frag_cnt = (frag_cnt <= (MAX_BUF_NUM_PER_PKT - 1)) ? frag_cnt : 0;
++			if (entry->frag_cnt && frag_pa && frag_len) {
++				UINT8 fi;
++
++				for (fi = 0; fi < entry->frag_cnt; fi++) {
++					entry->frag_pa[fi] = frag_pa[fi];
++					entry->frag_len[fi] = frag_len[fi];
++				}
++			}
+ 			que->free_id[idx] = que->pkt_tkid_invalid;
+ 			smp_store_release(&que->id_head,
+ 				((INT16)(idx + 1) >= que->pkt_tkid_aray) ? 0 : (INT16)(idx + 1));
+@@ -428,6 +472,18 @@
+ 	return token;
+ }
+ 
++UINT16 token_tx_enq(
++	RTMP_ADAPTER *pAd,
++	struct token_tx_pkt_queue *que,
++	PNDIS_PACKET pkt,
++	UCHAR type,
++	UINT16 wcid,
++	NDIS_PHYSICAL_ADDRESS pkt_phy_addr,
++	size_t pkt_len)
++{
++	return token_tx_enq_sg(pAd, que, pkt, type, wcid, pkt_phy_addr, pkt_len, NULL, NULL, 0);
++}
++
+ static INT token_tx_deinit(PKT_TOKEN_CB *cb)
+ {
+ 	INT ret = NDIS_STATUS_SUCCESS;
+--- a/mt_wifi/embedded/include/token.h	2022-11-27 21:58:55.000000000 +0800
++++ b/mt_wifi/embedded/include/token.h	2026-11-27 03:42:08.259074847 +0800
+@@ -69,9 +69,12 @@
+ struct token_tx_pkt_entry {
+ 	PNDIS_PACKET pkt_buf;
+ 	NDIS_PHYSICAL_ADDRESS pkt_phy_addr;
+-	size_t pkt_len;
++	UINT32 frag_pa[MAX_BUF_NUM_PER_PKT - 1];
++	UINT16 frag_len[MAX_BUF_NUM_PER_PKT - 1];
++	UINT16 pkt_len;
+ 	UINT16 wcid;
+ 	UINT8 Type;
++	UINT8 frag_cnt;
+ #if defined(CONFIG_HOTSPOT_R2) || defined(CONFIG_PROXY_ARP)
+ 	BOOLEAN Reprocessed;
+ #endif /* CONFIG_HOTSPOT_R2 */
+@@ -175,6 +178,17 @@
+ 
+ PNDIS_PACKET token_tx_deq(struct _RTMP_ADAPTER *pAd, struct token_tx_pkt_queue *que,
+ 									UINT16 token, UINT8 *type);
++UINT16 token_tx_enq_sg(
++	struct _RTMP_ADAPTER *pAd,
++	struct token_tx_pkt_queue *que,
++	PNDIS_PACKET pkt,
++	UCHAR type,
++	UINT16 wcid,
++	NDIS_PHYSICAL_ADDRESS pkt_phy_addr,
++	size_t pkt_len,
++	const UINT32 *frag_pa,
++	const UINT16 *frag_len,
++	UINT8 frag_cnt);
+ UINT16 token_tx_enq(
+ 	struct _RTMP_ADAPTER *pAd,
+ 	struct token_tx_pkt_queue *que,
+--- a/mt_wifi/mac/mt_fmac.c
++++ b/mt_wifi/mac/mt_fmac.c
+@@ -2112,6 +2112,19 @@
+ 		txp_ptr_len = &txp->arPtrLen[(tx_blk->frame_idx - 4) / 2];
+ 	}
+ 
++	if (tx_blk->pPacket && skb_is_nonlinear(RTPKT_TO_OSPKT(tx_blk->pPacket))) {
++		struct sk_buff *skb = RTPKT_TO_OSPKT(tx_blk->pPacket);
++		UINT32 delta = (UINT32)(tx_blk->pSrcBufData - tx_blk->pSrcBufHeader);
++
++		if (skb_linearize(skb) != 0) {
++			RELEASE_NDIS_PACKET(pAd, tx_blk->pPacket, NDIS_STATUS_FAILURE);
++			return NDIS_STATUS_FAILURE;
++		}
++		tx_blk->pSrcBufHeader = skb->data;
++		tx_blk->pSrcBufData = skb->data + delta;
++		tx_blk->SrcBufLen = (skb->len > delta) ? (skb->len - delta) : 0;
++	}
++
+ 	RTMP_SET_BAND_IDX(tx_blk->pPacket, band_idx);
+ 
+ 	{
+@@ -2205,48 +2218,138 @@
+ 	}
+ #endif
+ 
+-	pl_cnt = pTxBlk->SrcBufLen / MAX_TXP_LEN;
+-	if ((pTxBlk->SrcBufLen % MAX_TXP_LEN) != 0)
+-		pl_cnt++;
++	{
++		struct sk_buff *skb = RTPKT_TO_OSPKT(pTxBlk->pPacket);
++		struct device *pdev = ((POS_COOKIE)(pAd->OS_Cookie))->pDev;
++		UINT32 frag_pa[MAX_BUF_NUM_PER_PKT - 1] = {0};
++		UINT16 frag_len[MAX_BUF_NUM_PER_PKT - 1] = {0};
++		UINT8 frag_cnt = 0;
++		UINT32 head_map_len = pTxBlk->SrcBufLen;
++
++		if (skb && skb_is_nonlinear(skb)) {
++			u8 nr_frags = skb_shinfo(skb)->nr_frags;
++			UINT32 delta = (pTxBlk->pSrcBufData > skb->data) ?
++				       (UINT32)(pTxBlk->pSrcBufData - skb->data) : 0;
++			u32 hlen = (skb_headlen(skb) > delta) ? (skb_headlen(skb) - delta) : 0;
++			bool force_lin = !TX_BLK_TEST_FLAG(pTxBlk, fTX_HDR_TRANS) ||
++					 skb_has_frag_list(skb) ||
++					 (1 + nr_frags) > MAX_BUF_NUM_PER_PKT ||
++					 hlen == 0 || hlen > MAX_TXP_LEN;
++
++			if (!force_lin) {
++				u8 fi;
++
++				for (fi = 0; fi < nr_frags; fi++) {
++					u32 flen = skb_frag_size(&skb_shinfo(skb)->frags[fi]);
++
++					if (flen == 0 || flen > MAX_TXP_LEN) {
++						force_lin = true;
++						break;
++					}
++				}
++			}
+ 
+-	if (pl_cnt == 0 || pl_cnt > MAX_BUF_NUM_PER_PKT) {
+-		RELEASE_NDIS_PACKET(pAd, pTxBlk->pPacket, NDIS_STATUS_FAILURE);
+-		return NDIS_STATUS_FAILURE;
+-	}
++			if (force_lin) {
++				if (skb_linearize(skb) != 0) {
++					RELEASE_NDIS_PACKET(pAd, pTxBlk->pPacket, NDIS_STATUS_FAILURE);
++					return NDIS_STATUS_FAILURE;
++				}
++				pTxBlk->pSrcBufHeader = skb->data;
++				pTxBlk->pSrcBufData = skb->data + delta;
++				pTxBlk->SrcBufLen = (skb->len > delta) ? (skb->len - delta) : 0;
++				head_map_len = pTxBlk->SrcBufLen;
++			} else {
++				dma_addr_t hpa = dma_map_single(pdev, pTxBlk->pSrcBufData, hlen, DMA_TO_DEVICE);
++				u8 fi;
+ 
+-	dma_addr = PCI_MAP_SINGLE(pAd, pTxBlk, 0, 1, RTMP_PCI_DMA_TODEVICE);
+-	if (!dma_addr) {
+-		RELEASE_NDIS_PACKET(pAd, pTxBlk->pPacket, NDIS_STATUS_FAILURE);
+-		return NDIS_STATUS_FAILURE;
+-	}
++				if (dma_mapping_error(pdev, hpa) || upper_32_bits((u64)hpa)) {
++					if (!dma_mapping_error(pdev, hpa))
++						dma_unmap_single(pdev, hpa, hlen, DMA_TO_DEVICE);
++					RELEASE_NDIS_PACKET(pAd, pTxBlk->pPacket, NDIS_STATUS_FAILURE);
++					return NDIS_STATUS_FAILURE;
++				}
++				dma_addr = (UINT32)hpa;
++				head_map_len = hlen;
++				pTxBlk->SrcBufPA = hpa;
++				cr4_txp_msdu_info->buf_ptr[0] = cpu2le32(dma_addr);
++				cr4_txp_msdu_info->buf_len[0] = cpu2le16(hlen & TXD_LEN_MASK_V2);
++
++				for (fi = 0; fi < nr_frags; fi++) {
++					const skb_frag_t *frag = &skb_shinfo(skb)->frags[fi];
++					u32 flen = skb_frag_size(frag);
++					dma_addr_t fpa = skb_frag_dma_map(pdev, frag, 0, flen, DMA_TO_DEVICE);
++
++					if (dma_mapping_error(pdev, fpa) || upper_32_bits((u64)fpa)) {
++						u8 j;
++
++						if (!dma_mapping_error(pdev, fpa))
++							dma_unmap_page(pdev, fpa, flen, DMA_TO_DEVICE);
++						for (j = 0; j < frag_cnt; j++)
++							dma_unmap_page(pdev, (dma_addr_t)frag_pa[j], frag_len[j], DMA_TO_DEVICE);
++						dma_unmap_single(pdev, hpa, hlen, DMA_TO_DEVICE);
++						RELEASE_NDIS_PACKET(pAd, pTxBlk->pPacket, NDIS_STATUS_FAILURE);
++						return NDIS_STATUS_FAILURE;
++					}
++					frag_pa[fi] = (UINT32)fpa;
++					frag_len[fi] = (UINT16)flen;
++					frag_cnt++;
++					cr4_txp_msdu_info->buf_ptr[1 + fi] = cpu2le32((UINT32)fpa);
++					cr4_txp_msdu_info->buf_len[1 + fi] = cpu2le16(flen & TXD_LEN_MASK_V2);
++				}
++				pl_cnt = 1 + frag_cnt;
++			}
++		}
+ 
+-	last_pl_len = (pTxBlk->SrcBufLen % MAX_TXP_LEN != 0)
+-			? pTxBlk->SrcBufLen % MAX_TXP_LEN : MAX_TXP_LEN;
++		if (!frag_cnt) {
++			pl_cnt = pTxBlk->SrcBufLen / MAX_TXP_LEN;
++			if ((pTxBlk->SrcBufLen % MAX_TXP_LEN) != 0)
++				pl_cnt++;
++
++			if (pl_cnt == 0 || pl_cnt > MAX_BUF_NUM_PER_PKT) {
++				RELEASE_NDIS_PACKET(pAd, pTxBlk->pPacket, NDIS_STATUS_FAILURE);
++				return NDIS_STATUS_FAILURE;
++			}
+ 
+-	for (index = 0; index < pl_cnt; index++) {
+-		cr4_txp_msdu_info->buf_ptr[index] = cpu2le32(dma_addr + MAX_TXP_LEN * index);
++			dma_addr = PCI_MAP_SINGLE(pAd, pTxBlk, 0, 1, RTMP_PCI_DMA_TODEVICE);
++			if (!dma_addr) {
++				RELEASE_NDIS_PACKET(pAd, pTxBlk->pPacket, NDIS_STATUS_FAILURE);
++				return NDIS_STATUS_FAILURE;
++			}
++			head_map_len = pTxBlk->SrcBufLen;
+ 
+-		if (index == (pl_cnt - 1))
+-			cr4_txp_msdu_info->buf_len[index] = cpu2le16((last_pl_len & TXD_LEN_MASK_V2));
+-		else
+-			cr4_txp_msdu_info->buf_len[index] = cpu2le16(MAX_TXP_LEN & TXD_LEN_MASK_V2);
+-	}
++			last_pl_len = (pTxBlk->SrcBufLen % MAX_TXP_LEN != 0)
++					? pTxBlk->SrcBufLen % MAX_TXP_LEN : MAX_TXP_LEN;
+ 
+-	RTMP_SET_BAND_IDX(pTxBlk->pPacket, band_idx);
++			for (index = 0; index < pl_cnt; index++) {
++				cr4_txp_msdu_info->buf_ptr[index] = cpu2le32(dma_addr + MAX_TXP_LEN * index);
+ 
+-	if (RTMP_GET_PACKET_MGMT_PKT(pTxBlk->pPacket)) {
+-		cr4_txp_msdu_info->type_and_flags |= CT_INFO_MGN_FRAME;
+-		token = token_tx_enq(pAd, que, pTxBlk->pPacket, TOKEN_TX_MGT, pTxBlk->Wcid,
+-				     dma_addr, GET_OS_PKT_LEN(pTxBlk->pPacket));
+-	} else {
+-		token = token_tx_enq(pAd, que, pTxBlk->pPacket, TOKEN_TX_DATA, pTxBlk->Wcid,
+-				     dma_addr, GET_OS_PKT_LEN(pTxBlk->pPacket));
+-	}
++				if (index == (pl_cnt - 1))
++					cr4_txp_msdu_info->buf_len[index] = cpu2le16((last_pl_len & TXD_LEN_MASK_V2));
++				else
++					cr4_txp_msdu_info->buf_len[index] = cpu2le16(MAX_TXP_LEN & TXD_LEN_MASK_V2);
++			}
++		}
+ 
+-	if (token == que->pkt_tkid_invalid) {
+-		PCI_UNMAP_SINGLE(pAd, dma_addr, GET_OS_PKT_LEN(pTxBlk->pPacket), RTMP_PCI_DMA_TODEVICE);
+-		RELEASE_NDIS_PACKET(pAd, pTxBlk->pPacket, NDIS_STATUS_FAILURE);
+-		return NDIS_STATUS_FAILURE;
++		RTMP_SET_BAND_IDX(pTxBlk->pPacket, band_idx);
++
++		if (RTMP_GET_PACKET_MGMT_PKT(pTxBlk->pPacket)) {
++			cr4_txp_msdu_info->type_and_flags |= CT_INFO_MGN_FRAME;
++			token = token_tx_enq_sg(pAd, que, pTxBlk->pPacket, TOKEN_TX_MGT, pTxBlk->Wcid,
++						dma_addr, head_map_len, frag_pa, frag_len, frag_cnt);
++		} else {
++			token = token_tx_enq_sg(pAd, que, pTxBlk->pPacket, TOKEN_TX_DATA, pTxBlk->Wcid,
++						dma_addr, head_map_len, frag_pa, frag_len, frag_cnt);
++		}
++
++		if (token == que->pkt_tkid_invalid) {
++			UINT8 fi;
++
++			for (fi = 0; fi < frag_cnt; fi++)
++				dma_unmap_page(pdev, (dma_addr_t)frag_pa[fi], frag_len[fi], DMA_TO_DEVICE);
++			PCI_UNMAP_SINGLE(pAd, dma_addr, head_map_len, RTMP_PCI_DMA_TODEVICE);
++			RELEASE_NDIS_PACKET(pAd, pTxBlk->pPacket, NDIS_STATUS_FAILURE);
++			return NDIS_STATUS_FAILURE;
++		}
+ 	}
+ 
+ 	MEM_DBG_PKT_RECORD(pTxBlk->pPacket, 1<<5);
+@@ -3257,7 +3360,7 @@
+ 		}
+ 	}
+ 
+-	if (token_tx_get_state(que) &&
++	if (que && token_tx_get_state(que) &&
+ 			 (token_tx_get_free_cnt(que)
+ 			 >= token_tx_get_hwmark(que))) {
+ 		token_tx_set_state(que, TX_TOKEN_HIGH);
+@@ -3405,7 +3508,7 @@
+ 		data += 4;
+ 	}
+ 
+-	if (token_tx_get_state(que) &&
++	if (que && token_tx_get_state(que) &&
+ 			 (token_tx_get_free_cnt(que)
+ 			 >= token_tx_get_hwmark(que))) {
+ 		token_tx_set_state(que, TX_TOKEN_HIGH);
+@@ -3654,7 +3757,7 @@
+ 		data += 4;
+ 	}
+ 
+-	if (token_tx_get_state(que) &&
++	if (que && token_tx_get_state(que) &&
+ 			 (token_tx_get_free_cnt(que)
+ 			 >= token_tx_get_hwmark(que))) {
+ 		token_tx_set_state(que, TX_TOKEN_HIGH);
+@@ -3754,7 +3857,7 @@
+ 		}
+ 	}
+ 
+-	if (token_tx_get_state(que) &&
++	if (que && token_tx_get_state(que) &&
+ 			 (token_tx_get_free_cnt(que)
+ 			 >= token_tx_get_hwmark(que))) {
+ 		token_tx_set_state(que, TX_TOKEN_HIGH);
+--- a/mt_wifi/os/linux/rt_linux.c	2026-11-27 03:42:07.868496932 +0800
++++ b/mt_wifi/os/linux/rt_linux.c	2026-11-27 03:42:08.260964846 +0800
+@@ -2036,8 +2036,8 @@
+ #endif
+ #endif
+ 
+-	pNetDev->hw_features |= NETIF_F_RXCSUM;
+-	pNetDev->features |= NETIF_F_RXCSUM;
++	pNetDev->hw_features |= NETIF_F_RXCSUM | NETIF_F_SG;
++	pNetDev->features |= NETIF_F_RXCSUM | NETIF_F_SG;
+ 
+ 	if (rtnl_locked)
+ 		ret = register_netdevice(pNetDev);
+--- a/mt_wifi/os/linux/rt_profile.c	2026-11-27 03:42:07.148863373 +0800
++++ b/mt_wifi/os/linux/rt_profile.c	2026-11-27 03:42:08.259534049 +0800
+@@ -2234,6 +2234,36 @@
+ 		return 0;
+ 	}
+ 
++	if (skb_is_nonlinear(RTPKT_TO_OSPKT(pPacket))) {
++		struct sk_buff *skb = RTPKT_TO_OSPKT(pPacket);
++		struct _RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
++		u32 pull_len = min_t(u32, skb->len, (cap && cap->CtParseLen) ? cap->CtParseLen : 72);
++		bool need_lin = skb_has_frag_list(skb) ||
++				(1 + skb_shinfo(skb)->nr_frags) > MAX_BUF_NUM_PER_PKT ||
++				skb_headlen(skb) > MAX_TXP_LEN;
++
++		if (!need_lin) {
++			u8 fi;
++
++			for (fi = 0; fi < skb_shinfo(skb)->nr_frags; fi++) {
++				if (skb_frag_size(&skb_shinfo(skb)->frags[fi]) > MAX_TXP_LEN) {
++					need_lin = true;
++					break;
++				}
++			}
++		}
++		if (need_lin || !pskb_may_pull(skb, pull_len)) {
++			if (skb_linearize(skb) != 0) {
++				RELEASE_NDIS_PACKET(pAd, pPacket, NDIS_STATUS_FAILURE);
++				tr_cnt->pkt_len_invalid++;
++				return 0;
++			}
++		} else if (skb_cloned(skb) && pskb_expand_head(skb, 0, 0, GFP_ATOMIC) != 0) {
++			RELEASE_NDIS_PACKET(pAd, pPacket, NDIS_STATUS_FAILURE);
++			return 0;
++		}
++	}
++
+ #ifdef VERIFICATION_MODE
+ 	if (pAd->veri_ctrl.verify_mode_on == VERIFY_ON) {
+ 		RELEASE_NDIS_PACKET(pAd, pPacket, NDIS_STATUS_SUCCESS);
+--- a/mt_wifi/embedded/common/cmm_mat_iparp.c
++++ b/mt_wifi/embedded/common/cmm_mat_iparp.c
+@@ -437,20 +437,28 @@
+ 		the receiver can send to us.
+ 	*/
+ 	if (isUcastMac) {
++		ASSERT(pMacAddr);
++		if (pMacAddr == NULL)
++			return NULL;
++
+ 		if (OS_PKT_CLONED(pSkb)) {
+ 			OS_PKT_COPY(pSkb, newSkb);
+ 
+-			if (newSkb) {
+-				if (IS_VLAN_PACKET(GET_OS_PKT_DATAPTR(newSkb)))
+-					pSMac = (PUCHAR)(GET_OS_PKT_DATAPTR(newSkb) + MAT_VLAN_ETH_HDR_LEN + 8);
+-				else
+-					pSMac = (PUCHAR)(GET_OS_PKT_DATAPTR(newSkb) + MAT_ETHER_HDR_LEN + 8);
+-			}
++			if (!newSkb)
++				return NULL;
++			if (IS_VLAN_PACKET(GET_OS_PKT_DATAPTR(newSkb)))
++				pSMac = (PUCHAR)(GET_OS_PKT_DATAPTR(newSkb) + MAT_VLAN_ETH_HDR_LEN + 8);
++			else
++				pSMac = (PUCHAR)(GET_OS_PKT_DATAPTR(newSkb) + MAT_ETHER_HDR_LEN + 8);
++		} else {
++			if (skb_ensure_writable(RTPKT_TO_OSPKT(pSkb), RTPKT_TO_OSPKT(pSkb)->len) != 0)
++				return NULL;
++			if (IS_VLAN_PACKET(GET_OS_PKT_DATAPTR(pSkb)))
++				pSMac = (PUCHAR)(GET_OS_PKT_DATAPTR(pSkb) + MAT_VLAN_ETH_HDR_LEN + 8);
++			else
++				pSMac = (PUCHAR)(GET_OS_PKT_DATAPTR(pSkb) + MAT_ETHER_HDR_LEN + 8);
+ 		}
+ 
+-		ASSERT(pMacAddr);
+-		if (pMacAddr == NULL)
+-			return NULL;
+ 		NdisMoveMemory(pSMac, pMacAddr, MAC_ADDR_LEN);
+ 	}
+ 
+@@ -601,17 +609,29 @@
+ 			if (OS_PKT_CLONED(pSkb)) {
+ 				OS_PKT_COPY(pSkb, newSkb);
+ 
+-				if (newSkb) {
+-					/* reassign packet header pointer for new skb*/
+-					if (IS_VLAN_PACKET(GET_OS_PKT_DATAPTR(newSkb))) {
+-						pPktHdr = GET_OS_PKT_DATAPTR(newSkb);
+-						pLayerHdr = (pPktHdr + MAT_VLAN_ETH_HDR_LEN);
+-						udpHdr = pLayerHdr + 20;
+-					} else {
+-						pPktHdr = GET_OS_PKT_DATAPTR(newSkb);
+-						pLayerHdr = (pPktHdr + MAT_ETHER_HDR_LEN);
+-						udpHdr = pLayerHdr + 20;
+-					}
++				if (!newSkb)
++					return NULL;
++				/* reassign packet header pointer for new skb*/
++				if (IS_VLAN_PACKET(GET_OS_PKT_DATAPTR(newSkb))) {
++					pPktHdr = GET_OS_PKT_DATAPTR(newSkb);
++					pLayerHdr = (pPktHdr + MAT_VLAN_ETH_HDR_LEN);
++					udpHdr = pLayerHdr + 20;
++				} else {
++					pPktHdr = GET_OS_PKT_DATAPTR(newSkb);
++					pLayerHdr = (pPktHdr + MAT_ETHER_HDR_LEN);
++					udpHdr = pLayerHdr + 20;
++				}
++			} else {
++				if (skb_ensure_writable(RTPKT_TO_OSPKT(pSkb), RTPKT_TO_OSPKT(pSkb)->len) != 0)
++					return NULL;
++				if (IS_VLAN_PACKET(GET_OS_PKT_DATAPTR(pSkb))) {
++					pPktHdr = GET_OS_PKT_DATAPTR(pSkb);
++					pLayerHdr = (pPktHdr + MAT_VLAN_ETH_HDR_LEN);
++					udpHdr = pLayerHdr + 20;
++				} else {
++					pPktHdr = GET_OS_PKT_DATAPTR(pSkb);
++					pLayerHdr = (pPktHdr + MAT_ETHER_HDR_LEN);
++					udpHdr = pLayerHdr + 20;
+ 				}
+ 			}
+ 
+--- a/mt_wifi/embedded/common/cmm_mat_ipv6.c
++++ b/mt_wifi/embedded/common/cmm_mat_ipv6.c
+@@ -390,44 +390,58 @@
+ 	RT_ICMPV6_HDR			*pICMPv6Hdr;
+ 	RT_ICMPV6_OPTION_HDR	*pOptHdr;
+ 	USHORT payloadLen;
+-	UINT32 ICMPOffset = 0, ICMPMsgLen = 0;
++	UINT32 ICMPOffset = 0, ICMPMsgLen = 0, layerOff, maxLayerLen;
+ 	INT32 leftLen;
+ 	PNDIS_PACKET newSkb = NULL;
+ 	BOOLEAN needModify = FALSE;
+-	PUCHAR pSrcMac;
++	PUCHAR pSrcMac, pPktHdr;
++
++	pPktHdr = GET_OS_PKT_DATAPTR(pSkb);
++	if (!pPktHdr || pLayerHdr < pPktHdr)
++		return newSkb;
++	layerOff = (UINT32)(pLayerHdr - pPktHdr);
++	maxLayerLen = (GET_OS_PKT_LEN(pSkb) > layerOff) ? (GET_OS_PKT_LEN(pSkb) - layerOff) : 0;
++	if (maxLayerLen < IPV6_HDR_LEN)
++		return newSkb;
+ 
+ 	pIPv6Hdr = (RT_IPV6_HDR *)pLayerHdr;
+ 	payloadLen = OS_NTOHS(pIPv6Hdr->payload_len);
+-	if (payloadLen > (1500 - IPV6_HDR_LEN))
++	if (payloadLen > (1500 - IPV6_HDR_LEN) ||
++	    (UINT32)payloadLen + IPV6_HDR_LEN > maxLayerLen)
++		return newSkb;
++	if (offset < IPV6_HDR_LEN ||
++	    offset + sizeof(RT_ICMPV6_HDR) > (UINT32)payloadLen + IPV6_HDR_LEN)
+ 		return newSkb;
+ 	pICMPv6Hdr = (RT_ICMPV6_HDR *)(pLayerHdr + offset);
+ 	ICMPOffset = offset;
+-	if (ICMPOffset > IPV6_HDR_LEN)
+-		ICMPOffset = IPV6_HDR_LEN;
+-	ICMPMsgLen = payloadLen + IPV6_HDR_LEN - ICMPOffset;
+-	leftLen = ICMPMsgLen;
++	ICMPMsgLen = (UINT32)payloadLen + IPV6_HDR_LEN - ICMPOffset;
++	leftLen = (INT32)ICMPMsgLen;
+ 
+ 	switch (pICMPv6Hdr->type) {
+ 	case ICMPV6_MSG_TYPE_ROUTER_SOLICITATION:
++		if (ICMPMsgLen <= ROUTER_SOLICITATION_FIXED_LEN)
++			break;
+ 		offset += ROUTER_SOLICITATION_FIXED_LEN;
+ 		leftLen -= ROUTER_SOLICITATION_FIXED_LEN;
+ 		/* for unspecified source address, it should not include the option about link-layer address. */
+-		if (!(IS_UNSPECIFIED_IPV6_ADDR(pIPv6Hdr->srcAddr)) &&
+-			(ICMPMsgLen > ROUTER_SOLICITATION_FIXED_LEN)) {
+-			while (leftLen > sizeof(RT_ICMPV6_OPTION_HDR)) {
++		if (!(IS_UNSPECIFIED_IPV6_ADDR(pIPv6Hdr->srcAddr))) {
++			while (leftLen >= (INT32)sizeof(RT_ICMPV6_OPTION_HDR)) {
++				UINT32 optBytes;
++
+ 				pOptHdr = (RT_ICMPV6_OPTION_HDR *)(pLayerHdr + offset);
++				optBytes = (UINT32)pOptHdr->len * 8;
+ 
+-				if (pOptHdr->len == 0)
++				if (pOptHdr->len == 0 || optBytes > (UINT32)leftLen)
+ 					break;  /* discard it, because it's invalid. */
+ 
+-				if (pOptHdr->type == TYPE_SRC_LL_ADDR) {
++				if (pOptHdr->type == TYPE_SRC_LL_ADDR && optBytes >= 2 + MAC_ADDR_LEN) {
+ 					/*replace the src link-layer address as ours. */
+ 					needModify = TRUE;
+ 					offset += 2;	/* 2 = "type, len" fields. Here indicate to the place of src mac. */
+ 					break;
+ 				} else {
+-					offset += (pOptHdr->len * 8);  /* in unit of 8 octets. */
+-					leftLen -= (pOptHdr->len * 8);
++					offset += optBytes;  /* in unit of 8 octets. */
++					leftLen -= (INT32)optBytes;
+ 				}
+ 			}
+ 		}
+@@ -435,25 +449,29 @@
+ 		break;
+ 
+ 	case ICMPV6_MSG_TYPE_ROUTER_ADVERTISEMENT:
++		if (ICMPMsgLen <= ROUTER_ADVERTISEMENT_FIXED_LEN)
++			break;
+ 		offset += ROUTER_ADVERTISEMENT_FIXED_LEN;
+ 		leftLen -= ROUTER_ADVERTISEMENT_FIXED_LEN;
+ 		/* for unspecified source address, it should not include the option about link-layer address. */
+-		if (!(IS_UNSPECIFIED_IPV6_ADDR(pIPv6Hdr->srcAddr)) &&
+-			(ICMPMsgLen > ROUTER_ADVERTISEMENT_FIXED_LEN)) {
+-			while (leftLen > sizeof(RT_ICMPV6_OPTION_HDR)) {
++		if (!(IS_UNSPECIFIED_IPV6_ADDR(pIPv6Hdr->srcAddr))) {
++			while (leftLen >= (INT32)sizeof(RT_ICMPV6_OPTION_HDR)) {
++				UINT32 optBytes;
++
+ 				pOptHdr = (RT_ICMPV6_OPTION_HDR *)(pLayerHdr + offset);
++				optBytes = (UINT32)pOptHdr->len * 8;
+ 
+-				if (pOptHdr->len == 0)
++				if (pOptHdr->len == 0 || optBytes > (UINT32)leftLen)
+ 					break;  /* discard it, because it's invalid. */
+ 
+-				if (pOptHdr->type == TYPE_SRC_LL_ADDR) {
++				if (pOptHdr->type == TYPE_SRC_LL_ADDR && optBytes >= 2 + MAC_ADDR_LEN) {
+ 					/*replace the src link-layer address as ours. */
+ 					needModify = TRUE;
+ 					offset += 2;	/* 2 = "type, len" fields. Here indicate to the place of src mac. */
+ 					break;
+ 				} else {
+-					offset += (pOptHdr->len * 8);  /* in unit of 8 octets. */
+-					leftLen -= (pOptHdr->len * 8);
++					offset += optBytes;  /* in unit of 8 octets. */
++					leftLen -= (INT32)optBytes;
+ 				}
+ 			}
+ 		}
+@@ -461,25 +479,29 @@
+ 		break;
+ 
+ 	case ICMPV6_MSG_TYPE_NEIGHBOR_SOLICITATION:
++		if (ICMPMsgLen <= NEIGHBOR_SOLICITATION_FIXED_LEN)
++			break;
+ 		offset += NEIGHBOR_SOLICITATION_FIXED_LEN;
+ 		leftLen -= NEIGHBOR_SOLICITATION_FIXED_LEN;
+ 		/* for unspecified source address, it should not include the option about link-layer address. */
+-		if (!(IS_UNSPECIFIED_IPV6_ADDR(pIPv6Hdr->srcAddr)) &&
+-			(ICMPMsgLen > NEIGHBOR_SOLICITATION_FIXED_LEN)) {
+-			while (leftLen > sizeof(RT_ICMPV6_OPTION_HDR)) {
++		if (!(IS_UNSPECIFIED_IPV6_ADDR(pIPv6Hdr->srcAddr))) {
++			while (leftLen >= (INT32)sizeof(RT_ICMPV6_OPTION_HDR)) {
++				UINT32 optBytes;
++
+ 				pOptHdr = (RT_ICMPV6_OPTION_HDR *)(pLayerHdr + offset);
++				optBytes = (UINT32)pOptHdr->len * 8;
+ 
+-				if (pOptHdr->len == 0)
++				if (pOptHdr->len == 0 || optBytes > (UINT32)leftLen)
+ 					break;  /* discard it, because it's invalid. */
+ 
+-				if (pOptHdr->type == TYPE_SRC_LL_ADDR) {
++				if (pOptHdr->type == TYPE_SRC_LL_ADDR && optBytes >= 2 + MAC_ADDR_LEN) {
+ 					/*replace the src link-layer address as ours. */
+ 					needModify = TRUE;
+ 					offset += 2;	/* 2 = "type, len" fields. Here indicate to the place of src mac. */
+ 					break;
+ 				} else {
+-					offset += (pOptHdr->len * 8);  /* in unit of 8 octets. */
+-					leftLen -= (pOptHdr->len * 8);
++					offset += optBytes;  /* in unit of 8 octets. */
++					leftLen -= (INT32)optBytes;
+ 				}
+ 			}
+ 		}
+@@ -487,25 +509,29 @@
+ 		break;
+ 
+ 	case ICMPV6_MSG_TYPE_NEIGHBOR_ADVERTISEMENT:
++		if (ICMPMsgLen <= NEIGHBOR_ADVERTISEMENT_FIXED_LEN)
++			break;
+ 		offset += NEIGHBOR_ADVERTISEMENT_FIXED_LEN;
+ 		leftLen -= NEIGHBOR_ADVERTISEMENT_FIXED_LEN;
+ 		/* for unspecified source address, it should not include the option about link-layer address. */
+-		if (!(IS_UNSPECIFIED_IPV6_ADDR(pIPv6Hdr->srcAddr)) &&
+-			(ICMPMsgLen > NEIGHBOR_ADVERTISEMENT_FIXED_LEN)) {
+-			while (leftLen > sizeof(RT_ICMPV6_OPTION_HDR)) {
++		if (!(IS_UNSPECIFIED_IPV6_ADDR(pIPv6Hdr->srcAddr))) {
++			while (leftLen >= (INT32)sizeof(RT_ICMPV6_OPTION_HDR)) {
++				UINT32 optBytes;
++
+ 				pOptHdr = (RT_ICMPV6_OPTION_HDR *)(pLayerHdr + offset);
++				optBytes = (UINT32)pOptHdr->len * 8;
+ 
+-				if (pOptHdr->len == 0)
++				if (pOptHdr->len == 0 || optBytes > (UINT32)leftLen)
+ 					break;  /* discard it, because it's invalid. */
+ 
+-				if (pOptHdr->type == TYPE_TGT_LL_ADDR) {
++				if (pOptHdr->type == TYPE_TGT_LL_ADDR && optBytes >= 2 + MAC_ADDR_LEN) {
+ 					/*replace the src link-layer address as ours. */
+ 					needModify = TRUE;
+ 					offset += 2;	/* 2 = "type, len" fields. */
+ 					break;
+ 				} else {
+-					offset += (pOptHdr->len * 8);  /* in unit of 8 octets. */
+-					leftLen -= (pOptHdr->len * 8);
++					offset += optBytes;  /* in unit of 8 octets. */
++					leftLen -= (INT32)optBytes;
+ 				}
+ 			}
+ 		}
+@@ -513,26 +539,30 @@
+ 		break;
+ 
+ 	case ICMPV6_MSG_TYPE_REDIRECT:
++		if (ICMPMsgLen <= REDIRECT_FIXED_LEN)
++			break;
+ 		offset += REDIRECT_FIXED_LEN;
+ 		leftLen -= REDIRECT_FIXED_LEN;
+ 		/* for unspecified source address, it should not include the options about link-layer address. */
+-		if (!(IS_UNSPECIFIED_IPV6_ADDR(pIPv6Hdr->srcAddr))  &&
+-			(ICMPMsgLen > REDIRECT_FIXED_LEN)) {
+-			while (leftLen > sizeof(RT_ICMPV6_OPTION_HDR)) {
++		if (!(IS_UNSPECIFIED_IPV6_ADDR(pIPv6Hdr->srcAddr))) {
++			while (leftLen >= (INT32)sizeof(RT_ICMPV6_OPTION_HDR)) {
++				UINT32 optBytes;
++
+ 				pOptHdr = (RT_ICMPV6_OPTION_HDR *)(pLayerHdr + offset);
++				optBytes = (UINT32)pOptHdr->len * 8;
+ 
+-				if (pOptHdr->len == 0)
++				if (pOptHdr->len == 0 || optBytes > (UINT32)leftLen)
+ 					break;  /* discard it, because it's invalid. */
+ 
+-				if (pOptHdr->type == TYPE_TGT_LL_ADDR) {
++				if (pOptHdr->type == TYPE_TGT_LL_ADDR && optBytes >= 2 + MAC_ADDR_LEN) {
+ 					/* TODO: Need to check if the TGT_LL_ADDR is the inner MAC. */
+ 					/*replace the src link-layer address as ours. */
+ 					needModify = TRUE;
+ 					offset += 2;	/* 2 = "type, len" fields. */
+ 					break;
+ 				} else {
+-					offset += (pOptHdr->len * 8);  /* in unit of 8 octets. */
+-					leftLen -= (pOptHdr->len * 8);
++					offset += optBytes;  /* in unit of 8 octets. */
++					leftLen -= (INT32)optBytes;
+ 				}
+ 			}
+ 		}
+@@ -549,12 +579,13 @@
+ 		if (OS_PKT_CLONED(pSkb)) {
+ 			OS_PKT_COPY(RTPKT_TO_OSPKT(pSkb), newSkb);
+ 
+-			if (newSkb) {
+-				if (IS_VLAN_PACKET(GET_OS_PKT_DATAPTR(newSkb)))
+-					pIPv6Hdr = (RT_IPV6_HDR *)(GET_OS_PKT_DATAPTR(newSkb) + MAT_VLAN_ETH_HDR_LEN);
+-				else
+-					pIPv6Hdr = (RT_IPV6_HDR *)(GET_OS_PKT_DATAPTR(newSkb) + MAT_ETHER_HDR_LEN);
+-			}
++			if (!newSkb)
++				return NULL;
++			pIPv6Hdr = (RT_IPV6_HDR *)(GET_OS_PKT_DATAPTR(newSkb) + layerOff);
++		} else {
++			if (skb_ensure_writable(RTPKT_TO_OSPKT(pSkb), RTPKT_TO_OSPKT(pSkb)->len) != 0)
++				return NULL;
++			pIPv6Hdr = (RT_IPV6_HDR *)(GET_OS_PKT_DATAPTR(pSkb) + layerOff);
+ 		}
+ 
+ 		pICMPv6Hdr = (RT_ICMPV6_HDR *)((PUCHAR)pIPv6Hdr + ICMPOffset);
+@@ -576,16 +607,30 @@
+ 	IN PUCHAR			pLayerHdr,
+ 	IN PUCHAR			pDevMacAdr)
+ {
+-	PUCHAR pSrcMac, pSrcIP;
++	PUCHAR pSrcMac, pSrcIP, pPktHdr;
+ 	BOOLEAN needUpdate;
+ 	UCHAR nextProtocol;
+-	UINT32 offset;
++	UINT32 offset, layerOff, pktLen;
+ 	HEADER_802_3 *pEthHdr;
+ 	RT_IPV6_HDR *pIPv6Hdr;
+ 	PNDIS_PACKET newSkb = NULL;
+ 
++	pPktHdr = GET_OS_PKT_DATAPTR(pSkb);
++	if (!pPktHdr || pLayerHdr < pPktHdr)
++		return NULL;
++	layerOff = (UINT32)(pLayerHdr - pPktHdr);
++	if (skb_is_nonlinear(RTPKT_TO_OSPKT(pSkb))) {
++		if (skb_linearize(RTPKT_TO_OSPKT(pSkb)) != 0)
++			return NULL;
++		pPktHdr = GET_OS_PKT_DATAPTR(pSkb);
++		pLayerHdr = pPktHdr + layerOff;
++	}
++	pktLen = GET_OS_PKT_LEN(pSkb);
++	if (pktLen < layerOff + IPV6_HDR_LEN)
++		return NULL;
++
+ 	pIPv6Hdr = (RT_IPV6_HDR *)pLayerHdr;
+-	pEthHdr = (HEADER_802_3 *)(GET_OS_PKT_DATAPTR(pSkb));
++	pEthHdr = (HEADER_802_3 *)pPktHdr;
+ 	pSrcMac = (UCHAR *)&pEthHdr->SAAddr2;
+ 	pSrcIP = (UCHAR *)&pIPv6Hdr->srcAddr;
+ 	needUpdate = needUpdateIPv6MacTB(pSrcMac, (RT_IPV6_ADDR *)(&pIPv6Hdr->srcAddr));
+@@ -602,7 +647,12 @@
+ 		   nextProtocol != IPV6_NEXT_HEADER_UDP &&
+ 		   nextProtocol != IPV6_NEXT_HEADER_TCP &&
+ 		   nextProtocol != IPV6_NEXT_HEADER_NONE) {
+-		if (IPv6ExtHdrHandle((RT_IPV6_EXT_HDR *)(pLayerHdr + offset), &nextProtocol, &offset) == FALSE) {
++		UINT32 prevOffset = offset;
++
++		if (offset + 2 > pktLen - layerOff)
++			break;
++		if (IPv6ExtHdrHandle((RT_IPV6_EXT_HDR *)(pLayerHdr + offset), &nextProtocol, &offset) == FALSE ||
++		    offset <= prevOffset || offset > pktLen - layerOff) {
+ 			MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_MAT, DBG_LVL_INFO, "IPv6ExtHdrHandle failed!\n");
+ 			break;
+ 		}
+--- a/mt_wifi/embedded/common/cmm_mat_pppoe.c
++++ b/mt_wifi/embedded/common/cmm_mat_pppoe.c
+@@ -744,7 +744,21 @@
+ 	PUidMacMappingEntry pEntry = NULL;
+ 	PUCHAR pPktHdr;
+ 	PNDIS_PACKET pModSkb = NULL;
++	UINT32 layerOff, pktLen;
++
+ 	pPktHdr = GET_OS_PKT_DATAPTR(pSkb);
++	if (!pPktHdr || pLayerHdr < pPktHdr)
++		return NULL;
++	layerOff = (UINT32)(pLayerHdr - pPktHdr);
++	if (skb_is_nonlinear(RTPKT_TO_OSPKT(pSkb))) {
++		if (skb_linearize(RTPKT_TO_OSPKT(pSkb)) != 0)
++			return NULL;
++		pPktHdr = GET_OS_PKT_DATAPTR(pSkb);
++		pLayerHdr = pPktHdr + layerOff;
++	}
++	pktLen = GET_OS_PKT_LEN(pSkb);
++	if (pktLen < layerOff + 6)
++		return NULL;
+ 	pDstMac = pPktHdr;
+ 	pSrcMac = (pPktHdr + 6);
+ 	pData = pLayerHdr;
+@@ -800,15 +814,19 @@
+ 	pData += 2;
+ 	/* Get the payload length, and  shift the payload length field(length = 2) to next field. */
+ 	payloadLen = OS_NTOHS(get_unaligned((PUINT16)(pData)));
++	if (payloadLen > pktLen - (layerOff + 6))
++		return NULL;
+ 	pPayloadLen = pData;
+-	offset = pPayloadLen - (PUCHAR)(GET_OS_PKT_DATAPTR(pSkb));
++	offset = (UINT16)(pPayloadLen - pPktHdr);
+ 	pData += 2;
+ 	/* First parsing the PPPoE paylod to find out the required tag(e.g., x0103 or 0x0104) */
+ 	leftLen = payloadLen;
+ 
+-	while (leftLen) {
++	while (leftLen >= 4) {
+ 		tagID = OS_NTOHS(get_unaligned((PUINT16)(pData)));
+ 		tagLen = OS_NTOHS(get_unaligned((PUINT16)(pData + 2)));
++		if ((UINT32)tagLen + 4 > leftLen)
++			break;
+ 
+ 		if (tagID == findTag && tagLen > 0) {
+ 			/* Move the pointer to the tag value field. 4 = 2(TAG ID) + 2(TAG_LEN) */
+@@ -827,7 +845,8 @@
+ 	if (pEntry && (pTagContent == NULL)) {
+ 		PUCHAR tailHead;
+ 
+-		if ((skb_tailroom(RTPKT_TO_OSPKT(pSkb)) < (PPPOE_DIS_UID_LEN + 4)) || (OS_PKT_CLONED(pSkb))) {
++		if ((skb_tailroom(RTPKT_TO_OSPKT(pSkb)) < (PPPOE_DIS_UID_LEN + 4)) ||
++		    (OS_PKT_CLONED(pSkb)) || skb_is_nonlinear(RTPKT_TO_OSPKT(pSkb))) {
+ 			pModSkb = skb_copy_expand(pSkb, skb_headroom(pSkb), (skb_tailroom(pSkb) + PPPOE_DIS_UID_LEN + 4), GFP_ATOMIC);
+ 		} else
+ 			pModSkb = (PNDIS_PACKET)RTPKT_TO_OSPKT(pSkb);
+--- a/mt_wifi/embedded/sta/sta.c
++++ b/mt_wifi/embedded/sta/sta.c
+@@ -1610,6 +1610,7 @@
+ 					if (apCliPkt) {
+ 						pPacket = apCliPkt;
+ 						pTxBlk->pSrcBufHeader = RTMP_GET_PKT_SRC_VA(pPacket);
++						pTxBlk->pSrcBufData = pTxBlk->pSrcBufHeader;
+ 						pTxBlk->SrcBufLen = RTMP_GET_PKT_LEN(pPacket);
+ 						pTxBlk->pPacket = apCliPkt;
+ 					} else {
+@@ -1624,6 +1625,7 @@
+ 							RELEASE_NDIS_PACKET(pAd, pPacket, NDIS_STATUS_SUCCESS);
+ 							pPacket = apCliPkt;
+ 							pTxBlk->pSrcBufHeader = RTMP_GET_PKT_SRC_VA(pPacket);
++							pTxBlk->pSrcBufData = pTxBlk->pSrcBufHeader;
+ 							pTxBlk->SrcBufLen = RTMP_GET_PKT_LEN(pPacket);
+ 							pTxBlk->pPacket = apCliPkt;
+ 						}
+@@ -1635,9 +1637,16 @@
+ 						if (pMacAddr) {
+ #ifdef APCLI_AS_WDS_STA_SUPPORT
+ 						if (pAd->StaCfg[pMacEntry->func_tb_idx].wdev.wds_enable == 0)
+-
+ #endif /* APCLI_AS_WDS_STA_SUPPORT */
++						{
++							if (skb_ensure_writable(RTPKT_TO_OSPKT(pPacket), LENGTH_802_3) != 0)
++								return FALSE;
++							pSrcBufVA = GET_OS_PKT_DATAPTR(pPacket);
++							pTxBlk->pSrcBufHeader = pSrcBufVA;
++							pTxBlk->pSrcBufData = pTxBlk->pSrcBufHeader;
++							pTxBlk->SrcBufLen = GET_OS_PKT_LEN(pPacket);
+ 							NdisMoveMemory(pSrcBufVA + 6, pMacAddr, MAC_ADDR_LEN);
++						}
+ 					}
+ 					}
+ 
+@@ -1790,6 +1799,7 @@
+ 		if (convertPkt) {
+ 			pPacket = convertPkt;
+ 			pTxBlk->pSrcBufHeader = RTMP_GET_PKT_SRC_VA(pPacket);
++			pTxBlk->pSrcBufData = pTxBlk->pSrcBufHeader;
+ 			pTxBlk->SrcBufLen = RTMP_GET_PKT_LEN(pPacket);
+ 			pTxBlk->pPacket = convertPkt;
+ 		} else {
+@@ -1804,6 +1814,7 @@
+ 				RELEASE_NDIS_PACKET(pAd, pPacket, NDIS_STATUS_SUCCESS);
+ 				pPacket = convertPkt;
+ 				pTxBlk->pSrcBufHeader = RTMP_GET_PKT_SRC_VA(pPacket);
++				pTxBlk->pSrcBufData = pTxBlk->pSrcBufHeader;
+ 				pTxBlk->SrcBufLen = RTMP_GET_PKT_LEN(pPacket);
+ 				pTxBlk->pPacket = convertPkt;
+ 			}
+@@ -1813,7 +1824,12 @@
+ 			if ((pMacAddr != NULL)
+ 			   ) {
+ 				if (pMacAddr) {
++					if (skb_ensure_writable(RTPKT_TO_OSPKT(pPacket), LENGTH_802_3) != 0)
++						return FALSE;
+ 					pSrcBufVA = GET_OS_PKT_DATAPTR(pPacket);
++					pTxBlk->pSrcBufHeader = pSrcBufVA;
++					pTxBlk->pSrcBufData = pTxBlk->pSrcBufHeader;
++					pTxBlk->SrcBufLen = GET_OS_PKT_LEN(pPacket);
+ 					NdisMoveMemory(pSrcBufVA + 6, pMacAddr, MAC_ADDR_LEN);
+ 				}
+ 			}
+--- a/mt_wifi/embedded/common/cmm_data.c
++++ b/mt_wifi/embedded/common/cmm_data.c
+@@ -357,6 +357,7 @@
+ 		UINT16 tci = (wdev->VLAN_Priority<<(CFI_LEN + VID_LEN)) | wdev->VLAN_VID; /*CFI = 0*/
+ 
+ 		pkt = RtmpOsVLANInsertTag(pkt, tci);
++		*pPkt = pkt;
+ 		if (pkt == NULL) {
+ 			MTWF_DBG(pAd, DBG_CAT_TX, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
+ 				"%s():vlan insert tag fail!!\n", __func__);
+@@ -1558,7 +1559,8 @@
+ 	if (pAd->CommonCfg.bEnableVlan && IS_ASIC_CAP(pAd, fASIC_CAP_MCU_OFFLOAD)) {
+ 		allowed = ap_fp_tx_pkt_vlan_tag_handle(pAd, wdev, &pkt);
+ 		if (!allowed) {
+-			RELEASE_NDIS_PACKET(pAd, pkt, NDIS_STATUS_FAILURE);
++			if (pkt)
++				RELEASE_NDIS_PACKET(pAd, pkt, NDIS_STATUS_FAILURE);
+ 			ret = NDIS_STATUS_FAILURE;
+ 			return ret;
+ 		}

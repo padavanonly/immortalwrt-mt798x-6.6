@@ -1,0 +1,92 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 23:59:00 +0800
+Subject: [PATCH] net: ethernet: mtk_eth_soc: xfrm: add decrypt CDRT secpath handle and retire FWD bypass
+
+Port MTK-ACT-074 (b1a72ada35d / mirror bd10d128d31) to Linux 6.6:
+- mtk_eth_soc.c / .h: export mtk_crypto_set_dec_secpath and invoke via
+  READ_ONCE() in mtk_poll_rx() on NETSYSv3+ RX descriptors with non-zero
+  RX_DMA_GET_CDRT(trxd.rxd7), so EIP197-decrypted packets carry a
+  secpath marked CRYPTO_DONE into __xfrm_policy_check().
+- include/net/xfrm.h & net/xfrm/xfrm_policy.c: retire the unsafe
+  99993-080 XFRM_POLICY_FWD-only mtk_xfrm_pkt_is_hw_decrypted bypass while
+  preserving upstream Linux 6.6 XFRM_DEV_OFFLOAD_PACKET check.
+
+---
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -430,6 +430,8 @@
+ 
+ struct net_device *(*mtk_get_tnl_dev)(u8 tops_crsn) = NULL;
+ EXPORT_SYMBOL(mtk_get_tnl_dev);
++void (*mtk_crypto_set_dec_secpath)(struct sk_buff *skb, u16 cdrt) = NULL;
++EXPORT_SYMBOL(mtk_crypto_set_dec_secpath);
+ 
+ void mtk_w32(struct mtk_eth *eth, u32 val, unsigned reg)
+ {
+@@ -3024,6 +3026,15 @@
+ 			skb_put(skb, pktlen);
+ 		}
+ 
++		if (mtk_is_netsys_v3_or_greater(eth)) {
++			void (*set_dec_secpath)(struct sk_buff *skb, u16 cdrt) =
++				READ_ONCE(mtk_crypto_set_dec_secpath);
++			u16 cdrt = RX_DMA_GET_CDRT(trxd.rxd7);
++
++			if (set_dec_secpath && cdrt)
++				set_dec_secpath(skb, cdrt);
++		}
++
+ 		skb->dev = netdev;
+ 		bytes += skb->len;
+ 		
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -2074,6 +2074,7 @@
+ 
+ /* tunnel offload related */
+ extern struct net_device *(*mtk_get_tnl_dev)(u8 tops_crsn);
++extern void (*mtk_crypto_set_dec_secpath)(struct sk_buff *skb, u16 cdrt);
+ 
+ /* read the hardware status register */
+ void mtk_stats_update_mac(struct mtk_mac *mac);
+--- a/include/net/xfrm.h
++++ b/include/net/xfrm.h
+@@ -1146,7 +1146,6 @@
+ #ifdef CONFIG_XFRM
+ int __xfrm_policy_check(struct sock *, int dir, struct sk_buff *skb,
+ 			unsigned short family);
+-extern bool (*mtk_xfrm_pkt_is_hw_decrypted)(struct sk_buff *skb);
+ 
+ static inline bool __xfrm_check_nopolicy(struct net *net, struct sk_buff *skb,
+ 					 int dir)
+--- a/net/xfrm/xfrm_policy.c
++++ b/net/xfrm/xfrm_policy.c
+@@ -3624,9 +3624,6 @@
+ 	return 0;
+ }
+ 
+-bool (*mtk_xfrm_pkt_is_hw_decrypted)(struct sk_buff *skb) = NULL;
+-EXPORT_SYMBOL(mtk_xfrm_pkt_is_hw_decrypted);
+-
+ int __xfrm_policy_check(struct sock *sk, int dir, struct sk_buff *skb,
+ 			unsigned short family)
+ {
+@@ -3777,18 +3774,6 @@
+ 			 */
+ 			goto out;
+ 
+-		if (dir == XFRM_POLICY_FWD && sp == &dummy) {
+-			bool (*pkt_is_hw_dec)(struct sk_buff *skb);
+-
+-			rcu_read_lock();
+-			pkt_is_hw_dec = READ_ONCE(mtk_xfrm_pkt_is_hw_decrypted);
+-			if (pkt_is_hw_dec && pkt_is_hw_dec(skb)) {
+-				rcu_read_unlock();
+-				goto out;
+-			}
+-			rcu_read_unlock();
+-		}
+-
+ 		/* For each tunnel xfrm, find the first matching tmpl.
+ 		 * For each tmpl before that, find corresponding xfrm.
+ 		 * Order is _important_. Later we will implement

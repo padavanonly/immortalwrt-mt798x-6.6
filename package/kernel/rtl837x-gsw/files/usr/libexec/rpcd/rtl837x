@@ -1,0 +1,1233 @@
+#!/bin/sh
+
+RTL837X_FUNCTIONS_SH="${RTL837X_FUNCTIONS_SH:-/lib/functions.sh}"
+RTL837X_JSHN_SH="${RTL837X_JSHN_SH:-/usr/share/libubox/jshn.sh}"
+RTL837X_CONFIG_FILE="${RTL837X_CONFIG_FILE:-/etc/config/rtl837x}"
+
+[ -f "$RTL837X_FUNCTIONS_SH" ] && . "$RTL837X_FUNCTIONS_SH"
+[ -f "$RTL837X_JSHN_SH" ] && . "$RTL837X_JSHN_SH"
+
+_to_uint() {
+	case "$1" in
+		''|*[!0-9]*) printf '%s\n' "$2" ;;
+		*) printf '%s\n' "$1" ;;
+	esac
+}
+
+_is_uint() {
+	case "$1" in
+		''|*[!0-9]*) return 1 ;;
+		*) return 0 ;;
+	esac
+}
+
+_is_sint() {
+	case "$1" in
+		-[0-9]*)
+			_is_uint "${1#-}"
+			return $?
+			;;
+		*)
+			_is_uint "$1"
+			return $?
+			;;
+	esac
+}
+
+_format_temp_mc() {
+	awk -v mc="$1" 'BEGIN {
+		if (mc ~ /^-?[0-9]+$/) {
+			printf "%.1f°C", mc / 1000
+		}
+	}'
+}
+
+_emit_error() {
+	json_init
+	json_add_string "error" "$1"
+	json_dump
+	json_cleanup
+}
+
+_emit_sfp_error() {
+	json_init
+	json_add_boolean "present" 0
+	json_add_boolean "readable" 0
+	json_add_boolean "ddm_supported" 0
+	json_add_string "error" "$1"
+	json_dump
+	json_cleanup
+}
+
+_emit_ok_error() {
+	json_init
+	json_add_boolean "ok" 0
+	json_add_string "error" "$1"
+	json_dump
+	json_cleanup
+}
+
+_get_num_ports() {
+	local help_info="$1"
+	local n
+	n=$(printf '%s\n' "$help_info" | grep -o 'ports: [0-9]*' | head -n 1 | awk '{print $2}')
+	n=$(_to_uint "$n" 6)
+	[ "$n" -lt 1 ] && n=6
+	printf '%s\n' "$n"
+}
+
+_is_sfp_port() {
+	local p="$1"
+	local num_ports="$2"
+	if { [ "$num_ports" -eq 6 ] && [ "$p" -eq 5 ]; } || { [ "$num_ports" -eq 9 ] && [ "$p" -eq 8 ]; }; then
+		return 0
+	fi
+	return 1
+}
+
+_get_port_name() {
+	local p="$1"
+	local num_ports="$2"
+	local cpu_port="$3"
+	local port_name uci_name=""
+
+	if [ "$p" -eq "$cpu_port" ]; then
+		port_name="CPU"
+	elif _is_sfp_port "$p" "$num_ports"; then
+		port_name="SFP+"
+	else
+		port_name="LAN$p"
+	fi
+
+	if [ -f "$RTL837X_CONFIG_FILE" ] && type config_get >/dev/null 2>&1; then
+		config_get uci_name "port$p" name ""
+		[ -n "$uci_name" ] && port_name="$uci_name"
+	fi
+
+	printf '%s\n' "$port_name"
+}
+
+_parse_port_arg() {
+	local input="$1"
+	local port_type port_val="" force_type force_val=""
+
+	PARSED_PORT=""
+	PARSED_FORCE=0
+	case "$input" in
+		*[![:space:]]*) ;;
+		*) return 0 ;;
+	esac
+
+	if ! type json_load >/dev/null 2>&1 || ! command -v jshn >/dev/null 2>&1; then
+		return 1
+	fi
+
+	if ! jshn -r "$input" >/dev/null 2>&1; then
+		return 1
+	fi
+
+	json_init
+	json_load "$input"
+
+	if json_get_type port_type "port"; then
+		case "$port_type" in
+			null)
+				port_val=""
+			;;
+			int)
+				json_get_var port_val "port"
+				if ! _is_uint "$port_val"; then
+					json_cleanup
+					return 1
+				fi
+			;;
+			*)
+				json_cleanup
+				return 1
+			;;
+		esac
+	fi
+
+	if json_get_type force_type "force"; then
+		case "$force_type" in
+			null)
+				PARSED_FORCE=0
+			;;
+			boolean)
+				json_get_var force_val "force"
+				if [ "$force_val" = "1" ] || [ "$force_val" = "true" ]; then
+					PARSED_FORCE=1
+				else
+					PARSED_FORCE=0
+				fi
+			;;
+			int)
+				json_get_var force_val "force"
+				case "$force_val" in
+					0|1) PARSED_FORCE="$force_val" ;;
+					*)
+						json_cleanup
+						return 1
+					;;
+				esac
+			;;
+			*)
+				json_cleanup
+				return 1
+			;;
+		esac
+	fi
+
+	json_cleanup
+	PARSED_PORT="$port_val"
+	return 0
+}
+
+find_rtl837x_switch() {
+	local dev
+	for dev in $(swconfig list 2>/dev/null | awk -F'[: -]+' '{print $2}'); do
+		if [ -n "$dev" ] && swconfig dev "$dev" help 2>&1 | grep -qi "RTL837"; then
+			printf '%s\n' "$dev"
+			return 0
+		fi
+	done
+	for dev in switch0 RTL8372n switch1; do
+		if swconfig dev "$dev" help 2>&1 | grep -qi "RTL837"; then
+			printf '%s\n' "$dev"
+			return 0
+		fi
+	done
+	return 1
+}
+
+_extract_kv_field() {
+	local text="$1"
+	local key="$2"
+	printf '%s\n' "$text" | awk -v k="$key" '
+		{
+			idx = index($0, k "=");
+			if (idx == 1) {
+				print substr($0, length(k) + 2);
+				exit;
+			}
+		}
+	'
+}
+
+_extract_colon_field() {
+	local text="$1"
+	local prefix="$2"
+	printf '%s\n' "$text" | awk -v p="$prefix" '
+		index($0, p) == 1 {
+			v = substr($0, length(p) + 1);
+			sub(/^[ \t]+/, "", v);
+			print v;
+			exit;
+		}
+	'
+}
+
+_add_sfp_json_fields() {
+	local sw="$1"
+	local req_port="$2"
+	local sfp_out sfp_clean err_line
+	local vendor oui part serial rev date_code connector media transceiver bitrate wavelength reach
+	local sds1_mode_str auto_iface_str
+	local ddm calibration temp volt bias tx_pwr rx_pwr status alarms
+
+	if [ -n "$req_port" ]; then
+		sfp_out=$(swconfig dev "$sw" port "$req_port" get sfp_info 2>/dev/null)
+	else
+		sfp_out=$(swconfig dev "$sw" get sfp_info 2>/dev/null)
+	fi
+
+	if [ -z "$sfp_out" ] || printf '%s\n' "$sfp_out" | grep -qi "Not present"; then
+		json_add_boolean "present" 0
+		json_add_boolean "readable" 0
+		json_add_boolean "ddm_supported" 0
+		json_add_string "message" "Module not present"
+		return 0
+	fi
+
+	sfp_clean=$(printf '%s\n' "$sfp_out" | tr -d '\r')
+	sds1_mode_str=$(_extract_colon_field "$sfp_clean" "SerDes1 Mode:")
+	auto_iface_str=$(_extract_colon_field "$sfp_clean" "Auto Interface:")
+
+	if printf '%s\n' "$sfp_clean" | grep -qi "Failed to read A0h"; then
+		err_line=$(printf '%s\n' "$sfp_clean" | head -n 1)
+		json_add_boolean "present" 1
+		json_add_boolean "readable" 0
+		json_add_boolean "ddm_supported" 0
+		json_add_string "error" "$err_line"
+		[ -n "$sds1_mode_str" ] && json_add_string "serdes1_mode" "$sds1_mode_str"
+		[ -n "$auto_iface_str" ] && json_add_string "auto_interface" "$auto_iface_str"
+		return 0
+	fi
+
+	vendor=$(_extract_colon_field "$sfp_clean" "Vendor:")
+	oui=$(_extract_colon_field "$sfp_clean" "OUI:")
+	part=$(_extract_colon_field "$sfp_clean" "Part:")
+	serial=$(_extract_colon_field "$sfp_clean" "Serial:")
+	rev=$(_extract_colon_field "$sfp_clean" "Rev:")
+	date_code=$(_extract_colon_field "$sfp_clean" "Date:")
+	connector=$(_extract_colon_field "$sfp_clean" "Connector:")
+	media=$(_extract_colon_field "$sfp_clean" "Media:")
+	transceiver=$(_extract_colon_field "$sfp_clean" "Transceiver:")
+	bitrate=$(_extract_colon_field "$sfp_clean" "Bitrate:")
+	wavelength=$(_extract_colon_field "$sfp_clean" "Wavelength:")
+	reach=$(_extract_colon_field "$sfp_clean" "Reach:")
+
+	ddm=0
+	calibration=""
+	temp=""
+	volt=""
+	bias=""
+	tx_pwr=""
+	rx_pwr=""
+	status=""
+	alarms=""
+	if printf '%s\n' "$sfp_clean" | grep -qi "DDM: Supported"; then
+		ddm=1
+		calibration=$(_extract_colon_field "$sfp_clean" "Calibration:")
+		temp=$(_extract_colon_field "$sfp_clean" "Temperature:")
+		volt=$(_extract_colon_field "$sfp_clean" "Voltage:")
+		bias=$(_extract_colon_field "$sfp_clean" "TX Bias:")
+		tx_pwr=$(_extract_colon_field "$sfp_clean" "TX Power:")
+		rx_pwr=$(_extract_colon_field "$sfp_clean" "RX Power:")
+		status=$(_extract_colon_field "$sfp_clean" "Status:")
+		alarms=$(_extract_colon_field "$sfp_clean" "Alarms:")
+	fi
+
+	json_add_boolean "present" 1
+	json_add_boolean "readable" 1
+	json_add_string "vendor" "$vendor"
+	[ -n "$oui" ] && json_add_string "oui" "$oui"
+	json_add_string "part" "$part"
+	json_add_string "serial" "$serial"
+	json_add_string "rev" "$rev"
+	json_add_string "date" "$date_code"
+	json_add_string "connector" "$connector"
+	[ -n "$media" ] && json_add_string "media" "$media"
+	json_add_string "transceiver" "$transceiver"
+	json_add_string "bitrate" "$bitrate"
+	json_add_string "wavelength" "$wavelength"
+	json_add_string "reach" "$reach"
+	[ -n "$sds1_mode_str" ] && json_add_string "serdes1_mode" "$sds1_mode_str"
+	[ -n "$auto_iface_str" ] && json_add_string "auto_interface" "$auto_iface_str"
+	json_add_boolean "ddm_supported" "$ddm"
+	json_add_string "calibration" "$calibration"
+	json_add_string "temperature" "$temp"
+	json_add_string "voltage" "$volt"
+	json_add_string "tx_bias" "$bias"
+	json_add_string "tx_power" "$tx_pwr"
+	json_add_string "rx_power" "$rx_pwr"
+	json_add_string "status" "$status"
+	json_add_string "alarms" "$alarms"
+}
+
+do_get_sfp_info() {
+	local sw="$1"
+	local req_port="$2"
+	local help_info num_ports
+
+	if [ -n "$req_port" ] && ! _is_uint "$req_port"; then
+		_emit_sfp_error "Invalid port"
+		return 0
+	fi
+
+	if [ -z "$sw" ]; then
+		_emit_sfp_error "RTL837x switch device not found"
+		return 0
+	fi
+
+	if [ -n "$req_port" ]; then
+		help_info=$(swconfig dev "$sw" help 2>&1)
+		num_ports=$(_get_num_ports "$help_info")
+		if [ "$req_port" -lt 0 ] || [ "$req_port" -ge "$num_ports" ]; then
+			_emit_sfp_error "Invalid port"
+			return 0
+		fi
+	fi
+
+	json_init
+	_add_sfp_json_fields "$sw" "$req_port"
+	json_dump
+	json_cleanup
+}
+
+do_get_status() {
+	local sw="$1"
+	if [ -z "$sw" ]; then
+		_emit_error "RTL837x switch device not found"
+		return 0
+	fi
+
+	local help_info chip_name num_ports cpu_port status_all_out tab
+	help_info=$(swconfig dev "$sw" help 2>&1)
+
+	chip_name=$(printf '%s\n' "$help_info" | grep -o 'RTL837[0-9a-zA-Z]*' | head -n 1)
+	[ -z "$chip_name" ] && chip_name="RTL8372"
+
+	num_ports=$(_get_num_ports "$help_info")
+
+	cpu_port=$(printf '%s\n' "$help_info" | grep -o 'cpu @ [0-9]*' | head -n 1 | awk '{print $3}')
+	cpu_port=$(_to_uint "$cpu_port" 0)
+
+	local igmp_snooping=0 mld_snooping=0 igmp_fast_leave=0 igmp_router_ports=""
+	local igmp_bypass_local=1 igmp_unknown_v4_action="flood" igmp_dyn_router_ports="all"
+	local igmp_report_fwd="router" igmp_v3_action="flood" mld_v2_action="flood"
+	local trunk0_ports="" trunk1_ports="" trunk_hash_mode=0 serdes_mode=""
+	local l2_aging=300 dos_protect=0
+	local mirror_enable=0 mirror_dest=1 mirror_rx_ports="" mirror_tx_ports="" mirror_iso=0
+	local rldp_enable=0 rldp_status="enabled=0 looped=none" led_mode=0 vlan_summary="none"
+	local chip_temp_mc=""
+	local sds1_cfg_mode="" sds1_active_mode="" sds1_auto_mode="" sds1_auto_iface="" sds1_nway="" sds1_nway_active=""
+
+	if [ -f "$RTL837X_CONFIG_FILE" ] && type config_load >/dev/null 2>&1; then
+		config_load rtl837x
+	fi
+
+	tab=$(printf '\t')
+	status_all_out=$(swconfig dev "$sw" get status_all 2>/dev/null | tr -d '\r')
+	if printf '%s\n' "$status_all_out" | grep -q "^P${tab}"; then
+		local rec_t g_key g_val
+		while IFS='|' read -r rec_t g_key g_val; do
+			case "$g_key" in
+				igmp_snooping) igmp_snooping=$(_to_uint "$g_val" 0) ;;
+				mld_snooping) mld_snooping=$(_to_uint "$g_val" 0) ;;
+				igmp_fast_leave) igmp_fast_leave=$(_to_uint "$g_val" 0) ;;
+				igmp_bypass_local) igmp_bypass_local=$(_to_uint "$g_val" 1) ;;
+				igmp_unknown_v4_action) igmp_unknown_v4_action="${g_val:-flood}" ;;
+				igmp_dyn_router_ports) igmp_dyn_router_ports="${g_val:-all}" ;;
+				igmp_report_fwd) igmp_report_fwd="${g_val:-router}" ;;
+				igmp_v3_action) igmp_v3_action="${g_val:-flood}" ;;
+				mld_v2_action) mld_v2_action="${g_val:-flood}" ;;
+				igmp_router_ports) igmp_router_ports="$g_val" ;;
+				trunk0_ports) trunk0_ports="$g_val" ;;
+				trunk1_ports) trunk1_ports="$g_val" ;;
+				trunk_hash_mode) trunk_hash_mode=$(_to_uint "$g_val" 0) ;;
+				serdes_mode) serdes_mode="$g_val" ;;
+				l2_aging) l2_aging=$(_to_uint "$g_val" 300) ;;
+				dos_protect) dos_protect=$(_to_uint "$g_val" 0) ;;
+				mirror_enable) mirror_enable=$(_to_uint "$g_val" 0) ;;
+				mirror_dest) mirror_dest=$(_to_uint "$g_val" 1) ;;
+				mirror_rx_ports) mirror_rx_ports="$g_val" ;;
+				mirror_tx_ports) mirror_tx_ports="$g_val" ;;
+				mirror_iso) mirror_iso=$(_to_uint "$g_val" 0) ;;
+				rldp_enable) rldp_enable=$(_to_uint "$g_val" 0) ;;
+				rldp_status) rldp_status="${g_val:-enabled=0 looped=none}" ;;
+				led_mode) led_mode=$(_to_uint "$g_val" 0) ;;
+				vlan_summary) vlan_summary="${g_val:-none}" ;;
+				chip_temp_mc) _is_sint "$g_val" && chip_temp_mc="$g_val" ;;
+				sds1_cfg_mode) sds1_cfg_mode="$g_val" ;;
+				sds1_active_mode) sds1_active_mode="$g_val" ;;
+				sds1_auto_mode) sds1_auto_mode="$g_val" ;;
+				sds1_auto_iface) sds1_auto_iface="$g_val" ;;
+				sds1_nway) sds1_nway="$g_val" ;;
+				sds1_nway_active) _is_sint "$g_val" && sds1_nway_active="$g_val" ;;
+			esac
+		done <<EOF
+$(printf '%s\n' "$status_all_out" | awk -F'\t' '$1 == "G" { gsub(/\|/, " ", $3); print "G|" $2 "|" $3 }')
+EOF
+	else
+		local sfp_fallback_port=5
+		[ "$num_ports" -eq 9 ] && sfp_fallback_port=8
+		igmp_snooping=$(_to_uint "$(swconfig dev "$sw" get igmp_snooping 2>/dev/null | tr -d '\r\n')" 0)
+		mld_snooping=$(_to_uint "$(swconfig dev "$sw" get mld_snooping 2>/dev/null | tr -d '\r\n')" 0)
+		igmp_fast_leave=$(_to_uint "$(swconfig dev "$sw" get igmp_fast_leave 2>/dev/null | tr -d '\r\n')" 0)
+		igmp_bypass_local=$(_to_uint "$(swconfig dev "$sw" get igmp_bypass_local 2>/dev/null | tr -d '\r\n')" 1)
+		igmp_unknown_v4_action=$(swconfig dev "$sw" get igmp_unknown_v4_action 2>/dev/null | tr -d '\r\n')
+		[ -n "$igmp_unknown_v4_action" ] || igmp_unknown_v4_action="flood"
+		igmp_dyn_router_ports=$(swconfig dev "$sw" get igmp_dyn_router_ports 2>/dev/null | tr -d '\r\n')
+		[ -n "$igmp_dyn_router_ports" ] || igmp_dyn_router_ports="all"
+		igmp_report_fwd=$(swconfig dev "$sw" get igmp_report_fwd 2>/dev/null | tr -d '\r\n')
+		[ -n "$igmp_report_fwd" ] || igmp_report_fwd="router"
+		igmp_v3_action=$(swconfig dev "$sw" get igmp_v3_action 2>/dev/null | tr -d '\r\n')
+		[ -n "$igmp_v3_action" ] || igmp_v3_action="flood"
+		mld_v2_action=$(swconfig dev "$sw" get mld_v2_action 2>/dev/null | tr -d '\r\n')
+		[ -n "$mld_v2_action" ] || mld_v2_action="flood"
+		igmp_router_ports=$(swconfig dev "$sw" get igmp_router_ports 2>/dev/null | tr -d '\r\n')
+		trunk0_ports=$(swconfig dev "$sw" get trunk0_ports 2>/dev/null | tr -d '\r\n')
+		trunk1_ports=$(swconfig dev "$sw" get trunk1_ports 2>/dev/null | tr -d '\r\n')
+		trunk_hash_mode=$(_to_uint "$(swconfig dev "$sw" get trunk_hash_mode 2>/dev/null | tr -d '\r\n')" 0)
+		serdes_mode=$(swconfig dev "$sw" get serdes_mode_get 2>/dev/null | tr -d '\r\n')
+		l2_aging=$(_to_uint "$(swconfig dev "$sw" get l2_aging 2>/dev/null | tr -d '\r\n')" 300)
+		dos_protect=$(_to_uint "$(swconfig dev "$sw" get dos_protect 2>/dev/null | tr -d '\r\n')" 0)
+		mirror_enable=$(_to_uint "$(swconfig dev "$sw" get mirror_enable 2>/dev/null | tr -d '\r\n')" 0)
+		mirror_dest=$(_to_uint "$(swconfig dev "$sw" get mirror_dest 2>/dev/null | tr -d '\r\n')" 1)
+		mirror_rx_ports=$(swconfig dev "$sw" get mirror_rx_ports 2>/dev/null | tr -d '\r\n')
+		mirror_tx_ports=$(swconfig dev "$sw" get mirror_tx_ports 2>/dev/null | tr -d '\r\n')
+		mirror_iso=$(_to_uint "$(swconfig dev "$sw" get mirror_iso 2>/dev/null | tr -d '\r\n')" 0)
+		rldp_enable=$(_to_uint "$(swconfig dev "$sw" get rldp_enable 2>/dev/null | tr -d '\r\n')" 0)
+		rldp_status=$(swconfig dev "$sw" get rldp_status 2>/dev/null | tr -d '\r\n')
+		[ -n "$rldp_status" ] || rldp_status="enabled=$rldp_enable looped=none"
+		led_mode=$(_to_uint "$(swconfig dev "$sw" get led_mode 2>/dev/null | tr -d '\r\n')" 0)
+		vlan_summary=$(swconfig dev "$sw" get vlan_summary 2>/dev/null | tr -d '\r\n')
+		[ -n "$vlan_summary" ] || vlan_summary="none"
+		sds1_cfg_mode=$(swconfig dev "$sw" port "$sfp_fallback_port" get sfp_mode 2>/dev/null | tr -d '\r\n')
+		sds1_nway=$(swconfig dev "$sw" port "$sfp_fallback_port" get sfp_nway 2>/dev/null | tr -d '\r\n')
+	fi
+
+	json_init
+	json_add_string "switch" "$sw"
+	json_add_string "chip" "$chip_name"
+	json_add_int "num_ports" "$num_ports"
+	json_add_int "cpu_port" "$cpu_port"
+	json_add_int "igmp_snooping" "$igmp_snooping"
+	json_add_int "mld_snooping" "$mld_snooping"
+	json_add_int "igmp_fast_leave" "$igmp_fast_leave"
+	json_add_int "igmp_bypass_local" "$igmp_bypass_local"
+	json_add_string "igmp_unknown_v4_action" "$igmp_unknown_v4_action"
+	json_add_string "igmp_dyn_router_ports" "$igmp_dyn_router_ports"
+	json_add_string "igmp_report_fwd" "$igmp_report_fwd"
+	json_add_string "igmp_v3_action" "$igmp_v3_action"
+	json_add_string "mld_v2_action" "$mld_v2_action"
+	json_add_string "igmp_router_ports" "$igmp_router_ports"
+	json_add_string "trunk0_ports" "$trunk0_ports"
+	json_add_string "trunk1_ports" "$trunk1_ports"
+	json_add_int "trunk_hash_mode" "$trunk_hash_mode"
+	json_add_string "serdes_mode" "$serdes_mode"
+	[ -n "$sds1_cfg_mode" ] && json_add_string "sds1_cfg_mode" "$sds1_cfg_mode"
+	[ -n "$sds1_active_mode" ] && json_add_string "sds1_active_mode" "$sds1_active_mode"
+	[ -n "$sds1_auto_mode" ] && json_add_string "sds1_auto_mode" "$sds1_auto_mode"
+	[ -n "$sds1_auto_iface" ] && json_add_string "sds1_auto_iface" "$sds1_auto_iface"
+	[ -n "$sds1_nway" ] && json_add_string "sds1_nway" "$sds1_nway"
+	[ -n "$sds1_nway_active" ] && _is_sint "$sds1_nway_active" && json_add_int "sds1_nway_active" "$sds1_nway_active"
+	json_add_int "l2_aging" "$l2_aging"
+	json_add_int "dos_protect" "$dos_protect"
+	json_add_int "mirror_enable" "$mirror_enable"
+	json_add_int "mirror_dest" "$mirror_dest"
+	json_add_string "mirror_rx_ports" "$mirror_rx_ports"
+	json_add_string "mirror_tx_ports" "$mirror_tx_ports"
+	json_add_int "mirror_iso" "$mirror_iso"
+	json_add_int "rldp_enable" "$rldp_enable"
+	json_add_string "rldp_status" "$rldp_status"
+	json_add_int "led_mode" "$led_mode"
+	json_add_string "vlan_summary" "$vlan_summary"
+	if _is_sint "$chip_temp_mc"; then
+		local chip_temp_str
+		chip_temp_str=$(_format_temp_mc "$chip_temp_mc")
+		json_add_int "chip_temp_mc" "$chip_temp_mc"
+		[ -n "$chip_temp_str" ] && json_add_string "chip_temp" "$chip_temp_str"
+	fi
+	json_add_array "ports"
+
+	if printf '%s\n' "$status_all_out" | grep -q "^P${tab}"; then
+		local p link_state speed duplex admin_enable speed_mode eee eee_active eee_adv eee_lp adv lp_adv
+		local flowcontrol stp_state igr_rate igr_fc egr_rate storm_bcast sb_rate sm_rate su_rate sum_rate
+		local isolation max_frame_size mac_limit rldp_loop learned_macs unkn_v4mc_action is_sfp port_name
+
+		while IFS='|' read -r p link_state speed duplex admin_enable speed_mode eee eee_active eee_adv eee_lp adv lp_adv flowcontrol stp_state igr_rate igr_fc egr_rate storm_bcast sb_rate sm_rate su_rate sum_rate isolation max_frame_size mac_limit rldp_loop learned_macs unkn_v4mc_action; do
+			_is_uint "$p" || continue
+			if _is_sfp_port "$p" "$num_ports"; then
+				is_sfp=1
+			else
+				is_sfp=0
+			fi
+			port_name=$(_get_port_name "$p" "$num_ports" "$cpu_port")
+
+			json_add_object ""
+			json_add_int "port" "$p"
+			json_add_string "name" "$port_name"
+			json_add_string "link" "${link_state:-down}"
+			json_add_string "speed" "$speed"
+			json_add_string "duplex" "$duplex"
+			json_add_int "admin_enable" "$(_to_uint "$admin_enable" 1)"
+			json_add_string "speed_mode" "${speed_mode:-auto}"
+			json_add_int "eee" "$(_to_uint "$eee" 0)"
+			json_add_int "eee_active" "$(_to_uint "$eee_active" 0)"
+			json_add_string "eee_adv" "$eee_adv"
+			json_add_string "eee_lp" "$eee_lp"
+			json_add_string "adv" "$adv"
+			json_add_string "lp_adv" "$lp_adv"
+			json_add_int "flowcontrol" "$(_to_uint "$flowcontrol" 0)"
+			json_add_int "stp_state" "$(_to_uint "$stp_state" 3)"
+			json_add_int "igr_rate" "$(_to_uint "$igr_rate" 0)"
+			json_add_int "igr_fc" "$(_to_uint "$igr_fc" 0)"
+			json_add_int "egr_rate" "$(_to_uint "$egr_rate" 0)"
+			json_add_int "storm_bcast" "$(_to_uint "$storm_bcast" 0)"
+			json_add_string "storm_bcast_rate" "${sb_rate:-off}"
+			json_add_string "storm_mcast_rate" "${sm_rate:-off}"
+			json_add_string "storm_ucast_rate" "${su_rate:-off}"
+			json_add_string "storm_umcast_rate" "${sum_rate:-off}"
+			json_add_int "isolation" "$(_to_uint "$isolation" 0)"
+			json_add_int "max_frame_size" "$(_to_uint "$max_frame_size" 1518)"
+			json_add_int "mac_limit" "$(_to_uint "$mac_limit" 0)"
+			json_add_int "rldp_loop" "$(_to_uint "$rldp_loop" 0)"
+			json_add_int "learned_macs" "$(_to_uint "$learned_macs" 0)"
+			json_add_string "unkn_v4mc_action" "${unkn_v4mc_action:-flood}"
+			json_add_boolean "is_sfp" "$is_sfp"
+
+			if [ "$is_sfp" -eq 1 ]; then
+				json_add_object "sfp"
+				_add_sfp_json_fields "$sw" "$p"
+				json_close_object
+			fi
+
+			json_close_object
+		done <<EOF
+$(printf '%s\n' "$status_all_out" | awk -F'\t' '$1 == "P" && NF >= 27 { out = ""; for (i = 2; i <= 29; i++) { v = (i <= NF ? $i : (i == 29 ? "flood" : "0")); gsub(/\|/, " ", v); out = (i == 2 ? v : out "|" v) } print out }')
+EOF
+	else
+		local p=0
+		while [ "$p" -lt "$num_ports" ]; do
+			local link_raw link_state speed duplex eee flowcontrol stp_state storm_bcast isolation max_frame_size mac_limit is_sfp port_name
+			local ext_out admin_enable speed_mode igr_rate igr_fc egr_rate unkn_v4mc_action
+			local sb_rate sm_rate su_rate sum_rate adv lp_adv eee_adv eee_lp eee_active
+
+			link_raw=$(swconfig dev "$sw" port "$p" get link 2>/dev/null)
+
+			if printf '%s\n' "$link_raw" | grep -qi "link:up"; then
+				link_state="up"
+			else
+				link_state="down"
+			fi
+
+			speed=$(printf '%s\n' "$link_raw" | grep -o 'speed:[^ ]*' | head -n 1 | cut -d: -f2)
+			duplex=$(printf '%s\n' "$link_raw" | grep -o '[a-z]*-duplex' | head -n 1 | cut -d- -f1)
+			[ -z "$duplex" ] && duplex=$(printf '%s\n' "$link_raw" | grep -o '/[a-z]*' | head -n 1 | tr -d '/')
+
+			eee=$(_to_uint "$(swconfig dev "$sw" port "$p" get eee 2>/dev/null | tr -d '\r\n')" 0)
+			flowcontrol=$(_to_uint "$(swconfig dev "$sw" port "$p" get flowcontrol 2>/dev/null | tr -d '\r\n')" 0)
+			stp_state=$(_to_uint "$(swconfig dev "$sw" port "$p" get stp_state 2>/dev/null | tr -d '\r\n')" 3)
+			storm_bcast=$(_to_uint "$(swconfig dev "$sw" port "$p" get storm_bcast 2>/dev/null | tr -d '\r\n')" 0)
+			isolation=$(_to_uint "$(swconfig dev "$sw" port "$p" get isolation 2>/dev/null | tr -d '\r\n')" 0)
+			max_frame_size=$(_to_uint "$(swconfig dev "$sw" port "$p" get max_frame_size 2>/dev/null | tr -d '\r\n')" 1518)
+			mac_limit=$(_to_uint "$(swconfig dev "$sw" port "$p" get mac_limit 2>/dev/null | tr -d '\r\n')" 0)
+
+			ext_out=$(swconfig dev "$sw" port "$p" get ext_status 2>/dev/null | tr -d '\r')
+			admin_enable=$(_to_uint "$(_extract_kv_field "$ext_out" "admin")" 1)
+			speed_mode=$(_extract_kv_field "$ext_out" "speed_mode")
+			igr_rate=$(_to_uint "$(_extract_kv_field "$ext_out" "igr_rate")" 0)
+			igr_fc=$(_to_uint "$(_extract_kv_field "$ext_out" "igr_fc")" 0)
+			egr_rate=$(_to_uint "$(_extract_kv_field "$ext_out" "egr_rate")" 0)
+			sb_rate=$(_extract_kv_field "$ext_out" "storm_bcast")
+			sm_rate=$(_extract_kv_field "$ext_out" "storm_mcast")
+			su_rate=$(_extract_kv_field "$ext_out" "storm_ucast")
+			sum_rate=$(_extract_kv_field "$ext_out" "storm_umcast")
+			adv=$(_extract_kv_field "$ext_out" "adv")
+			lp_adv=$(_extract_kv_field "$ext_out" "lp_adv")
+			eee_adv=$(_extract_kv_field "$ext_out" "eee_adv")
+			eee_lp=$(_extract_kv_field "$ext_out" "eee_lp")
+			eee_active=$(_to_uint "$(_extract_kv_field "$ext_out" "eee_active")" 0)
+			unkn_v4mc_action=$(_extract_kv_field "$ext_out" "unkn_v4mc_action")
+
+			if _is_sfp_port "$p" "$num_ports"; then
+				is_sfp=1
+			else
+				is_sfp=0
+			fi
+
+			port_name=$(_get_port_name "$p" "$num_ports" "$cpu_port")
+
+			json_add_object ""
+			json_add_int "port" "$p"
+			json_add_string "name" "$port_name"
+			json_add_string "link" "$link_state"
+			json_add_string "speed" "$speed"
+			json_add_string "duplex" "$duplex"
+			json_add_int "admin_enable" "$admin_enable"
+			json_add_string "speed_mode" "${speed_mode:-auto}"
+			json_add_int "eee" "$eee"
+			json_add_int "eee_active" "$eee_active"
+			json_add_string "eee_adv" "$eee_adv"
+			json_add_string "eee_lp" "$eee_lp"
+			json_add_string "adv" "$adv"
+			json_add_string "lp_adv" "$lp_adv"
+			json_add_int "flowcontrol" "$flowcontrol"
+			json_add_int "stp_state" "$stp_state"
+			json_add_int "igr_rate" "$igr_rate"
+			json_add_int "igr_fc" "$igr_fc"
+			json_add_int "egr_rate" "$egr_rate"
+			json_add_int "storm_bcast" "$storm_bcast"
+			json_add_string "storm_bcast_rate" "${sb_rate:-off}"
+			json_add_string "storm_mcast_rate" "${sm_rate:-off}"
+			json_add_string "storm_ucast_rate" "${su_rate:-off}"
+			json_add_string "storm_umcast_rate" "${sum_rate:-off}"
+			json_add_int "isolation" "$isolation"
+			json_add_int "max_frame_size" "$max_frame_size"
+			json_add_int "mac_limit" "$mac_limit"
+			json_add_int "rldp_loop" 0
+			json_add_int "learned_macs" 0
+			json_add_string "unkn_v4mc_action" "${unkn_v4mc_action:-flood}"
+			json_add_boolean "is_sfp" "$is_sfp"
+
+			if [ "$is_sfp" -eq 1 ]; then
+				json_add_object "sfp"
+				_add_sfp_json_fields "$sw" "$p"
+				json_close_object
+			fi
+
+			json_close_object
+			p=$((p + 1))
+		done
+	fi
+
+	json_close_array
+	json_dump
+	json_cleanup
+}
+
+_add_port_mib_fields() {
+	local sw="$1"
+	local p="$2"
+	local mib_out mib_pairs mib_key mib_val
+
+	mib_out=$(swconfig dev "$sw" port "$p" get mib 2>/dev/null | tr -d '\r')
+	mib_pairs=$(printf '%s\n' "$mib_out" | awk -F':' '
+		/:/ {
+			k=$1; v=$2;
+			gsub(/^[ \t]+|[ \t]+$/, "", k);
+			gsub(/^[ \t]+|[ \t]+$/, "", v);
+			if (k != "" && v ~ /^[0-9]+$/)
+				print k, v;
+		}
+	')
+
+	# Store counters as JSON strings because 64-bit byte counters (>2GB) overflow jshn 32-bit ints
+	while read -r mib_key mib_val; do
+		[ -n "$mib_key" ] && [ -n "$mib_val" ] || continue
+		json_add_string "$mib_key" "$mib_val"
+	done <<EOF
+$mib_pairs
+EOF
+}
+
+do_get_mibs() {
+	local sw="$1"
+	local req_port="$2"
+	local help_info num_ports cpu_port port_name
+
+	if [ -n "$req_port" ] && ! _is_uint "$req_port"; then
+		_emit_error "Invalid port"
+		return 0
+	fi
+
+	if [ -z "$sw" ]; then
+		_emit_error "RTL837x switch device not found"
+		return 0
+	fi
+
+	help_info=$(swconfig dev "$sw" help 2>&1)
+	num_ports=$(_get_num_ports "$help_info")
+	cpu_port=$(printf '%s\n' "$help_info" | grep -o 'cpu @ [0-9]*' | head -n 1 | awk '{print $3}')
+	cpu_port=$(_to_uint "$cpu_port" 0)
+
+	if [ -f "$RTL837X_CONFIG_FILE" ] && type config_load >/dev/null 2>&1; then
+		config_load rtl837x
+	fi
+
+	if [ -n "$req_port" ]; then
+		if [ "$req_port" -lt 0 ] || [ "$req_port" -ge "$num_ports" ]; then
+			_emit_error "Invalid port"
+			return 0
+		fi
+		port_name=$(_get_port_name "$req_port" "$num_ports" "$cpu_port")
+		json_init
+		json_add_string "switch" "$sw"
+		json_add_int "port" "$req_port"
+		json_add_string "name" "$port_name"
+		json_add_object "counters"
+		_add_port_mib_fields "$sw" "$req_port"
+		json_close_object
+		json_dump
+		json_cleanup
+	else
+		json_init
+		json_add_string "switch" "$sw"
+		json_add_int "num_ports" "$num_ports"
+		json_add_array "ports"
+		local p=0
+		while [ "$p" -lt "$num_ports" ]; do
+			port_name=$(_get_port_name "$p" "$num_ports" "$cpu_port")
+			json_add_object ""
+			json_add_int "port" "$p"
+			json_add_string "name" "$port_name"
+			json_add_object "counters"
+			_add_port_mib_fields "$sw" "$p"
+			json_close_object
+			json_close_object
+			p=$((p + 1))
+		done
+		json_close_array
+		json_dump
+		json_cleanup
+	fi
+}
+
+do_reset_mibs() {
+	local sw="$1"
+	local req_port="$2"
+	local help_info num_ports
+
+	if [ -n "$req_port" ] && ! _is_uint "$req_port"; then
+		_emit_ok_error "Invalid port"
+		return 0
+	fi
+
+	if [ -z "$sw" ]; then
+		_emit_ok_error "RTL837x switch device not found"
+		return 0
+	fi
+
+	if [ -n "$req_port" ]; then
+		help_info=$(swconfig dev "$sw" help 2>&1)
+		num_ports=$(_get_num_ports "$help_info")
+		if [ "$req_port" -lt 0 ] || [ "$req_port" -ge "$num_ports" ]; then
+			_emit_ok_error "Invalid port"
+			return 0
+		fi
+		if ! swconfig dev "$sw" port "$req_port" set reset_mib >/dev/null 2>&1; then
+			_emit_ok_error "Failed to reset MIB counters on port $req_port"
+			return 0
+		fi
+	else
+		if ! swconfig dev "$sw" set reset_mibs >/dev/null 2>&1; then
+			_emit_ok_error "Failed to reset global MIB counters"
+			return 0
+		fi
+	fi
+
+	json_init
+	json_add_boolean "ok" 1
+	json_dump
+	json_cleanup
+}
+
+_add_cable_diag_port_fields() {
+	local sw="$1"
+	local num_ports="$2"
+	local cpu_port="$3"
+	local p="$4"
+	local force="${5:-0}"
+	local is_sfp=0
+
+	if _is_sfp_port "$p" "$num_ports"; then
+		is_sfp=1
+	fi
+
+	json_add_int "port" "$p"
+
+	if [ "$p" -eq "$cpu_port" ]; then
+		json_add_string "status" "internal"
+		json_add_string "state" "cpu"
+		json_add_string "message" "Internal CPU SerDes link (cable diagnostics not applicable)"
+	elif [ "$is_sfp" -eq 1 ]; then
+		local sfp_info
+		sfp_info=$(swconfig dev "$sw" port "$p" get sfp_info 2>/dev/null)
+		if [ -z "$sfp_info" ] || printf '%s\n' "$sfp_info" | grep -qi "Not present"; then
+			json_add_string "status" "empty"
+			json_add_string "state" "sfp_empty"
+			json_add_string "message" "SFP+ slot is empty"
+		else
+			json_add_string "status" "optical"
+			json_add_string "state" "sfp_active"
+			json_add_string "message" "SFP+ module detected (copper TDR diagnostics not applicable)"
+		fi
+	else
+		local link_raw
+		link_raw=$(swconfig dev "$sw" port "$p" get link 2>/dev/null)
+		if [ "$force" -ne 1 ] && printf '%s\n' "$link_raw" | grep -qi "link:up"; then
+			local sp
+			sp=$(printf '%s\n' "$link_raw" | grep -o 'speed:[^ ]*' | head -n 1 | cut -d: -f2)
+			json_add_string "status" "ok"
+			json_add_string "state" "link_up"
+			json_add_string "speed" "$sp"
+			json_add_string "pair_a" "ok"
+			json_add_string "pair_b" "ok"
+			json_add_string "pair_c" "ok"
+			json_add_string "pair_d" "ok"
+			json_add_string "message" "Port $p link active ($sp)"
+		else
+			local diag_out
+			if [ "$force" -eq 1 ]; then
+				swconfig dev "$sw" port "$p" set cable_diag_force >/dev/null 2>&1
+			else
+				swconfig dev "$sw" port "$p" set cable_diag_start >/dev/null 2>&1
+			fi
+			diag_out=$(swconfig dev "$sw" port "$p" get cable_diag 2>/dev/null)
+			if printf '%s\n' "$diag_out" | grep -qi "administratively disabled"; then
+				json_add_string "status" "disabled"
+				json_add_string "state" "admin_down"
+				json_add_string "message" "Port $p is administratively disabled (enable port before running RTCT)"
+			elif printf '%s\n' "$diag_out" | grep -qi "Cable Diagnostics"; then
+				local pa pb pc pd la lb lc ld diag_clean
+				diag_clean=$(printf '%s\n' "$diag_out" | tr -d '\r')
+				pa=$(printf '%s\n' "$diag_clean" | awk -F': ' '/Channel A:/ {split($2,a," \\("); print a[1]}')
+				la=$(printf '%s\n' "$diag_clean" | awk -F'Length: ' '/Channel A:/ {split($2,a,"\\)"); print a[1]}')
+				pb=$(printf '%s\n' "$diag_clean" | awk -F': ' '/Channel B:/ {split($2,a," \\("); print a[1]}')
+				lb=$(printf '%s\n' "$diag_clean" | awk -F'Length: ' '/Channel B:/ {split($2,a,"\\)"); print a[1]}')
+				pc=$(printf '%s\n' "$diag_clean" | awk -F': ' '/Channel C:/ {split($2,a," \\("); print a[1]}')
+				lc=$(printf '%s\n' "$diag_clean" | awk -F'Length: ' '/Channel C:/ {split($2,a,"\\)"); print a[1]}')
+				pd=$(printf '%s\n' "$diag_clean" | awk -F': ' '/Channel D:/ {split($2,a," \\("); print a[1]}')
+				ld=$(printf '%s\n' "$diag_clean" | awk -F'Length: ' '/Channel D:/ {split($2,a,"\\)"); print a[1]}')
+				json_add_string "status" "diagnosed"
+				json_add_string "state" "$( [ "$force" -eq 1 ] && printf 'forced' || printf 'link_down' )"
+				json_add_string "pair_a" "${pa:-unknown}"
+				json_add_string "pair_b" "${pb:-unknown}"
+				json_add_string "pair_c" "${pc:-unknown}"
+				json_add_string "pair_d" "${pd:-unknown}"
+				json_add_string "length_a" "${la:-unknown}"
+				json_add_string "length_b" "${lb:-unknown}"
+				json_add_string "length_c" "${lc:-unknown}"
+				json_add_string "length_d" "${ld:-unknown}"
+				json_add_string "message" "Hardware RTCT TDR test complete"
+			else
+				json_add_string "status" "open"
+				json_add_string "state" "link_down"
+				json_add_string "pair_a" "open"
+				json_add_string "pair_b" "open"
+				json_add_string "pair_c" "open"
+				json_add_string "pair_d" "open"
+				json_add_string "message" "Port $p cable disconnected or remote end down"
+			fi
+		fi
+	fi
+}
+
+do_cable_diag() {
+	local sw="$1"
+	local req_port="$2"
+	local force="${3:-0}"
+	local help_info num_ports cpu_port
+
+	if [ -n "$req_port" ] && ! _is_uint "$req_port"; then
+		_emit_error "Invalid port"
+		return 0
+	fi
+
+	if [ -z "$sw" ]; then
+		_emit_error "RTL837x switch device not found"
+		return 0
+	fi
+
+	help_info=$(swconfig dev "$sw" help 2>&1)
+	num_ports=$(_get_num_ports "$help_info")
+	cpu_port=$(printf '%s\n' "$help_info" | grep -o 'cpu @ [0-9]*' | head -n 1 | awk '{print $3}')
+	cpu_port=$(_to_uint "$cpu_port" 0)
+
+	if [ "$force" -eq 1 ]; then
+		if [ -z "$req_port" ]; then
+			_emit_error "Force cable diagnostics requires a single copper port"
+			return 0
+		fi
+		if [ "$req_port" -lt 0 ] || [ "$req_port" -ge "$num_ports" ]; then
+			_emit_error "Invalid port"
+			return 0
+		fi
+		if [ "$req_port" -eq "$cpu_port" ] || _is_sfp_port "$req_port" "$num_ports"; then
+			_emit_error "Force cable diagnostics is only supported on copper ports"
+			return 0
+		fi
+	fi
+
+	if [ -n "$req_port" ]; then
+		if [ "$req_port" -lt 0 ] || [ "$req_port" -ge "$num_ports" ]; then
+			_emit_error "Invalid port"
+			return 0
+		fi
+		json_init
+		_add_cable_diag_port_fields "$sw" "$num_ports" "$cpu_port" "$req_port" "$force"
+		json_dump
+		json_cleanup
+	else
+		json_init
+		json_add_array "ports"
+		local p=0
+		while [ "$p" -lt "$num_ports" ]; do
+			json_add_object ""
+			_add_cable_diag_port_fields "$sw" "$num_ports" "$cpu_port" "$p" 0
+			json_close_object
+			p=$((p + 1))
+		done
+		json_close_array
+		json_dump
+		json_cleanup
+	fi
+}
+
+do_get_l2_table() {
+	local sw="$1"
+	if [ -z "$sw" ]; then
+		_emit_error "RTL837x switch device not found"
+		return 0
+	fi
+
+	local help_info num_ports cpu_port l2_aging l2_out igmp_out dyn_routers dyn_allow dyn_timers
+	local p=0 pname port_names=""
+	help_info=$(swconfig dev "$sw" help 2>&1)
+	num_ports=$(_get_num_ports "$help_info")
+	cpu_port=$(printf '%s\n' "$help_info" | grep -o 'cpu @ [0-9]*' | head -n 1 | awk '{print $3}')
+	cpu_port=$(_to_uint "$cpu_port" 0)
+
+	if [ -f "$RTL837X_CONFIG_FILE" ] && type config_load >/dev/null 2>&1; then
+		config_load rtl837x
+	fi
+
+	while [ "$p" -lt "$num_ports" ]; do
+		pname=$(_get_port_name "$p" "$num_ports" "$cpu_port")
+		port_names="${port_names}${p}=${pname};"
+		p=$((p + 1))
+	done
+
+	l2_aging=$(_to_uint "$(swconfig dev "$sw" get l2_aging 2>/dev/null | tr -d '\r\n')" 300)
+	l2_out=$(swconfig dev "$sw" get l2_table 2>/dev/null | tr -d '\r')
+	igmp_out=$(swconfig dev "$sw" get igmp_groups 2>/dev/null | tr -d '\r')
+	dyn_routers=$(_extract_kv_field "$igmp_out" "dyn_routers")
+	dyn_allow=$(_extract_kv_field "$igmp_out" "dyn_allow")
+	dyn_timers=$(_extract_kv_field "$igmp_out" "dyn_timers")
+
+	local parsed_l2 parsed_igmp
+	parsed_l2=$(printf '%s\n' "$l2_out" | awk -v pmap="$port_names" -v leases="/tmp/dhcp.leases" -v arp="/proc/net/arp" '
+		BEGIN {
+			OFS = "\t";
+			n = split(pmap, arr, ";");
+			for (i = 1; i <= n; i++) {
+				if (arr[i] != "") {
+					eq = index(arr[i], "=");
+					if (eq > 0)
+						pnames[substr(arr[i], 1, eq - 1)] = substr(arr[i], eq + 1);
+				}
+			}
+			while ((getline line < leases) > 0) {
+				split(line, f, /[ \t]+/);
+				if (f[2] != "" && f[3] != "") {
+					mac = tolower(f[2]);
+					ip_by_mac[mac] = f[3];
+					if (f[4] != "" && f[4] != "*")
+						host_by_mac[mac] = f[4];
+				}
+			}
+			close(leases);
+			while ((getline line < arp) > 0) {
+				if (line ~ /^IP[ \t]/) continue;
+				split(line, f, /[ \t]+/);
+				if (f[1] != "" && f[4] != "" && f[4] != "00:00:00:00:00:00") {
+					mac = tolower(f[4]);
+					if (!(mac in ip_by_mac))
+						ip_by_mac[mac] = f[1];
+				}
+			}
+			close(arp);
+		}
+		NF >= 5 && $1 ~ /^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/ {
+			mac = tolower($1);
+			vid = 0; port = -1; st = 0; age = 0;
+			for (i = 2; i <= NF; i++) {
+				if (index($i, "vid=") == 1) vid = substr($i, 5);
+				else if (index($i, "port=") == 1) port = substr($i, 6);
+				else if (index($i, "static=") == 1) st = substr($i, 8);
+				else if (index($i, "age=") == 1) age = substr($i, 5);
+			}
+			pn = (port in pnames && pnames[port] != "") ? pnames[port] : ("Port" port);
+			ip = (mac in ip_by_mac && ip_by_mac[mac] != "") ? ip_by_mac[mac] : "-";
+			hn = (mac in host_by_mac && host_by_mac[mac] != "") ? host_by_mac[mac] : "-";
+			gsub(/\t/, " ", pn);
+			gsub(/\t/, " ", ip);
+			gsub(/\t/, " ", hn);
+			print mac, vid, port, pn, st, age, ip, hn;
+		}
+	')
+
+	parsed_igmp=$(printf '%s\n' "$igmp_out" | awk '
+		/^group=/ {
+			grp = ""; src = ""; ports = "none"; asic = 0;
+			for (i = 1; i <= NF; i++) {
+				if (index($i, "group=") == 1) grp = substr($i, 7);
+				else if (index($i, "src=") == 1) src = substr($i, 5);
+				else if (index($i, "ports=") == 1) ports = substr($i, 7);
+				else if (index($i, "asic=") == 1) asic = substr($i, 6);
+			}
+			if (grp != "")
+				print grp, src, ports, asic;
+		}
+	')
+
+	json_init
+	json_add_string "switch" "$sw"
+	json_add_int "l2_aging" "$l2_aging"
+	json_add_string "dyn_routers" "${dyn_routers:-none}"
+	json_add_string "dyn_allow" "${dyn_allow:-all}"
+	json_add_string "dyn_timers" "${dyn_timers:-none}"
+	json_add_array "entries"
+
+	local tab e_mac e_vid e_port e_pname e_st e_age e_ip e_hn
+	tab=$(printf '\t')
+	while IFS="$tab" read -r e_mac e_vid e_port e_pname e_st e_age e_ip e_hn; do
+		[ -n "$e_mac" ] || continue
+		[ "$e_ip" = "-" ] && e_ip=""
+		[ "$e_hn" = "-" ] && e_hn=""
+		json_add_object ""
+		json_add_string "mac" "$e_mac"
+		json_add_int "vid" "$e_vid"
+		json_add_int "port" "$e_port"
+		json_add_string "port_name" "$e_pname"
+		json_add_boolean "is_static" "$e_st"
+		json_add_int "age" "$e_age"
+		json_add_string "ip" "$e_ip"
+		json_add_string "hostname" "$e_hn"
+		json_close_object
+	done <<EOF
+$parsed_l2
+EOF
+
+	json_close_array
+	json_add_array "igmp_groups"
+
+	local g_grp g_src g_ports g_asic
+	while read -r g_grp g_src g_ports g_asic; do
+		[ -n "$g_grp" ] || continue
+		json_add_object ""
+		json_add_string "group" "$g_grp"
+		json_add_string "source" "$g_src"
+		json_add_string "ports" "$g_ports"
+		json_add_boolean "asic" "$g_asic"
+		json_close_object
+	done <<EOF
+$parsed_igmp
+EOF
+
+	json_close_array
+	json_dump
+	json_cleanup
+}
+
+_reapply_static_mac() {
+	local cfg="$1"
+	local sw="$2"
+	local enabled mac vid port
+	config_get enabled "$cfg" enabled "1"
+	[ "$enabled" = "0" ] && return 0
+	config_get mac "$cfg" mac
+	config_get vid "$cfg" vid "0"
+	config_get port "$cfg" port
+	[ -z "$mac" ] || [ -z "$port" ] && return 0
+	swconfig dev "$sw" set l2_static_add "$mac ${vid:-0} $port" >/dev/null 2>&1 || true
+}
+
+do_flush_l2() {
+	local sw="$1"
+	if [ -z "$sw" ]; then
+		_emit_ok_error "RTL837x switch device not found"
+		return 0
+	fi
+
+	if ! swconfig dev "$sw" set l2_flush >/dev/null 2>&1; then
+		_emit_ok_error "Failed to flush L2 MAC table"
+		return 0
+	fi
+
+	if [ -f "$RTL837X_CONFIG_FILE" ] && type config_load >/dev/null 2>&1; then
+		config_load rtl837x
+		config_foreach _reapply_static_mac static_mac "$sw"
+	fi
+
+	json_init
+	json_add_boolean "ok" 1
+	json_dump
+	json_cleanup
+}
+
+do_clear_rldp() {
+	local sw="$1"
+	if [ -z "$sw" ]; then
+		_emit_ok_error "RTL837x switch device not found"
+		return 0
+	fi
+
+	if ! swconfig dev "$sw" set rldp_clear >/dev/null 2>&1; then
+		_emit_ok_error "Failed to clear RLDP loop status"
+		return 0
+	fi
+
+	json_init
+	json_add_boolean "ok" 1
+	json_dump
+	json_cleanup
+}
+
+case "$1" in
+	list)
+		json_init
+		json_add_object "get_status"
+		json_close_object
+		json_add_object "get_sfp_info"
+		json_add_int "port" 0
+		json_close_object
+		json_add_object "cable_diag"
+		json_add_int "port" 0
+		json_add_boolean "force" 0
+		json_close_object
+		json_add_object "get_mibs"
+		json_add_int "port" 0
+		json_close_object
+		json_add_object "reset_mibs"
+		json_add_int "port" 0
+		json_close_object
+		json_add_object "get_l2_table"
+		json_close_object
+		json_add_object "flush_l2"
+		json_close_object
+		json_add_object "clear_rldp"
+		json_close_object
+		json_dump
+		json_cleanup
+	;;
+	call)
+		SW=$(find_rtl837x_switch)
+		case "$2" in
+			get_status)
+				do_get_status "$SW"
+			;;
+			get_sfp_info)
+				input=$(cat)
+				if ! _parse_port_arg "$input"; then
+					_emit_sfp_error "Invalid port"
+					exit 0
+				fi
+				do_get_sfp_info "$SW" "$PARSED_PORT"
+			;;
+			cable_diag)
+				input=$(cat)
+				if ! _parse_port_arg "$input"; then
+					_emit_error "Invalid port"
+					exit 0
+				fi
+				do_cable_diag "$SW" "$PARSED_PORT" "$PARSED_FORCE"
+			;;
+			get_mibs)
+				input=$(cat)
+				if ! _parse_port_arg "$input"; then
+					_emit_error "Invalid port"
+					exit 0
+				fi
+				do_get_mibs "$SW" "$PARSED_PORT"
+			;;
+			reset_mibs)
+				input=$(cat)
+				if ! _parse_port_arg "$input"; then
+					_emit_ok_error "Invalid port"
+					exit 0
+				fi
+				do_reset_mibs "$SW" "$PARSED_PORT"
+			;;
+			get_l2_table)
+				do_get_l2_table "$SW"
+			;;
+			flush_l2)
+				do_flush_l2 "$SW"
+			;;
+			clear_rldp)
+				do_clear_rldp "$SW"
+			;;
+			*)
+				_emit_error "Unsupported method"
+				exit 1
+			;;
+		esac
+	;;
+	*)
+		echo "Usage: $0 {list|call <method>}"
+		exit 1
+	;;
+esac

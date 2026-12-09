@@ -1,0 +1,84 @@
+--- a/mt_wifi/embedded/common/hif_pci.c	2026-11-27 03:42:07.509888014 +0800
++++ b/mt_wifi/embedded/common/hif_pci.c	2026-11-27 03:42:07.868044480 +0800
+@@ -2246,6 +2246,13 @@
+ #else
+ 			skb_pkt = cp_skb_pkt;
+ #endif
++			if (skb_pkt && scatterCnt == 1) {
++				u32 rxdmad_dw3 = *(u32 *)((u8 *)pRxD + sizeof(RXD_STRUC));
++
++				if ((rxdmad_dw3 & 0xF0) != 0 &&
++				    !(rxdmad_dw3 & (0x0d | BIT(8) | BIT(9) | BIT(10))))
++					PACKET_CB(skb_pkt, 26) |= MTWIFI_RXCB_CSUM_OK;
++			}
+ 
+ #ifdef CONFIG_CSO_SUPPORT
+ 			if (pChipCap->asic_caps & fASIC_CAP_CSO) {
+@@ -2417,6 +2424,13 @@
+ 		if (pRxCell->pNdisPacket) {
+ 			build_rx_pkt_skb(&pRxPacket, (VOID *)pRxCell->pNdisPacket,
+ 									build_skb_len, gather_size);
++			if (pRxPacket && scatterCnt == 1) {
++				u32 rxdmad_dw3 = *(u32 *)((u8 *)pRxD + sizeof(RXD_STRUC));
++
++				if ((rxdmad_dw3 & 0xF0) != 0 &&
++				    !(rxdmad_dw3 & (0x0d | BIT(8) | BIT(9) | BIT(10))))
++					PACKET_CB(pRxPacket, 26) |= MTWIFI_RXCB_CSUM_OK;
++			}
+ #ifdef RX_RPS_SUPPORT
+ 			if (pAd->ixia_mode_ctl.kernel_rps_en) {
+ 			if (pChipCap->rx_qm_en) {
+@@ -2604,6 +2618,13 @@
+ 		if (pRxCell->pNdisPacket) {
+ 			build_rx_pkt_skb(&pRxPacket, (VOID *)pRxCell->pNdisPacket,
+ 									build_skb_len, gather_size);
++			if (pRxPacket && scatterCnt == 1) {
++				u32 rxdmad_dw3 = *(u32 *)((u8 *)pRxD + sizeof(RXD_STRUC));
++
++				if ((rxdmad_dw3 & 0xF0) != 0 &&
++				    !(rxdmad_dw3 & (0x0d | BIT(8) | BIT(9) | BIT(10))))
++					PACKET_CB(pRxPacket, 26) |= MTWIFI_RXCB_CSUM_OK;
++			}
+ 		} else {
+ 			pRxPacket = NULL;
+ 		}
+--- a/mt_wifi/mac/mt_fmac.c	2026-11-27 03:42:06.861400979 +0800
++++ b/mt_wifi/mac/mt_fmac.c	2026-11-27 03:42:07.868221940 +0800
+@@ -2829,6 +2829,14 @@
+ 	SET_OS_PKT_DATAPTR(rx_pkt, GET_OS_PKT_DATAPTR(rx_pkt) + rmac_info_len);
+ 	SET_OS_PKT_LEN(rx_pkt, rx_blk->MPDUtotalByteCnt);
+ 
++	if ((PACKET_CB(rx_pkt, 26) & MTWIFI_RXCB_CSUM_OK) &&
++	    RX_BLK_TEST_FLAG(rx_blk, fRX_HDR_TRANS) &&
++	    !(rxd_grp0->rxd_2 & (RXD_FRAG | RXD_DAF | RXD_HTF)) &&
++	    !(rxd_grp0->rxd_1 & (RXD_ICV_ERR | RXD_TKIPMIC_ERR | RXD_FCS_ERR)) &&
++	    (rxd_grp0->rxd_0 & RXD_UT))
++		RTPKT_TO_OSPKT(rx_pkt)->ip_summed = CHECKSUM_UNNECESSARY;
++	PACKET_CB(rx_pkt, 26) &= ~MTWIFI_RXCB_CSUM_OK;
++
+ 	rx_blk->pRxPacket = rx_pkt;
+ 	rx_blk->pData = (UCHAR *)GET_OS_PKT_DATAPTR(rx_pkt);
+ 
+--- a/mt_wifi/os/linux/rt_linux.c	2026-11-27 03:42:07.508604428 +0800
++++ b/mt_wifi/os/linux/rt_linux.c	2026-11-27 03:42:07.868496932 +0800
+@@ -2036,6 +2036,9 @@
+ #endif
+ #endif
+ 
++	pNetDev->hw_features |= NETIF_F_RXCSUM;
++	pNetDev->features |= NETIF_F_RXCSUM;
++
+ 	if (rtnl_locked)
+ 		ret = register_netdevice(pNetDev);
+ 	else
+@@ -2678,6 +2681,10 @@
+ 	}
+ #endif /* CONFIG_CSO_SUPPORT */
+ 
++	if (skb->ip_summed == CHECKSUM_UNNECESSARY && skb->dev &&
++	    !(skb->dev->features & NETIF_F_RXCSUM))
++		skb->ip_summed = CHECKSUM_NONE;
++
+ 	PACKET_CB(pNetPkt, 26) = 0;
+ 
+ 	if (active_napi && active_napi == (struct napi_struct *)napi && in_softirq()) {

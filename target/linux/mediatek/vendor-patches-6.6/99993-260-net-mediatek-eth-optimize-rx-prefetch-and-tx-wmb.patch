@@ -1,0 +1,62 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: mediatek: eth: optimize mtk_poll_rx prefetch timing and QDMA TX wmb batching
+
+1. Remove premature next-descriptor and un-synced ring->data[next_idx]
+   prefetches in mtk_poll_rx(), and prefetch(data + MTK_PP_HEADROOM) after
+   dma_sync_single_for_cpu() so the packet header is pulled into L1 only
+   after DMA cache invalidation.
+2. Move wmb() inside the QDMA doorbell branch (netif_xmit_stopped(txq) ||
+   !netdev_xmit_more()) in mtk_tx_map(), keeping wmb() intact in the non-QDMA
+   branch so xmit_more batches avoid redundant per-packet full write barriers.
+
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -2140,15 +2140,16 @@ static int mtk_tx_map(struct sk_buff *skb, struct net_device *dev,
+ 	/* make sure that all changes to the dma ring are flushed before we
+ 	 * continue
+ 	 */
+-	wmb();
+-
+ 	if (MTK_HAS_CAPS(soc->caps, MTK_QDMA)) {
+-		if (netif_xmit_stopped(txq) || !netdev_xmit_more())
++		if (netif_xmit_stopped(txq) || !netdev_xmit_more()) {
++			wmb();
+ 			mtk_w32(eth, txd->txd2, soc->reg_map->qdma.ctx_ptr);
++		}
+ 	} else {
+ 		int next_idx;
+ 
++		wmb();
+ 		next_idx = NEXT_DESP_IDX(txd_to_idx(ring, txd, soc->tx.desc_size),
+ 					 ring->dma_size);
+ 		mtk_w32(eth, next_idx, MT7628_TX_CTX_IDX0);
+ 	}
+@@ -2747,20 +2748,13 @@ static int mtk_poll_rx(struct napi_struct *napi, int budget,
+ 		int orig_mac;
+ #endif
+ 
+-		u32 next_idx;
+-
+ 		idx = NEXT_DESP_IDX(ring->calc_idx, ring->dma_size);
+ 		rxd = ring->dma + idx * eth->soc->rx.desc_size;
+ 		data = ring->data[idx];
+ 
+ 		if (!mtk_rx_get_desc(eth, &trxd, rxd))
+ 			break;
+ 
+-		next_idx = NEXT_DESP_IDX(idx, ring->dma_size);
+-		prefetch(ring->dma + next_idx * eth->soc->rx.desc_size);
+-		if (likely(ring->data[next_idx]))
+-			prefetch(ring->data[next_idx]);
+-
+ 		sent_ppd = 0;
+ 
+ 		/* find out which mac the packet come from. values start at 1 */
+@@ -2849,6 +2843,7 @@ static int mtk_poll_rx(struct napi_struct *napi, int budget,
+ 			dma_sync_single_for_cpu(eth->dma_dev,
+ 				page_pool_get_dma_addr(page) + MTK_PP_HEADROOM,
+ 				pktlen, page_pool_get_dma_dir(ring->page_pool));
++			prefetch(data + MTK_PP_HEADROOM);
+ 
+ 			if (unlikely(rcu_access_pointer(eth->prog))) {
+ 				struct xdp_buff xdp;

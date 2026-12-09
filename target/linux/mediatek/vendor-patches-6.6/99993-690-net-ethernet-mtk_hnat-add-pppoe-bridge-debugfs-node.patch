@@ -1,0 +1,562 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk_hnat: add pppoe_bridge debugfs node
+
+Add /sys/kernel/debug/hnat/pppoe_bridge to switch between default auto-
+learning mode (-1) and rule-based whitelist mode (-2) with rule add (0),
+remove (1), and list (2) actions for bridged PPPoE sessions, and print
+pppoe_id (sid) in debugfs entry_detail().
+
+Adapts entry_mac_cmp() to support directional ENTRY_CMP_SRC/DST checks
+using get_unaligned() for 2-byte aligned rule MAC fields, re-checks rule
+match inside entry_lock during invalidation, preserves entry_lock ->
+pppoe_br_lock ordering, and wraps dev_get_by_index_rcu() in explicit
+rcu_read_lock()/rcu_read_unlock().
+
+Origin: mtk-openwrt-feeds:d8140210256
+Refs: WAVE_4E, MTK-ACT-120
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+@@ -1023,6 +1023,21 @@
+ 	u8 mac[ETH_ALEN];
+ };
+ 
++enum entry_cmp_flags {
++	ENTRY_CMP_SRC = BIT(0),
++	ENTRY_CMP_DST = BIT(1),
++	ENTRY_CMP_BOTH = ENTRY_CMP_SRC | ENTRY_CMP_DST,
++};
++
++struct pppoe_br_rule {
++	struct list_head list;
++	unsigned char smac[ETH_ALEN];
++	unsigned char dmac[ETH_ALEN];
++	char rx_dev[IFNAMSIZ];
++	u16 type;
++	u16 sid;
++};
++
+ struct mtk_hnat {
+ 	struct device *dev;
+ 	void __iomem *fe_base;
+@@ -1074,9 +1089,11 @@
+ 	struct timer_list hnat_reset_timestamp_timer;
+ 	struct timer_list hnat_mcast_check_timer;
+ 	bool nf_stat_en;
++	struct list_head	pppoe_br_list;
+ 	spinlock_t		cah_lock;
+ 	struct xlat_conf xlat;
+ 	spinlock_t		entry_lock;
++	spinlock_t		pppoe_br_lock;
+ 	struct delayed_work ppe_occupancy_work;
+ 	atomic64_t ppe_occupancy; /* bound entries in high 32 bits, total in low 32 */
+ 	bool ppe_occupancy_registered; /* protected by entry_lock */
+@@ -1531,6 +1548,7 @@
+ extern int mape_toggle;
+ extern int qos_toggle;
+ extern int tnl_toggle;
++extern bool pppoe_br_rule_mode;
+ extern int sqm_toggle;
+ #if defined(CONFIG_MEDIATEK_NETSYS_V3)
+ extern int wed_hqos_toggle;
+@@ -1577,6 +1595,12 @@
+ int entry_delete_by_mac(u8 *mac);
+ int entry_delete(u32 ppe_id, int index);
+ void __entry_delete(struct foe_entry *entry);
++bool pppoe_br_rule_exist(const struct pppoe_br_rule *rule);
++int pppoe_br_rule_add(const struct pppoe_br_rule *rule);
++int pppoe_br_rule_del(const struct pppoe_br_rule *rule);
++void pppoe_br_rule_flush(void);
++void pppoe_br_entry_invalidate(const struct pppoe_br_rule *rule);
++void pppoe_br_rule_dump(void);
+ int hnat_warm_init(void);
+ u32 hnat_get_ppe_hash(struct foe_entry *entry);
+ int mtk_ppe_get_xlat_v4_by_v6(struct in6_addr *ipv6, u32 *ipv4);
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+@@ -33,6 +33,7 @@
+ #include <linux/wait.h>
+ #include <net/netfilter/nf_flow_table.h>
+ #include <net/switchdev.h>
++#include <asm/unaligned.h>
+ 
+ #include "nf_hnat_mtk.h"
+ #include "hnat.h"
+@@ -445,21 +446,28 @@
+ 	}
+ }
+ 
+-static int entry_mac_cmp(struct foe_entry *entry, u8 *mac)
++static int entry_mac_cmp(struct foe_entry *entry, const u8 *mac,
++			 enum entry_cmp_flags flags)
+ {
++	u32 mac_hi = get_unaligned((const u32 *)mac);
++	u16 mac_lo = get_unaligned((const u16 *)&mac[4]);
+ 	int ret = 0;
+ 
+-	if(IS_IPV4_GRP(entry)) {
+-		if(((swab32(entry->ipv4_hnapt.dmac_hi) == *(u32 *)mac) &&
+-			(swab16(entry->ipv4_hnapt.dmac_lo) == *(u16 *)&mac[4])) ||
+-			((swab32(entry->ipv4_hnapt.smac_hi) == *(u32 *)mac) &&
+-			(swab16(entry->ipv4_hnapt.smac_lo) == *(u16 *)&mac[4])))
++	if (IS_IPV4_GRP(entry)) {
++		if (((flags & ENTRY_CMP_DST) &&
++		     swab32(entry->ipv4_hnapt.dmac_hi) == mac_hi &&
++		     swab16(entry->ipv4_hnapt.dmac_lo) == mac_lo) ||
++		    ((flags & ENTRY_CMP_SRC) &&
++		     swab32(entry->ipv4_hnapt.smac_hi) == mac_hi &&
++		     swab16(entry->ipv4_hnapt.smac_lo) == mac_lo))
+ 			ret = 1;
+ 	} else {
+-		if(((swab32(entry->ipv6_5t_route.dmac_hi) == *(u32 *)mac) &&
+-			(swab16(entry->ipv6_5t_route.dmac_lo) == *(u16 *)&mac[4])) ||
+-			((swab32(entry->ipv6_5t_route.smac_hi) == *(u32 *)mac) &&
+-			(swab16(entry->ipv6_5t_route.smac_lo) == *(u16 *)&mac[4])))
++		if (((flags & ENTRY_CMP_DST) &&
++		     swab32(entry->ipv6_5t_route.dmac_hi) == mac_hi &&
++		     swab16(entry->ipv6_5t_route.dmac_lo) == mac_lo) ||
++		    ((flags & ENTRY_CMP_SRC) &&
++		     swab32(entry->ipv6_5t_route.smac_hi) == mac_hi &&
++		     swab16(entry->ipv6_5t_route.smac_lo) == mac_lo))
+ 			ret = 1;
+ 	}
+ 
+@@ -488,7 +496,8 @@
+ 		spin_lock_bh(&hnat_priv->entry_lock);
+ 		for (index = 0; index < hnat_priv->foe_etry_num;
+ 		     entry++, index++) {
+-			if (entry->bfib1.state == BIND && entry_mac_cmp(entry, mac)) {
++			if (entry->bfib1.state == BIND &&
++			    entry_mac_cmp(entry, mac, ENTRY_CMP_BOTH)) {
+ 				__entry_delete(entry);
+ 				if (debug_level >= 2)
+ 					pr_info("[%s]: delete entry idx = %d_%d\n",
+@@ -508,6 +517,173 @@
+ 	return ret;
+ }
+ 
++/* NULL rule matches every PPPoE entry, routed ones included. */
++static bool pppoe_br_entry_match(struct foe_entry *entry,
++				 const struct pppoe_br_rule *rule)
++{
++	int pppoe_id;
++
++	if (!entry_hnat_is_bound(entry) || !entry->bfib1.psn)
++		return false;
++
++	if (IS_IPV4_GRP(entry))
++		pppoe_id = entry->ipv4_hnapt.pppoe_id;
++	else if (IS_IPV6_GRP(entry))
++		pppoe_id = entry->ipv6_5t_route.pppoe_id;
++	else
++		return false;
++
++	if (!rule)
++		return true;
++
++	return pppoe_id == rule->sid &&
++	       entry_mac_cmp(entry, rule->smac, ENTRY_CMP_SRC) &&
++	       entry_mac_cmp(entry, rule->dmac, ENTRY_CMP_DST);
++}
++
++void pppoe_br_entry_invalidate(const struct pppoe_br_rule *rule)
++{
++	struct foe_entry *entry;
++	int index, i, cnt;
++
++	if (!hnat_priv)
++		return;
++
++	for (i = 0; i < CFG_PPE_NUM; i++) {
++		entry = hnat_priv->foe_table_cpu[i];
++		if (!entry)
++			continue;
++		cnt = 0;
++		spin_lock_bh(&hnat_priv->entry_lock);
++		for (index = 0; index < hnat_priv->foe_etry_num; entry++, index++) {
++			if (!pppoe_br_entry_match(entry, rule))
++				continue;
++
++			__entry_delete(entry);
++			if (debug_level >= 2)
++				pr_info("[%s]: delete entry idx = %d_%d\n",
++					__func__, i, index);
++			cnt++;
++		}
++		spin_unlock_bh(&hnat_priv->entry_lock);
++
++		/* clear HWNAT cache */
++		if (cnt > 0)
++			hnat_cache_clr(i);
++	}
++}
++
++static bool pppoe_br_rule_eq(const struct pppoe_br_rule *a,
++			     const struct pppoe_br_rule *b)
++{
++	return ether_addr_equal(a->smac, b->smac) &&
++	       ether_addr_equal(a->dmac, b->dmac) &&
++	       !strcmp(a->rx_dev, b->rx_dev) &&
++	       a->type == b->type && a->sid == b->sid;
++}
++
++/* Caller must hold pppoe_br_lock. */
++static struct pppoe_br_rule *pppoe_br_rule_find(const struct pppoe_br_rule *rule)
++{
++	struct pppoe_br_rule *tmp;
++
++	list_for_each_entry(tmp, &hnat_priv->pppoe_br_list, list)
++		if (pppoe_br_rule_eq(tmp, rule))
++			return tmp;
++
++	return NULL;
++}
++
++bool pppoe_br_rule_exist(const struct pppoe_br_rule *rule)
++{
++	bool found;
++
++	if (!hnat_priv)
++		return false;
++
++	spin_lock_bh(&hnat_priv->pppoe_br_lock);
++	found = !!pppoe_br_rule_find(rule);
++	spin_unlock_bh(&hnat_priv->pppoe_br_lock);
++
++	return found;
++}
++
++int pppoe_br_rule_add(const struct pppoe_br_rule *rule)
++{
++	struct pppoe_br_rule *new_rule;
++	int ret = 0;
++
++	if (!hnat_priv)
++		return -ENODEV;
++
++	new_rule = kmemdup(rule, sizeof(*new_rule), GFP_KERNEL);
++	if (!new_rule)
++		return -ENOMEM;
++
++	spin_lock_bh(&hnat_priv->pppoe_br_lock);
++	if (pppoe_br_rule_find(rule))
++		ret = -EEXIST;
++	else
++		list_add_tail(&new_rule->list, &hnat_priv->pppoe_br_list);
++	spin_unlock_bh(&hnat_priv->pppoe_br_lock);
++
++	if (ret)
++		kfree(new_rule);
++
++	return ret;
++}
++
++int pppoe_br_rule_del(const struct pppoe_br_rule *rule)
++{
++	struct pppoe_br_rule *tmp;
++
++	if (!hnat_priv)
++		return -ENODEV;
++
++	spin_lock_bh(&hnat_priv->pppoe_br_lock);
++	tmp = pppoe_br_rule_find(rule);
++	if (tmp)
++		list_del(&tmp->list);
++	spin_unlock_bh(&hnat_priv->pppoe_br_lock);
++
++	if (!tmp)
++		return -ENOENT;
++
++	kfree(tmp);
++	pppoe_br_entry_invalidate(rule);
++
++	return 0;
++}
++
++void pppoe_br_rule_flush(void)
++{
++	struct pppoe_br_rule *tmp, *next;
++
++	if (!hnat_priv)
++		return;
++
++	spin_lock_bh(&hnat_priv->pppoe_br_lock);
++	list_for_each_entry_safe(tmp, next, &hnat_priv->pppoe_br_list, list) {
++		list_del(&tmp->list);
++		kfree(tmp);
++	}
++	spin_unlock_bh(&hnat_priv->pppoe_br_lock);
++}
++
++void pppoe_br_rule_dump(void)
++{
++	struct pppoe_br_rule *tmp;
++
++	if (!hnat_priv)
++		return;
++
++	spin_lock_bh(&hnat_priv->pppoe_br_lock);
++	list_for_each_entry(tmp, &hnat_priv->pppoe_br_list, list)
++		pr_info("SMAC=%pM => DMAC=%pM | rx_dev:%s | type:0x%04x | SID=0x%04x\n",
++			tmp->smac, tmp->dmac, tmp->rx_dev, tmp->type, tmp->sid);
++	spin_unlock_bh(&hnat_priv->pppoe_br_lock);
++}
++
+ static void hnat_roam_work_handler(struct work_struct *work)
+ {
+ 	struct hnat_roam_work *roam =
+@@ -1747,6 +1923,9 @@
+ 	spin_lock_init(&hnat_priv->ext_if_lock);
+ 	spin_lock_init(&hnat_priv->xlat.lock);
+ 	INIT_LIST_HEAD(&hnat_priv->xlat.map_list);
++	/* used by the pppoe_bridge debugfs node */
++	spin_lock_init(&hnat_priv->pppoe_br_lock);
++	INIT_LIST_HEAD(&hnat_priv->pppoe_br_list);
+ 	timer_setup(&hnat_priv->hnat_sma_build_entry_timer, hnat_sma_build_entry, 0);
+ 	INIT_DELAYED_WORK(&hnat_priv->ppe_occupancy_work, hnat_sample_ppe_occupancy);
+ 	atomic64_set(&hnat_priv->ppe_occupancy, 0);
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
+@@ -39,6 +39,7 @@
+ #endif
+ int qos_dpi_toggle = 1;
+ bool qos_ack_prio = true;
++bool pppoe_br_rule_mode;
+ struct hnat_desc headroom[DEF_ETRY_NUM];
+ unsigned int dbg_cpu_reason_cnt[MAX_CRSN_NUM];
+ 
+@@ -634,9 +635,10 @@
+ 		pr_info("Eth_type = 0x%x, Vid1 = 0x%x, Vid2 = 0x%x\n",
+ 			entry->ipv4_hnapt.etype, entry->ipv4_hnapt.vlan1,
+ 			entry->ipv4_hnapt.vlan2);
+-		pr_info("multicast = %d, pppoe = %d, proto = %s\n",
++		pr_info("multicast = %d, pppoe = %d, sid = 0x%04x, proto = %s\n",
+ 			entry->ipv4_hnapt.iblk2.mcast,
+ 			entry->ipv4_hnapt.bfib1.psn,
++			entry->ipv4_hnapt.pppoe_id,
+ 			entry->ipv4_hnapt.bfib1.udp == 0 ?
+ 			"TCP" :	entry->ipv4_hnapt.bfib1.udp == 1 ?
+ 			"UDP" : "Unknown");
+@@ -663,9 +665,10 @@
+ 		pr_info("Eth_type = 0x%x, Vid1 = 0x%x, Vid2 = 0x%x\n",
+ 			entry->ipv6_5t_route.etype, entry->ipv6_5t_route.vlan1,
+ 			entry->ipv6_5t_route.vlan2);
+-		pr_info("multicast = %d, pppoe = %d, proto = %s\n",
++		pr_info("multicast = %d, pppoe = %d, sid = 0x%04x, proto = %s\n",
+ 			entry->ipv6_5t_route.iblk2.mcast,
+ 			entry->ipv6_5t_route.bfib1.psn,
++			entry->ipv6_5t_route.pppoe_id,
+ 			entry->ipv6_5t_route.bfib1.udp == 0 ?
+ 			"TCP" :	entry->ipv6_5t_route.bfib1.udp == 1 ?
+ 			"UDP" :	"Unknown");
+@@ -2708,6 +2711,121 @@
+ 	.release = single_release,
+ };
+ 
++static void hnat_pppoe_bridge_usage(void)
++{
++	pr_info("-------------------- Usage --------------------\n");
++	pr_info("echo $0 [$1 $2 $3 $4 $5] > /sys/kernel/debug/hnat/pppoe_bridge\n\n");
++	pr_info("-------------------- Parameters --------------------\n");
++	pr_info("$0:\tAction\t\tINT (-2: rule mode, -1: auto learning, 0: Add, 1: Remove, 2: List)\n");
++	pr_info("--------- Enter below parameters if $Action is Add or Remove ---------\n");
++	pr_info("$1:\tDMAC\t\tSTR (00:11:22:33:44:55)\n");
++	pr_info("$2:\tSMAC\t\tSTR (00:11:22:33:44:55)\n");
++	pr_info("$3:\tRx I/F\t\tSTR (lan%%d|eth%%d)\n");
++	pr_info("$4:\tType\t\tHEX (8864)\n");
++	pr_info("$5:\tSession ID\tHEX (0e00)\n");
++	pr_info("-------------------- Details ------------------\n");
++	pr_info("Rule mode     : bind only bridged PPPoE sessions matching a rule\n");
++	pr_info("Auto learning : bind every bridged PPPoE session\n");
++}
++
++static int hnat_pppoe_bridge_read(struct seq_file *m, void *private)
++{
++	pr_info("PPPoE bridge mode: %s\n",
++		READ_ONCE(pppoe_br_rule_mode) ? "rule" : "auto learning");
++	hnat_pppoe_bridge_usage();
++
++	return 0;
++}
++
++static int hnat_pppoe_bridge_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, hnat_pppoe_bridge_read, file->private_data);
++}
++
++static ssize_t hnat_pppoe_bridge_write(struct file *file,
++				       const char __user *buffer,
++				       size_t count, loff_t *data)
++{
++	struct pppoe_br_rule rule = {0};
++	char buf[128], dmac_str[18], smac_str[18];
++	char *p_buf, *token;
++	int action, ret;
++
++	if (count >= sizeof(buf))
++		return -EINVAL;
++
++	if (copy_from_user(buf, buffer, count))
++		return -EFAULT;
++
++	buf[count] = '\0';
++	p_buf = buf;
++
++	token = strsep(&p_buf, " \t\n");
++	if (!token || kstrtoint(token, 10, &action))
++		goto err_out;
++
++	switch (action) {
++	case -2:
++		WRITE_ONCE(pppoe_br_rule_mode, true);
++		pr_info("PPPoE bridge rule mode is enabled, all rules are cleared\n");
++		pppoe_br_rule_flush();
++		pppoe_br_entry_invalidate(NULL);
++		break;
++	case -1:
++		WRITE_ONCE(pppoe_br_rule_mode, false);
++		pr_info("PPPoE bridge auto learning mode is enabled\n");
++		break;
++	case 0:
++	case 1:
++		if (!p_buf)
++			goto err_out;
++
++		if (sscanf(p_buf, "%17s %17s %15s %hx %hx", dmac_str, smac_str,
++			   rule.rx_dev, &rule.type, &rule.sid) != 5)
++			goto err_out;
++
++		if (!mac_pton(dmac_str, rule.dmac) ||
++		    !mac_pton(smac_str, rule.smac)) {
++			pr_err("MAC format error\n");
++			goto err_out;
++		}
++
++		if (rule.type != ETH_P_PPP_SES) {
++			pr_err("Type must be %04x\n", ETH_P_PPP_SES);
++			goto err_out;
++		}
++
++		ret = (action == 0) ? pppoe_br_rule_add(&rule) :
++				      pppoe_br_rule_del(&rule);
++		if (ret) {
++			pr_err("Failed to %s rule: %d\n",
++			       (action == 0) ? "add" : "remove", ret);
++			return ret;
++		}
++		break;
++	case 2:
++		pppoe_br_rule_dump();
++		break;
++	default:
++		goto err_out;
++	}
++
++	return count;
++
++err_out:
++	pr_err("Invalid input\n");
++	hnat_pppoe_bridge_usage();
++	return -EINVAL;
++}
++
++static const struct file_operations hnat_pppoe_bridge_fops = {
++	.open = hnat_pppoe_bridge_open,
++	.read = seq_read,
++	.llseek = seq_lseek,
++	.write = hnat_pppoe_bridge_write,
++	.release = single_release,
++};
++
+ static int hnat_xlat_toggle_read(struct seq_file *m, void *private)
+ {
+ 	pr_info("value=%d, xlat is %s now!\n",
+@@ -3828,6 +3946,8 @@
+ 			    &hnat_xlat_cfg_fops);
+ 	debugfs_create_file("tnl_toggle", 0644, root, h,
+ 			    &hnat_tnl_toggle_fops);
++	debugfs_create_file("pppoe_bridge", 0644, root, h,
++			    &hnat_pppoe_bridge_fops);
+ 
+ 	for (i = 0; i < hnat_priv->data->num_of_sch; i++) {
+ 		ret = snprintf(name, sizeof(name), "qdma_sch%ld", i);
+@@ -3877,4 +3997,6 @@
+ 		kfree(h->regset[i]);
+ 		h->regset[i] = NULL;
+ 	}
++
++	pppoe_br_rule_flush();
+ }
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -3260,6 +3260,47 @@
+ 	return 0;
+ }
+ 
++/* In rule mode, bind a bridged PPPoE session only if it matches a rule. */
++static bool hnat_pppoe_bridge_allowed(struct sk_buff *skb, u16 sid)
++{
++	struct pppoe_br_rule rule = { .type = ETH_P_PPP_SES, .sid = sid };
++	struct net_device *in;
++	bool is_br_port;
++
++	if (!READ_ONCE(pppoe_br_rule_mode))
++		return true;
++
++	if (!skb->dev || !skb_mac_header_was_set(skb))
++		return false;
++
++	rcu_read_lock();
++	in = dev_get_by_index_rcu(dev_net(skb->dev), skb->skb_iif);
++	if (!in) {
++		rcu_read_unlock();
++		return false;
++	}
++	is_br_port = netif_is_bridge_port(in);
++	if (is_br_port)
++		strscpy(rule.rx_dev, in->name, sizeof(rule.rx_dev));
++	rcu_read_unlock();
++
++	if (!is_br_port)
++		return true;
++
++	ether_addr_copy(rule.smac, eth_hdr(skb)->h_source);
++	ether_addr_copy(rule.dmac, eth_hdr(skb)->h_dest);
++
++	if (pppoe_br_rule_exist(&rule))
++		return true;
++
++	if (debug_level >= 7)
++		printk_ratelimited(KERN_WARNING
++				   "Skip HNAT bind, no matching rule: SMAC=%pM => DMAC=%pM | rx_dev:%s | SID=0x%04x\n",
++				   rule.smac, rule.dmac, rule.rx_dev, rule.sid);
++
++	return false;
++}
++
+ static unsigned int
+ mtk_hnat_br_nf_local_in(void *priv, struct sk_buff *skb,
+ 			const struct nf_hook_state *state)
+@@ -4495,9 +4536,18 @@
+ 	entry.bfib1.sp = foe->udib1.sp;
+ #endif
+ 
+-	hdr_ret = hnat_get_hdr_protocol(skb, &h_offset, hw_path);
+-	if (hdr_ret < 0)
+-		return -1;
++	{
++		bool dev_pppoe = !!(hw_path->flags & BIT(DEV_PATH_PPPOE));
++
++		hdr_ret = hnat_get_hdr_protocol(skb, &h_offset, hw_path);
++		if (hdr_ret < 0)
++			return -1;
++
++		/* PPPoE session found in the skb itself, i.e. bridged PPPoE */
++		if (!dev_pppoe && (hw_path->flags & BIT(DEV_PATH_PPPOE)) &&
++		    !hnat_pppoe_bridge_allowed(skb, hw_path->pppoe_sid))
++			return -1;
++	}
+ 	h_proto = hdr_ret;
+ 	nh_off = skb_network_offset(skb) + h_offset;
+ 	if (nh_off < 0)

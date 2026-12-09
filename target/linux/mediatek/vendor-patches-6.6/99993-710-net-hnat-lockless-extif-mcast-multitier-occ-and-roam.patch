@@ -1,0 +1,1036 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: hnat: lockless ext_if lookup, mcast drop, multitier occupancy/prefill, and bounded roam
+
+- netfilter: track per-ct mtk_hnat_bind_skipped state across nf_conntrack;
+  add optional refresh_ppe_occupancy() op and serialize multitier
+  roam_flush_mac / /proc refresh under mtk_flow_multitier_ops_lock so
+  chunked cond_resched() flushes never run inside rcu_read_lock().
+- netfilter: pass NULL promote pointer from nf_flow_multitier_ingress_ctrl_pkt()
+  to avoid unnecessary IS_EXT/promotion checks on control packets.
+- mtk_hnat: fix IS_LAN_GRP() logical OR precedence, replace lock-contended
+  get_index_from_dev() with atomic ext_active_cnt gate + RCU scan over
+  ext_slot_dev[], and reject multicast when !hnat_priv->data->mcast.
+- mtk_hnat: remove entry_lock from ppe_occupancy_work scan loop, park below
+  650 permille, enforce >=500ms interval, track WHNAT prefill sequence for
+  O(1) roam bypass, replace GFP_ATOMIC per-event roam allocations with a
+  bounded 64-entry ring + chunked cond_resched() helper, and keep atomic
+  entry_delete_by_mac() intact for Wi-Fi callers.
+- mtk_hnat: distinguish permanent virtual devices (including tun) via
+  mtk_hnat_bind_skipped=2 without incrementing hw_fail_backoffs, flush SW
+  flow when FOE is already bound, and defer SW offload admission on
+  RATE_REACH ready-bind packets while leaving unidirectional UDP enabled.
+
+---
+--- a/include/net/netfilter/nf_conntrack.h
++++ b/include/net/netfilter/nf_conntrack.h
+@@ -117,6 +117,9 @@
+ #ifdef CONFIG_NF_CONNTRACK_SECMARK
+ 	u_int32_t secmark;
+ #endif
++#if IS_REACHABLE(CONFIG_NF_FLOW_TABLE)
++	u8 mtk_hnat_bind_skipped;
++#endif
+ 
+ 	/* Extensions */
+ 	struct nf_ct_ext *ext;
+--- a/include/net/netfilter/nf_flow_table.h
++++ b/include/net/netfilter/nf_flow_table.h
+@@ -480,6 +480,7 @@
+ 	bool (*defer_sw_admit)(const struct sk_buff *skb,
+ 			       const struct nf_conn *ct);
+ 	bool (*ct_hw_impossible)(const struct nf_conn *ct);
++	void (*refresh_ppe_occupancy)(void);
+ };
+ 
+ #if IS_REACHABLE(CONFIG_NF_FLOW_TABLE)
+--- a/net/netfilter/nf_flow_table_core.c
++++ b/net/netfilter/nf_flow_table_core.c
+@@ -1146,16 +1146,15 @@
+ 					const struct net_device *in_dev)
+ {
+ 	const struct mtk_flow_multitier_ops *ops;
+-	bool promote = false;
+ 	bool pass = false;
+ 
+ 	rcu_read_lock();
+ 	ops = rcu_dereference(mtk_flow_multitier_ops_ptr);
+ 	if (ops && ops->ingress_pass_to_hnat)
+-		pass = ops->ingress_pass_to_hnat(skb, in_dev, &promote);
++		pass = ops->ingress_pass_to_hnat(skb, in_dev, NULL);
+ 	rcu_read_unlock();
+ 
+-	return pass && !promote;
++	return pass;
+ }
+ EXPORT_SYMBOL_GPL(nf_flow_multitier_ingress_ctrl_pkt);
+ 
+@@ -1272,11 +1271,14 @@
+ 	if (!mac || is_zero_ether_addr(mac) || is_multicast_ether_addr(mac))
+ 		return;
+ 
+-	rcu_read_lock();
+-	ops = rcu_dereference(mtk_flow_multitier_ops_ptr);
++	mutex_lock(&mtk_flow_multitier_ops_lock);
++	ops = rcu_dereference_protected(mtk_flow_multitier_ops_ptr,
++					lockdep_is_held(&mtk_flow_multitier_ops_lock));
+ 	if (ops && ops->roam_flush_mac && ops->roam_flush_mac(mac, dev, vid))
+ 		flushed = true;
+-
++	mutex_unlock(&mtk_flow_multitier_ops_lock);
++
++	rcu_read_lock();
+ 	hash_for_each_rcu(nf_flow_ct_ht, bkt, flow, hnat_ct_node) {
+ 		if (test_bit(NF_FLOW_TEARDOWN, &flow->flags))
+ 			continue;
+@@ -1383,11 +1385,19 @@
+ 
+ static int mtk_flow_multitier_proc_show(struct seq_file *seq, void *v)
+ {
++	const struct mtk_flow_multitier_ops *ops;
+ 	u32 bind = 0, total = 0, permille = 0;
+ 	u64 tier2_flows, tier2_pkts = 0, tier2_bytes = 0;
+ 	u64 defers, backoffs, roams, ser_epoch = 0;
+ 	s64 raw_flows;
+ 	int cpu;
++
++	mutex_lock(&mtk_flow_multitier_ops_lock);
++	ops = rcu_dereference_protected(mtk_flow_multitier_ops_ptr,
++					lockdep_is_held(&mtk_flow_multitier_ops_lock));
++	if (ops && ops->refresh_ppe_occupancy)
++		ops->refresh_ppe_occupancy();
++	mutex_unlock(&mtk_flow_multitier_ops_lock);
+ 
+ 	nf_flow_multitier_get_ppe_occupancy(&bind, &total);
+ 	if (total) {
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+@@ -1018,10 +1018,7 @@
+ 	int prefix_len;
+ };
+ 
+-struct hnat_roam_work {
+-	struct work_struct work;
+-	u8 mac[ETH_ALEN];
+-};
++/* hnat roaming uses a bounded static ring buffer */
+ 
+ enum entry_cmp_flags {
+ 	ENTRY_CMP_SRC = BIT(0),
+@@ -1083,6 +1080,7 @@
+ 	struct net_device *wifi_hook_if[MAX_IF_NUM];
+ 	struct extdev_entry *ext_if[MAX_EXT_DEVS];
+ 	struct net_device __rcu *ext_slot_dev[MAX_EXT_DEVS];
++	atomic_t ext_active_cnt;
+ 	const char *ext_if_prefix[MAX_EXT_PREFIX_NUM];
+ 	spinlock_t		ext_if_lock;
+ 	struct timer_list hnat_sma_build_entry_timer;
+@@ -1103,6 +1101,9 @@
+ 	u32 ppe_occ_epoch; /* protected by entry_lock */
+ 	u64 ppe_bind_seq; /* protected by entry_lock */
+ 	u64 ppe_occ_scan_seq; /* protected by entry_lock */
++	u64 ppe_prefill_seq; /* protected by entry_lock */
++	u64 ppe_prefill_scan_seq; /* protected by entry_lock */
++	bool ppe_has_prefill; /* protected by entry_lock */
+ 	bool ppe_occ_fast_queued; /* protected by entry_lock */
+ 	bool ipv6_en;
+ 	bool guest_en;
+@@ -1319,7 +1320,7 @@
+ #define IS_WAN(dev)                                                            \
+ 	((!strncmp((dev)->name, hnat_priv->wan, strlen(hnat_priv->wan))) ||	\
+ 	 IS_DSA_WAN(dev) || IS_BOND(dev))
+-#define IS_LAN_GRP(dev) (IS_LAN(dev) | IS_LAN2(dev))
++#define IS_LAN_GRP(dev) (IS_LAN(dev) || IS_LAN2(dev))
+ #define IS_LAN(dev)								\
+ 	(!strncmp(dev->name, LAN_DEV_NAME, strlen(LAN_DEV_NAME)) ||		\
+ 	 IS_DSA_LAN(dev) || IS_BOND(dev))
+@@ -1420,10 +1421,20 @@
+ 					    int slot_id,
+ 					    struct net_device *dev)
+ {
++	struct net_device *old;
++	int idx;
++
+ 	if (!priv || slot_id < HNAT_EXT_SLOT_BASE ||
+ 	    slot_id >= HNAT_EXT_SLOT_BASE + MAX_EXT_DEVS)
+ 		return;
+-	rcu_assign_pointer(priv->ext_slot_dev[slot_id - HNAT_EXT_SLOT_BASE], dev);
++	idx = slot_id - HNAT_EXT_SLOT_BASE;
++	old = rcu_dereference_protected(priv->ext_slot_dev[idx],
++					lockdep_is_held(&priv->ext_if_lock));
++	rcu_assign_pointer(priv->ext_slot_dev[idx], dev);
++	if (!old && dev)
++		atomic_inc(&priv->ext_active_cnt);
++	else if (old && !dev)
++		atomic_dec(&priv->ext_active_cnt);
+ }
+ #define HNAT_MAPE_WAN_IFIDX 127
+ #define UDF_HNAT_PRE_FILLED BIT(7)
+@@ -1471,6 +1482,14 @@
+ 		udf = entry->ipv6_5t_route.act_dp;
+ 
+ 	return !!(udf & UDF_HNAT_PRE_FILLED);
++}
++
++static inline void foe_clear_pre_filled(struct foe_entry *entry)
++{
++	if (IS_IPV4_GRP(entry))
++		entry->ipv4_hnapt.act_dp &= ~UDF_HNAT_PRE_FILLED;
++	else
++		entry->ipv6_5t_route.act_dp &= ~UDF_HNAT_PRE_FILLED;
+ }
+ 
+ /* MTK special tag in etype: TPID of the VLAN sharing its layer (tag_mtk.c) */
+@@ -1620,7 +1639,10 @@
+ void hnat_mib_bind_end(struct mtk_hnat *h, u32 ppe_id,
+ 		       struct hnat_mib_bind_guard *guard);
+ void hnat_note_ppe_bind_locked(struct mtk_hnat *h);
++void hnat_note_ppe_prefill_locked(struct mtk_hnat *h);
+ void hnat_invalidate_ppe_occupancy_locked(struct mtk_hnat *h);
++void hnat_refresh_ppe_occupancy(struct mtk_hnat *h);
++bool hnat_foe_flush_mac_chunked(const u8 *mac, bool match_meta);
+ 
+ struct mtk_eth_hnat_tx;
+ struct mtk_flow_multitier_ops;
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+@@ -684,14 +684,137 @@
+ 	spin_unlock_bh(&hnat_priv->pppoe_br_lock);
+ }
+ 
++#define HNAT_ROAM_CHUNK_SIZE 256
++#define HNAT_ROAM_RING_SIZE 64
++
++static u8 hnat_roam_ring[HNAT_ROAM_RING_SIZE][ETH_ALEN];
++static unsigned int hnat_roam_head;
++static unsigned int hnat_roam_count;
++static DEFINE_SPINLOCK(hnat_roam_ring_lock);
++
++bool hnat_foe_flush_mac_chunked(const u8 *mac, bool match_meta)
++{
++	u32 dirty_mask = 0;
++	u32 i, start;
++	bool found = false;
++
++	if (!mac || !hnat_priv || !READ_ONCE(hnat_priv->fe_base))
++		return false;
++
++	spin_lock_bh(&hnat_priv->entry_lock);
++	if (!hnat_priv->fe_base) {
++		spin_unlock_bh(&hnat_priv->entry_lock);
++		return false;
++	}
++
++	if (hnat_priv->ppe_occupancy_running &&
++	    hnat_priv->ppe_occ_scanned_bound == 0 &&
++	    hnat_priv->ppe_bind_seq == hnat_priv->ppe_occ_scan_seq &&
++	    (!match_meta ||
++	     (!hnat_priv->ppe_has_prefill &&
++	      hnat_priv->ppe_prefill_seq == hnat_priv->ppe_prefill_scan_seq))) {
++		spin_unlock_bh(&hnat_priv->entry_lock);
++		return false;
++	}
++	spin_unlock_bh(&hnat_priv->entry_lock);
++
++	for (i = 0; i < CFG_PPE_NUM && i < MAX_PPE_NUM; i++) {
++		for (start = 0; start < hnat_priv->foe_etry_num; ) {
++			u32 end, hash_index;
++
++			spin_lock_bh(&hnat_priv->entry_lock);
++			if (!hnat_priv->fe_base || !hnat_priv->ppe_base[i] ||
++			    !hnat_priv->foe_table_cpu[i]) {
++				spin_unlock_bh(&hnat_priv->entry_lock);
++				break;
++			}
++
++			end = min(start + HNAT_ROAM_CHUNK_SIZE,
++				  hnat_priv->foe_etry_num);
++			for (hash_index = start; hash_index < end;
++			     hash_index++) {
++				struct foe_entry *entry =
++					hnat_priv->foe_table_cpu[i] + hash_index;
++				bool pre_filled;
++
++				pre_filled = match_meta &&
++					     entry->bfib1.state == UNBIND &&
++					     is_hnat_pre_filled(entry);
++				if (entry->bfib1.state != BIND && !pre_filled)
++					continue;
++
++				if (!entry_mac_cmp(entry, mac, ENTRY_CMP_BOTH))
++					continue;
++
++				if (match_meta) {
++					struct hnat_foe_nh_meta *meta =
++						hnat_priv->nh_meta[i] ?
++						&hnat_priv->nh_meta[i][hash_index] :
++						NULL;
++
++					cr_set_field(hnat_priv->ppe_base[i] +
++						     PPE_TB_CFG,
++						     SMA, SMA_ONLY_FWD_CPU);
++					__entry_delete(entry);
++					foe_clear_pre_filled(entry);
++					if (meta)
++						meta->valid = 0;
++				} else {
++					__entry_delete(entry);
++					if (debug_level >= 2)
++						pr_info("[%s]: delete entry idx = %u_%u\n",
++							__func__, i, hash_index);
++				}
++				dirty_mask |= BIT(i);
++				found = true;
++			}
++			spin_unlock_bh(&hnat_priv->entry_lock);
++
++			start = end;
++			cond_resched();
++		}
++	}
++
++	if (match_meta && dirty_mask && READ_ONCE(hook_toggle)) {
++		spin_lock_bh(&hnat_priv->entry_lock);
++		if (hnat_priv->fe_base)
++			mod_timer(&hnat_priv->hnat_sma_build_entry_timer,
++				  jiffies + 3 * HZ);
++		spin_unlock_bh(&hnat_priv->entry_lock);
++	}
++
++	for (i = 0; i < CFG_PPE_NUM && i < MAX_PPE_NUM; i++) {
++		if (dirty_mask & BIT(i))
++			hnat_cache_clr(i);
++	}
++
++	if (!match_meta && !found && debug_level >= 2)
++		pr_info("%s: entry not found\n", __func__);
++
++	return found;
++}
++
+ static void hnat_roam_work_handler(struct work_struct *work)
+ {
+-	struct hnat_roam_work *roam =
+-		container_of(work, struct hnat_roam_work, work);
+-
+-	entry_delete_by_mac(roam->mac);
+-	kfree(roam);
+-}
++	for (;;) {
++		u8 mac[ETH_ALEN];
++		unsigned long flags;
++
++		spin_lock_irqsave(&hnat_roam_ring_lock, flags);
++		if (!hnat_roam_count) {
++			spin_unlock_irqrestore(&hnat_roam_ring_lock, flags);
++			break;
++		}
++		ether_addr_copy(mac, hnat_roam_ring[hnat_roam_head]);
++		hnat_roam_head = (hnat_roam_head + 1) % HNAT_ROAM_RING_SIZE;
++		hnat_roam_count--;
++		spin_unlock_irqrestore(&hnat_roam_ring_lock, flags);
++
++		hnat_foe_flush_mac_chunked(mac, false);
++	}
++}
++
++static DECLARE_WORK(hnat_roam_work, hnat_roam_work_handler);
+ 
+ /* br_fdb_update() emits SWITCHDEV_FDB_DEL_TO_DEVICE with the stale port before
+  * it repoints fdb->dst, so this fires on every bridge FDB roam. Called in
+@@ -702,8 +825,11 @@
+ {
+ 	struct switchdev_notifier_fdb_info *fdb_info = ptr;
+ 	struct workqueue_struct *wq;
+-	struct hnat_roam_work *roam;
+ 	struct net_device *dev;
++	unsigned long flags;
++	bool queued = false;
++	bool dup = false;
++	unsigned int i;
+ 
+ 	if (event != SWITCHDEV_FDB_DEL_TO_DEVICE)
+ 		return NOTIFY_DONE;
+@@ -724,13 +850,28 @@
+ 		pr_info("[%s]: fdb del mac=%pM port=%s\n",
+ 			__func__, fdb_info->addr, dev->name);
+ 
+-	roam = kmalloc(sizeof(*roam), GFP_ATOMIC);
+-	if (!roam)
+-		return NOTIFY_DONE;
+-
+-	ether_addr_copy(roam->mac, fdb_info->addr);
+-	INIT_WORK(&roam->work, hnat_roam_work_handler);
+-	queue_work(wq, &roam->work);
++	spin_lock_irqsave(&hnat_roam_ring_lock, flags);
++	for (i = 0; i < hnat_roam_count; i++) {
++		const u8 *cur =
++			hnat_roam_ring[(hnat_roam_head + i) % HNAT_ROAM_RING_SIZE];
++
++		if (ether_addr_equal(cur, fdb_info->addr)) {
++			dup = true;
++			break;
++		}
++	}
++	if (!dup && hnat_roam_count < HNAT_ROAM_RING_SIZE) {
++		unsigned int tail =
++			(hnat_roam_head + hnat_roam_count) % HNAT_ROAM_RING_SIZE;
++
++		ether_addr_copy(hnat_roam_ring[tail], fdb_info->addr);
++		hnat_roam_count++;
++		queued = true;
++	}
++	spin_unlock_irqrestore(&hnat_roam_ring_lock, flags);
++
++	if (queued)
++		queue_work(wq, &hnat_roam_work);
+ 
+ 	return NOTIFY_DONE;
+ }
+@@ -790,6 +931,14 @@
+ 
+ 	/* Flushes any work still queued after notifier callbacks finish. */
+ 	destroy_workqueue(wq);
++	{
++		unsigned long flags;
++
++		spin_lock_irqsave(&hnat_roam_ring_lock, flags);
++		hnat_roam_head = 0;
++		hnat_roam_count = 0;
++		spin_unlock_irqrestore(&hnat_roam_ring_lock, flags);
++	}
+ 	pr_info("hnat roaming work disable\n");
+ }
+ 
+@@ -1028,11 +1177,7 @@
+ 
+ #define HNAT_PPE_SAMPLE_CHUNK 256
+ #define HNAT_PPE_SAMPLE_FAST_MS 500
+-#define HNAT_PPE_SAMPLE_MED_MS 2000
+-#define HNAT_PPE_SAMPLE_LOW_MS 10000
+-#define HNAT_PPE_SAMPLE_FIRST_WAKE_MS 2000
+ #define HNAT_PPE_OCC_FAST_PERMILLE 650
+-#define HNAT_PPE_OCC_MED_PERMILLE 250
+ 
+ static u32 hnat_ppe_occ_total_locked(const struct mtk_hnat *h)
+ {
+@@ -1060,6 +1205,8 @@
+ 	h->ppe_occ_epoch++;
+ 	h->ppe_occ_scanned_bound = 0;
+ 	h->ppe_occ_scan_seq = h->ppe_bind_seq;
++	h->ppe_has_prefill = false;
++	h->ppe_prefill_scan_seq = h->ppe_prefill_seq;
+ 	h->ppe_occ_fast_queued = false;
+ 
+ 	if (!h->ppe_occupancy_running || !READ_ONCE(hook_toggle)) {
+@@ -1098,19 +1245,28 @@
+ 			mod_delayed_work(system_unbound_wq,
+ 					 &h->ppe_occupancy_work, 0);
+ 		}
+-	} else if (!delayed_work_pending(&h->ppe_occupancy_work)) {
+-		queue_delayed_work(system_unbound_wq, &h->ppe_occupancy_work,
+-				   msecs_to_jiffies(HNAT_PPE_SAMPLE_FIRST_WAKE_MS));
+-	}
+-}
+-
+-static void hnat_sample_ppe_occupancy(struct work_struct *work)
+-{
+-	struct mtk_hnat *h = container_of(to_delayed_work(work), struct mtk_hnat,
+-					 ppe_occupancy_work);
++	}
++}
++
++void hnat_note_ppe_prefill_locked(struct mtk_hnat *h)
++{
++	if (!h)
++		return;
++
++	h->ppe_prefill_seq++;
++	h->ppe_has_prefill = true;
++}
++
++static void hnat_scan_ppe_occupancy(struct mtk_hnat *h, bool lock_chunks,
++				    bool arm_work)
++{
+ 	u32 bound = 0, total = 0;
+ 	u32 ppe, start, scan_epoch;
+-	u64 scan_seq;
++	u64 scan_seq, prefill_seq;
++	bool has_prefill = false;
++
++	if (!h)
++		return;
+ 
+ 	spin_lock_bh(&h->entry_lock);
+ 	if (!h->ppe_occupancy_running) {
+@@ -1119,7 +1275,9 @@
+ 	}
+ 	scan_epoch = h->ppe_occ_epoch;
+ 	scan_seq = h->ppe_bind_seq;
+-	h->ppe_occ_fast_queued = false;
++	prefill_seq = h->ppe_prefill_seq;
++	if (arm_work)
++		h->ppe_occ_fast_queued = false;
+ 	spin_unlock_bh(&h->entry_lock);
+ 
+ 	if (!READ_ONCE(hook_toggle))
+@@ -1130,27 +1288,63 @@
+ 			const struct foe_entry *table;
+ 			u32 end, i;
+ 
+-			spin_lock_bh(&h->entry_lock);
+-			if (!h->ppe_occupancy_running ||
+-			    h->ppe_occ_epoch != scan_epoch) {
+-				spin_unlock_bh(&h->entry_lock);
+-				return;
+-			}
+-
+-			table = h->foe_table_cpu[ppe];
+-			if (!table || !h->ppe_base[ppe]) {
+-				spin_unlock_bh(&h->entry_lock);
+-				break;
++			if (lock_chunks) {
++				spin_lock_bh(&h->entry_lock);
++				if (!h->ppe_occupancy_running ||
++				    h->ppe_occ_epoch != scan_epoch) {
++					spin_unlock_bh(&h->entry_lock);
++					return;
++				}
++				table = h->foe_table_cpu[ppe];
++				if (!table || !h->ppe_base[ppe]) {
++					spin_unlock_bh(&h->entry_lock);
++					break;
++				}
++			} else {
++				if (!READ_ONCE(h->ppe_occupancy_running) ||
++				    READ_ONCE(h->ppe_occ_epoch) != scan_epoch)
++					return;
++				table = READ_ONCE(h->foe_table_cpu[ppe]);
++				if (!table || !READ_ONCE(h->ppe_base[ppe]))
++					break;
+ 			}
+ 
+ 			end = min(start + HNAT_PPE_SAMPLE_CHUNK, h->foe_etry_num);
+ 			for (i = start; i < end; i++) {
+ 				const struct foe_entry *entry = &table[i];
+ 
+-				if (entry_hnat_is_bound(entry))
+-					bound++;
++				if (lock_chunks) {
++					if (entry_hnat_is_bound(entry))
++						bound++;
++					else if (!has_prefill &&
++						 entry->bfib1.state == UNBIND &&
++						 is_hnat_pre_filled((struct foe_entry *)entry))
++						has_prefill = true;
++				} else {
++					union {
++						struct hnat_bind_info_blk bfib1;
++						u32 raw;
++					} ib1;
++
++					ib1.raw = READ_ONCE(entry->ipv4_hnapt.info_blk1);
++					if (ib1.bfib1.state == BIND) {
++						bound++;
++					} else if (!has_prefill &&
++						 ib1.bfib1.state == UNBIND) {
++						struct foe_entry tmp;
++						u32 act_dp;
++
++						tmp.ipv4_hnapt.info_blk1 = ib1.raw;
++						act_dp = IS_IPV4_GRP(&tmp) ?
++							 data_race((u32)entry->ipv4_hnapt.act_dp) :
++							 data_race((u32)entry->ipv6_5t_route.act_dp);
++						if (act_dp & UDF_HNAT_PRE_FILLED)
++							has_prefill = true;
++					}
++				}
+ 			}
+-			spin_unlock_bh(&h->entry_lock);
++			if (lock_chunks)
++				spin_unlock_bh(&h->entry_lock);
+ 
+ 			total += end - start;
+ 			start = end;
+@@ -1168,6 +1362,8 @@
+ 	if (!READ_ONCE(hook_toggle)) {
+ 		h->ppe_occ_scanned_bound = 0;
+ 		h->ppe_occ_scan_seq = h->ppe_bind_seq;
++		h->ppe_has_prefill = false;
++		h->ppe_prefill_scan_seq = h->ppe_prefill_seq;
+ 		h->ppe_occ_fast_queued = false;
+ 		atomic64_set(&h->ppe_occupancy, 0);
+ 		spin_unlock_bh(&h->entry_lock);
+@@ -1177,6 +1373,8 @@
+ 	h->ppe_occ_scanned_bound = bound;
+ 	h->ppe_occ_total = total;
+ 	h->ppe_occ_scan_seq = scan_seq;
++	h->ppe_has_prefill = has_prefill;
++	h->ppe_prefill_scan_seq = prefill_seq;
+ 
+ 	{
+ 		u64 in_flight = h->ppe_bind_seq - scan_seq;
+@@ -1191,29 +1389,38 @@
+ 		atomic64_set(&h->ppe_occupancy,
+ 			     (published_bound << 32) | total);
+ 
+-		if (upper == 0) {
+-			/* Parked at 0% CPU until hnat_note_ppe_bind_locked() wakes us. */
++		if (!arm_work) {
++			spin_unlock_bh(&h->entry_lock);
++			return;
++		}
++
++		if (!total || upper * 1000ULL <
++		    (u64)total * HNAT_PPE_OCC_FAST_PERMILLE) {
++			/* Park below fast watermark until hnat_note_ppe_bind_locked() wakes us. */
+ 			h->ppe_occ_fast_queued = false;
+ 			spin_unlock_bh(&h->entry_lock);
+ 			return;
+ 		}
+ 
+-		if (h->ppe_occ_fast_queued) {
+-			delay_ms = 0;
+-		} else if (total && upper * 1000ULL >=
+-			   (u64)total * HNAT_PPE_OCC_FAST_PERMILLE) {
+-			delay_ms = HNAT_PPE_SAMPLE_FAST_MS;
+-		} else if (total && upper * 1000ULL >=
+-			   (u64)total * HNAT_PPE_OCC_MED_PERMILLE) {
+-			delay_ms = HNAT_PPE_SAMPLE_MED_MS;
+-		} else {
+-			delay_ms = HNAT_PPE_SAMPLE_LOW_MS;
+-		}
+-
++		delay_ms = HNAT_PPE_SAMPLE_FAST_MS;
++		h->ppe_occ_fast_queued = false;
+ 		mod_delayed_work(system_unbound_wq, &h->ppe_occupancy_work,
+ 				 msecs_to_jiffies(delay_ms));
+ 	}
+ 	spin_unlock_bh(&h->entry_lock);
++}
++
++static void hnat_sample_ppe_occupancy(struct work_struct *work)
++{
++	struct mtk_hnat *h = container_of(to_delayed_work(work), struct mtk_hnat,
++					 ppe_occupancy_work);
++
++	hnat_scan_ppe_occupancy(h, false, true);
++}
++
++void hnat_refresh_ppe_occupancy(struct mtk_hnat *h)
++{
++	hnat_scan_ppe_occupancy(h, true, false);
+ }
+ 
+ static void hnat_start_ppe_occupancy(struct mtk_hnat *h)
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -123,20 +123,18 @@
+ int get_index_from_dev(const struct net_device *dev)
+ {
+ 	int i, slot_id = 0;
+-	struct extdev_entry *ext_entry;
+ 
+-	if (!dev)
++	if (!dev || !hnat_priv || !atomic_read(&hnat_priv->ext_active_cnt))
+ 		return 0;
+ 
+-	spin_lock_bh(&hnat_priv->ext_if_lock);
+-	for (i = 0; i < MAX_EXT_DEVS && hnat_priv->ext_if[i]; i++) {
+-		ext_entry = hnat_priv->ext_if[i];
+-		if (dev == READ_ONCE(ext_entry->dev)) {
+-			slot_id = ext_entry->ext_slot_id;
++	rcu_read_lock();
++	for (i = 0; i < MAX_EXT_DEVS; i++) {
++		if (dev == rcu_dereference(hnat_priv->ext_slot_dev[i])) {
++			slot_id = HNAT_EXT_SLOT_BASE + i;
+ 			break;
+ 		}
+ 	}
+-	spin_unlock_bh(&hnat_priv->ext_if_lock);
++	rcu_read_unlock();
+ 	return slot_id;
+ }
+ 
+@@ -518,7 +516,7 @@
+ 		return false;
+ 
+ 	kind = dev->rtnl_link_ops->kind;
+-	if (!strcmp(kind, "wireguard"))
++	if (!strcmp(kind, "wireguard") || !strcmp(kind, "tun"))
+ 		return true;
+ 	if (!strcmp(kind, "vxlan"))
+ 		return !READ_ONCE(mtk_tnl_encap_offload) &&
+@@ -527,6 +525,23 @@
+ 	return false;
+ }
+ 
++static inline bool hnat_dev_is_perm_virt(const struct net_device *dev)
++{
++	const char *kind;
++
++	if (!dev)
++		return false;
++	if (IS_BOND(dev) || hnat_dev_is_overlay_virtual(dev))
++		return true;
++	if (!dev->rtnl_link_ops || !dev->rtnl_link_ops->kind)
++		return false;
++
++	kind = dev->rtnl_link_ops->kind;
++	return !strcmp(kind, "veth") || !strcmp(kind, "xfrm") ||
++	       !strcmp(kind, "sit") || !strcmp(kind, "ipip") ||
++	       !strcmp(kind, "ip6tnl") || !strcmp(kind, "ip6gre");
++}
++
+ static bool hnat_is_up_wired_ppd_candidate(const struct net_device *dev)
+ {
+ 	if (!dev)
+@@ -901,14 +916,6 @@
+ 	       foe_dip[3] == be32_to_cpu(dip->s6_addr32[3]);
+ }
+ 
+-static void foe_clear_pre_filled(struct foe_entry *entry)
+-{
+-	if (IS_IPV4_GRP(entry))
+-		entry->ipv4_hnapt.act_dp &= ~UDF_HNAT_PRE_FILLED;
+-	else
+-		entry->ipv6_5t_route.act_dp &= ~UDF_HNAT_PRE_FILLED;
+-}
+-
+ static bool hnat_foe_nh_meta_matches_entry(const struct foe_entry *entry,
+ 					   const struct hnat_foe_nh_meta *meta,
+ 					   const u8 h_dest[ETH_ALEN])
+@@ -2715,7 +2722,9 @@
+ 
+ 	if (!hnat_dev_is_rawip_ext(skb->dev) && hnat_skb_has_eth_hdr(skb)) {
+ 		eth = eth_hdr(skb);
+-		if (is_broadcast_ether_addr(eth->h_dest))
++		if (is_broadcast_ether_addr(eth->h_dest) ||
++		    (!hnat_priv->data->mcast &&
++		     is_multicast_ether_addr(eth->h_dest)))
+ 			return 0;
+ 	}
+ 
+@@ -5337,15 +5346,34 @@
+ 	dma_wmb();
+ 	if (!whnat)
+ 		hnat_note_ppe_bind_locked(hnat_priv);
++	else
++		hnat_note_ppe_prefill_locked(hnat_priv);
+ 	hnat_mib_bind_end(hnat_priv, skb_hnat_ppe(skb), &guard);
+ 	return 0;
+ }
+ 
++static inline u8 hnat_ct_get_bind_skipped(const struct nf_conn *ct)
++{
++#if IS_REACHABLE(CONFIG_NF_FLOW_TABLE)
++	return READ_ONCE(ct->mtk_hnat_bind_skipped);
++#else
++	return 0;
++#endif
++}
++
++static inline void hnat_ct_set_bind_skipped(struct nf_conn *ct, u8 val)
++{
++#if IS_REACHABLE(CONFIG_NF_FLOW_TABLE)
++	WRITE_ONCE(ct->mtk_hnat_bind_skipped, val);
++#endif
++}
++
+ static void hnat_multitier_on_post_routing_skip(const struct sk_buff *skb)
+ {
+ 	enum ip_conntrack_info ctinfo;
+ 	struct flow_offload *flow;
+ 	struct nf_conn *ct;
++	u8 prev;
+ 
+ 	if (!IS_SPACE_AVAILABLE_HEAD(skb) || !is_magic_tag_valid(skb) ||
+ 	    !skb_hnat_reason_ready_bind(skb))
+@@ -5355,10 +5383,34 @@
+ 	if (!ct)
+ 		return;
+ 
++	prev = hnat_ct_get_bind_skipped(ct);
++	if (!prev)
++		hnat_ct_set_bind_skipped(ct, 1);
++
++	rcu_read_lock();
++	flow = nf_flow_table_lookup_by_ct_rcu(ct);
++	if (flow)
++		nf_flow_multitier_note_hw_fail(flow, prev != 2);
++	rcu_read_unlock();
++}
++
++static void hnat_multitier_on_post_routing_perm_virt(const struct sk_buff *skb)
++{
++	enum ip_conntrack_info ctinfo;
++	struct flow_offload *flow;
++	struct nf_conn *ct;
++
++	ct = nf_ct_get(skb, &ctinfo);
++	if (!ct)
++		return;
++
++	if (hnat_ct_get_bind_skipped(ct) != 2)
++		hnat_ct_set_bind_skipped(ct, 2);
++
+ 	rcu_read_lock();
+ 	flow = nf_flow_table_lookup_by_ct_rcu(ct);
+ 	if (flow)
+-		nf_flow_multitier_note_hw_fail(flow, true);
++		nf_flow_multitier_note_hw_fail(flow, false);
+ 	rcu_read_unlock();
+ }
+ 
+@@ -5696,6 +5748,13 @@
+         dma_wmb();
+ 	hnat_note_ppe_bind_locked(hnat_priv);
+ 	hnat_mib_bind_end(hnat_priv, skb_hnat_ppe(skb), &guard);
++	{
++		enum ip_conntrack_info ctinfo;
++		struct nf_conn *ct = nf_ct_get(skb, &ctinfo);
++
++		if (ct)
++			hnat_ct_set_bind_skipped(ct, 0);
++	}
+ 
+ #if defined(CONFIG_MEDIATEK_NETSYS_V3)
+ 	if (debug_level >= 7) {
+@@ -6589,11 +6648,16 @@
+ 	const struct net_device *arp_dev = out;
+ 	bool is_virt_dev = false;
+ 
+-	if (!out || hnat_dev_is_overlay_virtual(out)) {
++	if (!out) {
+ 		hnat_multitier_on_post_routing_skip(skb);
+ 		return 0;
+ 	}
+ 
++	if (hnat_dev_is_perm_virt(out)) {
++		hnat_multitier_on_post_routing_perm_virt(skb);
++		return 0;
++	}
++
+ 	if (xlat_toggle) {
+ 		switch (mtk_464xlat_post_process(skb, out)) {
+ 		case MTK_464XLAT_NOT_XLAT:
+@@ -6642,18 +6706,26 @@
+ 		}
+ 	}
+ 
+-	if (!out || IS_BOND(out) || hnat_dev_is_overlay_virtual(out)) {
++	if (!out) {
+ 		hnat_multitier_on_post_routing_skip(skb);
+ 		return 0;
+ 	}
+ 
++	if (hnat_dev_is_perm_virt(out)) {
++		hnat_multitier_on_post_routing_perm_virt(skb);
++		return 0;
++	}
++
+ 	if (!IS_LAN_GRP(out) && !IS_WAN(out) && !IS_EXT(out))
+ 		is_virt_dev = true;
+ 
+ 	if (is_virt_dev &&
+ 	    !(skb_hnat_tops(skb) && skb_hnat_is_encap(skb) &&
+ 	      (hw_path.flags & BIT(DEV_PATH_TNL)))) {
+-		hnat_multitier_on_post_routing_skip(skb);
++		if (hnat_dev_is_perm_virt(out))
++			hnat_multitier_on_post_routing_perm_virt(skb);
++		else
++			hnat_multitier_on_post_routing_skip(skb);
+ 		return 0;
+ 	}
+ 
+@@ -6721,7 +6793,13 @@
+ 		fallthrough;
+ 	case HIT_UNBIND_RATE_REACH:
+ 		if (entry_hnat_is_bound(entry)) {
+-			hnat_multitier_on_post_routing_skip(skb);
++			enum ip_conntrack_info ctinfo;
++			struct nf_conn *ct = nf_ct_get(skb, &ctinfo);
++
++			if (ct) {
++				hnat_ct_set_bind_skipped(ct, 0);
++				nf_flow_table_flush_by_ct(ct);
++			}
+ 			break;
+ 		}
+ 
+@@ -6802,8 +6880,10 @@
+ 				enum ip_conntrack_info ctinfo;
+ 				struct nf_conn *ct = nf_ct_get(skb, &ctinfo);
+ 
+-				if (ct)
++				if (ct) {
++					hnat_ct_set_bind_skipped(ct, 0);
+ 					nf_flow_table_flush_by_ct(ct);
++				}
+ 			} else if (!pre_filled_now) {
+ 				hnat_multitier_on_post_routing_skip(skb);
+ 			}
+@@ -7318,26 +7398,6 @@
+ 	return 0;
+ }
+ 
+-static bool hnat_foe_entry_matches_mac(const struct foe_entry *entry,
+-				       const u8 *mac)
+-{
+-	u8 dmac[ETH_ALEN], smac[ETH_ALEN];
+-
+-	if (IS_IPV4_GRP(entry)) {
+-		foe_dmac_to_bytes(dmac, entry->ipv4_hnapt.dmac_hi,
+-				  entry->ipv4_hnapt.dmac_lo);
+-		foe_dmac_to_bytes(smac, entry->ipv4_hnapt.smac_hi,
+-				  entry->ipv4_hnapt.smac_lo);
+-	} else {
+-		foe_dmac_to_bytes(dmac, entry->ipv6_5t_route.dmac_hi,
+-				  entry->ipv6_5t_route.dmac_lo);
+-		foe_dmac_to_bytes(smac, entry->ipv6_5t_route.smac_hi,
+-				  entry->ipv6_5t_route.smac_lo);
+-	}
+-
+-	return ether_addr_equal(dmac, mac) || ether_addr_equal(smac, mac);
+-}
+-
+ static void hnat_multitier_get_ppe_occupancy(u32 *bound, u32 *total)
+ {
+ 	struct mtk_hnat *h = READ_ONCE(hnat_priv);
+@@ -7349,77 +7409,29 @@
+ 		*total = lower_32_bits(snapshot);
+ }
+ 
++static void hnat_multitier_refresh_ppe_occupancy(void)
++{
++	struct mtk_hnat *h = READ_ONCE(hnat_priv);
++
++	if (h)
++		hnat_refresh_ppe_occupancy(h);
++}
++
+ static bool hnat_multitier_roam_flush(const u8 *mac,
+ 				      const struct net_device *dev, u16 vid)
+ {
+-	struct foe_entry *entry;
+-	struct hnat_foe_nh_meta *meta;
+-	u32 dirty_mask = 0;
+-	u32 i, hash_index;
+-
+ 	(void)dev;
+ 	(void)vid;
+ 
+-	if (!mac || !hnat_priv || !READ_ONCE(hnat_priv->fe_base))
+-		return false;
+-
+-	spin_lock_bh(&hnat_priv->entry_lock);
+-	if (!hnat_priv->fe_base) {
+-		spin_unlock_bh(&hnat_priv->entry_lock);
+-		return false;
+-	}
+-
+-	for (i = 0; i < CFG_PPE_NUM && i < MAX_PPE_NUM; i++) {
+-		if (!hnat_priv->foe_table_cpu[i] || !hnat_priv->ppe_base[i])
+-			continue;
+-
+-		for (hash_index = 0; hash_index < hnat_priv->foe_etry_num;
+-		     hash_index++) {
+-			bool pre_filled;
+-
+-			entry = hnat_priv->foe_table_cpu[i] + hash_index;
+-			meta = hnat_priv->nh_meta[i] ?
+-			       &hnat_priv->nh_meta[i][hash_index] : NULL;
+-			pre_filled = (entry->bfib1.state == UNBIND &&
+-				      is_hnat_pre_filled(entry));
+-
+-			if (entry->bfib1.state != BIND && !pre_filled)
+-				continue;
+-
+-			if (!hnat_foe_entry_matches_mac(entry, mac))
+-				continue;
+-
+-			cr_set_field(hnat_priv->ppe_base[i] + PPE_TB_CFG,
+-				     SMA, SMA_ONLY_FWD_CPU);
+-			__entry_delete(entry);
+-			foe_clear_pre_filled(entry);
+-			if (meta)
+-				meta->valid = 0;
+-			dirty_mask |= BIT(i);
+-		}
+-	}
+-
+-	if (dirty_mask && READ_ONCE(hook_toggle))
+-		mod_timer(&hnat_priv->hnat_sma_build_entry_timer,
+-			  jiffies + 3 * HZ);
+-	spin_unlock_bh(&hnat_priv->entry_lock);
+-
+-	for (i = 0; i < CFG_PPE_NUM && i < MAX_PPE_NUM; i++) {
+-		if (dirty_mask & BIT(i))
+-			hnat_cache_clr(i);
+-	}
+-
+-	return dirty_mask != 0;
++	return hnat_foe_flush_mac_chunked(mac, true);
+ }
+ 
+ static bool hnat_multitier_ingress_pass_to_hnat(const struct sk_buff *skb,
+ 						const struct net_device *in_dev,
+ 						bool *is_promote_candidate)
+ {
+-	if (!is_promote_candidate)
+-		return false;
+-
+-	*is_promote_candidate = false;
++	if (is_promote_candidate)
++		*is_promote_candidate = false;
+ 	if (!skb)
+ 		return false;
+ 
+@@ -7434,6 +7446,8 @@
+ 				break;
+ 			fallthrough;
+ 		case HIT_UNBIND_RATE_REACH:
++			if (!is_promote_candidate)
++				return false;
+ 			if (hook_toggle && hnat_priv &&
+ 			    READ_ONCE(hnat_priv->fe_base) &&
+ 			    !skb_hnat_alg(skb) &&
+@@ -7448,6 +7462,9 @@
+ 		}
+ 	}
+ 
++	if (!is_promote_candidate)
++		return false;
++
+ 	if (in_dev && !IS_WHNAT(in_dev) && IS_EXT(in_dev) &&
+ 	    !is_from_extge(skb) && !skb_is_gso(skb) &&
+ 	    !skb_shinfo(skb)->frag_list) {
+@@ -7465,7 +7482,13 @@
+ 
+ static bool hnat_multitier_ct_hw_impossible(const struct nf_conn *ct)
+ {
+-	if (!ct || nf_ct_l3num(ct) != AF_INET6)
++	if (!ct)
++		return false;
++
++	if (hnat_ct_get_bind_skipped(ct) == 2)
++		return true;
++
++	if (nf_ct_l3num(ct) != AF_INET6)
+ 		return false;
+ 
+ #if defined(CONFIG_MEDIATEK_NETSYS_V3)
+@@ -7546,7 +7569,7 @@
+ 			    entry_hnat_is_bound(entry))
+ 				return false;
+ 			if (skb_hnat_reason_ready_bind(skb))
+-				return false;
++				return ct && !hnat_ct_get_bind_skipped(ct);
+ 			return true;
+ 		}
+ 	}
+@@ -7849,4 +7872,5 @@
+ 	.ingress_pass_to_hnat = hnat_multitier_ingress_pass_to_hnat,
+ 	.defer_sw_admit = hnat_multitier_defer_sw_admit,
+ 	.ct_hw_impossible = hnat_multitier_ct_hw_impossible,
++	.refresh_ppe_occupancy = hnat_multitier_refresh_ppe_occupancy,
+ };

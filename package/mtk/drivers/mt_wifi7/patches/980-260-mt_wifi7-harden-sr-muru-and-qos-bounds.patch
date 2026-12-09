@@ -1,0 +1,101 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi7: harden SR, MURU, and QoS bounds and NULL guards
+
+Harden residual parity gaps identified across upstream WAVE_5 audits:
+- hw_ctrl/sr_cmd.c: validate prSrDropTaInfo and u1StaIdx < SR_STA_NUM in
+  PrintSrDropTaInfo(), check prSrStaInfo and mode[]/state[]/rastate[]
+  array bounds in PrintSrStaInfo(), and guard wdev != NULL in PrintSrSiga().
+- ap/ap_muru.c: check os_alloc_mem() return value before continuing in
+  legacy ShowMuruUlRuStatus() path.
+- common/qos.c: guard Elem->wdev != NULL in QoS_PeerRobust_AV_Action().
+
+Origin: mtk-openwrt-feeds:e8cf5c6969d, mtk-openwrt-feeds:3a577ffb167, mtk-openwrt-feeds:c90c8ad4002
+Refs: WAVE_5, MTK-ACT-162, MTK-ACT-163, MTK-ACT-165
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/mt_wifi/hw_ctrl/sr_cmd.c
++++ b/mt_wifi/hw_ctrl/sr_cmd.c
+@@ -11486,6 +11486,9 @@
+ VOID PrintSrDropTaInfo(IN struct SR_DROP_TA_INFO_T *prSrDropTaInfo, IN UINT_8 u1DropTaIdx,
+ 		       IN UINT_8 u1StaIdx)
+ {
++	if (!prSrDropTaInfo)
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 		 "    DropTa %2d - Address : %x\n",
+ 		  u1DropTaIdx, prSrDropTaInfo->u4Address2);
+@@ -11494,7 +11497,7 @@
+ 		for (u1StaIdx = 0; u1StaIdx < SR_STA_NUM; u1StaIdx++) {
+ 			PrintSrStaInfo(&(prSrDropTaInfo->rSrStaInfo[u1StaIdx]), u1StaIdx);
+ 		}
+-	} else {
++	} else if (u1StaIdx < SR_STA_NUM) {
+ 		PrintSrStaInfo(&(prSrDropTaInfo->rSrStaInfo[u1StaIdx]), u1StaIdx);
+ 	}
+ 
+@@ -11502,19 +11505,27 @@
+ 
+ VOID PrintSrStaInfo(IN struct SR_STA_INFO_T *prSrStaInfo, IN UINT_8 u1StaIdx)
+ {
+-	UINT_32 per = prSrStaInfo->u2SrTtlTxCnt == 0 ? 0 : 1000 * (prSrStaInfo->u2SrTtlTxCnt - prSrStaInfo->u2SrSucCnt) / prSrStaInfo->u2SrTtlTxCnt;
++	UINT_32 per;
+ 	CHAR *mode[2] = {"AUTO", "FIXED"};
+ 	CHAR *state[5] = {"Invailid", "Not Stable", "Good", "Bad", "Timeout"};
+ 	CHAR *rastate[2] = {"Stable", "Active"};
+ 
++	if (!prSrStaInfo)
++		return;
++
++	per = prSrStaInfo->u2SrTtlTxCnt == 0 ? 0 : 1000 * (prSrStaInfo->u2SrTtlTxCnt - prSrStaInfo->u2SrSucCnt) / prSrStaInfo->u2SrTtlTxCnt;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 		 "        STA %2d\n"
+ 		  "        u2WlanId       = %d, u1Mode       = %s,  u1State = %s\n",
+-		  u1StaIdx, prSrStaInfo->u2WlanId, mode[prSrStaInfo->u1Mode], state[prSrStaInfo->u1State]);
++		  u1StaIdx, prSrStaInfo->u2WlanId,
++		  (prSrStaInfo->u1Mode < ARRAY_SIZE(mode)) ? mode[prSrStaInfo->u1Mode] : (CHAR *)"UNKNOWN",
++		  (prSrStaInfo->u1State < ARRAY_SIZE(state)) ? state[prSrStaInfo->u1State] : (CHAR *)"UNKNOWN");
+ 
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 		 "        u1SrRateOffset = %d, u1SrRaTryCnt = %x, u1SrRaRound = %x, u1SrRaState = %s\n",
+-		  prSrStaInfo->u1SrRateOffset, prSrStaInfo->u1SrRaTryCnt, prSrStaInfo->u1SrRaRound, rastate[prSrStaInfo->u1SrRaState]);
++		  prSrStaInfo->u1SrRateOffset, prSrStaInfo->u1SrRaTryCnt, prSrStaInfo->u1SrRaRound,
++		  (prSrStaInfo->u1SrRaState < ARRAY_SIZE(rastate)) ? rastate[prSrStaInfo->u1SrRaState] : (CHAR *)"UNKNOWN");
+ 
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 		 "        u2SrSucCnt  = %x, u2SrTtlTxCnt = %x, PER = %d.%1d%%\n",
+@@ -11794,6 +11805,9 @@
+ 			}
+ 		}
+ 	} else {
++		if (!wdev)
++			return;
++
+ 		u1Bssid = wdev->DevInfo.OwnMacIdx > 3 ? wdev->DevInfo.OwnMacIdx - SR_BSSID_OMAC_OFFSET : wdev->DevInfo.OwnMacIdx;
+ 
+ 		if (u1Bssid < SR_BSSID_NUM) {
+--- a/mt_wifi/ap/ap_muru.c
++++ b/mt_wifi/ap/ap_muru.c
+@@ -1985,6 +1985,10 @@
+ 		return UniCmdMuruParameterSet(pAd, arg, UNI_CMD_MURU_GET_UL_RU_STATUS);
+ #endif /* WIFI_UNIFIED_COMMAND */
+ 	os_alloc_mem(pAd, (UCHAR **)&presult, sizeof(EVENT_MURU_GET_SPL_CNT));
++	if (!presult) {
++		Ret = 0;
++		goto error;
++	}
+ 
+ 	/* Allocate memory for msg */
+ 	msg = AndesAllocCmdMsg(pAd, sizeof(cmd));
+--- a/mt_wifi/common/qos.c
++++ b/mt_wifi/common/qos.c
+@@ -791,7 +791,7 @@
+ 
+ 	MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_QOS_MAP, DBG_LVL_INFO, "--->\n");
+ 
+-	if (!Elem || Elem->MsgLen < LENGTH_802_11 + 6)
++	if (!Elem || !Elem->wdev || Elem->MsgLen < LENGTH_802_11 + 6)
+ 		return;
+ 
+ 	Robust_Action = Elem->Msg[LENGTH_802_11 + 1];

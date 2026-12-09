@@ -1,0 +1,105 @@
+From: MediaTek <developer@mediatek.com>
+Subject: [PATCH] net: gretap, vxlan: add ndo_flow_offload_check tunnel offload hooks
+
+Absorbed from mtk-openwrt-feeds (NPU-TNL-CORE, MTK-ACT-054, MTK-ACT-056;
+logan_common/25.12 999-tnl-02-mtk-gre-offload-support.patch and
+999-tnl-04-mtk-vxlan-offload-support.patch):
+
+Add gre_dev_flow_offload_check() on gre_tap_netdev_ops (L2oGRE gretap only,
+leaving L3 ipgre_netdev_ops unchanged per TOPS Profile A) and
+vxlan_flow_offload_check() on vxlan_netdev_ether_ops under
+CONFIG_NF_FLOW_TABLE.
+
+Signed-off-by: MediaTek <developer@mediatek.com>
+---
+
+--- a/drivers/net/vxlan/vxlan_core.c	2026-11-23 15:27:08.000000000 +0800
++++ b/drivers/net/vxlan/vxlan_core.c	2026-12-06 23:07:19.510774582 +0800
+@@ -24,6 +24,7 @@
+ #include <net/rtnetlink.h>
+ #include <net/inet_ecn.h>
+ #include <net/net_namespace.h>
++#include <net/netfilter/nf_flow_table.h>
+ #include <net/netns/generic.h>
+ #include <net/tun_proto.h>
+ #include <net/vxlan.h>
+@@ -3181,6 +3182,24 @@
+ 	return 0;
+ }
+ 
++#if IS_ENABLED(CONFIG_NF_FLOW_TABLE)
++static int vxlan_flow_offload_check(struct flow_offload_hw_path *path)
++{
++	struct net_device *dev = path->dev;
++	struct vxlan_dev *vxlan = netdev_priv(dev);
++
++	if (path->flags & BIT(DEV_PATH_TNL))
++		return -EEXIST;
++
++	path->flags |= BIT(DEV_PATH_TNL);
++	path->tnl_type = FLOW_OFFLOAD_TNL_VXLAN;
++	path->virt_dev = dev;
++	path->dev = vxlan->dev;
++
++	return 0;
++}
++#endif /* CONFIG_NF_FLOW_TABLE */
++
+ static const struct net_device_ops vxlan_netdev_ether_ops = {
+ 	.ndo_init		= vxlan_init,
+ 	.ndo_uninit		= vxlan_uninit,
+@@ -3201,6 +3220,9 @@
+ 	.ndo_mdb_dump		= vxlan_mdb_dump,
+ 	.ndo_mdb_get		= vxlan_mdb_get,
+ 	.ndo_fill_metadata_dst	= vxlan_fill_metadata_dst,
++#if IS_ENABLED(CONFIG_NF_FLOW_TABLE)
++	.ndo_flow_offload_check = vxlan_flow_offload_check,
++#endif
+ };
+ 
+ static const struct net_device_ops vxlan_netdev_raw_ops = {
+--- a/net/ipv4/ip_gre.c	2026-11-23 15:27:08.000000000 +0800
++++ b/net/ipv4/ip_gre.c	2026-12-06 23:07:19.508693934 +0800
+@@ -39,6 +39,7 @@
+ #include <net/inet_ecn.h>
+ #include <net/xfrm.h>
+ #include <net/net_namespace.h>
++#include <net/netfilter/nf_flow_table.h>
+ #include <net/netns/generic.h>
+ #include <net/rtnetlink.h>
+ #include <net/gre.h>
+@@ -942,6 +943,24 @@
+ }
+ #endif
+ 
++#if IS_ENABLED(CONFIG_NF_FLOW_TABLE)
++static int gre_dev_flow_offload_check(struct flow_offload_hw_path *path)
++{
++	struct net_device *dev = path->dev;
++	struct ip_tunnel *tunnel = netdev_priv(dev);
++
++	if (path->flags & BIT(DEV_PATH_TNL))
++		return -EEXIST;
++
++	path->flags |= BIT(DEV_PATH_TNL);
++	path->tnl_type = FLOW_OFFLOAD_TNL_GRETAP;
++	path->virt_dev = dev;
++	path->dev = tunnel->dev;
++
++	return 0;
++}
++#endif /* CONFIG_NF_FLOW_TABLE */
++
+ static const struct net_device_ops ipgre_netdev_ops = {
+ 	.ndo_init		= ipgre_tunnel_init,
+ 	.ndo_uninit		= ip_tunnel_uninit,
+@@ -1307,6 +1326,9 @@
+ 	.ndo_get_stats64	= dev_get_tstats64,
+ 	.ndo_get_iflink		= ip_tunnel_get_iflink,
+ 	.ndo_fill_metadata_dst	= gre_fill_metadata_dst,
++#if IS_ENABLED(CONFIG_NF_FLOW_TABLE)
++	.ndo_flow_offload_check = gre_dev_flow_offload_check,
++#endif
+ };
+ 
+ static int erspan_tunnel_init(struct net_device *dev)

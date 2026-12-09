@@ -1,0 +1,57 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: bridge: return 0 on BR_FDB_LOCAL in br_flow_offload_check
+
+In br_flow_offload_check(), local FDB entries (BR_FDB_LOCAL, such as the
+bridge or port own MAC) have dst == NULL and previously returned -ENOENT as
+if they were unknown-unicast flooding misses. Return 0 with path->dev
+unchanged on BR_FDB_LOCAL entries so bridge flood checks distinguish
+host-bound traffic from unknown-unicast floods, and read f->dst safely via
+READ_ONCE().
+
+Origin: mtk-openwrt-feeds:32de5c8d244
+Refs: NW-DRIFT-04
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/net/bridge/br_device.c
++++ b/net/bridge/br_device.c
+@@ -455,20 +455,36 @@
+ };
+ 
+ #if IS_ENABLED(CONFIG_NF_FLOW_TABLE)
++/* Resolve egress path for (DMAC, vid) on a bridge.
++ *
++ * Returns 0 on FDB hit; -ENOENT on miss (unknown unicast / would flood).
++ * On a forwarding hit, path->dev is updated to the egress slave; on a
++ * BR_FDB_LOCAL hit, path->dev is left unchanged so callers can tell
++ * host-bound from forwarded.
++ */
+ static int br_flow_offload_check(struct flow_offload_hw_path *path)
+ {
+ 	struct net_device *dev = path->dev;
+ 	struct net_bridge *br = netdev_priv(dev);
+-	struct net_bridge_fdb_entry *dst;
++	struct net_bridge_fdb_entry *f;
++	struct net_bridge_port *dst;
+ 
+ 	if (!(path->flags & BIT(DEV_PATH_ETHERNET)))
+ 		return -EINVAL;
+ 
+-	dst = br_fdb_find_rcu(br, path->eth_dest, path->vlan_id);
+-	if (!dst || !dst->dst)
++	f = br_fdb_find_rcu(br, path->eth_dest, path->vlan_id);
++	if (!f)
+ 		return -ENOENT;
+ 
+-	path->dev = dst->dst->dev;
++	/* Host-bound: bridge/port self or user-added permanent entry. */
++	if (test_bit(BR_FDB_LOCAL, &f->flags))
++		return 0;
++
++	dst = READ_ONCE(f->dst);
++	if (!dst)
++		return -ENOENT;
++
++	path->dev = dst->dev;
+ 	if (path->dev->netdev_ops->ndo_flow_offload_check)
+ 		return path->dev->netdev_ops->ndo_flow_offload_check(path);
+ 

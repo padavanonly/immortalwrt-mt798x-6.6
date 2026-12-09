@@ -1,0 +1,310 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] warp-v3: fix SER prefetch writeback, route QM, TX BM, HNAT lookup, and PAO init
+
+Ensure WED WDMA RX prefetch disable is written before polling busy bits,
+bound reset_wed_tx_bm FIFO polling with udelay(100) and check TX_BM idle
+before resetting WED_MOD_RST (returning -EBUSY on timeout), reset cnt before
+RRO DRV clear polling, use bounded WHNAT_RESET for RX_ROUTE_QM and TX_BM,
+initialize warp_stop_hw() ret on unknown stop_type, guard ioremap() and
+TX BM ring/cell pointers, snapshot hnat_get_wdma_{rx,tx}_port callbacks
+before calling, and clear PAO RMVL/HDRT/HIFTXD_SRC masks plus MT7992 FIFO WAR.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/regs/reg_v3/pao_hw.c
++++ b/regs/reg_v3/pao_hw.c
+@@ -90,8 +90,12 @@
+ 	value |= (max_amsdu_nums << WED_PAO_STA_INFO_INIT_MAX_AMSDU_NUM_SHFT);
+ 	value &= ~WED_PAO_STA_INFO_INIT_MAX_AMSDU_LEN_MASK;
+ 	value |= (max_amsdu_len << WED_PAO_STA_INFO_INIT_MAX_AMSDU_LEN_SHFT);
+-	value |= (remove_vlan << WED_PAO_STA_INFO_INIT_RMVL_SHFT);
+-	value |= (hdrt_mode << WED_PAO_STA_INFO_INIT_CFG_WTBL_HDRT_MODE_SHFT);
++	value &= ~WED_PAO_STA_INFO_INIT_RMVL_MASK;
++	value |= ((remove_vlan << WED_PAO_STA_INFO_INIT_RMVL_SHFT) &
++		  WED_PAO_STA_INFO_INIT_RMVL_MASK);
++	value &= ~WED_PAO_STA_INFO_INIT_CFG_WTBL_HDRT_MODE_MASK;
++	value |= ((hdrt_mode << WED_PAO_STA_INFO_INIT_CFG_WTBL_HDRT_MODE_SHFT) &
++		  WED_PAO_STA_INFO_INIT_CFG_WTBL_HDRT_MODE_MASK);
+ 	warp_io_write32(wed, WED_PAO_STA_INFO_INIT_OFFSET, value);
+ 
+ 	value = (1 << WED_PAO_STA_INFO_DO_INIT_SHFT);
+@@ -277,8 +281,8 @@
+ 	/* init qmem */
+ 	warp_pao_qmem_init(wed);
+ 
+-	/* Eagle E1 PCIE1 TxRing22 flow control issue */
+-	if (hw->chip_id == 0x7991) {
++	/* Eagle E1/E2 PCIE1 TxRing22 flow control issue */
++	if (hw->chip_id == 0x7991 || hw->chip_id == 0x7992) {
+ 		warp_io_read32(wed, WED_PAO_AMSDU_FIFO_OFFSET, &value);
+ 		value &= (~WED_PAO_AMSDU_FIFO_IS_PRIOR0_RING_MASK);
+ 		warp_io_write32(wed, WED_PAO_AMSDU_FIFO_OFFSET, value);
+--- a/regs/reg_v3/txbm_hw_v2.c
++++ b/regs/reg_v3/txbm_hw_v2.c
+@@ -68,13 +68,17 @@
+ 	u32 value = 0;
+ 	struct wifi_hw *hw = &wifi->hw;
+ 	u32 pkt_nums = wed->res_ctrl.tx_ctrl.tx_bm.pkt_num;
+-	struct warp_dma_cb *cb = &wed->res_ctrl.tx_ctrl.tx_bm.ring->cell[0];
++	struct warp_dma_cb *cb;
++
++	if (!wed->res_ctrl.tx_ctrl.tx_bm.ring || !wed->res_ctrl.tx_ctrl.tx_bm.ring->cell)
++		return -EINVAL;
++
++	cb = &wed->res_ctrl.tx_ctrl.tx_bm.ring->cell[0];
+ 
+ 	/* token setting */
+ 	warp_txm_tkid_init_hw(wed);
+-	warp_io_read32(wed, WED_MOD_RST, &value);
+-	value |= (1 << WED_MOD_RST_FLD_TX_BM);
+-	warp_io_write32(wed, WED_MOD_RST, value);
++	value = (1 << WED_MOD_RST_FLD_TX_BM);
++	WHNAT_RESET(wed, WED_MOD_RST, value);
+ 
+ 	warp_io_read32(wed, WED_TX_BM_BLEN, &value);
+ 	value |= (hw->tx_pkt_size << WED_TX_BM_BLEN_FLD_BYTE_LEN);
+--- a/regs/reg_v3/warp_hw.c
++++ b/regs/reg_v3/warp_hw.c
+@@ -1469,6 +1469,7 @@
+ 		/*1.a. Disable Prefetch HW*/
+ 		warp_io_read32(wed, WED_WDMA_RX_PREF_CFG, &value);
+ 		value &= ~(1 << WED_WDMA_RX_PREF_CFG_FLD_ENABLE);
++		warp_io_write32(wed, WED_WDMA_RX_PREF_CFG, value);
+ 		if (wed_agt_dis_ck(wed, WED_WDMA_RX_PREF_CFG,
+ 				WED_WDMA_RX_PREF_CFG_FLD_BUSY) < 0)
+ 			warp_dbg(WARP_DBG_ERR, "%s():wed wdma rx busy can't return idle state!\n", __func__);
+@@ -1552,9 +1553,11 @@
+ */
+ static int reset_wed_tx_bm(struct wed_entry *wed)
+ {
++	int ret = 0;
+ #ifdef WED_HW_TX_SUPPORT
+ 	u32 value;
+ 	u32 cnt = 0;
++
+ 	/*Tx Free Agent Reset*/
+ 	warp_io_read32(wed, WED_CTRL, &value);
+ 	value &= ~(1 << WED_CTRL_FLD_WED_TX_FREE_AGT_EN);
+@@ -1562,17 +1565,20 @@
+ 
+ 	if (wed_agt_dis_ck(wed, WED_CTRL, WED_CTRL_FLD_WED_TX_FREE_AGT_BUSY) < 0) {
+ 		warp_dbg(WARP_DBG_ERR, "%s(): tx free agent reset fail!\n", __func__);
++		ret = -EBUSY;
+ 	}
+ 
+ 	warp_io_read32(wed, WED_TX_TKID_INTF, &value);
+ 
+ 	while (((value >> 16) & 0x3ff) != 0x200 && cnt < WED_POLL_MAX) {
++		udelay(100);
+ 		warp_io_read32(wed, WED_TX_TKID_INTF, &value);
+ 		cnt++;
+ 	}
+ 
+ 	if (cnt >= WED_POLL_MAX) {
+ 		warp_dbg(WARP_DBG_ERR, "%s(): tx free agent fifo reset fail!\n", __func__);
++		ret = -EBUSY;
+ 	}
+ 
+ 	value = 1 << WED_MOD_RST_FLD_TX_FREE_AGT;
+@@ -1582,16 +1588,16 @@
+ 	value &= ~(1 << WED_CTRL_FLD_WED_TX_BM_EN);
+ 	warp_io_write32(wed, WED_CTRL, value);
+ 
+-	warp_io_read32(wed, WED_MOD_RST, &value);
+-	value = 1 << WED_MOD_RST_FLD_TX_BM;
+-	WHNAT_RESET(wed, WED_MOD_RST, value);
+-
+ 	if (wed_agt_dis_ck(wed, WED_CTRL, WED_CTRL_FLD_WED_TX_BM_BUSY) < 0) {
+ 		warp_dbg(WARP_DBG_ERR, "%s(): tx bm reset fail!\n", __func__);
++		ret = -EBUSY;
+ 	}
+ 
++	value = 1 << WED_MOD_RST_FLD_TX_BM;
++	WHNAT_RESET(wed, WED_MOD_RST, value);
++
+ #endif /*WED_HW_TX_SUPPORT*/
+-	return 0;
++	return ret;
+ }
+ 
+ /*
+@@ -1966,6 +1972,7 @@
+ 		warp_dbg(WARP_DBG_ERR, "%s(): rro msdu pg drv can't return idle!\n", __func__);
+ 
+ 	/* RRO Data Drv Reset */
++	cnt = 0;
+ 	value = (1 << RRO_RX_D_RING_CFG_ADDR_2_FLD_DRV_CLR);
+ 	warp_io_write32(wed, RRO_RX_D_RING_CFG_ADDR_2, value);
+ 
+@@ -4358,15 +4365,7 @@
+ 
+ 	/* Reset RX_ROUTE_QM */
+ 	value = (1 << WED_MOD_RST_FLD_RX_ROUTE_QM);
+-	warp_io_write32(wed, WED_MOD_RST, value);
+-
+-	do {
+-		udelay(100);
+-		warp_io_read32(wed, WED_MOD_RST, &value);
+-
+-		if (!(value & WED_MOD_RST_FLD_RX_ROUTE_QM))
+-			break;
+-	} while (1);
++	WHNAT_RESET(wed, WED_MOD_RST, value);
+ 
+ 	/* Configure RX_ROUTE_QM */
+ 	warp_io_read32(wed, WED_RTQM_ENQ_CFG0, &value);
+@@ -4520,7 +4519,7 @@
+ int
+ warp_stop_hw(struct wed_entry *wed, struct wdma_entry *wdma, u8 stop_type)
+ {
+-	int ret;
++	int ret = -EINVAL;
+ 
+ 	switch (stop_type) {
+ 	case WARP_STOP_RX_TRAFFIC:
+--- a/regs/reg_v3/warp_mt7988.c
++++ b/regs/reg_v3/warp_mt7988.c
+@@ -330,6 +330,10 @@
+ 	void *addr;
+ 
+ 	addr = ioremap(mask_addr, 4);
++	if (!addr) {
++		warp_dbg(WARP_DBG_ERR, "%s(): ioremap(0x%x) failed\n", __func__, mask_addr);
++		return -ENOMEM;
++	}
+ 	value = readl(addr);
+ 
+ 	if (enable)
+--- a/regs/reg_v3_1/pao_hw.c
++++ b/regs/reg_v3_1/pao_hw.c
+@@ -28,6 +28,7 @@
+ 	u32 value;
+ 
+ 	warp_io_read32(wed, WED_PAO_HIFTXD_ADDR, &value);
++	value &= ~WED_PAO_HIFTXD_SRC_MASK;
+ 	value |= SET_FIELD(WED_PAO_HIFTXD_SRC, hif_txd_ctrl->hif_txd_src);
+ 	warp_io_write32(wed, WED_PAO_HIFTXD_ADDR, value);
+ }
+@@ -41,8 +42,8 @@
+ 	/* init pao txd src */
+ 	warp_pao_set_hiftxd_src(wed);
+ 
+-	/* Eagle E1 PCIE1 TxRing22 flow control issue */
+-	if (hw->chip_id == 0x7991) {
++	/* Eagle E1/E2 PCIE1 TxRing22 flow control issue */
++	if (hw->chip_id == 0x7991 || hw->chip_id == 0x7992) {
+ 		warp_io_read32(wed, WED_PAO_AMSDU_FIFO_ADDR, &value);
+ 		value &= (~WED_PAO_AMSDU_FIFO_IS_PRIOR0_RING_MASK);
+ 		warp_io_write32(wed, WED_PAO_AMSDU_FIFO_ADDR, value);
+--- a/regs/reg_v3_1/txbm_hw_v2.c
++++ b/regs/reg_v3_1/txbm_hw_v2.c
+@@ -65,7 +65,12 @@
+ 	u32 value = 0;
+ 	struct wifi_hw *hw = &wifi->hw;
+ 	u32 pkt_nums = wed->res_ctrl.tx_ctrl.tx_bm.pkt_num;
+-	struct warp_dma_cb *cb = &wed->res_ctrl.tx_ctrl.tx_bm.ring->cell[0];
++	struct warp_dma_cb *cb;
++
++	if (!wed->res_ctrl.tx_ctrl.tx_bm.ring || !wed->res_ctrl.tx_ctrl.tx_bm.ring->cell)
++		return -EINVAL;
++
++	cb = &wed->res_ctrl.tx_ctrl.tx_bm.ring->cell[0];
+ 
+ 	/* token setting */
+ 	warp_tkid_init_hw(wed);
+--- a/regs/reg_v3_1/warp_hw.c
++++ b/regs/reg_v3_1/warp_hw.c
+@@ -1118,6 +1118,7 @@
+ 
+ static int reset_wed_tx_bm(struct wed_entry *wed)
+ {
++	int ret = 0;
+ #ifdef WED_HW_TX_SUPPORT
+ 	u32 value;
+ 	u32 cnt = 0;
+@@ -1127,20 +1128,25 @@
+ 	value &= ~WED_CTRL_WED_TX_FREE_AGT_EN_MASK;
+ 	warp_io_write32(wed, WED_CTRL_ADDR, value);
+ 
+-	if (wed_busy_chk(wed, WED_CTRL_ADDR, WED_CTRL_WED_TX_FREE_AGT_BUSY_MASK))
++	if (wed_busy_chk(wed, WED_CTRL_ADDR, WED_CTRL_WED_TX_FREE_AGT_BUSY_MASK)) {
+ 		warp_dbg(WARP_DBG_ERR, "%s(): tx free agent busy check failed\n", __func__);
++		ret = -EBUSY;
++	}
+ 
+ 	warp_io_read32(wed, WED_TX_TKID_INTF_ADDR, &value);
+ 	value = GET_FIELD(WED_TX_TKID_INTF_FREE_TKFIFO_FDEP, value);
+ 
+ 	while (value != 0x200 && cnt < WED_POLL_MAX) {
++		udelay(100);
+ 		warp_io_read32(wed, WED_TX_TKID_INTF_ADDR, &value);
+ 		value = GET_FIELD(WED_TX_TKID_INTF_FREE_TKFIFO_FDEP, value);
+ 		cnt++;
+ 	}
+ 
+-	if (cnt >= WED_POLL_MAX)
++	if (cnt >= WED_POLL_MAX) {
+ 		warp_dbg(WARP_DBG_ERR, "%s(): tx free agent fifo busy check failed\n", __func__);
++		ret = -EBUSY;
++	}
+ 
+ 	value = WED_MOD_RST_TX_FREE_AGT_MASK;
+ 	WHNAT_RESET(wed, WED_MOD_RST_ADDR, value);
+@@ -1150,10 +1156,15 @@
+ 	value &= ~WED_CTRL_WED_TX_BM_EN_MASK;
+ 	warp_io_write32(wed, WED_CTRL_ADDR, value);
+ 
++	if (wed_busy_chk(wed, WED_CTRL_ADDR, WED_CTRL_WED_TX_BM_BUSY_MASK)) {
++		warp_dbg(WARP_DBG_ERR, "%s(): tx bm busy check failed\n", __func__);
++		ret = -EBUSY;
++	}
++
+ 	value = WED_MOD_RST_TX_BM_MASK;
+ 	WHNAT_RESET(wed, WED_MOD_RST_ADDR, value);
+ #endif /*WED_HW_TX_SUPPORT*/
+-	return 0;
++	return ret;
+ }
+ 
+ static int
+--- a/regs/reg_v3_1/warp_mt7987.c
++++ b/regs/reg_v3_1/warp_mt7987.c
+@@ -79,6 +79,10 @@
+ 	void *addr;
+ 
+ 	addr = ioremap(mask_addr, 4);
++	if (!addr) {
++		warp_dbg(WARP_DBG_ERR, "%s(): ioremap(0x%x) failed\n", __func__, mask_addr);
++		return -ENOMEM;
++	}
+ 	value = readl(addr);
+ 
+ 	if (enable)
+@@ -158,16 +162,25 @@
+ int
+ warp_get_wdma_port(struct wdma_entry *wdma, u8 idx)
+ {
++	int (*rx_fn)(int);
++	int (*tx_fn)(int);
+ 	int rx_port, tx_port;
+ 
+-	rx_port = hnat_get_wdma_rx_port(idx);
++	rx_fn = READ_ONCE(hnat_get_wdma_rx_port);
++	tx_fn = READ_ONCE(hnat_get_wdma_tx_port);
++	if (!rx_fn || !tx_fn) {
++		warp_dbg(WARP_DBG_ERR, "%s(): hnat wdma port lookup not registered\n", __func__);
++		return -EOPNOTSUPP;
++	}
++
++	rx_port = rx_fn(idx);
+ 	if (rx_port < 0) {
+ 		warp_dbg(WARP_DBG_ERR, "%s(): wdma_idx = %u, rx_port err = %d\n",
+ 			__func__, idx, rx_port);
+ 		return rx_port;
+ 	}
+ 
+-	tx_port = hnat_get_wdma_tx_port(idx);
++	tx_port = tx_fn(idx);
+ 	if (tx_port < 0) {
+ 		warp_dbg(WARP_DBG_ERR, "%s(): wdma_idx = %u, tx_port err = %d\n",
+ 			__func__, idx, tx_port);

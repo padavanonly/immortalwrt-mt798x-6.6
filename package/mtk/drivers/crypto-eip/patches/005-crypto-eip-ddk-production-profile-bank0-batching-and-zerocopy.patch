@@ -1,0 +1,1674 @@
+diff --git a/ddk-wrapper.c b/ddk-wrapper.c
+index 2f71bfe..b501c6e 100644
+--- a/ddk-wrapper.c
++++ b/ddk-wrapper.c
+@@ -15,6 +15,7 @@
+ #include <linux/delay.h>
+ #include <linux/jiffies.h>
+ #include <crypto/internal/hash.h>
++#include <crypto/internal/aead.h>
+ 
+ #include <crypto-eip/ddk/slad/api_pcl.h>
+ #include <crypto-eip/ddk/slad/api_pcl_dtl.h>
+@@ -52,7 +53,17 @@ void crypto_free_pkt(void *pkt)
+ 	DMABuf_Handle_t PktHandle = {0};
+ 
+ 	PktHandle.p = pkt;
+-	DMABuf_Release(PktHandle);
++	if (pkt)
++		DMABuf_Release(PktHandle);
++}
++
++void crypto_free_particle(void *pkt)
++{
++	DMABuf_Handle_t ParticleHandle = {0};
++
++	ParticleHandle.p = pkt;
++	if (pkt)
++		DMABuf_Particle_Release(ParticleHandle);
+ }
+ 
+ void crypto_free_sglist(void *sglist)
+@@ -340,20 +350,208 @@ void (*mtk_crypto_interrupt_handler[PEC_MAX_INTERFACE_NUM])(void) = {
+ 	mtk_crypto_ring4_handler,
+ };
+ 
+-void mtk_crypto_req_expired_timer(struct timer_list *t)
++static int mtk_crypto_map_sg_to_ddk(struct scatterlist *sg_head, int nents,
++				    unsigned int totlen, unsigned int pass_assoc,
++				    DMABuf_Handle_t *out_handle, bool *is_sg_list)
+ {
+-	struct mtk_crypto_cipher_ctx *ctx = from_timer(ctx, t, poll_timer);
+-	PEC_NotifyFunction_t CBFunc;
+-	int ring = ctx->base.ring;
+-	int rc;
++	DMABuf_Properties_t DMAProperties = {0, 0, 0, 0};
++	DMABuf_Handle_t SGListHandle = {0};
++	struct scatterlist *sg;
++	int pass_id = 0;
++	int effective = 0;
++	int rc, i;
+ 
+-	del_timer(&ctx->poll_timer);
+-	ctx->poll_timer.expires = 0;
++	/* fCached=false avoids double D-cache sync (dma_map_sg already synced) */
++	DMAProperties.fCached = false;
++	DMAProperties.Alignment = MTK_EIP197_INLINE_DMA_ALIGNMENT_BYTE_COUNT;
++	DMAProperties.Bank = MTK_EIP197_INLINE_BANK_PACKET;
+ 
+-	CBFunc = mtk_crypto_interrupt_handler[ring];
+-	rc = PEC_ResultNotify_Request(ring, CBFunc, 1);
++	if (nents == 1 && !pass_assoc) {
++		DMABuf_HostAddress_t host;
++		unsigned int len = sg_head ? min_t(unsigned int, sg_dma_len(sg_head), totlen) : 0;
++
++		DMAProperties.Size = MAX(len, 1U);
++		rc = DMABuf_Particle_Alloc(DMAProperties,
++					   sg_head ? sg_dma_address(sg_head) : 0,
++					   &host, out_handle);
++		if (rc != DMABUF_STATUS_OK)
++			return -ENOMEM;
++		*is_sg_list = false;
++		return 0;
++	}
++
++	/* Count actual entries after skipping leading assoc if needed */
++	if (pass_assoc && sg_head) {
++		unsigned int rem = pass_assoc;
++		for_each_sg(sg_head, sg, nents, i) {
++			int l = sg_dma_len(sg);
++			if (rem >= (unsigned int)l) {
++				rem -= l;
++			} else {
++				effective++;
++				rem = 0;
++			}
++		}
++	} else {
++		effective = nents;
++	}
++
++	rc = PEC_SGList_Create(MAX(effective, 1), &SGListHandle);
+ 	if (rc != PEC_STATUS_OK)
+-		CRYPTO_ERR("PEC_ResultNotify_Request failed with rc = %d\n", rc);
++		return -ENOMEM;
++
++	for_each_sg(sg_head, sg, nents, i) {
++		int len = sg_dma_len(sg);
++		DMABuf_Handle_t sg_handle;
++		DMABuf_HostAddress_t host;
++
++		if (totlen < (unsigned int)len)
++			len = totlen;
++
++		if (pass_assoc) {
++			if (pass_assoc >= (unsigned int)len) {
++				pass_assoc -= len;
++				totlen -= len;
++				pass_id++;
++				continue;
++			}
++			DMAProperties.Size = MAX(len - (int)pass_assoc, 1);
++			rc = DMABuf_Particle_Alloc(DMAProperties,
++						   sg_dma_address(sg) + pass_assoc,
++						   &host, &sg_handle);
++			if (rc != DMABUF_STATUS_OK)
++				goto err_sg;
++			PEC_SGList_Write(SGListHandle, i - pass_id, sg_handle,
++					 len - pass_assoc);
++			pass_assoc = 0;
++		} else {
++			DMAProperties.Size = MAX(len, 1);
++			rc = DMABuf_Particle_Alloc(DMAProperties, sg_dma_address(sg),
++						   &host, &sg_handle);
++			if (rc != DMABUF_STATUS_OK)
++				goto err_sg;
++			PEC_SGList_Write(SGListHandle, i - pass_id, sg_handle, len);
++		}
++
++		totlen -= len;
++		if (!totlen)
++			break;
++	}
++
++	*out_handle = SGListHandle;
++	*is_sg_list = true;
++	return 0;
++
++err_sg:
++	crypto_free_sglist(SGListHandle.p);
++	return -ENOMEM;
++}
++
++int mtk_ddk_pec_put_batch(int ring, PEC_CommandDescriptor_t *cmds,
++			  struct mtk_crypto_result **results, int count,
++			  unsigned int *put_cnt_out)
++{
++	unsigned int put_cnt = 0;
++	PEC_Status_t rc;
++	int retries = 16;
++	int i;
++
++	*put_cnt_out = 0;
++	if (count <= 0)
++		return 0;
++
++	spin_lock_bh(&priv->mtk_eip_ring[ring].ring_lock);
++	for (i = 0; i < count; i++)
++		list_add_tail(&results[i]->list, &priv->mtk_eip_ring[ring].list);
++	spin_unlock_bh(&priv->mtk_eip_ring[ring].ring_lock);
++
++	do {
++		rc = PEC_Packet_Put(ring, cmds, count, &put_cnt);
++		if (put_cnt > 0 || rc != PEC_STATUS_BUSY || !--retries)
++			break;
++		cpu_relax();
++	} while (true);
++
++	*put_cnt_out = put_cnt;
++	if (put_cnt < (unsigned int)count) {
++		spin_lock_bh(&priv->mtk_eip_ring[ring].ring_lock);
++		for (i = put_cnt; i < count; i++)
++			list_del(&results[i]->list);
++		spin_unlock_bh(&priv->mtk_eip_ring[ring].ring_lock);
++	}
++
++	if (put_cnt > 0) {
++		rc = PEC_ResultNotify_Request(ring, mtk_crypto_interrupt_handler[ring], 1);
++		if (rc != PEC_STATUS_OK)
++			CRYPTO_ERR("PEC_ResultNotify_Request failed: %d\n", rc);
++		return 0;
++	}
++
++	return (rc == PEC_STATUS_BUSY || rc == PEC_STATUS_OK) ? -EBUSY : -EIO;
++}
++
++void mtk_crypto_abort_result(struct mtk_crypto_result *res)
++{
++	struct crypto_async_request *async;
++
++	if (!res)
++		return;
++	async = res->async;
++	if (res->eip.zc_hash && async) {
++		struct ahash_request *areq = ahash_request_cast(async);
++		struct mtk_crypto_ahash_req *req = ahash_request_ctx(areq);
++		if (req->zc_mapped && req->nents > 0)
++			dma_unmap_sg(crypto_dev, areq->src, req->nents, DMA_TO_DEVICE);
++		crypto_free_pkt(res->eip.pkt_handle);
++	}
++	if (res->eip.token_handle)
++		crypto_free_token(res->eip.token_handle);
++	if (!res->eip.zc_hash) {
++		if (res->eip.pkt_handle) {
++			if (res->eip.src_is_sg)
++				crypto_free_sglist(res->eip.pkt_handle);
++			else
++				crypto_free_particle(res->eip.pkt_handle);
++		}
++		if (res->dst) {
++			if (res->eip.dst_is_sg)
++				crypto_free_sglist(res->dst);
++			else
++				crypto_free_particle(res->dst);
++		}
++	} else if (res->dst) {
++		if (res->eip.src_is_sg)
++			crypto_free_sglist(res->dst);
++		else
++			crypto_free_particle(res->dst);
++	}
++	if (!res->eip.zc_hash && async && (crypto_tfm_alg_type(async->tfm) == CRYPTO_ALG_TYPE_SKCIPHER ||
++	    crypto_tfm_alg_type(async->tfm) == CRYPTO_ALG_TYPE_AEAD)) {
++		if (crypto_tfm_alg_type(async->tfm) == CRYPTO_ALG_TYPE_AEAD) {
++			struct aead_request *areq = aead_request_cast(async);
++			struct mtk_crypto_cipher_req *mreq = aead_request_ctx(areq);
++			if (areq->src == areq->dst && mreq->nr_src > 0)
++				dma_unmap_sg(crypto_dev, areq->src, mreq->nr_src, DMA_BIDIRECTIONAL);
++			else {
++				if (mreq->nr_src > 0)
++					dma_unmap_sg(crypto_dev, areq->src, mreq->nr_src, DMA_TO_DEVICE);
++				if (mreq->nr_dst > 0)
++					dma_unmap_sg(crypto_dev, areq->dst, mreq->nr_dst, DMA_FROM_DEVICE);
++			}
++		} else {
++			struct skcipher_request *sreq = skcipher_request_cast(async);
++			struct mtk_crypto_cipher_req *mreq = skcipher_request_ctx(sreq);
++			if (sreq->src == sreq->dst && mreq->nr_src > 0)
++				dma_unmap_sg(crypto_dev, sreq->src, mreq->nr_src, DMA_BIDIRECTIONAL);
++			else {
++				if (mreq->nr_src > 0)
++					dma_unmap_sg(crypto_dev, sreq->src, mreq->nr_src, DMA_TO_DEVICE);
++				if (mreq->nr_dst > 0)
++					dma_unmap_sg(crypto_dev, sreq->dst, mreq->nr_dst, DMA_FROM_DEVICE);
++			}
++		}
++	}
++	kfree(res);
+ }
+ 
+ int mtk_crypto_ddk_alloc_buff(struct mtk_crypto_cipher_ctx *ctx, int dir, unsigned int digestsize,
+@@ -449,7 +647,7 @@ int mtk_crypto_ddk_alloc_buff(struct mtk_crypto_cipher_ctx *ctx, int dir, unsign
+ 
+ 	DMAProperties.fCached = true;
+ 	DMAProperties.Alignment = MTK_EIP197_INLINE_DMA_ALIGNMENT_BYTE_COUNT;
+-	DMAProperties.Bank = MTK_EIP197_INLINE_BANK_TRANSFORM;
++	DMAProperties.Bank = MTK_EIP197_LOOKASIDE_BANK_SA;
+ 	DMAProperties.Size = MAX(4 * SAWords, 256);
+ 
+ 	DMAStatus = DMABuf_Alloc(DMAProperties, &SAHostAddress, &SAHandle);
+@@ -521,50 +719,40 @@ release_sa:
+ 	return rc;
+ }
+ 
+-int mtk_crypto_basic_cipher(struct crypto_async_request *async,
++int mtk_crypto_basic_cipher_prepare(struct crypto_async_request *async,
+ 		struct mtk_crypto_cipher_req *mtk_req, struct scatterlist *src,
+ 		struct scatterlist *dst, unsigned int cryptlen,
+ 		unsigned int assoclen, unsigned int digestsize, u8 *iv,
+-		unsigned int ivsize)
++		unsigned int ivsize, PEC_CommandDescriptor_t *cmd_out,
++		struct mtk_crypto_result **res_out)
+ {
+ 	struct mtk_crypto_cipher_ctx *ctx = crypto_tfm_ctx(async->tfm);
+ 	struct mtk_crypto_engine_data *data;
+ 	struct mtk_crypto_result *result;
+-	struct scatterlist *sg;
+ 	unsigned int totlen_src;
+ 	unsigned int totlen_dst;
+-	unsigned int src_pkt =  cryptlen + assoclen;
++	unsigned int src_pkt = cryptlen + assoclen;
+ 	unsigned int pass_assoc = 0;
+-	int pass_id;
+ 	int rc = 0;
+-	int i;
+-	int ring = ctx->base.ring;
++	bool src_is_sg = false, dst_is_sg = false;
+ 
+ 	DMABuf_Properties_t DMAProperties = {0, 0, 0, 0};
+-
+ 	DMABuf_HostAddress_t TokenHostAddress = {0};
+ 	DMABuf_Status_t DMAStatus;
+ 	DMABuf_Handle_t SAHandle = {0};
+ 	DMABuf_Handle_t TokenHandle = {0};
+ 	DMABuf_Handle_t SrcSGListHandle = {0};
+ 	DMABuf_Handle_t DstSGListHandle = {0};
+-	bool dma_mapped = false;
+-	int retries = 16;
+ 
+ 	unsigned int TokenWords = 0;
+ 	unsigned int TokenHeaderWord;
+-
+ 	TokenBuilder_Params_t TokenParams;
+-	PEC_CommandDescriptor_t Cmd;
+-	PEC_NotifyFunction_t CBFunc;
+-	unsigned int count;
+-
+ 	IOToken_Input_Dscr_t InTokenDscr;
+-	IOToken_Output_Dscr_t OutTokenDscr;
+ 	uint32_t InputToken[IOTOKEN_IN_WORD_COUNT];
+ 	void *InTokenDscrExt_p = NULL;
+ 	uint8_t token_iv[16] = {0};
+ 	uint8_t *aad = NULL;
++	bool dma_mapped = false;
+ 
+ #ifdef CRYPTO_IOTOKEN_EXT
+ 	IOToken_Input_Dscr_Ext_t InTokenDscrExt;
+@@ -573,9 +761,7 @@ int mtk_crypto_basic_cipher(struct crypto_async_request *async,
+ 	InTokenDscrExt_p = &InTokenDscrExt;
+ #endif
+ 	ZEROINIT(InTokenDscr);
+-	ZEROINIT(OutTokenDscr);
+ 
+-	/* Init SA */
+ 	if (mtk_req->direction == MTK_CRYPTO_ENCRYPT) {
+ 		totlen_src = cryptlen + assoclen;
+ 		totlen_dst = totlen_src + digestsize;
+@@ -599,8 +785,8 @@ int mtk_crypto_basic_cipher(struct crypto_async_request *async,
+ 	if (DMAStatus != DMABUF_STATUS_OK)
+ 		return -ENOMEM;
+ 
+-	if ((ctx->mode == MTK_CRYPTO_MODE_GCM && ctx->aead == EIP197_AEAD_TYPE_IPSEC_ESP)
+-			|| ctx->mode == MTK_CRYPTO_MODE_GMAC) {
++	if ((ctx->mode == MTK_CRYPTO_MODE_GCM && ctx->aead == EIP197_AEAD_TYPE_IPSEC_ESP) ||
++	    ctx->mode == MTK_CRYPTO_MODE_GMAC) {
+ 		memcpy(token_iv, &ctx->nonce, 4);
+ 		memcpy(token_iv + 4, iv, ivsize);
+ 		token_iv[15] = 1;
+@@ -608,7 +794,7 @@ int mtk_crypto_basic_cipher(struct crypto_async_request *async,
+ 		memcpy(token_iv, iv, ivsize);
+ 		token_iv[15] = 1;
+ 	} else if (ctx->mode == MTK_CRYPTO_MODE_CCM) {
+-		memcpy(token_iv, (uint8_t *) &ctx->nonce, 4);
++		memcpy(token_iv, (uint8_t *)&ctx->nonce, 4);
+ 		memcpy(token_iv + 4, iv, ivsize);
+ 		token_iv[15] = 0;
+ 	} else if (ctx->mode == MTK_CRYPTO_MODE_CTR) {
+@@ -617,16 +803,15 @@ int mtk_crypto_basic_cipher(struct crypto_async_request *async,
+ 		token_iv[15] = 1;
+ 	}
+ 
+-	/* Check dst buffer has enough size */
+ 	mtk_req->nr_src = sg_nents_for_len(src, totlen_src);
+ 	mtk_req->nr_dst = sg_nents_for_len(dst, totlen_dst);
+ 
+ 	if (src == dst) {
+ 		mtk_req->nr_src = max(mtk_req->nr_src, mtk_req->nr_dst);
+ 		mtk_req->nr_dst = mtk_req->nr_src;
+-		if (unlikely((totlen_src || totlen_dst) && (mtk_req->nr_src <= 0))) {
+-			CRYPTO_ERR("In-place buffer not large enough\n");
+-			goto error_remove_sg;
++		if (unlikely((totlen_src || totlen_dst) && mtk_req->nr_src <= 0)) {
++			rc = -EINVAL;
++			goto error_release_token;
+ 		}
+ 		if (mtk_req->nr_src > 0 &&
+ 		    !dma_map_sg(crypto_dev, src, mtk_req->nr_src, DMA_BIDIRECTIONAL)) {
+@@ -634,8 +819,7 @@ int mtk_crypto_basic_cipher(struct crypto_async_request *async,
+ 			goto error_release_token;
+ 		}
+ 	} else {
+-		if (unlikely(totlen_src && (mtk_req->nr_src <= 0))) {
+-			CRYPTO_ERR("Source buffer not large enough\n");
++		if (unlikely(totlen_src && mtk_req->nr_src <= 0)) {
+ 			rc = -EINVAL;
+ 			goto error_release_token;
+ 		}
+@@ -644,9 +828,7 @@ int mtk_crypto_basic_cipher(struct crypto_async_request *async,
+ 			rc = -ENOMEM;
+ 			goto error_release_token;
+ 		}
+-
+-		if (unlikely(totlen_dst && (mtk_req->nr_dst <= 0))) {
+-			CRYPTO_ERR("Dest buffer not large enough\n");
++		if (unlikely(totlen_dst && mtk_req->nr_dst <= 0)) {
+ 			if (mtk_req->nr_src > 0)
+ 				dma_unmap_sg(crypto_dev, src, mtk_req->nr_src, DMA_TO_DEVICE);
+ 			rc = -EINVAL;
+@@ -663,8 +845,7 @@ int mtk_crypto_basic_cipher(struct crypto_async_request *async,
+ 	dma_mapped = true;
+ 
+ 	if (ctx->mode == MTK_CRYPTO_MODE_CCM ||
+-		(ctx->mode == MTK_CRYPTO_MODE_GCM && ctx->aead == EIP197_AEAD_TYPE_IPSEC_ESP)) {
+-
++	    (ctx->mode == MTK_CRYPTO_MODE_GCM && ctx->aead == EIP197_AEAD_TYPE_IPSEC_ESP)) {
+ 		aad = kmalloc(assoclen, GFP_ATOMIC);
+ 		if (!aad) {
+ 			rc = -ENOMEM;
+@@ -675,189 +856,87 @@ int mtk_crypto_basic_cipher(struct crypto_async_request *async,
+ 		pass_assoc = assoclen;
+ 	}
+ 
+-	/* Assign sg list */
+-	rc = PEC_SGList_Create(MAX(mtk_req->nr_src, 1), &SrcSGListHandle);
+-	if (rc != PEC_STATUS_OK) {
+-		CRYPTO_ERR("PEC_SGList_Create src failed with rc = %d\n", rc);
+-		goto error_remove_sg;
+-	}
+-
+-	pass_id = 0;
+-	DMAProperties.fCached = true;
+-	DMAProperties.Alignment = MTK_EIP197_INLINE_DMA_ALIGNMENT_BYTE_COUNT;
+-	DMAProperties.Bank = MTK_EIP197_INLINE_BANK_PACKET;
+-	for_each_sg(src, sg, mtk_req->nr_src, i) {
+-		int len = sg_dma_len(sg);
+-		DMABuf_Handle_t sg_handle;
+-		DMABuf_HostAddress_t host;
+-
+-		if (totlen_src < len)
+-			len = totlen_src;
+-
+-		if (pass_assoc) {
+-			if (pass_assoc >= len) {
+-				pass_assoc -= len;
+-				pass_id++;
+-				continue;
+-			}
+-			DMAProperties.Size = MAX(len - pass_assoc, 1);
+-			rc = DMABuf_Particle_Alloc(DMAProperties, sg_dma_address(sg) + pass_assoc,
+-							&host, &sg_handle);
+-			if (rc != DMABUF_STATUS_OK) {
+-				CRYPTO_ERR("DMABuf_Particle_Alloc failed rc = %d\n", rc);
+-				goto error_remove_sg;
+-			}
+-			rc = PEC_SGList_Write(SrcSGListHandle, i - pass_id, sg_handle,
+-						len - pass_assoc);
+-			if (rc != PEC_STATUS_OK)
+-				CRYPTO_ERR("PEC_SGList_Write failed rc = %d\n", rc);
+-			pass_assoc = 0;
+-		} else {
+-			DMAProperties.Size = MAX(len, 1);
+-			rc = DMABuf_Particle_Alloc(DMAProperties, sg_dma_address(sg),
+-							&host, &sg_handle);
+-			if (rc != DMABUF_STATUS_OK) {
+-				CRYPTO_ERR("DMABuf_Particle_Alloc failed rc = %d\n", rc);
+-				goto error_remove_sg;
+-			}
+-
+-			rc = PEC_SGList_Write(SrcSGListHandle, i - pass_id, sg_handle, len);
+-			if (rc != PEC_STATUS_OK)
+-				CRYPTO_ERR("PEC_SGList_Write failed rc = %d\n", rc);
+-		}
+-
+-		totlen_src -= len;
+-		if (!totlen_src)
+-			break;
+-	}
+-
+-	/* Alloc sg list for result */
+-	rc = PEC_SGList_Create(MAX(mtk_req->nr_dst, 1), &DstSGListHandle);
+-	if (rc != PEC_STATUS_OK) {
+-		CRYPTO_ERR("PEC_SGList_Create dst failed with rc = %d\n", rc);
++	rc = mtk_crypto_map_sg_to_ddk(src, mtk_req->nr_src, totlen_src,
++				      pass_assoc, &SrcSGListHandle, &src_is_sg);
++	if (rc)
+ 		goto error_remove_sg;
+-	}
+-
+-	for_each_sg(dst, sg, mtk_req->nr_dst, i) {
+-		int len = sg_dma_len(sg);
+-		DMABuf_Handle_t sg_handle;
+-		DMABuf_HostAddress_t host;
+-
+-		if (len > totlen_dst)
+-			len = totlen_dst;
+ 
+-		DMAProperties.Size = MAX(len, 1);
+-		rc = DMABuf_Particle_Alloc(DMAProperties, sg_dma_address(sg), &host, &sg_handle);
+-		if (rc != DMABUF_STATUS_OK) {
+-			CRYPTO_ERR("DMABuf_Particle_Alloc failed rc = %d\n", rc);
++	if (src == dst && !pass_assoc) {
++		DstSGListHandle = SrcSGListHandle;
++		dst_is_sg = src_is_sg;
++	} else {
++		rc = mtk_crypto_map_sg_to_ddk(dst, mtk_req->nr_dst, totlen_dst, 0,
++					      &DstSGListHandle, &dst_is_sg);
++		if (rc)
+ 			goto error_remove_sg;
+-		}
+-		rc = PEC_SGList_Write(DstSGListHandle, i, sg_handle, len);
+-		if (rc != PEC_STATUS_OK)
+-			CRYPTO_ERR("PEC_SGList_Write failed rc = %d\n", rc);
+-
+-		if (unlikely(!len))
+-			break;
+-		totlen_dst -= len;
+ 	}
+ 
+-	/* Build Token */
+ 	ZEROINIT(TokenParams);
+-
+ 	if (ctx->mode == MTK_CRYPTO_MODE_GCM || ctx->mode == MTK_CRYPTO_MODE_GMAC ||
+-		ctx->mode == MTK_CRYPTO_MODE_CCM || ctx->mode == MTK_CRYPTO_MODE_CTR)
++	    ctx->mode == MTK_CRYPTO_MODE_CCM || ctx->mode == MTK_CRYPTO_MODE_CTR)
+ 		TokenParams.IV_p = token_iv;
+ 	else
+ 		TokenParams.IV_p = iv;
+ 
+ 	if ((ctx->mode == MTK_CRYPTO_MODE_GCM && ctx->aead == EIP197_AEAD_TYPE_IPSEC_ESP) ||
+-	     ctx->mode == MTK_CRYPTO_MODE_CCM) {
++	    ctx->mode == MTK_CRYPTO_MODE_CCM) {
+ 		TokenParams.AdditionalValue = assoclen - ivsize;
+ 		TokenParams.AAD_p = aad;
+-	} else if (ctx->mode != MTK_CRYPTO_MODE_GMAC)
++	} else if (ctx->mode != MTK_CRYPTO_MODE_GMAC) {
+ 		TokenParams.AdditionalValue = assoclen;
++	}
+ 
+ 	rc = TokenBuilder_BuildToken(data->token_context, aad, src_pkt,
+-					&TokenParams, (uint32_t *) TokenHostAddress.p,
+-					&TokenWords, &TokenHeaderWord);
++				     &TokenParams, (uint32_t *)TokenHostAddress.p,
++				     &TokenWords, &TokenHeaderWord);
+ 	if (rc != TKB_STATUS_OK) {
+ 		CRYPTO_ERR("Token builder failed: %d\n", rc);
+-		goto error_remove_sg;
+-	}
+-
+-	if (ctx->mode == MTK_CRYPTO_MODE_CBC &&
+-			mtk_req->direction == MTK_CRYPTO_DECRYPT)
+-		sg_pcopy_to_buffer(src, mtk_req->nr_src, iv, ivsize, cryptlen - ivsize);
+-
+-	ZEROINIT(Cmd);
+-	Cmd.Token_Handle = TokenHandle;
+-	Cmd.Token_WordCount = TokenWords;
+-	Cmd.SrcPkt_Handle = SrcSGListHandle;
+-	Cmd.SrcPkt_ByteCount = src_pkt;
+-	Cmd.DstPkt_Handle = DstSGListHandle;
+-	Cmd.SA_Handle1 = SAHandle;
+-	Cmd.SA_Handle2 = DMABuf_NULLHandle;
+-
+-#if defined(CRYPTO_IOTOKEN_EXT)
+-	InTokenDscrExt.HW_Services = IOTOKEN_CMD_PKT_LAC;
+-#endif
+-	InTokenDscr.TknHdrWordInit = TokenHeaderWord;
+-
+-	if (!crypto_iotoken_create(&InTokenDscr,
+-				   InTokenDscrExt_p,
+-				   InputToken,
+-				   &Cmd)) {
+-		rc = 1;
++		rc = -EINVAL;
+ 		goto error_remove_sg;
+ 	}
+ 
+ 	result = kzalloc(sizeof(*result), GFP_ATOMIC);
+ 	if (!result) {
+ 		rc = -ENOMEM;
+-		CRYPTO_ERR("No memory for result\n");
+ 		goto error_remove_sg;
+ 	}
+ 	INIT_LIST_HEAD(&result->list);
++	if (ctx->mode == MTK_CRYPTO_MODE_CBC &&
++	    mtk_req->direction == MTK_CRYPTO_DECRYPT &&
++	    cryptlen >= ivsize && ivsize > 0 && ivsize <= sizeof(result->next_iv)) {
++		sg_pcopy_to_buffer(src, mtk_req->nr_src, result->next_iv,
++				  ivsize, cryptlen - ivsize);
++		result->has_next_iv = true;
++	}
+ 	result->eip.pkt_handle = SrcSGListHandle.p;
+ 	result->eip.token_handle = TokenHandle.p;
++	result->eip.src_is_sg = src_is_sg;
++	result->eip.dst_is_sg = dst_is_sg;
+ 	result->async = async;
+-	result->dst = DstSGListHandle.p;
+-	CBFunc = mtk_crypto_interrupt_handler[ring];
++	result->dst = (src == dst && !pass_assoc) ? NULL : DstSGListHandle.p;
+ 
+-	spin_lock_bh(&priv->mtk_eip_ring[ring].ring_lock);
+-	list_add_tail(&result->list, &priv->mtk_eip_ring[ring].list);
+-	spin_unlock_bh(&priv->mtk_eip_ring[ring].ring_lock);
++	ZEROINIT(*cmd_out);
++	cmd_out->Token_Handle = TokenHandle;
++	cmd_out->Token_WordCount = TokenWords;
++	cmd_out->SrcPkt_Handle = SrcSGListHandle;
++	cmd_out->SrcPkt_ByteCount = src_pkt;
++	cmd_out->DstPkt_Handle = DstSGListHandle;
++	cmd_out->SA_Handle1 = SAHandle;
++	cmd_out->SA_Handle2 = DMABuf_NULLHandle;
+ 
+-	do {
+-		rc = PEC_Packet_Put(ring, &Cmd, 1, &count);
+-		if (rc != PEC_STATUS_BUSY || !--retries)
+-			break;
+-		cpu_relax();
+-	} while (true);
++#if defined(CRYPTO_IOTOKEN_EXT)
++	InTokenDscrExt.HW_Services = IOTOKEN_CMD_PKT_LAC;
++#endif
++	InTokenDscr.TknHdrWordInit = TokenHeaderWord;
+ 
+-	if (rc != PEC_STATUS_OK || count != 1) {
+-		spin_lock_bh(&priv->mtk_eip_ring[ring].ring_lock);
+-		list_del(&result->list);
+-		spin_unlock_bh(&priv->mtk_eip_ring[ring].ring_lock);
++	if (!crypto_iotoken_create(&InTokenDscr, InTokenDscrExt_p, InputToken, cmd_out)) {
+ 		kfree(result);
+-		rc = (rc == PEC_STATUS_BUSY) ? -EBUSY : -EIO;
++		rc = -EINVAL;
+ 		goto error_remove_sg;
+ 	}
+ 
+-	if (ctx->poll_timer.expires == 0) {
+-		ctx->poll_timer.expires = jiffies + (2 * HZ / 1000);
+-		add_timer(&ctx->poll_timer);
+-	}
+-
+-	if ((atomic_inc_return(&ctx->base.req_count) % REQ_PKT_NUM) == 0) {
+-		del_timer(&ctx->poll_timer);
+-		ctx->poll_timer.expires = 0;
+-		rc = PEC_ResultNotify_Request(ring, CBFunc, 1);
+-		if (rc != PEC_STATUS_OK)
+-			CRYPTO_ERR("PEC_ResultNotify_Request failed with rc = %d\n", rc);
+-	}
+-
+ 	kfree(aad);
++	*res_out = result;
+ 	return 0;
+ 
+ error_remove_sg:
+@@ -872,16 +951,46 @@ error_remove_sg:
+ 				dma_unmap_sg(crypto_dev, dst, mtk_req->nr_dst, DMA_FROM_DEVICE);
+ 		}
+ 	}
+-
+ 	kfree(aad);
+-
+-	if (SrcSGListHandle.p)
+-		crypto_free_sglist(SrcSGListHandle.p);
+-	if (DstSGListHandle.p)
+-		crypto_free_sglist(DstSGListHandle.p);
++	if (DstSGListHandle.p && !(src == dst && !pass_assoc)) {
++		if (dst_is_sg)
++			crypto_free_sglist(DstSGListHandle.p);
++		else
++			crypto_free_particle(DstSGListHandle.p);
++	}
++	if (SrcSGListHandle.p) {
++		if (src_is_sg)
++			crypto_free_sglist(SrcSGListHandle.p);
++		else
++			crypto_free_particle(SrcSGListHandle.p);
++	}
+ error_release_token:
+ 	if (TokenHandle.p)
+ 		DMABuf_Release(TokenHandle);
++	return rc;
++}
++
++int mtk_crypto_basic_cipher(struct crypto_async_request *async,
++		struct mtk_crypto_cipher_req *mtk_req, struct scatterlist *src,
++		struct scatterlist *dst, unsigned int cryptlen,
++		unsigned int assoclen, unsigned int digestsize, u8 *iv,
++		unsigned int ivsize)
++{
++	struct mtk_crypto_cipher_ctx *ctx = crypto_tfm_ctx(async->tfm);
++	PEC_CommandDescriptor_t cmd;
++	struct mtk_crypto_result *res = NULL;
++	unsigned int put_cnt = 0;
++	int rc;
++
++	rc = mtk_crypto_basic_cipher_prepare(async, mtk_req, src, dst, cryptlen,
++					     assoclen, digestsize, iv, ivsize,
++					     &cmd, &res);
++	if (rc)
++		return rc;
++
++	rc = mtk_ddk_pec_put_batch(ctx->base.ring, &cmd, &res, 1, &put_cnt);
++	if (rc)
++		mtk_crypto_abort_result(res);
+ 
+ 	return rc;
+ }
+@@ -914,6 +1023,229 @@ static SABuilder_Auth_t lookaside_match_hash(enum mtk_crypto_alg alg)
+ 	}
+ }
+ 
++static int mtk_crypto_ahash_build_sa(struct mtk_crypto_ahash_ctx *ctx,
++				      struct mtk_crypto_ahash_req *mtk_req,
++				      void **sa_out, void **tcr_out)
++{
++	SABuilder_Params_Basic_t ProtocolParams;
++	SABuilder_Params_t params;
++	unsigned int SAWords = 0, TCRWords = 0;
++	DMABuf_Properties_t DMAProperties = {0, 0, 0, 0};
++	DMABuf_HostAddress_t SAHostAddress;
++	DMABuf_Status_t DMAStatus;
++	DMABuf_Handle_t SAHandle = {0};
++	void *TCRData = NULL;
++	int rc, ring = ctx->base.ring;
++
++	rc = SABuilder_Init_Basic(&params, &ProtocolParams, SAB_DIRECTION_OUTBOUND);
++	if (rc)
++		return -EINVAL;
++
++	params.AuthAlgo = lookaside_match_hash(ctx->alg);
++	params.flags |= SAB_FLAG_SUPPRESS_PAYLOAD;
++	ProtocolParams.ICVByteCount = mtk_req->digest_sz;
++
++	rc = SABuilder_GetSizes(&params, &SAWords, NULL, NULL);
++	if (rc)
++		return -EINVAL;
++
++	DMAProperties.fCached = true;
++	DMAProperties.Alignment = MTK_EIP197_INLINE_DMA_ALIGNMENT_BYTE_COUNT;
++	DMAProperties.Bank = MTK_EIP197_LOOKASIDE_BANK_SA;
++	DMAProperties.Size = MAX(4 * SAWords, 256);
++	DMAStatus = DMABuf_Alloc(DMAProperties, &SAHostAddress, &SAHandle);
++	if (DMAStatus != DMABUF_STATUS_OK)
++		return -ENOMEM;
++
++	rc = SABuilder_BuildSA(&params, (u32 *)SAHostAddress.p, NULL, NULL);
++	if (rc)
++		goto err_sa;
++
++	rc = TokenBuilder_GetContextSize(&params, &TCRWords);
++	if (rc)
++		goto err_sa;
++
++	TCRData = kmalloc(4 * TCRWords, GFP_ATOMIC);
++	if (!TCRData) {
++		rc = -ENOMEM;
++		goto err_sa;
++	}
++
++	rc = TokenBuilder_BuildContext(&params, TCRData);
++	if (rc)
++		goto err_tcr;
++
++	rc = PEC_SA_Register(ring, SAHandle, DMABuf_NULLHandle, DMABuf_NULLHandle);
++	if (rc != PEC_STATUS_OK)
++		goto err_tcr;
++
++	*sa_out = SAHandle.p;
++	*tcr_out = TCRData;
++	return 0;
++
++err_tcr:
++	kfree(TCRData);
++err_sa:
++	DMABuf_Release(SAHandle);
++	return rc < 0 ? rc : -EINVAL;
++}
++
++int mtk_crypto_ahash_zc_prepare(struct crypto_async_request *async,
++		struct mtk_crypto_ahash_req *mtk_req, struct scatterlist *src,
++		unsigned int nbytes, bool finish,
++		PEC_CommandDescriptor_t *cmd_out, struct mtk_crypto_result **res_out)
++{
++	struct ahash_request *areq = ahash_request_cast(async);
++	struct mtk_crypto_ahash_ctx *ctx = crypto_ahash_ctx(crypto_ahash_reqtfm(areq));
++	struct mtk_crypto_result *result;
++	DMABuf_Properties_t DMAProperties = {0, 0, 0, 0};
++	DMABuf_HostAddress_t TokenHostAddress = {0}, DigestHostAddress = {0};
++	DMABuf_Status_t DMAStatus;
++	DMABuf_Handle_t TokenHandle = {0}, DstPktHandle = {0}, SrcSGHandle = {0}, SAHandle = {0};
++	unsigned int TokenMaxWords = 0, TokenHeaderWord, TokenWords = 0;
++	TokenBuilder_Params_t TokenParams;
++	IOToken_Input_Dscr_t InTokenDscr;
++	u32 InputToken[IOTOKEN_IN_WORD_COUNT];
++	void *InTokenDscrExt_p = NULL;
++	void *TCRData = NULL;
++	bool src_is_sg = false, dma_mapped = false;
++	int nents = 0, rc = 0;
++
++#ifdef CRYPTO_IOTOKEN_EXT
++	IOToken_Input_Dscr_Ext_t InTokenDscrExt;
++
++	ZEROINIT(InTokenDscrExt);
++	InTokenDscrExt_p = &InTokenDscrExt;
++#endif
++	ZEROINIT(InTokenDscr);
++
++	if (!mtk_req->sa_pointer) {
++		spin_lock_bh(&ctx->sa_lock);
++		if (!ctx->digest_sa) {
++			rc = mtk_crypto_ahash_build_sa(ctx, mtk_req, &ctx->digest_sa,
++						       &ctx->digest_token);
++			if (rc) {
++				spin_unlock_bh(&ctx->sa_lock);
++				return rc;
++			}
++		}
++		mtk_req->sa_pointer = ctx->digest_sa;
++		mtk_req->token_context = ctx->digest_token;
++		mtk_req->ctx_sa = true;
++		spin_unlock_bh(&ctx->sa_lock);
++	}
++
++	TCRData = mtk_req->token_context;
++	SAHandle.p = mtk_req->sa_pointer;
++
++	rc = TokenBuilder_GetSize(TCRData, &TokenMaxWords);
++	if (rc)
++		return -EINVAL;
++
++	DMAProperties.fCached = true;
++	DMAProperties.Alignment = MTK_EIP197_INLINE_DMA_ALIGNMENT_BYTE_COUNT;
++	DMAProperties.Bank = MTK_EIP197_INLINE_BANK_TOKEN;
++	DMAProperties.Size = 4 * TokenMaxWords;
++	DMAStatus = DMABuf_Alloc(DMAProperties, &TokenHostAddress, &TokenHandle);
++	if (DMAStatus != DMABUF_STATUS_OK)
++		return -ENOMEM;
++
++	DMAProperties.fCached = true;
++	DMAProperties.Bank = MTK_EIP197_INLINE_BANK_PACKET;
++	DMAProperties.Size = MAX(mtk_req->digest_sz, (u8)16);
++	DMAStatus = DMABuf_Alloc(DMAProperties, &DigestHostAddress, &DstPktHandle);
++	if (DMAStatus != DMABUF_STATUS_OK) {
++		rc = -ENOMEM;
++		goto err_token;
++	}
++
++	nents = sg_nents_for_len(src, nbytes);
++	if (nbytes > 0 && nents <= 0) {
++		rc = -EINVAL;
++		goto err_dst;
++	}
++	if (nents > 0) {
++		if (!dma_map_sg(crypto_dev, src, nents, DMA_TO_DEVICE)) {
++			rc = -ENOMEM;
++			goto err_dst;
++		}
++		dma_mapped = true;
++		mtk_req->nents = nents;
++		mtk_req->zc_mapped = true;
++	}
++	rc = mtk_crypto_map_sg_to_ddk(src, MAX(nents, 1), nbytes, 0,
++				      &SrcSGHandle, &src_is_sg);
++	if (rc)
++		goto err_unmap;
++
++	ZEROINIT(TokenParams);
++	if (!mtk_req->not_first)
++		TokenParams.PacketFlags |= TKB_PACKET_FLAG_HASHFIRST;
++	TokenParams.PacketFlags |= TKB_PACKET_FLAG_HASHAPPEND;
++	if (finish)
++		TokenParams.PacketFlags |= TKB_PACKET_FLAG_HASHFINAL;
++
++	rc = TokenBuilder_BuildToken(TCRData, NULL, nbytes, &TokenParams,
++				     (uint32_t *)TokenHostAddress.p,
++				     &TokenWords, &TokenHeaderWord);
++	if (rc != TKB_STATUS_OK) {
++		rc = -EINVAL;
++		goto err_src_sg;
++	}
++
++	result = kzalloc(sizeof(*result), GFP_ATOMIC);
++	if (!result) {
++		rc = -ENOMEM;
++		goto err_src_sg;
++	}
++	INIT_LIST_HEAD(&result->list);
++	result->eip.token_handle = TokenHandle.p;
++	result->eip.pkt_handle = DstPktHandle.p;
++	result->eip.src_is_sg = src_is_sg;
++	result->eip.zc_hash = true;
++	result->async = async;
++	result->dst = SrcSGHandle.p;
++
++	ZEROINIT(*cmd_out);
++	cmd_out->Token_Handle = TokenHandle;
++	cmd_out->Token_WordCount = TokenWords;
++	cmd_out->SrcPkt_Handle = SrcSGHandle;
++	cmd_out->SrcPkt_ByteCount = nbytes;
++	cmd_out->DstPkt_Handle = DstPktHandle;
++	cmd_out->SA_Handle1 = SAHandle;
++	cmd_out->SA_Handle2 = DMABuf_NULLHandle;
++
++#if defined(CRYPTO_IOTOKEN_EXT)
++	InTokenDscrExt.HW_Services = IOTOKEN_CMD_PKT_LAC;
++#endif
++	InTokenDscr.TknHdrWordInit = TokenHeaderWord;
++	if (!crypto_iotoken_create(&InTokenDscr, InTokenDscrExt_p, InputToken, cmd_out)) {
++		kfree(result);
++		rc = -EINVAL;
++		goto err_src_sg;
++	}
++
++	result->eip.sa_addr = DigestHostAddress.p;
++	*res_out = result;
++	return 0;
++
++err_src_sg:
++	if (src_is_sg)
++		crypto_free_sglist(SrcSGHandle.p);
++	else
++		crypto_free_particle(SrcSGHandle.p);
++err_unmap:
++	if (dma_mapped && nents > 0) {
++		dma_unmap_sg(crypto_dev, src, nents, DMA_TO_DEVICE);
++		mtk_req->zc_mapped = false;
++	}
++err_dst:
++	DMABuf_Release(DstPktHandle);
++err_token:
++	DMABuf_Release(TokenHandle);
++	return rc;
++}
++
+ int crypto_ahash_token_req(struct crypto_async_request *async, struct mtk_crypto_ahash_req *mtk_req,
+ 				uint8_t *Input_p, unsigned int InputByteCount, bool finish)
+ {
+@@ -1163,7 +1495,7 @@ int crypto_ahash_aes_cbc(struct crypto_async_request *async, struct mtk_crypto_a
+ 
+ 	DMAProperties.fCached = true;
+ 	DMAProperties.Alignment = MTK_EIP197_INLINE_DMA_ALIGNMENT_BYTE_COUNT;
+-	DMAProperties.Bank = MTK_EIP197_INLINE_BANK_TRANSFORM;
++	DMAProperties.Bank = MTK_EIP197_LOOKASIDE_BANK_SA;
+ 	DMAProperties.Size = MAX(4*SAWords, 256);
+ 
+ 	DMAStatus = DMABuf_Alloc(DMAProperties, &SAHostAddress, &SAHandle);
+@@ -1416,7 +1748,7 @@ int crypto_first_ahash_req(struct crypto_async_request *async,
+ 
+ 	DMAProperties.fCached = true;
+ 	DMAProperties.Alignment = MTK_EIP197_INLINE_DMA_ALIGNMENT_BYTE_COUNT;
+-	DMAProperties.Bank = MTK_EIP197_INLINE_BANK_TRANSFORM;
++	DMAProperties.Bank = MTK_EIP197_LOOKASIDE_BANK_SA;
+ 	DMAProperties.Size = MAX(4*SAWords, 256);
+ 
+ 	DMAStatus = DMABuf_Alloc(DMAProperties, &SAHostAddress, &SAHandle);
+diff --git a/ddk/device/lkm/dmares_lkm.c b/ddk/device/lkm/dmares_lkm.c
+index bb11b2f..6912d44 100644
+--- a/ddk/device/lkm/dmares_lkm.c
++++ b/ddk/device/lkm/dmares_lkm.c
+@@ -614,14 +614,12 @@ HWPAL_SG_DMAResource_Alloc(
+     
+ #ifdef HWPAL_ARCH_COHERENT
+     ActualProperties.fCached    = false;
++#elif defined(HWPAL_DMARESOURCE_ALLOC_CACHE_COHERENT)
++    ActualProperties.fCached    = false;
+ #else
+-    ActualProperties.fCached    = true;
++    ActualProperties.fCached    = RequestedProperties.fCached;
+ #endif // HWPAL_ARCH_COHERENT
+ 
+-#ifdef HWPAL_DMARESOURCE_ALLOC_CACHE_COHERENT
+-    ActualProperties.fCached    = false;
+-#endif // HWPAL_DMARESOURCE_ALLOC_CACHE_COHERENT
+-
+     if (ActualProperties.fCached &&
+         HWPAL_DMAResource_DCache_Alignment_Get() > AlignTo)
+     {
+diff --git a/ddk/inc/crypto-eip/ddk/configs/pec_pcl/cs_adapter.h b/ddk/inc/crypto-eip/ddk/configs/pec_pcl/cs_adapter.h
+index 3424a06..12c7eb8 100644
+--- a/ddk/inc/crypto-eip/ddk/configs/pec_pcl/cs_adapter.h
++++ b/ddk/inc/crypto-eip/ddk/configs/pec_pcl/cs_adapter.h
+@@ -125,7 +125,7 @@
+ //          Engine frequency = 100 MHz
+ // N = (1 / 10 000) sec * 100 000 000 Hz / 1024 ~= 10
+ #ifdef DRIVER_INTERRUPT_COALESCING
+-#define ADAPTER_DESCRIPTORDONETIMEOUT  20
++#define ADAPTER_DESCRIPTORDONETIMEOUT  10
+ #else
+ #define ADAPTER_DESCRIPTORDONETIMEOUT  0
+ #endif
+@@ -202,7 +202,7 @@
+ #define ADAPTER_PEC_ENABLE_SCATTERGATHER
+ 
+ // the maximum number of fragments per packet
+-#define ADAPTER_PEC_MAX_FRAGMENTS_PER_PACKET    4
++#define ADAPTER_PEC_MAX_FRAGMENTS_PER_PACKET    32
+ 
+ // the maximum number of descriptors in the gather and scatter rings
+ #define ADAPTER_PEC_SC_RING_MAX_DESCRIPTORS \
+diff --git a/ddk/inc/crypto-eip/ddk/configs/pec_pcl/cs_driver.h b/ddk/inc/crypto-eip/ddk/configs/pec_pcl/cs_driver.h
+index 37d9844..0b436b8 100644
+--- a/ddk/inc/crypto-eip/ddk/configs/pec_pcl/cs_driver.h
++++ b/ddk/inc/crypto-eip/ddk/configs/pec_pcl/cs_driver.h
+@@ -58,18 +58,18 @@
+ // caching is properly handled in hardware.
+ //#define DRIVER_ALLOW_UNALIGNED_DMA
+ 
+-// C0 = ARM, Separate, Interrupt coalescing, BB=Y, Perf=N, SG=N
++// C0 = ARM, Separate, Interrupt coalescing, BB=N, Perf=Y, SG=Y
+ #ifdef SYSTEMTEST_CONFIGURATION_C0
+ //#define DRIVER_PE_TCM
+ #define DRIVER_PE_ARM_SEPARATE
+ #define DRIVER_INTERRUPTS
+ #define DRIVER_INTERRUPT_COALESCING
+-#define DRIVER_BOUNCEBUFFERS
+-//#define DRIVER_PERFORMANCE
++//#define DRIVER_BOUNCEBUFFERS
++#define DRIVER_PERFORMANCE
+ #define DRIVER_SCATTERGATHER
+ #define DRIVER_PEC_MAX_SAS         64
+-#define DRIVER_PEC_MAX_PACKETS     32
+-#define DRIVER_MAX_PECLOGICDESCR   32
++#define DRIVER_PEC_MAX_PACKETS     512
++#define DRIVER_MAX_PECLOGICDESCR   512
+ #endif
+ 
+ // C1 = ARM, Overlapped, Polling, BB=N, Perf=N, SG=N
+diff --git a/ddk/inc/crypto-eip/ddk/configs/pec_pcl/cs_eip202_ring.h b/ddk/inc/crypto-eip/ddk/configs/pec_pcl/cs_eip202_ring.h
+index 9fcbf03..ec45b22 100644
+--- a/ddk/inc/crypto-eip/ddk/configs/pec_pcl/cs_eip202_ring.h
++++ b/ddk/inc/crypto-eip/ddk/configs/pec_pcl/cs_eip202_ring.h
+@@ -48,7 +48,7 @@
+ // Disable clustered write operations, e.g. every write operation to
+ // an EIP-202 RD register will be followed by one read operation to
+ // a pre-defined EIP-202 register
+-#define EIP202_CLUSTERED_WRITES_DISABLE
++//#define EIP202_CLUSTERED_WRITES_DISABLE
+ 
+ #ifdef DRIVER_PEC_CD_PROT_VALUE
+ #define EIP202_RING_CD_PROT_VALUE               DRIVER_PEC_CD_PROT_VALUE
+@@ -124,11 +124,11 @@
+ 
+ // Bufferability control for result token DMA writes:
+ // 0b = do not buffer, 1b = allow buffering
+-#define EIP202_RING_RD_RES_BUF                  0
++#define EIP202_RING_RD_RES_BUF                  1
+ 
+ // Bufferability control for descriptor control word DMA writes:
+ // 0b = do not buffer, 1b = allow buffering.
+-#define EIP202_RING_RD_CTRL_BUF                 0
++#define EIP202_RING_RD_CTRL_BUF                 1
+ 
+ 
+ #endif /* CS_EIP202_RING_H_ */
+diff --git a/inc/crypto-eip/crypto-eip197-inline-ddk.h b/inc/crypto-eip/crypto-eip197-inline-ddk.h
+index 410bc58..8b35932 100644
+--- a/inc/crypto-eip/crypto-eip197-inline-ddk.h
++++ b/inc/crypto-eip/crypto-eip197-inline-ddk.h
+@@ -38,6 +38,7 @@
+ #define MTK_EIP197_INLINE_BANK_PACKET			0
+ 
+ #define MTK_EIP197_INLINE_BANK_TRANSFORM		1
++#define MTK_EIP197_LOOKASIDE_BANK_SA			0
+ #define MTK_EIP197_INLINE_BANK_TOKEN			0
+ 
+ /* Delay in milliseconds between tries to receive the packet */
+diff --git a/inc/crypto-eip/ddk-wrapper.h b/inc/crypto-eip/ddk-wrapper.h
+index 8ddc9f3..a867b38 100644
+--- a/inc/crypto-eip/ddk-wrapper.h
++++ b/inc/crypto-eip/ddk-wrapper.h
+@@ -13,23 +13,32 @@
+ #include "lookaside.h"
+ #include "crypto-eip197-inline-ddk.h"
+ 
+-#define REQ_PKT_NUM 100
+-
+ void *mtk_ddk_tr_ipsec_build(struct mtk_xfrm_params *xfrm_params, u32 ipsec_mod);
+ int mtk_crypto_ddk_alloc_buff(struct mtk_crypto_cipher_ctx *ctx, int dir, unsigned int digestsize,
+ 				struct mtk_crypto_engine_data *data);
++int mtk_crypto_basic_cipher_prepare(struct crypto_async_request *async,
++		struct mtk_crypto_cipher_req *mtk_req, struct scatterlist *src,
++		struct scatterlist *dst, unsigned int cryptlen, unsigned int assoclen,
++		unsigned int digestsize, u8 *iv, unsigned int ivsize,
++		PEC_CommandDescriptor_t *cmd_out, struct mtk_crypto_result **res_out);
+ int mtk_crypto_basic_cipher(struct crypto_async_request *async,
+ 		struct mtk_crypto_cipher_req *mtk_req, struct scatterlist *src,
+ 		struct scatterlist *dst, unsigned int cryptlen, unsigned int assoclen,
+ 		unsigned int digestsize, u8 *iv, unsigned int ivsize);
++int mtk_crypto_ahash_zc_prepare(struct crypto_async_request *async,
++		struct mtk_crypto_ahash_req *mtk_req, struct scatterlist *src,
++		unsigned int nbytes, bool finish,
++		PEC_CommandDescriptor_t *cmd_out, struct mtk_crypto_result **res_out);
++int mtk_ddk_pec_put_batch(int ring, PEC_CommandDescriptor_t *cmds,
++			  struct mtk_crypto_result **results, int count,
++			  unsigned int *put_cnt_out);
++void mtk_crypto_abort_result(struct mtk_crypto_result *res);
+ int crypto_ahash_token_req(struct crypto_async_request *async,
+ 			   struct mtk_crypto_ahash_req *mtk_req, uint8_t *Input_p,
+-			   unsigned int InputByteCount, /*uint8_t *Output_p,*/
+-			   /*unsigned int OutputByteCount,*/ bool finish);
++			   unsigned int InputByteCount, bool finish);
+ int crypto_first_ahash_req(struct crypto_async_request *async,
+ 			   struct mtk_crypto_ahash_req *mtk_req, uint8_t *Input_p,
+-			   unsigned int InputByteCount, /*uint8_t *Output_p,*/
+-			   /*unsigned int OutputByteCount,*/ bool finish);
++			   unsigned int InputByteCount, bool finish);
+ int crypto_ahash_aes_cbc(struct crypto_async_request *async,
+ 				struct mtk_crypto_ahash_req *mtk_req, uint8_t *Input_p,
+ 				unsigned int InputByteCount);
+@@ -41,8 +50,8 @@ bool crypto_hmac_precompute(SABuilder_Auth_t AuthAlgo,
+ void crypto_free_sa(void *sa_pointer, int ring);
+ void crypto_free_token(void *token);
+ void crypto_free_pkt(void *pkt);
++void crypto_free_particle(void *pkt);
+ void crypto_free_sglist(void *sglist);
+-void mtk_crypto_req_expired_timer(struct timer_list *t);
+ bool mtk_ddk_invalidate_rec(void *sa_p, const bool IsTransform);
+ 
+ void *mtk_ddk_tr_capwap_dtls_build(const bool capwap,
+diff --git a/inc/crypto-eip/lookaside.h b/inc/crypto-eip/lookaside.h
+index 2e3655e..3a455b4 100644
+--- a/inc/crypto-eip/lookaside.h
++++ b/inc/crypto-eip/lookaside.h
+@@ -29,7 +29,8 @@
+ 
+ #include "crypto-eip197-inline-ddk.h"
+ 
+-#define EIP197_DEFAULT_RING_SIZE 400
++#define EIP197_DEFAULT_RING_SIZE 512
++#define MTK_CRYPTO_BATCH_SIZE 64
+ #define MTK_CRYPTO_PRIORITY 1500
+ #define EIP197_AEAD_TYPE_IPSEC_ESP 3
+ #define EIP197_AEAD_TYPE_IPSEC_ESP_GMAC 4
+@@ -93,6 +94,8 @@ struct mtk_crypto_work_data {
+ 	int ring;
+ };
+ 
++struct mtk_crypto_result;
++
+ struct mtk_crypto_ring {
+ 	struct list_head list;
+ 	spinlock_t ring_lock;
+@@ -102,6 +105,11 @@ struct mtk_crypto_ring {
+ 
+ 	struct crypto_queue queue;
+ 	spinlock_t queue_lock;
++
++	PEC_CommandDescriptor_t batch_cmds[MTK_CRYPTO_BATCH_SIZE];
++	struct mtk_crypto_result *batch_res[MTK_CRYPTO_BATCH_SIZE];
++	struct crypto_async_request *batch_reqs[MTK_CRYPTO_BATCH_SIZE];
++	struct crypto_async_request *batch_backlogs[MTK_CRYPTO_BATCH_SIZE];
+ };
+ 
+ struct mtk_crypto_priv {
+@@ -123,6 +131,9 @@ struct mtk_crypto_engine_data {
+ 	void *token_context;
+ 	uint32_t token_size;
+ 	void *pkt_handle;
++	bool src_is_sg;
++	bool dst_is_sg;
++	bool zc_hash;
+ };
+ 
+ struct mtk_crypto_result {
+@@ -131,6 +142,8 @@ struct mtk_crypto_result {
+ 	struct mtk_crypto_engine_data eip;
+ 	struct crypto_async_request *async;
+ 	int size;
++	u8 next_iv[16];
++	bool has_next_iv;
+ };
+ 
+ enum mtk_crypto_alg_type {
+@@ -152,6 +165,9 @@ struct mtk_crypto_alg_template {
+ // cipher algos
+ struct mtk_crypto_context {
+ 	int (*send)(struct crypto_async_request *req);
++	int (*prepare)(struct crypto_async_request *req,
++		       PEC_CommandDescriptor_t *cmd,
++		       struct mtk_crypto_result **res_out);
+ 	int (*handle_result)(struct mtk_crypto_result *req, int err);
+ 	int ring;
+ 	atomic_t req_count;
+@@ -219,7 +235,6 @@ struct mtk_crypto_cipher_ctx {
+ 	struct crypto_cipher *hkaes;
+ 	struct crypto_aead *fback;
+ 
+-	struct timer_list poll_timer;
+ 	spinlock_t sa_lock;
+ 
+ 	struct mtk_crypto_engine_data enc;
+@@ -249,6 +264,9 @@ struct mtk_crypto_ahash_ctx {
+ 	void *ipad_token;
+ 	void *opad_sa;
+ 	void *opad_token;
++	void *digest_sa;
++	void *digest_token;
++	spinlock_t sa_lock;
+ 
+ 	struct crypto_cipher *kaes;
+ 	struct crypto_ahash *fback;
+@@ -267,6 +285,7 @@ struct mtk_crypto_ahash_req {
+ 	bool ctx_sa;
+ 
+ 	int nents;
++	bool zc_mapped;
+ 
+ 	u32 digest;
+ 
+diff --git a/lookaside-cipher.c b/lookaside-cipher.c
+index 58c34e2..6769210 100644
+--- a/lookaside-cipher.c
++++ b/lookaside-cipher.c
+@@ -24,6 +24,37 @@
+ #include "crypto-eip/lookaside.h"
+ #include "crypto-eip/internal.h"
+ 
++static int mtk_crypto_skcipher_prepare(struct crypto_async_request *async,
++				       PEC_CommandDescriptor_t *cmd,
++				       struct mtk_crypto_result **res_out)
++{
++	struct skcipher_request *req = skcipher_request_cast(async);
++	struct mtk_crypto_cipher_req *mtk_req = skcipher_request_ctx(req);
++	struct crypto_skcipher *skcipher = crypto_skcipher_reqtfm(req);
++	unsigned int blksize = crypto_skcipher_blocksize(skcipher);
++	int ret;
++
++	*res_out = NULL;
++	if (!IS_ALIGNED(req->cryptlen, blksize)) {
++		ret = -EINVAL;
++		goto err;
++	}
++
++	ret = mtk_crypto_basic_cipher_prepare(async, mtk_req, req->src, req->dst,
++					     req->cryptlen, 0, 0, req->iv,
++					     crypto_skcipher_ivsize(skcipher),
++					     cmd, res_out);
++	if (!ret)
++		return 0;
++err:
++	if (ret != -EBUSY) {
++		local_bh_disable();
++		async->complete(async, ret);
++		local_bh_enable();
++	}
++	return ret;
++}
++
+ static int mtk_crypto_skcipher_send(struct crypto_async_request *async)
+ {
+ 	struct skcipher_request *req = skcipher_request_cast(async);
+@@ -41,7 +72,7 @@ static int mtk_crypto_skcipher_send(struct crypto_async_request *async)
+ 				0, 0, req->iv, crypto_skcipher_ivsize(skcipher));
+ 
+ end:
+-	if (ret != 0) {
++	if (ret != 0 && ret != -EBUSY) {
+ 		local_bh_disable();
+ 		async->complete(async, ret);
+ 		local_bh_enable();
+@@ -58,9 +89,15 @@ static int mtk_crypto_skcipher_handle_result(struct mtk_crypto_result *res, int
+ 	struct mtk_crypto_cipher_req *mtk_req = skcipher_request_ctx(req);
+ 	struct crypto_skcipher *skcipher = crypto_skcipher_reqtfm(req);
+ 
+-	if (ctx->mode == MTK_CRYPTO_MODE_CBC && mtk_req->direction == MTK_CRYPTO_ENCRYPT)
+-		sg_pcopy_to_buffer(req->dst, mtk_req->nr_dst, req->iv, crypto_skcipher_ivsize(skcipher),
+-					req->cryptlen - crypto_skcipher_ivsize(skcipher));
++	if (!err && ctx->mode == MTK_CRYPTO_MODE_CBC) {
++		unsigned int ivsize = crypto_skcipher_ivsize(skcipher);
++
++		if (mtk_req->direction == MTK_CRYPTO_ENCRYPT && req->cryptlen >= ivsize)
++			sg_pcopy_to_buffer(req->dst, mtk_req->nr_dst, req->iv,
++					  ivsize, req->cryptlen - ivsize);
++		else if (mtk_req->direction == MTK_CRYPTO_DECRYPT && res->has_next_iv)
++			memcpy(req->iv, res->next_iv, ivsize);
++	}
+ 
+ 	if (req->src == req->dst) {
+ 		dma_unmap_sg(crypto_dev, req->src, mtk_req->nr_src, DMA_BIDIRECTIONAL);
+@@ -74,12 +111,45 @@ static int mtk_crypto_skcipher_handle_result(struct mtk_crypto_result *res, int
+ 	local_bh_enable();
+ 
+ 	crypto_free_token(res->eip.token_handle);
+-	crypto_free_sglist(res->eip.pkt_handle);
+-	crypto_free_sglist(res->dst);
++	if (res->eip.pkt_handle) {
++		if (res->eip.src_is_sg)
++			crypto_free_sglist(res->eip.pkt_handle);
++		else
++			crypto_free_particle(res->eip.pkt_handle);
++	}
++	if (res->dst) {
++		if (res->eip.dst_is_sg)
++			crypto_free_sglist(res->dst);
++		else
++			crypto_free_particle(res->dst);
++	}
+ 
+ 	return 0;
+ }
+ 
++static int mtk_crypto_aead_prepare(struct crypto_async_request *async,
++				   PEC_CommandDescriptor_t *cmd,
++				   struct mtk_crypto_result **res_out)
++{
++	struct aead_request *req = aead_request_cast(async);
++	struct crypto_aead *tfm = crypto_aead_reqtfm(req);
++	struct mtk_crypto_cipher_req *mtk_req = aead_request_ctx(req);
++	int ret;
++
++	*res_out = NULL;
++	ret = mtk_crypto_basic_cipher_prepare(async, mtk_req, req->src, req->dst,
++					     req->cryptlen, req->assoclen,
++					     crypto_aead_authsize(tfm), req->iv,
++					     crypto_aead_ivsize(tfm),
++					     cmd, res_out);
++	if (ret && ret != -EBUSY) {
++		local_bh_disable();
++		async->complete(async, ret);
++		local_bh_enable();
++	}
++	return ret;
++}
++
+ static int mtk_crypto_aead_send(struct crypto_async_request *async)
+ {
+ 	struct aead_request *req = aead_request_cast(async);
+@@ -91,7 +161,7 @@ static int mtk_crypto_aead_send(struct crypto_async_request *async)
+ 				req->assoclen, crypto_aead_authsize(tfm), req->iv,
+ 				crypto_aead_ivsize(tfm));
+ 
+-	if (ret != 0) {
++	if (ret != 0 && ret != -EBUSY) {
+ 		local_bh_disable();
+ 		async->complete(async, ret);
+ 		local_bh_enable();
+@@ -133,8 +203,18 @@ free_dma:
+ 	}
+ 
+ 	crypto_free_token(res->eip.token_handle);
+-	crypto_free_sglist(res->eip.pkt_handle);
+-	crypto_free_sglist(res->dst);
++	if (res->eip.pkt_handle) {
++		if (res->eip.src_is_sg)
++			crypto_free_sglist(res->eip.pkt_handle);
++		else
++			crypto_free_particle(res->eip.pkt_handle);
++	}
++	if (res->dst) {
++		if (res->eip.dst_is_sg)
++			crypto_free_sglist(res->dst);
++		else
++			crypto_free_particle(res->dst);
++	}
+ 
+ 	local_bh_disable();
+ 	async->complete(async, err);
+@@ -154,13 +234,13 @@ static int mtk_crypto_skcipher_cra_init(struct crypto_tfm *tfm)
+ 	ctx->priv = tmpl->priv;
+ 
+ 	ctx->base.send = mtk_crypto_skcipher_send;
++	ctx->base.prepare = mtk_crypto_skcipher_prepare;
+ 	ctx->base.handle_result = mtk_crypto_skcipher_handle_result;
+ 	ctx->base.ring = -1;
+ 	ctx->enc.valid = 0;
+ 	ctx->dec.valid = 0;
+ 	spin_lock_init(&ctx->sa_lock);
+ 
+-	timer_setup(&ctx->poll_timer, mtk_crypto_req_expired_timer, 0);
+ 
+ 	return 0;
+ }
+@@ -270,8 +350,6 @@ static void mtk_crypto_skcipher_cra_exit(struct crypto_tfm *tfm)
+ {
+ 	struct mtk_crypto_cipher_ctx *ctx = crypto_tfm_ctx(tfm);
+ 
+-	del_timer_sync(&ctx->poll_timer);
+-
+ 	if (ctx->enc.sa_handle) {
+ 		crypto_free_sa(ctx->enc.sa_handle, ctx->base.ring);
+ 		ctx->enc.sa_handle = NULL;
+@@ -699,13 +777,13 @@ static int mtk_crypto_aead_cra_init(struct crypto_tfm *tfm)
+ 	ctx->mode = MTK_CRYPTO_MODE_CBC;
+ 	ctx->aead = true;
+ 	ctx->base.send = mtk_crypto_aead_send;
++	ctx->base.prepare = mtk_crypto_aead_prepare;
+ 	ctx->base.handle_result = mtk_crypto_aead_handle_result;
+ 	ctx->base.ring = -1;
+ 	ctx->enc.valid = 0;
+ 	ctx->dec.valid = 0;
+ 	spin_lock_init(&ctx->sa_lock);
+ 
+-	timer_setup(&ctx->poll_timer, mtk_crypto_req_expired_timer, 0);
+ 
+ 	return 0;
+ }
+diff --git a/lookaside-hash.c b/lookaside-hash.c
+index b1b6f96..5c4eb30 100644
+--- a/lookaside-hash.c
++++ b/lookaside-hash.c
+@@ -49,16 +49,14 @@ static int mtk_crypto_ahash_send(struct crypto_async_request *async)
+ 	struct mtk_crypto_ahash_ctx *ctx = crypto_ahash_ctx(crypto_ahash_reqtfm(areq));
+ 	int cache_len;
+ 	int extra = 0;
+-	int areq_shift;
+ 	u64 queued;
+ 	u64 len;
+-	bool ret = 0;
++	int ret = 0;
+ 	uint8_t *cur_req;
+ 	int i;
+ 
+ 	if (req->hmac_zlen)
+ 		goto zero_length_hmac;
+-	areq_shift = 0;
+ 	queued = mtk_crypto_queued_len(req);
+ 	if (queued <= HASH_CACHE_SIZE)
+ 		cache_len = queued;
+@@ -86,6 +84,28 @@ static int mtk_crypto_ahash_send(struct crypto_async_request *async)
+ 	}
+ 
+ 	len = queued;
++	if (!req->hmac && !req->xcbcmac && !req->not_first && req->finish &&
++	    len > 0 && queued == areq->nbytes) {
++		PEC_CommandDescriptor_t cmd;
++		struct mtk_crypto_result *zres = NULL;
++		unsigned int put_cnt = 0;
++
++		ret = mtk_crypto_ahash_zc_prepare(async, req, areq->src, len,
++						  req->finish, &cmd, &zres);
++		if (ret) {
++			CRYPTO_ERR("Fail on zc ahash_req prepare: %d\n", ret);
++			goto exit;
++		}
++		ret = mtk_ddk_pec_put_batch(ctx->base.ring, &cmd, &zres, 1, &put_cnt);
++		if (ret) {
++			mtk_crypto_abort_result(zres);
++			if (ret == -EBUSY)
++				return -EBUSY;
++			goto exit;
++		}
++		return 0;
++	}
++
+ 	cur_req = kmalloc(sizeof(uint8_t) * len + AES_BLOCK_SIZE, GFP_ATOMIC);
+ 	if (!cur_req) {
+ 		CRYPTO_ERR("alloc buffer for ahash request failed\n");
+@@ -195,6 +215,35 @@ exit:
+ 	return 0;
+ }
+ 
++static int mtk_crypto_ahash_prepare(struct crypto_async_request *async,
++				    PEC_CommandDescriptor_t *cmd,
++				    struct mtk_crypto_result **res_out)
++{
++	struct ahash_request *areq = ahash_request_cast(async);
++	struct mtk_crypto_ahash_req *req = ahash_request_ctx(areq);
++	u64 queued;
++	int ret;
++
++	*res_out = NULL;
++	/* Batch fast-path strictly for one-shot stateless non-HMAC digests */
++	queued = mtk_crypto_queued_len(req);
++	if (!req->hmac && !req->hmac_zlen && !req->xcbcmac && !req->not_first &&
++	    req->finish && queued > 0 && queued == areq->nbytes) {
++		ret = mtk_crypto_ahash_zc_prepare(async, req, areq->src, queued,
++						  req->finish, cmd, res_out);
++		if (ret) {
++			local_bh_disable();
++			async->complete(async, ret);
++			local_bh_enable();
++			return ret;
++		}
++		return 0;
++	}
++
++	/* Flush queued batch first in dequeue(), then execute ctx->send() in FIFO order */
++	return -EAGAIN;
++}
++
+ static int mtk_crypto_ahash_handle_result(struct mtk_crypto_result *res, int err)
+ {
+ 	struct crypto_async_request *async = res->async;
+@@ -204,15 +253,36 @@ static int mtk_crypto_ahash_handle_result(struct mtk_crypto_result *res, int err
+ 	struct crypto_ahash *ahash = crypto_ahash_reqtfm(areq);
+ 	int cache_len;
+ 
+-	if (req->xcbcmac) {
+-		memcpy(req->state, res->dst + res->size - AES_BLOCK_SIZE, AES_BLOCK_SIZE);
+-		crypto_free_sa(res->eip.sa_handle, ctx->base.ring);
+-		kfree(res->eip.token_context);
+-	} else
+-		memcpy(req->state, res->dst, req->digest_sz);
+-
+-	crypto_free_token(res->eip.token_handle);
+-	crypto_free_pkt(res->eip.pkt_handle);
++	if (res->eip.zc_hash) {
++		if (req->zc_mapped && req->nents > 0) {
++			dma_unmap_sg(crypto_dev, areq->src, req->nents, DMA_TO_DEVICE);
++			req->zc_mapped = false;
++		}
++		if (!err) {
++			if (res->eip.sa_addr)
++				memcpy(req->state, res->eip.sa_addr, req->digest_sz);
++			req->not_first = true;
++			req->processed = req->len;
++		}
++		crypto_free_token(res->eip.token_handle);
++		crypto_free_pkt(res->eip.pkt_handle);
++		if (res->dst) {
++			if (res->eip.src_is_sg)
++				crypto_free_sglist(res->dst);
++			else
++				crypto_free_particle(res->dst);
++		}
++	} else {
++		if (req->xcbcmac) {
++			memcpy(req->state, res->dst + res->size - AES_BLOCK_SIZE, AES_BLOCK_SIZE);
++			crypto_free_sa(res->eip.sa_handle, ctx->base.ring);
++			kfree(res->eip.token_context);
++		} else
++			memcpy(req->state, res->dst, req->digest_sz);
++
++		crypto_free_token(res->eip.token_handle);
++		crypto_free_pkt(res->eip.pkt_handle);
++	}
+ 
+ 	if (req->finish) {
+ 		if (!err && req->hmac && !req->hmac_zlen) {
+@@ -402,8 +472,10 @@ static int mtk_crypto_ahash_cra_init(struct crypto_tfm *tfm)
+ 
+ 	ctx->priv = tmpl->priv;
+ 	ctx->base.send = mtk_crypto_ahash_send;
++	ctx->base.prepare = mtk_crypto_ahash_prepare;
+ 	ctx->base.handle_result = mtk_crypto_ahash_handle_result;
+ 	ctx->base.ring = -1;
++	spin_lock_init(&ctx->sa_lock);
+ 	crypto_ahash_set_reqsize(__crypto_ahash_cast(tfm),
+ 				 sizeof(struct mtk_crypto_ahash_req));
+ 
+@@ -451,6 +523,13 @@ static void mtk_crypto_ahash_free_hmac_sa(struct mtk_crypto_ahash_ctx *ctx)
+ 	}
+ 	kfree(ctx->opad_token);
+ 	ctx->opad_token = NULL;
++
++	if (ctx->digest_sa) {
++		crypto_free_sa(ctx->digest_sa, ctx->base.ring);
++		ctx->digest_sa = NULL;
++	}
++	kfree(ctx->digest_token);
++	ctx->digest_token = NULL;
+ }
+ 
+ static void mtk_crypto_ahash_cra_exit(struct crypto_tfm *tfm)
+diff --git a/lookaside.c b/lookaside.c
+index 754cbb9..7e68f59 100644
+--- a/lookaside.c
++++ b/lookaside.c
+@@ -25,30 +25,120 @@ inline int mtk_crypto_select_ring(struct mtk_crypto_priv *priv)
+ 		(unsigned int)priv->la_ring_count);
+ }
+ 
++static void mtk_crypto_requeue_head(struct mtk_crypto_ring *r,
++				    struct crypto_async_request *req)
++{
++	spin_lock_bh(&r->queue_lock);
++	list_add(&req->list, &r->queue.list);
++	r->queue.qlen++;
++	spin_unlock_bh(&r->queue_lock);
++}
++
++static int mtk_crypto_flush_batch(struct mtk_crypto_ring *r, int ring, int n)
++{
++	unsigned int put_cnt = 0;
++	int ret, i;
++
++	if (n <= 0)
++		return 0;
++
++	ret = mtk_ddk_pec_put_batch(ring, r->batch_cmds, r->batch_res, n, &put_cnt);
++	for (i = (int)put_cnt; i < n; i++)
++		mtk_crypto_abort_result(r->batch_res[i]);
++
++	for (i = 0; i < (int)put_cnt; i++) {
++		if (r->batch_backlogs[i]) {
++			local_bh_disable();
++			r->batch_backlogs[i]->complete(r->batch_backlogs[i], -EINPROGRESS);
++			local_bh_enable();
++		}
++	}
++
++	if (put_cnt == 0 && ret != -EBUSY) {
++		int err = ret ? ret : -EIO;
++
++		for (i = 0; i < n; i++) {
++			local_bh_disable();
++			if (r->batch_backlogs[i])
++				r->batch_backlogs[i]->complete(r->batch_backlogs[i], -EINPROGRESS);
++			r->batch_reqs[i]->complete(r->batch_reqs[i], err);
++			local_bh_enable();
++		}
++		return err;
++	}
++
++	/* Preserve FIFO order on partial or busy submission */
++	for (i = n - 1; i >= (int)put_cnt; i--)
++		mtk_crypto_requeue_head(r, r->batch_reqs[i]);
++
++	return (put_cnt < (unsigned int)n) ? -EBUSY : 0;
++}
++
+ void mtk_crypto_dequeue(struct mtk_crypto_priv *priv, int ring)
+ {
++	struct mtk_crypto_ring *r = &priv->mtk_eip_ring[ring];
+ 	struct crypto_async_request *req;
+ 	struct crypto_async_request *backlog;
+ 	struct mtk_crypto_context *ctx;
++	int batch = 0;
+ 	int ret;
+ 
+ 	while (true) {
+-		spin_lock_bh(&priv->mtk_eip_ring[ring].queue_lock);
+-		backlog = crypto_get_backlog(&priv->mtk_eip_ring[ring].queue);
+-		req = crypto_dequeue_request(&priv->mtk_eip_ring[ring].queue);
+-		spin_unlock_bh(&priv->mtk_eip_ring[ring].queue_lock);
++		struct mtk_crypto_result *res = NULL;
++
++		spin_lock_bh(&r->queue_lock);
++		backlog = crypto_get_backlog(&r->queue);
++		req = crypto_dequeue_request(&r->queue);
++		spin_unlock_bh(&r->queue_lock);
+ 
+ 		if (!req)
+-			goto finalize;
++			break;
+ 
+ 		ctx = crypto_tfm_ctx(req->tfm);
++		if (ctx->prepare) {
++			ret = ctx->prepare(req, &r->batch_cmds[batch], &res);
++			if (ret != -EAGAIN) {
++				if (ret == -EBUSY) {
++					mtk_crypto_requeue_head(r, req);
++					break;
++				}
++				if (ret) {
++					if (backlog) {
++						local_bh_disable();
++						backlog->complete(backlog, -EINPROGRESS);
++						local_bh_enable();
++					}
++					continue;
++				}
++				if (res) {
++					r->batch_res[batch] = res;
++					r->batch_reqs[batch] = req;
++					r->batch_backlogs[batch] = backlog;
++					batch++;
++					if (batch == MTK_CRYPTO_BATCH_SIZE) {
++						ret = mtk_crypto_flush_batch(r, ring, batch);
++						batch = 0;
++						if (ret == -EBUSY)
++							break;
++					}
++					continue;
++				}
++			}
++		}
++
++		if (batch > 0) {
++			ret = mtk_crypto_flush_batch(r, ring, batch);
++			batch = 0;
++			if (ret == -EBUSY) {
++				mtk_crypto_requeue_head(r, req);
++				break;
++			}
++		}
++
+ 		ret = ctx->send(req);
+ 		if (ret == -EBUSY) {
+-			spin_lock_bh(&priv->mtk_eip_ring[ring].queue_lock);
+-			list_add(&req->list, &priv->mtk_eip_ring[ring].queue.list);
+-			priv->mtk_eip_ring[ring].queue.qlen++;
+-			spin_unlock_bh(&priv->mtk_eip_ring[ring].queue_lock);
+-			goto finalize;
++			mtk_crypto_requeue_head(r, req);
++			break;
+ 		}
+ 		if (ret)
+ 			continue;
+@@ -60,8 +150,7 @@ void mtk_crypto_dequeue(struct mtk_crypto_priv *priv, int ring)
+ 		}
+ 	}
+ 
+-finalize:
+-	return;
++	mtk_crypto_flush_batch(r, ring, batch);
+ }
+ 
+ void mtk_crypto_dequeue_work(struct work_struct *work)

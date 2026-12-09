@@ -1,0 +1,264 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] rtl837x-gsw: fix RTCT bugs and split cable_diag_start from passive cable_diag
+
+1. Add single-port dal_rtl8373_rtct_init_port() validating phyid in [4..7]
+   (fixing the post-loop phyid==8 bug in dal_rtl8373_rtct_init()) and keep
+   dal_rtl8373_rtct_init() looping over ports 4..7 for ABI compatibility.
+2. Remove the premature return RT_ERR_OK inside the for-loop of
+   dal_rtl8373_rtct_start() and iterate copper PHY ports [4..7].
+3. Split swconfig port attribute into explicit action 'cable_diag_start'
+   (SWITCH_TYPE_NOVAL .set -> runs RTCT on the requested link-down port
+   and caches the report in gsw->cable_diag_cache[]) and passive read
+   'cable_diag' (SWITCH_TYPE_STRING .get -> returns cached report without
+   touching MDIO/PHY hardware during 'swconfig dev switch0 show').
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/src/rtk-api/dal/rtl8373/dal_rtl8373_port.h
++++ b/src/rtk-api/dal/rtl8373/dal_rtl8373_port.h
+@@ -247,6 +247,7 @@
+  *      RTCT test takes 4.8 seconds at most.
+  */
+ 
++extern ret_t dal_rtl8373_rtct_init_port(rtk_uint32 phyid);
+ extern ret_t dal_rtl8373_rtct_init(void);
+ 
+ 
+--- a/src/rtk-api/dal/rtl8373/dal_rtl8373_port.c
++++ b/src/rtk-api/dal/rtl8373/dal_rtl8373_port.c
+@@ -1159,17 +1159,16 @@
+  *      RTCT test takes 4.8 seconds at most.
+  */
+ 
+-ret_t dal_rtl8373_rtct_init(void)
++ret_t dal_rtl8373_rtct_init_port(rtk_uint32 phyid)
+ {
+-    rtk_uint32 phyid, len, regaddr, regdata, i;
+-    rtk_uint32 rg_dll_one_ch_en, pn_rate, rg_biquad_coef_sel, enlongpn, rg_rtct_hpf_coef_sel, reg_pnrate; 
++    rtk_uint32 len, regaddr, regdata, i;
++    rtk_uint32 rg_dll_one_ch_en, pn_rate, rg_biquad_coef_sel, enlongpn, rg_rtct_hpf_coef_sel, reg_pnrate;
+ 
++    if (phyid < 4 || phyid > 7)
++        return RT_ERR_PORT_ID;
+ 
+-    for(phyid = 4; phyid < 8; phyid++)
+-    {
+-        dal_rtl8373_phy_regbits_write(1<<phyid, 31, 0xa46a, 3, 0x1);
+-        dal_rtl8373_phy_regbits_write(1<<phyid, 31, 0xa422, 1, 0x0);
+-    }
++    dal_rtl8373_phy_regbits_write(1<<phyid, 31, 0xa46a, 3, 0x1);
++    dal_rtl8373_phy_regbits_write(1<<phyid, 31, 0xa422, 1, 0x0);
+ 
+     rg_dll_one_ch_en = 1;
+     pn_rate = 1;
+@@ -1183,20 +1182,33 @@
+     dal_rtl8373_phy_regbits_write(1<<phyid, 31, 0xc000, 1<<0, enlongpn);
+     dal_rtl8373_phy_regbits_write(1<<phyid, 31, 0xc020, 7<<1, rg_rtct_hpf_coef_sel);
+ 
+-
+     dal_rtl8373_phy_regbits_read(phyid, 31, 0xc010, 1<<10, &reg_pnrate);
+ 
+-    len= sizeof(rtl8373_rtct_patch)/4;
++    len = sizeof(rtl8373_rtct_patch) / sizeof(rtl8373_rtct_patch[0]);
+ 
+     for(i=0;i<len;i++)
+     {
+         regaddr=rtl8373_rtct_patch[i][0];
+-        regdata=rtl8373_rtct_patch[i][1];        
+-        uc1_sram_write_8b(phyid,regaddr,regdata);    
+-                            
++        regdata=rtl8373_rtct_patch[i][1];
++        uc1_sram_write_8b(phyid,regaddr,regdata);
+     }
+-    
+-	return RT_ERR_OK;
++
++    return RT_ERR_OK;
++}
++
++ret_t dal_rtl8373_rtct_init(void)
++{
++    rtk_uint32 phyid;
++    ret_t ret;
++
++    for(phyid = 4; phyid < 8; phyid++)
++    {
++        ret = dal_rtl8373_rtct_init_port(phyid);
++        if (ret != RT_ERR_OK)
++            return ret;
++    }
++
++    return RT_ERR_OK;
+ }
+ 
+ 
+@@ -1220,7 +1232,7 @@
+ {
+     rtk_uint32  port, i, rtct_done, count;
+ 
+-    for(port = 0; port <= 8 ; port++)
++    for(port = 4; port <= 7; port++)
+     {
+         if(phymask & (0x0001 << port))
+         {
+@@ -1250,7 +1262,6 @@
+             if(count == 0)
+                 return RT_ERR_BUSYWAIT_TIMEOUT;
+         }
+-        return RT_ERR_OK;
+     }
+ 
+     return RT_ERR_OK;
+--- a/src/rtl837x_common.h
++++ b/src/rtl837x_common.h
+@@ -121,6 +121,7 @@
+ 	} vlan_table[4096]; // VLAN 配置表
+ 
+ 	char buf[4096];
++	char cable_diag_cache[10][384];
+ 
+ 	uint16_t port_pvid[10];  /* Port PVID configuration */
+ 
+--- a/src/rtl837x_swconfig.c
++++ b/src/rtl837x_swconfig.c
+@@ -1001,7 +1001,7 @@
+ 	return "Unknown";
+ }
+ 
+-static int rtl837x_sw_get_port_cable_diag(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
++static int rtl837x_sw_set_port_cable_diag_start(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
+ {
+ 	struct rtk_gsw *gsw = container_of(dev, struct rtk_gsw, sw_dev);
+ 	rtk_port_status_t port_status;
+@@ -1012,53 +1012,53 @@
+ 	bool done = false;
+ 	u32 len_a, len_b, len_c, len_d;
+ 	char str_a[32], str_b[32], str_c[32], str_d[32];
++	char *cache;
++	size_t cache_sz;
+ 
+-	if (val->port_vlan >= gsw->num_ports)
++	if (val->port_vlan < 0 || val->port_vlan >= gsw->num_ports ||
++	    val->port_vlan >= ARRAY_SIZE(gsw->cable_diag_cache))
+ 		return -EINVAL;
+ 
++	cache = gsw->cable_diag_cache[val->port_vlan];
++	cache_sz = sizeof(gsw->cable_diag_cache[val->port_vlan]);
+ 	phy_port = PORT_MAPPED(val->port_vlan);
+ 
+ 	/* RTCT is only supported on copper PHY ports 4-7 */
+ 	if (phy_port < 4 || phy_port > 7) {
+-		snprintf(gsw->buf, sizeof(gsw->buf),
++		snprintf(cache, cache_sz,
+ 			 "Port %d (phy %u) does not support cable diagnostics (requires copper PHY ports 4-7)\n",
+ 			 val->port_vlan, phy_port);
+-		val->value.s = gsw->buf;
+ 		return 0;
+ 	}
+ 
+ 	/* RTCT requires port to be Link Down */
+ 	ret = rtk_port_macStatus_get(phy_port, &port_status);
+ 	if (ret != RT_ERR_OK) {
+-		snprintf(gsw->buf, sizeof(gsw->buf),
++		snprintf(cache, cache_sz,
+ 			 "Failed to get port %d MAC status (%d)\n", val->port_vlan, ret);
+-		val->value.s = gsw->buf;
+ 		return 0;
+ 	}
+ 
+ 	if (port_status.link) {
+-		snprintf(gsw->buf, sizeof(gsw->buf),
++		snprintf(cache, cache_sz,
+ 			 "Port %d is Link Up (cable diagnostics requires Link Down)\n",
+ 			 val->port_vlan);
+-		val->value.s = gsw->buf;
+ 		return 0;
+ 	}
+ 
+-	/* Initialize RTCT engine */
+-	ret = rtk_port_rtct_init();
++	/* Initialize RTCT engine for the target copper PHY port only */
++	ret = dal_rtl8373_rtct_init_port(phy_port);
+ 	if (ret != RT_ERR_OK) {
+-		snprintf(gsw->buf, sizeof(gsw->buf),
++		snprintf(cache, cache_sz,
+ 			 "Failed to initialize RTCT engine (%d)\n", ret);
+-		val->value.s = gsw->buf;
+ 		return 0;
+ 	}
+ 
+ 	/* Start RTCT test on specified port */
+ 	ret = rtk_port_rtctEnable_set(1 << phy_port);
+ 	if (ret != RT_ERR_OK && ret != RT_ERR_BUSYWAIT_TIMEOUT) {
+-		snprintf(gsw->buf, sizeof(gsw->buf),
++		snprintf(cache, cache_sz,
+ 			 "Failed to start RTCT test on port %d (%d)\n", val->port_vlan, ret);
+-		val->value.s = gsw->buf;
+ 		return 0;
+ 	}
+ 
+@@ -1077,10 +1077,9 @@
+ 	}
+ 
+ 	if (!done) {
+-		snprintf(gsw->buf, sizeof(gsw->buf),
++		snprintf(cache, cache_sz,
+ 			 "Port %d: Cable test in progress or timeout, please try again...\n",
+ 			 val->port_vlan);
+-		val->value.s = gsw->buf;
+ 		return 0;
+ 	}
+ 
+@@ -1095,7 +1094,7 @@
+ 	rtl837x_format_cable_len(str_c, sizeof(str_c), len_c);
+ 	rtl837x_format_cable_len(str_d, sizeof(str_d), len_d);
+ 
+-	scnprintf(gsw->buf, sizeof(gsw->buf),
++	scnprintf(cache, cache_sz,
+ 		  "Port %d Cable Diagnostics (RTCT):\n"
+ 		  "  Channel A: %s (Length: %s)\n"
+ 		  "  Channel B: %s (Length: %s)\n"
+@@ -1115,7 +1114,25 @@
+ 					  result.channelDShort, result.channelDMisShort, result.channelDInterShort),
+ 		  str_d);
+ 
+-	val->value.s = gsw->buf;
++	return 0;
++}
++
++static int rtl837x_sw_get_port_cable_diag(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
++{
++	struct rtk_gsw *gsw = container_of(dev, struct rtk_gsw, sw_dev);
++
++	if (val->port_vlan < 0 || val->port_vlan >= gsw->num_ports ||
++	    val->port_vlan >= ARRAY_SIZE(gsw->cable_diag_cache))
++		return -EINVAL;
++
++	if (gsw->cable_diag_cache[val->port_vlan][0] != '\0') {
++		val->value.s = gsw->cable_diag_cache[val->port_vlan];
++	} else {
++		snprintf(gsw->buf, sizeof(gsw->buf),
++			 "Port %d: No cable diagnostics run yet (run 'set cable_diag_start' first)\n",
++			 val->port_vlan);
++		val->value.s = gsw->buf;
++	}
+ 	return 0;
+ }
+ 
+@@ -1452,9 +1469,15 @@
+ 		.max = 1,
+ 	},
+ 	{
++		.type = SWITCH_TYPE_NOVAL,
++		.name = "cable_diag_start",
++		.description = "Start cable diagnostics (RTCT) on link-down copper port",
++		.set = rtl837x_sw_set_port_cable_diag_start,
++	},
++	{
+ 		.type = SWITCH_TYPE_STRING,
+ 		.name = "cable_diag",
+-		.description = "Perform cable diagnostics and show wire status / length (RTCT)",
++		.description = "Show last cached cable diagnostics result (RTCT)",
+ 		.get = rtl837x_sw_get_port_cable_diag,
+ 	},
+ };

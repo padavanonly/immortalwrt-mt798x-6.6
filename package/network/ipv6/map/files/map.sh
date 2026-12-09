@@ -155,7 +155,7 @@ proto_map_setup() {
 	    done
 	  fi
 	  if [ "$maptype" = "map-t" ]; then
-		[ -z "$zone" ] && zone=$(fw3 -q network $iface 2>/dev/null)
+		[ -z "$zone" ] && zone=$(fw3 -q network $cfg 2>/dev/null)
 
 		[ -n "$zone" ] && {
 			json_add_object ""
@@ -202,8 +202,9 @@ proto_map_setup() {
 proto_map_teardown() {
 	local cfg="$1"
 	local link="map-$cfg"
+	local maptype type
 
-	json_get_var type type
+	json_get_vars maptype type
 
 	[ -z "$maptype" ] && maptype="$type"
 	[ -z "$maptype" ] && maptype="map-e"

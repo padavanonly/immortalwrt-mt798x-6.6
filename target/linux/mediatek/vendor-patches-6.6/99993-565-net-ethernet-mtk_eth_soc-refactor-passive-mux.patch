@@ -1,0 +1,363 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk_eth_soc: refactor passive mux and default to 10G PHY
+
+Refactor Ethernet passive mux switching to recreate phylink dynamically
+on SFP/PHY transitions rather than preallocating dual phylink instances,
+rename the DT property to sfp-connected-channel, initialize the default
+active channel to the non-SFP (10G PHY) channel, unconditionally destroy
+mac->phylink in mtk_cleanup() (since mtk_release_mux() no longer owns
+phylink instances), and reject duplicate eth->mux[id] registration while
+preserving kzalloc, channel/node-ref bounds guards, and error unwind.
+
+Origin: mtk/main fed7034f0330ac62f9777396f0dd14e4bbca7ce8 (dcc4b78bfa5, 79bc2295613)
+Refs: MTK-ACT-094, MTK-ACT-078
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -7656,8 +7656,7 @@
+ 
+ 		mac = netdev_priv(eth->netdev[i]);
+ 		if (mac && mac->phylink) {
+-			if (!eth->mux[i])
+-				phylink_destroy(mac->phylink);
++			phylink_destroy(mac->phylink);
+ 			mac->phylink = NULL;
+ 		}
+ 
+@@ -8208,40 +8207,97 @@
+ }
+ EXPORT_SYMBOL_GPL(mtk_eth_is_gmac_dev);
+ 
+-static void mux_poll(struct work_struct *work)
++static int mtk_mux_create_phylink(struct mtk_mux *mux, unsigned int channel)
+ {
+-	struct mtk_mux *mux = container_of(work, struct mtk_mux, poll.work);
+ 	struct mtk_mac *mac = mux->mac;
+ 	struct mtk_eth *eth = mac->hw;
+-	struct net_device *dev = eth->netdev[mac->id];
+-	unsigned int new_channel;
+-	int sfp_present;
++	struct mtk_mux_channel *chan;
++	struct phylink *pl;
+ 
+-	if (IS_ERR(mux->mod_def0_gpio) || IS_ERR(mux->chan_sel_gpio))
+-		goto reschedule;
++	if (channel >= MTK_MUX_CHANNELS_MAX || !mux->channels[channel].of_node)
++		return -ENODEV;
+ 
+-	sfp_present = gpiod_get_value_cansleep(mux->mod_def0_gpio);
+-	new_channel = sfp_present ? mux->sfp_present_channel : !mux->sfp_present_channel;
++	chan = &mux->channels[channel];
++	pl = phylink_create(&mac->phylink_config,
++			    of_fwnode_handle(chan->of_node),
++			    chan->phy_mode, &mtk_phylink_ops);
++	if (IS_ERR(pl)) {
++		dev_err(eth->dev, "Ethernet mux: channel %u: create phylink failed\n", channel);
++		return PTR_ERR(pl);
++	}
++
++	mac->phylink = pl;
++	mac->of_node = chan->of_node;
++	dev_info(eth->dev, "Ethernet mux: created phylink for channel %u\n", channel);
++	return 0;
++}
+ 
+-	if (mux->channel == new_channel || !netif_running(dev))
+-		goto reschedule;
++static void mtk_mux_destroy_phylink(struct mtk_mac *mac)
++{
++	if (mac->phylink) {
++		phylink_destroy(mac->phylink);
++		mac->phylink = NULL;
++	}
++}
+ 
+-	rtnl_lock();
++static void mtk_mux_switch_channel(struct mtk_mux *mux, unsigned int new_channel)
++{
++	struct mtk_mac *mac = mux->mac;
++	struct mtk_eth *eth = mac->hw;
++	struct net_device *dev = eth->netdev[mac->id];
++	int err;
+ 
++	if (!dev || new_channel >= MTK_MUX_CHANNELS_MAX ||
++	    !mux->channels[new_channel].of_node)
++		return;
++
++	rtnl_lock();
++	if (!netif_running(dev)) {
++		rtnl_unlock();
++		return;
++	}
+ 	mtk_stop(dev);
++	rtnl_unlock();
+ 
+-	mac->of_node = mux->data[new_channel]->of_node;
+-	mac->phylink = mux->data[new_channel]->phylink;
++	while (test_and_set_bit_lock(MTK_RESETTING, &eth->state))
++		cpu_relax();
+ 
+-	dev_info(eth->dev, "ethernet mux: switch to channel%d\n", new_channel);
++	mtk_mux_destroy_phylink(mac);
+ 
+-	gpiod_set_value_cansleep(mux->chan_sel_gpio, new_channel);
++	err = mtk_mux_create_phylink(mux, new_channel);
++	if (err) {
++		clear_bit_unlock(MTK_RESETTING, &eth->state);
++		return;
++	}
+ 
+-	mtk_open(dev);
++	clear_bit_unlock(MTK_RESETTING, &eth->state);
++	dev_info(eth->dev, "Ethernet mux: switched to channel %u\n", new_channel);
+ 
++	rtnl_lock();
++	mtk_open(dev);
+ 	rtnl_unlock();
+ 
+-	mux->channel = new_channel;
++	gpiod_set_value_cansleep(mux->chan_sel_gpio, new_channel);
++	mux->active_channel = new_channel;
++}
++
++static void mux_poll(struct work_struct *work)
++{
++	struct mtk_mux *mux = container_of(work, struct mtk_mux, poll.work);
++	struct net_device *dev = mux->mac->hw->netdev[mux->mac->id];
++	unsigned int new_channel;
++	int sfp_connected;
++
++	if (IS_ERR(mux->mod_def0_gpio) || IS_ERR(mux->chan_sel_gpio))
++		goto reschedule;
++
++	sfp_connected = gpiod_get_value_cansleep(mux->mod_def0_gpio);
++	new_channel = sfp_connected ? mux->sfp_connected_channel : !mux->sfp_connected_channel;
++
++	if (!dev || mux->active_channel == new_channel || !netif_running(dev))
++		goto reschedule;
++
++	mtk_mux_switch_channel(mux, new_channel);
+ 
+ reschedule:
+ 	mod_delayed_work(system_wq, &mux->poll, msecs_to_jiffies(100));
+@@ -8250,61 +8306,43 @@
+ static int mtk_add_mux_channel(struct mtk_mux *mux, struct device_node *np)
+ {
+ 	const __be32 *_id = of_get_property(np, "reg", NULL);
+-	struct mtk_mac *mac = mux->mac;
+-	struct mtk_eth *eth = mac->hw;
+-	struct mtk_mux_data *data;
+-	struct phylink *phylink;
++	struct mtk_eth *eth = mux->mac->hw;
+ 	phy_interface_t phy_mode;
+ 	int id, err;
+ 
+ 	if (!_id) {
+-		dev_err(eth->dev, "missing mux channel id\n");
++		dev_err(eth->dev, "Ethernet mux: missing mux channel id\n");
+ 		return -EINVAL;
+ 	}
+ 
+ 	id = be32_to_cpup(_id);
+-	if (id < 0 || id > 1) {
+-		dev_err(eth->dev, "%d is not a valid mux channel id\n", id);
++	if (id < 0 || id >= MTK_MUX_CHANNELS_MAX) {
++		dev_err(eth->dev, "Ethernet mux: %d is not a valid mux channel id\n", id);
+ 		return -EINVAL;
+ 	}
+ 
+-	data = kmalloc(sizeof(*data), GFP_KERNEL);
+-	if (unlikely(!data)) {
+-		dev_err(eth->dev, "failed to create mux data structure\n");
+-		return -ENOMEM;
+-	}
+-
+ 	err = of_get_phy_mode(np, &phy_mode);
+ 	if (err) {
+-		dev_err(eth->dev, "incorrect phy-mode\n");
+-		goto err_free_data;
++		dev_err(eth->dev, "Ethernet mux: invalid phy-mode for channel %d\n", id);
++		return -EINVAL;
+ 	}
+ 
+-	phylink = phylink_create(&mux->mac->phylink_config,
+-				 of_fwnode_handle(np),
+-				 phy_mode, &mtk_phylink_ops);
+-	if (IS_ERR(phylink)) {
+-		dev_err(eth->dev, "failed to create phylink structure\n");
+-		err = PTR_ERR(phylink);
+-		goto err_free_data;
+-	}
+-
+-	data->of_node = np;
+-	data->phylink = phylink;
+-	mux->data[id] = data;
++	of_node_put(mux->channels[id].of_node);
++	mux->channels[id].of_node = of_node_get(np);
++	mux->channels[id].phy_mode = phy_mode;
+ 
+ 	return 0;
+-
+-err_free_data:
+-	kfree(data);
+-	return err;
+ }
+ 
+ static void mtk_release_mux(struct mtk_eth *eth, int id)
+ {
+-	struct mtk_mux *mux = eth->mux[id];
++	struct mtk_mux *mux;
+ 	int i;
+ 
++	if (id < 0 || id >= MTK_MAX_DEVS)
++		return;
++
++	mux = eth->mux[id];
+ 	if (!mux)
+ 		return;
+ 
+@@ -8316,13 +8354,9 @@
+ 	if (!IS_ERR_OR_NULL(mux->chan_sel_gpio))
+ 		gpiod_put(mux->chan_sel_gpio);
+ 
+-	for (i = 0; i < 2; i++) {
+-		if (mux->data[i]) {
+-			if (mux->data[i]->phylink)
+-				phylink_destroy(mux->data[i]->phylink);
+-			kfree(mux->data[i]);
+-		}
+-	}
++	for (i = 0; i < MTK_MUX_CHANNELS_MAX; i++)
++		of_node_put(mux->channels[i].of_node);
++
+ 	kfree(mux);
+ 	eth->mux[id] = NULL;
+ }
+@@ -8330,6 +8364,7 @@
+ static void mtk_release_all_muxes(struct mtk_eth *eth)
+ {
+ 	int i;
++
+ 	for (i = 0; i < MTK_MAX_DEVS; i++)
+ 		mtk_release_mux(eth, i);
+ }
+@@ -8343,25 +8378,22 @@
+ 	int err;
+ 
+ 	if (!_id) {
+-		dev_err(eth->dev, "missing attach mac id\n");
++		dev_err(eth->dev, "Ethernet mux: missing attach mac id\n");
+ 		return -EINVAL;
+ 	}
+ 
+ 	id = be32_to_cpup(_id);
+-	if (id < 0 || id >= MTK_MAX_DEVS) {
+-		dev_err(eth->dev, "%d is not a valid attach mac id\n", id);
++	if (id >= MTK_MAX_DEVS || !eth->mac[id] || eth->mux[id]) {
++		dev_err(eth->dev, "Ethernet mux: %u is not a valid attach mac id\n", id);
+ 		return -EINVAL;
+ 	}
+ 
+ 	mux = kzalloc(sizeof(struct mtk_mux), GFP_KERNEL);
+ 	if (unlikely(!mux)) {
+-		dev_err(eth->dev, "failed to create mux structure\n");
++		dev_err(eth->dev, "Ethernet mux: failed to create mux structure\n");
+ 		return -ENOMEM;
+ 	}
+ 
+-	eth->mux[id] = mux;
+-	mux->mac = eth->mac[id];
+-	mux->channel = 0;
+ 	INIT_DELAYED_WORK(&mux->poll, mux_poll);
+ 
+ 	mux->mod_def0_gpio = fwnode_gpiod_get_index(of_fwnode_handle(np),
+@@ -8369,7 +8401,7 @@
+ 				GPIOD_FLAGS_BIT_NONEXCLUSIVE, "?");
+ 
+ 	if (IS_ERR(mux->mod_def0_gpio)) {
+-		dev_err(eth->dev, "failed to requset gpio for mod-def0\n");
++		dev_err(eth->dev, "Ethernet mux: failed to request gpio for mod-def0\n");
+ 		err = PTR_ERR(mux->mod_def0_gpio);
+ 		goto err_free_mux;
+ 	}
+@@ -8378,18 +8410,32 @@
+ 				"chan-sel", 0, GPIOD_OUT_LOW, "?");
+ 
+ 	if (IS_ERR(mux->chan_sel_gpio)) {
+-		dev_err(eth->dev, "failed to requset gpio for chan-sel\n");
++		dev_err(eth->dev, "Ethernet mux: failed to request gpio for chan-sel\n");
+ 		err = PTR_ERR(mux->chan_sel_gpio);
+ 		goto err_put_mod_def0;
+ 	}
+ 
+-	of_property_read_u32(np, "sfp-present-channel",
+-		&mux->sfp_present_channel);
++	of_property_read_u32(np, "sfp-connected-channel",
++			     &mux->sfp_connected_channel);
++
++	eth->mux[id] = mux;
++	mux->mac = eth->mac[id];
++
++	if (mux->sfp_connected_channel >= MTK_MUX_CHANNELS_MAX) {
++		dev_err(eth->dev, "Ethernet mux: invalid sfp-connected-channel %u\n",
++			mux->sfp_connected_channel);
++		err = -EINVAL;
++		goto err_free_channels;
++	}
++
++	/* configure active channel to 10G PHY */
++	mux->active_channel = !mux->sfp_connected_channel;
++	gpiod_set_value_cansleep(mux->chan_sel_gpio, mux->active_channel);
+ 
+ 	for_each_child_of_node(np, child) {
+ 		err = mtk_add_mux_channel(mux, child);
+ 		if (err) {
+-			dev_err(eth->dev, "failed to add mtk_mux\n");
++			dev_err(eth->dev, "Ethernet mux: failed to add mtk_mux\n");
+ 			of_node_put(child);
+ 			goto err_free_channels;
+ 		}
+@@ -8406,7 +8452,6 @@
+ 	gpiod_put(mux->mod_def0_gpio);
+ err_free_mux:
+ 	kfree(mux);
+-	eth->mux[id] = NULL;
+ 	return err;
+ }
+ 
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -1888,12 +1888,14 @@
+ 	u8				dsa_user_idx[16];
+ };
+ 
+-/* struct mtk_mux_data -	the structure that holds the private data about the
++#define MTK_MUX_CHANNELS_MAX	2
++
++/* struct mtk_mux_channel -	the structure that holds the private data about the
+  *			 Passive MUXs of the SoC
+  */
+-struct mtk_mux_data {
+-	struct device_node		*of_node;
+-	struct phylink			*phylink;
++struct mtk_mux_channel {
++	struct device_node *of_node;
++	phy_interface_t phy_mode;
+ };
+ 
+ /* struct mtk_mux -	the structure that holds the info about the Passive MUXs of the
+@@ -1903,10 +1905,10 @@
+ 	struct delayed_work		poll;
+ 	struct gpio_desc		*mod_def0_gpio;
+ 	struct gpio_desc		*chan_sel_gpio;
+-	struct mtk_mux_data		*data[2];
++	struct mtk_mux_channel		channels[MTK_MUX_CHANNELS_MAX];
+ 	struct mtk_mac			*mac;
+-	unsigned int			channel;
+-	unsigned int			sfp_present_channel;
++	unsigned int			active_channel;
++	unsigned int			sfp_connected_channel;
+ };
+ 
+ /* the struct describing the SoC. these are declared in the soc_xyz.c files */

@@ -1,0 +1,101 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi7: fix MLO delete fallback and deduct TxPower attenuation in rtmp_get_macPower
+
+1. In MacTableDeleteEntry(), if get_mld_entry_by_mac() returns NULL or
+   bss_mngr_mld_disconn_op() fails/leaves the local pEntry intact during
+   partial interface teardown, clear mlo_en and fall through to
+   _MacTableDeleteEntry() so HcReleaseUcastWcid() still frees the hw_sta
+   and WCID instead of leaving an orphaned entry bound to a dying hw_bss.
+2. In rtmp_get_macPower() (SIOCGIWTXPOW / iwinfo readout), deduct the exact
+   6-step dB attenuation configured by PERCENTAGEenable + ucTxPowerPercentage
+   matching TxPowerDropCtrl(), so reported dBm reflects reduced TX power.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+
+--- a/mt_wifi/ap/ap_cfg.c
++++ b/mt_wifi/ap/ap_cfg.c
+@@ -29152,6 +29152,24 @@ INT32 rtmp_get_macPower(IN VOID *pAdSrc)
+ 		retPwr = ad->max_power_2g/2;
+ 	else
+ 		retPwr = ad->max_power_5g/2;
++
++	if (ad->CommonCfg.PERCENTAGEenable) {
++		UINT8 pct = ad->CommonCfg.ucTxPowerPercentage;
++		INT32 drop_db = 0;
++
++		if ((pct > 60) && (pct <= 90))
++			drop_db = 1;
++		else if ((pct > 30) && (pct <= 60))
++			drop_db = 3;
++		else if ((pct > 15) && (pct <= 30))
++			drop_db = 6;
++		else if ((pct > 9) && (pct <= 15))
++			drop_db = 9;
++		else if ((pct > 0) && (pct <= 9))
++			drop_db = 12;
++
++		retPwr = (retPwr > drop_db) ? (retPwr - drop_db) : 0;
++	}
+ 	//MTWF_PRINT("Got %s Power %d\n", (band == BAND0)?"2G":"5G", retPwr);
+ 	return retPwr;
+ }
+--- a/mt_wifi/common/mgmt/mgmt_entrytb.c
++++ b/mt_wifi/common/mgmt/mgmt_entrytb.c
+@@ -1556,7 +1556,7 @@ uint8_t MacTableDeleteEntry(struct _RTMP
+ 	struct _RTMP_ADAPTER *realpAd;
+ #ifdef DOT11_EHT_BE
+ 	struct mld_entry_t *mld_entry = NULL;
+-	uint16_t mld_sta_idx;
++	uint16_t mld_sta_idx = 0;
+ #endif /* DOT11_EHT_BE */
+ 
+ 	if (!pAd)
+@@ -1599,25 +1599,34 @@ uint8_t MacTableDeleteEntry(struct _RTMP
+ 	if (!IS_ENTRY_NONE(pEntry)) {
+ 		if (pEntry->mlo.mlo_en) {
+ 			if (pEntry->wdev && pEntry->wdev->wdev_type == WDEV_TYPE_AP) {
++				uint16_t mld_ret = NDIS_STATUS_FAILURE;
++				BOOLEAN has_mld = FALSE;
++
+ 				pEntry->mlo_join = FALSE;
+ 				mt_rcu_read_lock();
+ 				mld_entry = get_mld_entry_by_mac(pEntry->mlo.mld_addr);
+-				if (mld_entry)
++				if (mld_entry) {
+ 					mld_sta_idx = mld_entry->mld_sta_idx;
+-				else {
+-					MTWF_DBG(pAd, DBG_CAT_MLME, CATMLME_WTBL, DBG_LVL_ERROR,
+-						"mld_entry=NULL, fail\n");
+-					mt_rcu_read_unlock();
+-					return FALSE;
++					has_mld = TRUE;
++				} else {
++					MTWF_DBG(pAd, DBG_CAT_MLME, CATMLME_WTBL, DBG_LVL_WARN,
++						"mld_entry=NULL, fallback local delete wcid=%u\n", wcid);
+ 				}
+ 				mt_rcu_read_unlock();
+-				/* Inform bss_mgr to delete all mld pEntries */
+-				bss_mngr_mld_disconn_op(
+-					pEntry->wdev,
+-					mld_sta_idx,
+-					MLD_DISC_OP_DEL_STA_N_ACT);
+-
+-				return TRUE;
++				if (has_mld) {
++					/* Inform bss_mgr to delete all mld pEntries */
++					mld_ret = bss_mngr_mld_disconn_op(
++						pEntry->wdev,
++						mld_sta_idx,
++						MLD_DISC_OP_DEL_STA_N_ACT);
++					if (mld_ret == NDIS_STATUS_SUCCESS &&
++					    (IS_ENTRY_NONE(pEntry) || !MAC_ADDR_EQUAL(pEntry->Addr, pAddr)))
++						return TRUE;
++					MTWF_DBG(pAd, DBG_CAT_MLME, CATMLME_WTBL, DBG_LVL_WARN,
++						"bss_mngr_mld_disconn_op(%u) incomplete (ret=%u, entry_type=%u), fallback local delete wcid=%u\n",
++						mld_sta_idx, mld_ret, pEntry->EntryType, wcid);
++				}
++				pEntry->mlo.mlo_en = 0;
+ 			} else if (pEntry->wdev && pEntry->wdev->wdev_type == WDEV_TYPE_STA) {
+ 				sta_mld_disconn_req(pEntry->wdev);
+ 				return TRUE;

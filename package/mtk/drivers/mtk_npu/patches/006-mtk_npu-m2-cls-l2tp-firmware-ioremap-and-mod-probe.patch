@@ -1,0 +1,430 @@
+Subject: [PATCH] mtk_npu: M2 CLS teardown, L2TP sport relax, firmware/ioremap fixes, and mod_probe
+
+- Restore fport=PSE_PORT_PPE1, tport_idx=2, and qid=0 on CLS teardown in
+  npu-nf_hnat/tnl-offload.c (matching npu-flow/tnl-offload.c).
+- Relax L2TPv2 decap offloadable check to allow ephemeral UDP source
+  ports (udp->dest == 1701 only) in tnl-offload.c and l2tpv2.c.
+- Append trailing newline to debugfs logger status read in logger.c.
+- Fix dma_map_single(fw_size) and mtk_npu_fw_enable_core_debug() in firmware.c.
+- Replace devm_ioremap() with ioremap()/iounmap() and unwind refs in npu-mcast/init.c.
+- Add MISC cmd=0x80..0x82 mbox probe helper and sysfs mcu/mod_probe attribute.
+
+---
+diff --git a/firmware.c b/firmware.c
+index 01f792d..eec080d 100644
+--- a/firmware.c
++++ b/firmware.c
+@@ -346,7 +346,7 @@ static int __mtk_npu_fw_bring_up_core(const void *fw, u32 fw_size)
+ 
+ 	memcpy(fw_vaddr, fw, fw_size);
+ 
+-	fw_paddr = dma_map_single(npu.dev, fw_vaddr, PAGE_SIZE, DMA_TO_DEVICE);
++	fw_paddr = dma_map_single(npu.dev, fw_vaddr, fw_size, DMA_TO_DEVICE);
+ 	if (dma_mapping_error(npu.dev, fw_paddr)) {
+ 		ret = -ENOMEM;
+ 		goto dma_map_err;
+@@ -773,7 +773,7 @@ int mtk_npu_fw_init(struct platform_device *pdev)
+ {
+ /* TODO: move to somewhere else */
+ #if defined(CONFIG_MTK_NPU_CORE_DEBUG)
+-	mtk_npu_enable_core_debug();
++	mtk_npu_fw_enable_core_debug();
+ #endif /* defined(CONFIG_MTK_NPU_CORE_DEBUG) */
+ 
+ 	return 0;
+diff --git a/inc/npu/misc.h b/inc/npu/misc.h
+index d702617..2d45188 100644
+--- a/inc/npu/misc.h
++++ b/inc/npu/misc.h
+@@ -15,6 +15,10 @@
+ #define DFS_SCALE_MIN			(1)
+ #define DFS_SCALE_MAX			(32)
+ 
++#define MISC_CMD_TYPE_MOD_PING		0x80
++#define MISC_CMD_TYPE_MOD_READ32	0x81
++#define MISC_CMD_TYPE_MOD_STAT_ECHO	0x82
++
+ enum misc_cmd_type {
+ 	MISC_CMD_TYPE_NULL,
+ 	MISC_CMD_TYPE_SET_DFS_SCALE,
+@@ -43,6 +47,9 @@ int mtk_npu_misc_set_dfs_scale(u8 dfs_scale);
+ int mtk_npu_misc_set_ppe_num(void);
+ int mtk_npu_misc_set_fw_log_level(enum npu_fw_log_level level);
+ enum npu_fw_log_level mtk_npu_misc_get_fw_log_level(enum core_id core);
++struct mailbox_msg;
++int mtk_npu_misc_mod_probe(enum core_id core, u32 cmd, u32 arg1, u32 arg2,
++			   struct mailbox_msg *resp);
+ int mtk_npu_misc_init(struct platform_device *pdev);
+ void mtk_npu_misc_deinit(struct platform_device *pdev);
+ #endif /* _NPU_MISC_H_ */
+diff --git a/logger.c b/logger.c
+index 8e9e23a..7082484 100644
+--- a/logger.c
++++ b/logger.c
+@@ -440,7 +440,7 @@ static int logger_fs_remove_buf_file_cb(struct dentry *debugfs_file)
+ static ssize_t logger_debugfs_read(struct file *file, char __user *buf,
+ 				   size_t count, loff_t *ppos)
+ {
+-	const char *state = mtk_npu_logger_is_running() ? "ON" : "OFF";
++	const char *state = mtk_npu_logger_is_running() ? "ON\n" : "OFF\n";
+ 
+ 	return simple_read_from_buffer(buf, count, ppos, state, strlen(state));
+ }
+diff --git a/misc.c b/misc.c
+index 95544a5..1a1046f 100644
+--- a/misc.c
++++ b/misc.c
+@@ -6,8 +6,10 @@
+  */
+ 
+ #include <linux/errno.h>
++#include <linux/string.h>
+ 
+ #include "npu/internal.h"
++#include "npu/mcu.h"
+ #include "npu/misc.h"
+ #include "npu/mbox.h"
+ #include "npu/netsys.h"
+@@ -124,6 +126,53 @@ enum npu_fw_log_level mtk_npu_misc_get_fw_log_level(enum core_id core)
+ 	return level;
+ }
+ 
++static void mtk_npu_fw_mod_probe_callback(void *priv, struct mailbox_msg *msg)
++{
++	struct mailbox_msg *resp = priv;
++
++	if (!resp || !msg)
++		return;
++
++	*resp = *msg;
++}
++
++int mtk_npu_misc_mod_probe(enum core_id core, u32 cmd, u32 arg1, u32 arg2,
++			   struct mailbox_msg *resp)
++{
++	struct mailbox_msg msg = {
++		.msg1 = cmd,
++		.msg2 = arg1,
++		.msg3 = arg2,
++	};
++
++	if (!resp)
++		return -EINVAL;
++
++	if (cmd < MISC_CMD_TYPE_MOD_PING || cmd > MISC_CMD_TYPE_MOD_STAT_ECHO)
++		return -EINVAL;
++
++	if (core >= CORE_MAX)
++		return -EINVAL;
++
++	if (cmd == MISC_CMD_TYPE_MOD_READ32 && (!arg1 || (arg1 & 0x3)))
++		return -EINVAL;
++
++	if (!mtk_npu_mcu_alive())
++		return -ENODEV;
++
++	memset(resp, 0, sizeof(*resp));
++
++	if (core == CORE_MGMT)
++		return mbox_send_msg(&mgmt_send_mbox_dev, &msg, resp,
++				     mtk_npu_fw_mod_probe_callback);
++
++	if (core < CORE_OFFLOAD_NUM)
++		return mbox_send_msg(&offload_send_mbox_dev[core], &msg, resp,
++				     mtk_npu_fw_mod_probe_callback);
++
++	return -EINVAL;
++}
++
+ int mtk_npu_misc_init(struct platform_device *pdev)
+ {
+ 	enum core_id core;
+diff --git a/npu-mcast/init.c b/npu-mcast/init.c
+index 026bb6f..8025dd2 100644
+--- a/npu-mcast/init.c
++++ b/npu-mcast/init.c
+@@ -47,22 +47,42 @@ static int mtk_npu_multicast_device_init(void)
+ 	if (!res) {
+ 		/* for legacy NPU name, should be removed after openwrt-21.02 deprecated */
+ 		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "tops-base");
+-		if (!res)
+-			return -ENXIO;
++		if (!res) {
++			ret = -ENXIO;
++			goto err_put_dev;
++		}
+ 	}
+ 
+-	nmcast.base = devm_ioremap(&pdev->dev, res->start, resource_size(res));
+-	if (!nmcast.base)
+-		return -ENOMEM;
++	nmcast.base = ioremap(res->start, resource_size(res));
++	if (!nmcast.base) {
++		ret = -ENOMEM;
++		goto err_put_dev;
++	}
+ 
+ 	nmcast.dev = &pdev->dev;
++	goto out;
+ 
++err_put_dev:
++	put_device(&pdev->dev);
+ out:
+ 	of_node_put(node);
+ 
+ 	return ret;
+ }
+ 
++static void mtk_npu_multicast_device_deinit(void)
++{
++	if (nmcast.base) {
++		iounmap(nmcast.base);
++		nmcast.base = NULL;
++	}
++
++	if (nmcast.dev) {
++		put_device(nmcast.dev);
++		nmcast.dev = NULL;
++	}
++}
++
+ static int __init mtk_npu_multicast_init(void)
+ {
+ 	int ret;
+@@ -76,13 +96,13 @@ static int __init mtk_npu_multicast_init(void)
+ 	ret = mtk_npu_mcast_init();
+ 	if (ret) {
+ 		NPU_NOTICE("multicast init failed: %d\n", ret);
+-		return ret;
++		goto err_device_deinit;
+ 	}
+ 
+ 	ret = mtk_npu_mcast_sysfs_init();
+ 	if (ret) {
+ 		NPU_NOTICE("multicast sysfs init failed: %d\n", ret);
+-		return ret;
++		goto err_mcast_deinit;
+ 	}
+ 
+ 	ret = mtk_npu_mcast_procfs_init();
+@@ -95,6 +115,10 @@ static int __init mtk_npu_multicast_init(void)
+ 
+ err_sysfs_deinit:
+ 	mtk_npu_mcast_sysfs_deinit();
++err_mcast_deinit:
++	mtk_npu_mcast_deinit();
++err_device_deinit:
++	mtk_npu_multicast_device_deinit();
+ 
+ 	return ret;
+ }
+@@ -104,6 +128,7 @@ static void __exit mtk_npu_multicast_exit(void)
+ 	mtk_npu_mcast_procfs_deinit();
+ 	mtk_npu_mcast_sysfs_deinit();
+ 	mtk_npu_mcast_deinit();
++	mtk_npu_multicast_device_deinit();
+ }
+ 
+ module_init(mtk_npu_multicast_init);
+diff --git a/npu-nf_hnat/tnl-offload.c b/npu-nf_hnat/tnl-offload.c
+index 07ed625..b71e6ab 100644
+--- a/npu-nf_hnat/tnl-offload.c
++++ b/npu-nf_hnat/tnl-offload.c
+@@ -225,12 +225,15 @@ static void mtk_npu_nf_hnat_tnl_info_cls_destroy(struct npu_tnl_info *tnl_info)
+ 
+ 	if (!tnl_params->cdrt_idx)
+ 		memset(&tcls->cls->cdesc, 0, sizeof(tcls->cls->cdesc));
+-	else
++	else {
+ 		/*
+-		 * recover tport_ix to let matched-packets to
++		 * recover fport, tport_idx, and qid to let matched-packets to
+ 		 * go through EIP197 only
+ 		 */
++		CLS_DESC_DATA(&tcls->cls->cdesc, fport, PSE_PORT_PPE1);
+ 		CLS_DESC_DATA(&tcls->cls->cdesc, tport_idx, 2);
++		CLS_DESC_DATA(&tcls->cls->cdesc, qid, 0);
++	}
+ }
+ 
+ static bool mtk_npu_nf_hnat_is_tdma_tport(u32 tport_id)
+@@ -482,8 +485,7 @@ static bool mtk_npu_tnl_decap_offloadable(struct sk_buff *skb)
+ 		uh = skb_header_pointer(skb, nh_off + iph->ihl * 4,
+ 					sizeof(_uh), &_uh);
+ 		if (!uh ||
+-		    !((uh->dest == htons(UDP_L2TP_PORT) &&
+-		       uh->source == htons(UDP_L2TP_PORT)) ||
++		    !(uh->dest == htons(UDP_L2TP_PORT) ||
+ 		      uh->dest == htons(UDP_VXLAN_PORT)))
+ 			return false;
+ 	} else if (iph->protocol != IPPROTO_GRE) {
+diff --git a/protocol/tunnel/l2tp/l2tpv2.c b/protocol/tunnel/l2tp/l2tpv2.c
+index 44ba39d..f0b03b3 100644
+--- a/protocol/tunnel/l2tp/l2tpv2.c
++++ b/protocol/tunnel/l2tp/l2tpv2.c
+@@ -430,9 +430,7 @@ static bool l2tpv2_tnl_decap_offloadable(struct sk_buff *skb)
+ 
+ 	l4_off = nh_off + ip->ihl * 4;
+ 	udp = skb_header_pointer(skb, l4_off, sizeof(udph), &udph);
+-	if (!udp ||
+-	    udp->dest != htons(UDP_L2TP_PORT) ||
+-	    udp->source != htons(UDP_L2TP_PORT))
++	if (!udp || udp->dest != htons(UDP_L2TP_PORT))
+ 		return false;
+ 
+ 	l2tp_off = l4_off + sizeof(struct udphdr);
+diff --git a/sysfs.c b/sysfs.c
+index 34bd950..b9e5e6f 100644
+--- a/sysfs.c
++++ b/sysfs.c
+@@ -6,9 +6,12 @@
+  */
+ 
+ #include <linux/device.h>
++#include <linux/mutex.h>
++#include <linux/string.h>
+ 
+ #include "npu/firmware.h"
+ #include "npu/internal.h"
++#include "npu/mbox.h"
+ #include "npu/mcu.h"
+ #include "npu/misc.h"
+ #include "npu/sysfs.h"
+@@ -172,16 +175,137 @@ static ssize_t wdt_store(struct device *dev, struct device_attribute *attr,
+ 	return count;
+ }
+ 
++struct mtk_npu_mod_probe_state {
++	bool valid;
++	enum core_id core;
++	u32 cmd;
++	u32 arg1;
++	u32 arg2;
++	int rc;
++	struct mailbox_msg resp;
++};
++
++static DEFINE_MUTEX(mod_probe_lock);
++static struct mtk_npu_mod_probe_state mod_probe_state;
++
++static const char *mod_probe_core_name(enum core_id core)
++{
++	switch (core) {
++	case CORE_MGMT:
++		return "mgmt";
++	case CORE_OFFLOAD_0:
++		return "0";
++	case CORE_OFFLOAD_1:
++		return "1";
++	case CORE_OFFLOAD_2:
++		return "2";
++	case CORE_OFFLOAD_3:
++		return "3";
++	default:
++		return "unknown";
++	}
++}
++
++static ssize_t mod_probe_show(struct device *dev, struct device_attribute *attr,
++			      char *buf)
++{
++	struct mtk_npu_mod_probe_state st;
++
++	mutex_lock(&mod_probe_lock);
++	st = mod_probe_state;
++	mutex_unlock(&mod_probe_lock);
++
++	if (!st.valid)
++		return scnprintf(buf, PAGE_SIZE,
++				 "usage: echo \"<mgmt|0..3> <0x80|0x81|0x82> [arg1] [arg2]\" > mod_probe\n");
++
++	return scnprintf(buf, PAGE_SIZE,
++			 "core=%s cmd=0x%02x arg1=0x%08x arg2=0x%08x rc=%d msg1=0x%08x msg2=0x%08x msg3=0x%08x msg4=0x%08x\n",
++			 mod_probe_core_name(st.core), st.cmd, st.arg1, st.arg2,
++			 st.rc, st.resp.msg1, st.resp.msg2, st.resp.msg3,
++			 st.resp.msg4);
++}
++
++static ssize_t mod_probe_store(struct device *dev, struct device_attribute *attr,
++			       const char *buf, size_t count)
++{
++	char kbuf[96];
++	char *p, *tok;
++	enum core_id core;
++	u32 cmd = 0, arg1 = 0, arg2 = 0;
++	struct mailbox_msg resp = { 0 };
++	int rc;
++
++	if (!count)
++		return 0;
++
++	if (count >= sizeof(kbuf))
++		return -EINVAL;
++
++	memcpy(kbuf, buf, count);
++	kbuf[count] = '\0';
++	p = strim(kbuf);
++
++	tok = strsep(&p, " \t\n\r");
++	if (!tok || !*tok)
++		return -EINVAL;
++
++	if (!strcmp(tok, "mgmt")) {
++		core = CORE_MGMT;
++	} else {
++		u32 idx;
++
++		if (kstrtou32(tok, 10, &idx) || idx >= CORE_OFFLOAD_NUM)
++			return -EINVAL;
++		core = idx;
++	}
++
++	if (p)
++		p = skip_spaces(p);
++	tok = strsep(&p, " \t\n\r");
++	if (!tok || !*tok || kstrtou32(tok, 0, &cmd))
++		return -EINVAL;
++
++	if (p) {
++		p = skip_spaces(p);
++		tok = strsep(&p, " \t\n\r");
++		if (tok && *tok && kstrtou32(tok, 0, &arg1))
++			return -EINVAL;
++	}
++
++	if (p) {
++		p = skip_spaces(p);
++		tok = strsep(&p, " \t\n\r");
++		if (tok && *tok && kstrtou32(tok, 0, &arg2))
++			return -EINVAL;
++	}
++
++	mutex_lock(&mod_probe_lock);
++	rc = mtk_npu_misc_mod_probe(core, cmd, arg1, arg2, &resp);
++	mod_probe_state.valid = true;
++	mod_probe_state.core = core;
++	mod_probe_state.cmd = cmd;
++	mod_probe_state.arg1 = arg1;
++	mod_probe_state.arg2 = arg2;
++	mod_probe_state.rc = rc;
++	mod_probe_state.resp = resp;
++	mutex_unlock(&mod_probe_lock);
++
++	return rc ? rc : count;
++}
++
+ static DEVICE_ATTR_RW(fw_log_level);
+ static DEVICE_ATTR_RO(fw_info);
+ static DEVICE_ATTR_WO(trm);
+ static DEVICE_ATTR_WO(wdt);
++static DEVICE_ATTR_RW(mod_probe);
+ 
+ static struct attribute *mcu_attributes[] = {
+ 	&dev_attr_fw_log_level.attr,
+ 	&dev_attr_fw_info.attr,
+ 	&dev_attr_trm.attr,
+ 	&dev_attr_wdt.attr,
++	&dev_attr_mod_probe.attr,
+ 	NULL,
+ };
+ 

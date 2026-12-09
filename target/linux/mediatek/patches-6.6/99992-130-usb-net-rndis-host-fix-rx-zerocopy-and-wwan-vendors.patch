@@ -1,0 +1,385 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] usb: net: rndis_host: fix RX fixup bounds, enable zero-copy split, and bind ACM/MISC WWAN vendors
+
+Fix upstream rndis_rx_fixup() bounds/overflow/offset bugs, enable
+FLAG_RX_ASSEMBLE page-frag header-split zero-copy with HNAT headroom
+(while preserving legacy rndis_wlan callers without FLAG_RX_ASSEMBLE),
+and register the 18 5G/LTE WWAN vendor IDs under CDC ACM and MISC(4,1)
+before generic fallback entries.
+---
+--- a/drivers/net/usb/rndis_host.c
++++ b/drivers/net/usb/rndis_host.c
+@@ -16,6 +16,11 @@
+ #include <linux/usb/rndis_host.h>
+ #include <linux/overflow.h>
+ 
++static uint __read_mostly rx_frag_thresh = 512;
++module_param(rx_frag_thresh, uint, 0644);
++MODULE_PARM_DESC(rx_frag_thresh,
++		 "Minimum packet length for RNDIS RX page-frag header split (default 512; min 144, 0=off)");
++
+ 
+ /*
+  * RNDIS is NDIS remoted over USB.  It's a MSFT variant of CDC ACM ... of
+@@ -506,11 +511,17 @@ EXPORT_SYMBOL_GPL(rndis_unbind);
+  */
+ int rndis_rx_fixup(struct usbnet *dev, struct sk_buff *skb)
+ {
++	bool rx_assemble = !!(dev->driver_info->flags & FLAG_RX_ASSEMBLE);
+ 	bool dst_mac_fixup;
+ 
+ 	/* This check is no longer done by usbnet */
+-	if (skb->len < dev->net->hard_header_len)
++	if (skb->len < sizeof(struct rndis_data_hdr)) {
++		if (rx_assemble) {
++			dev->net->stats.rx_errors++;
++			dev->net->stats.rx_length_errors++;
++		}
+ 		return 0;
++	}
+ 
+ 	dst_mac_fixup = !!(dev->driver_info->data & RNDIS_DRIVER_DATA_DST_MAC_FIXUP);
+ 
+@@ -519,7 +530,14 @@ int rndis_rx_fixup(struct usbnet *dev, s
+ 		struct rndis_data_hdr	*hdr = (void *)skb->data;
+ 		struct sk_buff		*skb2;
+ 		u32			msg_type, msg_len, data_offset, data_len;
+-		u32			overflow_check;
++		u32			overflow_check, rem_msg;
++
++		if (unlikely(skb->len < sizeof(*hdr))) {
++			dev->net->stats.rx_frame_errors++;
++			if (rx_assemble)
++				dev->net->stats.rx_errors++;
++			return 0;
++		}
+ 
+ 		msg_type = le32_to_cpu(hdr->msg_type);
+ 		msg_len = le32_to_cpu(hdr->msg_len);
+@@ -527,20 +545,70 @@ int rndis_rx_fixup(struct usbnet *dev, s
+ 		data_len = le32_to_cpu(hdr->data_len);
+ 
+ 		/* don't choke if we see oob, per-packet data, etc */
+-		if (unlikely(msg_type != RNDIS_MSG_PACKET || skb->len < msg_len
+-				|| (data_offset + data_len + 8) > msg_len
+-				|| check_add_overflow(data_offset, data_len, &overflow_check)
+-				|| check_add_overflow(overflow_check, 8, &overflow_check))) {
++		if (unlikely(msg_type != RNDIS_MSG_PACKET ||
++			     msg_len < sizeof(*hdr) ||
++			     skb->len < msg_len ||
++			     data_len < ETH_HLEN ||
++			     check_add_overflow(data_offset, data_len, &overflow_check) ||
++			     check_add_overflow(overflow_check, 8U, &overflow_check) ||
++			     overflow_check > msg_len)) {
+ 			dev->net->stats.rx_frame_errors++;
++			if (rx_assemble)
++				dev->net->stats.rx_errors++;
+ 			netdev_dbg(dev->net, "bad rndis message %d/%d/%d/%d, len %d\n",
+-				   le32_to_cpu(hdr->msg_type),
+-				   msg_len, data_offset, data_len, skb->len);
++				   msg_type, msg_len, data_offset, data_len, skb->len);
+ 			return 0;
+ 		}
++		rem_msg = msg_len - (8 + data_offset);
+ 		skb_pull(skb, 8 + data_offset);
+ 
++		if (rx_assemble) {
++			const unsigned int headroom = 48 + NET_IP_ALIGN;
++			unsigned int thresh = READ_ONCE(rx_frag_thresh);
++
++			if (skb->head_frag && !skb_is_nonlinear(skb) &&
++			    thresh >= 144 && data_len > thresh) {
++				const unsigned int head_len = 128;
++				struct page *head_page = virt_to_head_page(skb->head);
++				unsigned int frag_len = data_len - head_len;
++
++				skb2 = netdev_alloc_skb(dev->net, headroom + head_len);
++				if (unlikely(!skb2)) {
++					dev->net->stats.rx_errors++;
++					dev->net->stats.rx_dropped++;
++					return 0;
++				}
++				skb_reserve(skb2, headroom);
++				skb_put_data(skb2, skb->data, head_len);
++				get_page(head_page);
++				skb_add_rx_frag(skb2, 0, head_page,
++						(const u8 *)(skb->data + head_len) -
++						(const u8 *)page_address(head_page),
++						frag_len, SKB_DATA_ALIGN(frag_len));
++			} else {
++				skb2 = netdev_alloc_skb(dev->net, headroom + data_len);
++				if (unlikely(!skb2)) {
++					dev->net->stats.rx_errors++;
++					dev->net->stats.rx_dropped++;
++					return 0;
++				}
++				skb_reserve(skb2, headroom);
++				skb_put_data(skb2, skb->data, data_len);
++			}
++
++			if (unlikely(dst_mac_fixup))
++				usbnet_cdc_zte_rx_fixup(dev, skb2);
++
++			usbnet_skb_return(dev, skb2);
++
++			if (skb->len <= rem_msg || (skb->len - rem_msg) < sizeof(*hdr))
++				return 0;
++			skb_pull(skb, rem_msg);
++			continue;
++		}
++
+ 		/* at most one packet left? */
+-		if (likely((data_len - skb->len) <= sizeof *hdr)) {
++		if (likely(skb->len <= rem_msg || (skb->len - rem_msg) < sizeof(*hdr))) {
+ 			skb_trim(skb, data_len);
+ 			break;
+ 		}
+@@ -549,7 +617,7 @@ int rndis_rx_fixup(struct usbnet *dev, s
+ 		skb2 = skb_clone(skb, GFP_ATOMIC);
+ 		if (unlikely(!skb2))
+ 			break;
+-		skb_pull(skb, msg_len - sizeof *hdr);
++		skb_pull(skb, rem_msg);
+ 		skb_trim(skb2, data_len);
+ 
+ 		if (unlikely(dst_mac_fixup))
+@@ -558,6 +626,9 @@ int rndis_rx_fixup(struct usbnet *dev, s
+ 		usbnet_skb_return(dev, skb2);
+ 	}
+ 
++	if (rx_assemble)
++		return 0;
++
+ 	/* caller will usbnet_skb_return the remaining packet */
+ 	if (unlikely(dst_mac_fixup))
+ 		usbnet_cdc_zte_rx_fixup(dev, skb);
+@@ -619,7 +690,7 @@ EXPORT_SYMBOL_GPL(rndis_tx_fixup);
+ 
+ static const struct driver_info	rndis_info = {
+ 	.description =	"RNDIS device",
+-	.flags =	FLAG_ETHER | FLAG_POINTTOPOINT | FLAG_FRAMING_RN | FLAG_NO_SETINT,
++	.flags =	FLAG_ETHER | FLAG_POINTTOPOINT | FLAG_FRAMING_RN | FLAG_NO_SETINT | FLAG_RX_ASSEMBLE,
+ 	.bind =		rndis_bind,
+ 	.unbind =	rndis_unbind,
+ 	.status =	rndis_status,
+@@ -629,7 +700,7 @@ static const struct driver_info	rndis_in
+ 
+ static const struct driver_info	rndis_poll_status_info = {
+ 	.description =	"RNDIS device (poll status before control)",
+-	.flags =	FLAG_ETHER | FLAG_POINTTOPOINT | FLAG_FRAMING_RN | FLAG_NO_SETINT,
++	.flags =	FLAG_ETHER | FLAG_POINTTOPOINT | FLAG_FRAMING_RN | FLAG_NO_SETINT | FLAG_RX_ASSEMBLE,
+ 	.data =		RNDIS_DRIVER_DATA_POLL_STATUS,
+ 	.bind =		rndis_bind,
+ 	.unbind =	rndis_unbind,
+@@ -640,7 +711,7 @@ static const struct driver_info	rndis_po
+ 
+ static const struct driver_info	zte_rndis_info = {
+ 	.description =	"ZTE RNDIS device",
+-	.flags =	FLAG_ETHER | FLAG_POINTTOPOINT | FLAG_FRAMING_RN | FLAG_NO_SETINT,
++	.flags =	FLAG_ETHER | FLAG_POINTTOPOINT | FLAG_FRAMING_RN | FLAG_NO_SETINT | FLAG_RX_ASSEMBLE,
+ 	.data =		RNDIS_DRIVER_DATA_DST_MAC_FIXUP,
+ 	.bind =		zte_rndis_bind,
+ 	.unbind =	rndis_unbind,
+@@ -651,7 +722,7 @@ static const struct driver_info	zte_rndi
+ 
+ static const struct driver_info asr_rndis_info = {
+ 	.description =	"Asr RNDIS device",
+-	.flags =	FLAG_WWAN | FLAG_POINTTOPOINT | FLAG_FRAMING_RN | FLAG_NO_SETINT | FLAG_NOARP,
++	.flags =	FLAG_WWAN | FLAG_POINTTOPOINT | FLAG_FRAMING_RN | FLAG_NO_SETINT | FLAG_NOARP | FLAG_RX_ASSEMBLE,
+ 	.bind =		rndis_bind,
+ 	.unbind =	rndis_unbind,
+ 	.status =	rndis_status,
+@@ -661,7 +732,7 @@ static const struct driver_info asr_rndi
+ 
+ static const struct driver_info wwan_rndis_info = {
+ 	.description =	"WWAN RNDIS device",
+-	.flags =	FLAG_WWAN | FLAG_POINTTOPOINT | FLAG_FRAMING_RN | FLAG_NO_SETINT,
++	.flags =	FLAG_WWAN | FLAG_POINTTOPOINT | FLAG_FRAMING_RN | FLAG_NO_SETINT | FLAG_RX_ASSEMBLE,
+ 	.bind =		rndis_bind,
+ 	.unbind =	rndis_unbind,
+ 	.status =	rndis_status,
+@@ -671,7 +742,7 @@ static const struct driver_info wwan_rnd
+ 
+ static const struct driver_info wwan_rndis_poll_status_info = {
+ 	.description =	"WWAN RNDIS device (poll status before control)",
+-	.flags =	FLAG_WWAN | FLAG_POINTTOPOINT | FLAG_FRAMING_RN | FLAG_NO_SETINT,
++	.flags =	FLAG_WWAN | FLAG_POINTTOPOINT | FLAG_FRAMING_RN | FLAG_NO_SETINT | FLAG_RX_ASSEMBLE,
+ 	.data =		RNDIS_DRIVER_DATA_POLL_STATUS,
+ 	.bind =		rndis_bind,
+ 	.unbind =	rndis_unbind,
+@@ -704,6 +775,96 @@ static const struct usb_device_id	produc
+ 				      USB_CLASS_COMM, 2 /* ACM */, 0x0ff),
+ 	.driver_info = (unsigned long)&zte_rndis_info,
+ }, {
++	/* Quectel 5G/LTE RNDIS (ACM framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x2c7c,
++				      USB_CLASS_COMM, 2 /* ACM */, 0x0ff),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Fibocom 5G/LTE RNDIS (ACM framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x2cb7,
++				      USB_CLASS_COMM, 2 /* ACM */, 0x0ff),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Fibocom Unisoc 5G/LTE RNDIS (ACM framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x3763,
++				      USB_CLASS_COMM, 2 /* ACM */, 0x0ff),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Fibocom alternate 5G/LTE RNDIS (ACM framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x3c93,
++				      USB_CLASS_COMM, 2 /* ACM */, 0x0ff),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* SIMCom 5G/LTE RNDIS (ACM framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x1e0e,
++				      USB_CLASS_COMM, 2 /* ACM */, 0x0ff),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Sierra Wireless 5G/LTE RNDIS (ACM framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x1199,
++				      USB_CLASS_COMM, 2 /* ACM */, 0x0ff),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* MeiG 5G/LTE RNDIS (ACM framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x2dee,
++				      USB_CLASS_COMM, 2 /* ACM */, 0x0ff),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Gosuncn 5G/LTE RNDIS (ACM framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x305a,
++				      USB_CLASS_COMM, 2 /* ACM */, 0x0ff),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* TD Tech 5G/LTE RNDIS (ACM framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x3466,
++				      USB_CLASS_COMM, 2 /* ACM */, 0x0ff),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Huawei 5G/LTE RNDIS (ACM framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x12d1,
++				      USB_CLASS_COMM, 2 /* ACM */, 0x0ff),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* MediaTek 5G/LTE RNDIS (ACM framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x0e8d,
++				      USB_CLASS_COMM, 2 /* ACM */, 0x0ff),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Unisoc 5G/LTE RNDIS (ACM framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x1782,
++				      USB_CLASS_COMM, 2 /* ACM */, 0x0ff),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Qualcomm 5G/LTE RNDIS (ACM framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x05c6,
++				      USB_CLASS_COMM, 2 /* ACM */, 0x0ff),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Neoway 5G/LTE RNDIS (ACM framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x2949,
++				      USB_CLASS_COMM, 2 /* ACM */, 0x0ff),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* LongSung 5G/LTE RNDIS (ACM framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x1c9e,
++				      USB_CLASS_COMM, 2 /* ACM */, 0x0ff),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Rolling Wireless 5G/LTE RNDIS (ACM framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x33f8,
++				      USB_CLASS_COMM, 2 /* ACM */, 0x0ff),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Foxconn 5G/LTE RNDIS (ACM framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x0489,
++				      USB_CLASS_COMM, 2 /* ACM */, 0x0ff),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Cinterion 5G/LTE RNDIS (ACM framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x1e2d,
++				      USB_CLASS_COMM, 2 /* ACM */, 0x0ff),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
+ 	/* RNDIS is MSFT's un-official variant of CDC ACM */
+ 	USB_INTERFACE_INFO(USB_CLASS_COMM, 2 /* ACM */, 0x0ff),
+ 	.driver_info = (unsigned long) &rndis_info,
+@@ -908,6 +1069,78 @@ static const struct usb_device_id	produc
+ 	USB_INTERFACE_INFO(USB_CLASS_WIRELESS_CONTROLLER, 1, 3),
+ 	.driver_info = (unsigned long) &rndis_info,
+ }, {
++	/* Quectel 5G/LTE RNDIS (MISC 4/1 framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x2c7c, USB_CLASS_MISC, 4, 1),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Fibocom 5G/LTE RNDIS (MISC 4/1 framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x2cb7, USB_CLASS_MISC, 4, 1),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Fibocom Unisoc 5G/LTE RNDIS (MISC 4/1 framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x3763, USB_CLASS_MISC, 4, 1),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Fibocom alternate 5G/LTE RNDIS (MISC 4/1 framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x3c93, USB_CLASS_MISC, 4, 1),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* SIMCom 5G/LTE RNDIS (MISC 4/1 framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x1e0e, USB_CLASS_MISC, 4, 1),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Sierra Wireless 5G/LTE RNDIS (MISC 4/1 framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x1199, USB_CLASS_MISC, 4, 1),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* MeiG 5G/LTE RNDIS (MISC 4/1 framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x2dee, USB_CLASS_MISC, 4, 1),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Gosuncn 5G/LTE RNDIS (MISC 4/1 framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x305a, USB_CLASS_MISC, 4, 1),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* TD Tech 5G/LTE RNDIS (MISC 4/1 framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x3466, USB_CLASS_MISC, 4, 1),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Huawei 5G/LTE RNDIS (MISC 4/1 framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x12d1, USB_CLASS_MISC, 4, 1),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* MediaTek 5G/LTE RNDIS (MISC 4/1 framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x0e8d, USB_CLASS_MISC, 4, 1),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Unisoc 5G/LTE RNDIS (MISC 4/1 framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x1782, USB_CLASS_MISC, 4, 1),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Qualcomm 5G/LTE RNDIS (MISC 4/1 framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x05c6, USB_CLASS_MISC, 4, 1),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Neoway 5G/LTE RNDIS (MISC 4/1 framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x2949, USB_CLASS_MISC, 4, 1),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* LongSung 5G/LTE RNDIS (MISC 4/1 framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x1c9e, USB_CLASS_MISC, 4, 1),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Rolling Wireless 5G/LTE RNDIS (MISC 4/1 framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x33f8, USB_CLASS_MISC, 4, 1),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Foxconn 5G/LTE RNDIS (MISC 4/1 framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x0489, USB_CLASS_MISC, 4, 1),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Cinterion 5G/LTE RNDIS (MISC 4/1 framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x1e2d, USB_CLASS_MISC, 4, 1),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
+ 	/* Novatel Verizon USB730L */
+ 	USB_INTERFACE_INFO(USB_CLASS_MISC, 4, 1),
+ 	.driver_info = (unsigned long) &rndis_info,

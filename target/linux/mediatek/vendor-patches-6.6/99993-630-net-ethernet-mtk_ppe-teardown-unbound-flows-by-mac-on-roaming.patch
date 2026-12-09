@@ -1,0 +1,208 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk_ppe: tear down unbound flows by MAC on roaming
+
+Previously mtk_ppe_roam_handler() walked PPE bind entries in
+mtk_flow_offload_teardown_by_roaming(), missing software-offloaded or
+still-unbound flows that would continue forwarding to the old port after
+station roaming. Add and export flow_offload_teardown_by_mac() in
+nf_flow_table_core to iterate active flowtables on FLOW_OFFLOAD_XMIT_DIRECT
+tuples matching the roamed MAC (which also tears down any bound hardware
+offload), and call it directly from mtk_ppe_roam_handler().
+
+Origin: mtk-openwrt-feeds:a70432a8209
+Refs: MTK-ACT-117
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/include/net/netfilter/nf_flow_table.h
++++ b/include/net/netfilter/nf_flow_table.h
+@@ -355,6 +355,7 @@
+ void flow_offload_teardown_by_tuple(struct net *net,
+ 				    const struct flow_offload_tuple *tuple,
+ 				    u16 zone);
++void flow_offload_teardown_by_mac(const u8 *mac);
+ 
+ int nf_flow_table_iterate(struct nf_flowtable *flow_table,
+                       void (*iter)(struct nf_flowtable *flowtable,
+--- a/net/netfilter/nf_flow_table_core.c
++++ b/net/netfilter/nf_flow_table_core.c
+@@ -495,6 +495,45 @@
+ }
+ EXPORT_SYMBOL_GPL(flow_offload_teardown_by_tuple);
+ 
++static void nf_flow_teardown_by_mac(struct nf_flowtable *flowtable,
++				    struct flow_offload *flow, void *data)
++{
++	const u8 *mac = data;
++	int dir;
++
++	if (test_bit(NF_FLOW_TEARDOWN, &flow->flags))
++		return;
++
++	for (dir = 0; dir < FLOW_OFFLOAD_DIR_MAX; dir++) {
++		const struct flow_offload_tuple *t = &flow->tuplehash[dir].tuple;
++
++		/* out unions with dst_cache, only valid for XMIT_DIRECT */
++		if (t->xmit_type != FLOW_OFFLOAD_XMIT_DIRECT)
++			continue;
++
++		if (ether_addr_equal(t->out.h_dest, mac)) {
++			flow_offload_teardown(flow);
++			return;
++		}
++	}
++}
++
++/* Tear down every offloaded flow destined to @mac, so the software shortcut and
++ * any hardware offload get rebuilt for the port the client has roamed to.
++ * Sleeps on flowtable_lock: process context only.
++ */
++void flow_offload_teardown_by_mac(const u8 *mac)
++{
++	struct nf_flowtable *flowtable;
++
++	mutex_lock(&flowtable_lock);
++	list_for_each_entry(flowtable, &flowtables, list)
++		nf_flow_table_iterate(flowtable, nf_flow_teardown_by_mac,
++				      (void *)mac);
++	mutex_unlock(&flowtable_lock);
++}
++EXPORT_SYMBOL_GPL(flow_offload_teardown_by_mac);
++
+ struct flow_offload_tuple_rhash *
+ flow_offload_lookup(struct nf_flowtable *flow_table,
+ 		    struct flow_offload_tuple *tuple)
+--- a/drivers/net/ethernet/mediatek/mtk_ppe.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe.c
+@@ -712,30 +712,6 @@
+ 	return !memcmp(&entry->data.data, &data->data, len - 4);
+ }
+ 
+-static bool mtk_foe_mac_match(struct mtk_foe_entry *entry, u8 *mac)
+-{
+-	u32 mac_hi = get_unaligned_be32(mac);
+-	u16 mac_lo = get_unaligned_be16(mac + 4);
+-	int type;
+-
+-	type = FIELD_GET(MTK_FOE_IB1_PACKET_TYPE, entry->ib1);
+-	if (type > MTK_PPE_PKT_TYPE_IPV4_DSLITE) {
+-		if ((entry->ipv6.l2.dest_mac_hi == mac_hi &&
+-		     entry->ipv6.l2.dest_mac_lo == mac_lo) ||
+-		    (entry->ipv6.l2.src_mac_hi == mac_hi &&
+-		     entry->ipv6.l2.src_mac_lo == mac_lo))
+-			return true;
+-	} else {
+-		if ((entry->ipv4.l2.dest_mac_hi == mac_hi &&
+-		     entry->ipv4.l2.dest_mac_lo == mac_lo) ||
+-		    (entry->ipv4.l2.src_mac_hi == mac_hi &&
+-		     entry->ipv4.l2.src_mac_lo == mac_lo))
+-			return true;
+-	}
+-
+-	return false;
+-}
+-
+ static void
+ __mtk_foe_entry_clear(struct mtk_ppe *ppe, struct mtk_flow_entry *entry,
+ 		      bool set_state)
+@@ -1424,79 +1400,6 @@
+ 	return 0;
+ }
+ 
+-static int
+-mtk_ppe_check_wdma_path(struct mtk_eth *eth, struct mtk_foe_entry *foe)
+-{
+-	u32 sp, winfo;
+-	u32 *ib2;
+-
+-	ib2 = mtk_foe_entry_ib2(eth, foe);
+-	sp = mtk_get_ib1_sp(eth, foe);
+-	winfo = FIELD_GET(MTK_FOE_IB2_WDMA_WINFO, *ib2);
+-
+-	if (winfo || (sp == PSE_WDMA0_PORT ||
+-		      sp == PSE_WDMA1_PORT ||
+-		      sp == PSE_WDMA2_PORT))
+-		return 1;
+-
+-	return 0;
+-}
+-
+-static int
+-mtk_flow_offload_teardown_by_roaming(struct mtk_ppe *ppe, u8 *mac)
+-{
+-	int i, j, count = 0;
+-
+-	if (!ppe)
+-		return 0;
+-
+-	for (i = 0; i < MTK_PPE_ENTRIES; i++) {
+-		struct mtk_foe_entry *entry = mtk_foe_get_entry(ppe, i);
+-		struct flow_offload_tuple tuple;
+-		int type, state;
+-
+-		state = FIELD_GET(MTK_FOE_IB1_STATE, entry->ib1);
+-		if (state != MTK_FOE_STATE_BIND || !mtk_foe_mac_match(entry, mac) ||
+-		    !mtk_ppe_check_wdma_path(ppe->eth, entry))
+-			continue;
+-
+-		memset(&tuple, 0, sizeof(tuple));
+-
+-		if (entry->ib1 & MTK_FOE_IB1_UDP)
+-			tuple.l4proto = IPPROTO_UDP;
+-		else
+-			tuple.l4proto = IPPROTO_TCP;
+-
+-		type = FIELD_GET(MTK_FOE_IB1_PACKET_TYPE, entry->ib1);
+-		if (type > MTK_PPE_PKT_TYPE_IPV4_DSLITE) {
+-			tuple.l3proto = NFPROTO_IPV6;
+-			tuple.src_port = htons(entry->ipv6.src_port);
+-			tuple.dst_port = htons(entry->ipv6.dest_port);
+-			for (j = 0; j < 4; j ++) {
+-				tuple.src_v6.s6_addr32[j] = htonl(entry->ipv6.src_ip[j]);
+-				tuple.dst_v6.s6_addr32[j] = htonl(entry->ipv6.dest_ip[j]);
+-			}
+-		} else {
+-			tuple.l3proto = NFPROTO_IPV4;
+-			tuple.src_port = htons(entry->ipv4.orig.src_port);
+-			tuple.dst_port = htons(entry->ipv4.orig.dest_port);
+-			tuple.src_v4.s_addr = htonl(entry->ipv4.orig.src_ip);
+-			tuple.dst_v4.s_addr = htonl(entry->ipv4.orig.dest_ip);
+-		}
+-
+-		flow_offload_teardown_by_tuple(&init_net, &tuple, 0);
+-		count++;
+-
+-		pr_info("mtk_ppe: the roamiing entry (%x) has been deleted\n", i);
+-	}
+-
+-	if (!count && ppe->eth->debug_level >= 4)
+-		pr_warn("mtk_ppe: the roaming entry was not found in the PPE(%d)\n",
+-			ppe->index);
+-
+-	return count;
+-}
+-
+ static void mtk_ppe_roam_handler(struct work_struct *work)
+ {
+ 	struct mtk_eth *eth = container_of(work, struct mtk_eth, ppe_roam_work);
+@@ -1506,7 +1409,7 @@
+ 	struct nlmsghdr *nlh;
+ 	struct ndmsg *ndm;
+ 	struct nlattr *nla;
+-	int len, ifindex, i;
++	int len, ifindex;
+ 	u8 mac[ETH_ALEN];
+ 
+ 	if (!eth->ppe_roam_sock)
+@@ -1545,11 +1448,7 @@
+ 	while (nla_ok(nla, len)) {
+ 		if (nla_type(nla) == NDA_LLADDR && nla_len(nla) == ETH_ALEN) {
+ 			memcpy(mac, nla_data(nla), ETH_ALEN);
+-			for (i = 0; i < ARRAY_SIZE(eth->ppe); i++) {
+-				if (!eth->ppe[i])
+-					continue;
+-				mtk_flow_offload_teardown_by_roaming(eth->ppe[i], mac);
+-			}
++			flow_offload_teardown_by_mac(mac);
+ 			if (eth->debug_level >= 6)
+ 				pr_info("mtk_ppe: the neighbor (%pM) has been updated\n", mac);
+ 		}

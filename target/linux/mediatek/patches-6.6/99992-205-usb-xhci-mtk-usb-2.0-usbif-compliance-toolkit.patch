@@ -1,0 +1,100 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] usb: xhci-mtk: wire MT79xx USB 2.0 USBIF HQA compliance toolkit
+
+Add CONFIG_USB_XHCI_MTK_DEBUGFS (default n), conditionally build the
+10 HQA compliance toolkit object files into xhci-mtk-hcd, add the
+debugfs/sysfs fields to struct xhci_hcd_mtk, and invoke
+hqa_create_attr()/hqa_remove_attr() (inline no-ops when disabled).
+
+Adapted from mtk/main 999-xHCI-02 to stack cleanly after
+99992-200-usb-xhci-mtk-change-compliance-mode-de-emphasis.patch.
+
+Origin: mtk/main fed7034f0330ac62f9777396f0dd14e4bbca7ce8 (24.10/999-xHCI-02, f9eeb450dab)
+Refs: MTK-ACT-134
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/usb/host/Kconfig
++++ b/drivers/usb/host/Kconfig
+@@ -77,6 +77,15 @@
+ 	  found in MediaTek SoCs.
+ 	  If unsure, say N.
+ 
++config USB_XHCI_MTK_DEBUGFS
++	bool "xHCI DEBUGFS support for Mediatek MT79xx"
++	depends on USB_XHCI_MTK && DEBUG_FS
++	default n
++	help
++	  Say 'Y' to enable the debugfs support for the xHCI host controller
++	  found in Mediatek MT79xx SoCs.
++	  If don't need, say N.
++
+ config USB_XHCI_MVEBU
+ 	tristate "xHCI support for Marvell Armada 375/38x/37xx"
+ 	select USB_XHCI_PLATFORM
+--- a/drivers/usb/host/Makefile
++++ b/drivers/usb/host/Makefile
+@@ -19,7 +19,19 @@
+ 	xhci-hcd-y += xhci-dbgcap.o xhci-dbgtty.o
+ endif
+ 
+-xhci-mtk-hcd-y := xhci-mtk.o xhci-mtk-sch.o
++ifneq ($(CONFIG_USB_XHCI_MTK), )
++	xhci-mtk-hcd-y := xhci-mtk.o xhci-mtk-sch.o
++	xhci-mtk-hcd-$(CONFIG_USB_XHCI_MTK_DEBUGFS) += xhci-mtk-test.o
++	xhci-mtk-hcd-$(CONFIG_USB_XHCI_MTK_DEBUGFS) += xhci-mtk-unusual.o
++	xhci-mtk-hcd-$(CONFIG_USB_XHCI_MTK_DEBUGFS) += xhci-mtk-intr-en.o
++	xhci-mtk-hcd-$(CONFIG_USB_XHCI_MTK_DEBUGFS) += xhci-mtk-vrt-vref.o
++	xhci-mtk-hcd-$(CONFIG_USB_XHCI_MTK_DEBUGFS) += xhci-mtk-term-vref.o
++	xhci-mtk-hcd-$(CONFIG_USB_XHCI_MTK_DEBUGFS) += xhci-mtk-hstx-srctrl.o
++	xhci-mtk-hcd-$(CONFIG_USB_XHCI_MTK_DEBUGFS) += xhci-mtk-discth.o
++	xhci-mtk-hcd-$(CONFIG_USB_XHCI_MTK_DEBUGFS) += xhci-mtk-chgdt-en.o
++	xhci-mtk-hcd-$(CONFIG_USB_XHCI_MTK_DEBUGFS) += xhci-mtk-reg.o
++	xhci-mtk-hcd-$(CONFIG_USB_XHCI_MTK_DEBUGFS) += xhci-mtk-preemphasic.o
++endif
+ 
+ xhci-plat-hcd-y := xhci-plat.o
+ ifneq ($(CONFIG_USB_XHCI_MVEBU), )
+--- a/drivers/usb/host/xhci-mtk.c
++++ b/drivers/usb/host/xhci-mtk.c
+@@ -25,6 +25,7 @@
+ #include "xhci.h"
+ #include "xhci-mtk.h"
+ #include "../core/phy.h"
++#include "xhci-mtk-test.h"
+ 
+ /* COMPLIANCE_CP5_CP7_TXDEEMPH_10G register */
+ #define COMPLIANCE_CP5_CP7_TXDEEMPH_10G  0x2428
+@@ -708,6 +709,8 @@
+ 	pm_runtime_put_autosuspend(dev);
+ 	pm_runtime_forbid(dev);
+ 
++	hqa_create_attr(dev);
++
+ 	return 0;
+ 
+ dealloc_usb3_hcd:
+@@ -746,6 +749,8 @@
+ 	struct usb_hcd  *shared_hcd = xhci->shared_hcd;
+ 	struct device *dev = &pdev->dev;
+ 
++	hqa_remove_attr(dev);
++
+ 	pm_runtime_get_sync(dev);
+ 	xhci->xhc_state |= XHCI_STATE_REMOVING;
+ 	dev_pm_clear_wake_irq(dev);
+--- a/drivers/usb/host/xhci-mtk.h
++++ b/drivers/usb/host/xhci-mtk.h
+@@ -163,6 +163,13 @@
+ 	/* quirk */
+ 	u32 rxfifo_depth;
+ 	bool p0_speed_fixup;
++
++#if IS_ENABLED(CONFIG_USB_XHCI_MTK_DEBUGFS)
++	int     test_mode;
++	size_t  hqa_size;
++	u32     hqa_pos;
++	char   *hqa_buf;
++#endif
+ };
+ 
+ static inline struct xhci_hcd_mtk *hcd_to_mtk(struct usb_hcd *hcd)

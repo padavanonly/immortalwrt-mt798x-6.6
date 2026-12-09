@@ -1,0 +1,688 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi7: harden IPv6 MAT checksum, curMcastAddr race, ext-hdr fragments, and MLDv2 parsing
+
+- Replace broken icmpv6_csum() (which returned 0 for non-4B-aligned ICMPv6 messages) with kernel
+  csum_ipv6_magic()/csum_partial(), fix payload_len + offset bounds and option length checks in
+  ICMPv6_Handle_Tx(), linearize nonlinear frames, preserve QinQ/VLAN layer offset, and set
+  ip_summed = CHECKSUM_NONE after rewriting ND options.
+- Pass per-packet stack buffer from MATEngineRxHandle() into MAT IPv4/IPv6 table lookup helpers
+  instead of mutating shared curMcastAddr without locks.
+- Reject non-atomic IPv6 Fragment headers (offset != 0 or M == 1) in IPv6ExtHdrHandle() and
+  cap/bound MAT and MLD extension header walks.
+- Fix sizeof(PRT_ICMPV6_HDR) pointer-size typo, fix remain_len subtraction bug in
+  IPv6MulticastFilterExcluded(), fix RFC 3376/3810 AuxDataLen * 4 in IGMPv3/MLDv2 snooping,
+  and enforce MLDv1/MLDv2 bounds against pDataEnd.
+
+---
+diff -Naurp a/mt_wifi/common/cmm_mat.c b/mt_wifi/common/cmm_mat.c
+--- a/mt_wifi/common/cmm_mat.c	2026-11-25 07:54:13.468948861 +0800
++++ b/mt_wifi/common/cmm_mat.c	2026-11-27 20:05:57.078143184 +0800
+@@ -243,6 +243,7 @@ PUCHAR MATEngineRxHandle(
+ 	UINT16		protoType;
+ 	INT			i = 0;
+ 	struct _MATProtoOps	*pHandle = NULL;
++	UCHAR		mcastMac[MAC_ADDR_LEN];
+ 
+ 	if (PD_GET_MAT_CFG_STATUS(pAd->physical_dev) != MAT_ENGINE_STAT_INITED)
+ 		return NULL;
+@@ -274,7 +275,7 @@ PUCHAR MATEngineRxHandle(
+ 			if (pHandle->rx != NULL)
+ 				pMacAddr = pHandle->rx(
+ 					(PVOID)PD_GET_MAT_CFG_PTR(pAd->physical_dev),
+-					RTPKT_TO_OSPKT(pPkt), pLayerHdr, NULL);
++					RTPKT_TO_OSPKT(pPkt), pLayerHdr, mcastMac);
+ 			/*			OS_SEM_UNLOCK(&MATDBLock); */
+ 			break;
+ 		}
+diff -Naurp a/mt_wifi/common/cmm_mat_iparp.c b/mt_wifi/common/cmm_mat_iparp.c
+--- a/mt_wifi/common/cmm_mat_iparp.c	2026-11-25 07:54:13.468948861 +0800
++++ b/mt_wifi/common/cmm_mat_iparp.c	2026-11-27 20:05:57.078294785 +0800
+@@ -210,7 +210,8 @@ static NDIS_STATUS IPMacTableUpdate(
+ 
+ static PUCHAR IPMacTableLookUp(
+ 	IN MAT_STRUCT	*pMatCfg,
+-	IN UINT			ipAddr)
++	IN UINT			ipAddr,
++	IN PUCHAR		pMcastMac)
+ {
+ 	IPMacMappingTable *pIPMacTable;
+ 	UINT				hashIdx, ip;
+@@ -230,9 +231,9 @@ static PUCHAR IPMacTableLookUp(
+ 	ip = ntohl(ipAddr);
+ 
+ 	if (IS_MULTICAST_IP(ip)) {
+-		pGroupMacAddr = (PUCHAR)(&pIPMacTable->curMcastAddr);
++		pGroupMacAddr = pMcastMac ? pMcastMac : (PUCHAR)pIPMacTable->curMcastAddr;
+ 		ConvertMulticastIP2MAC((PUCHAR) &ipAddr, (UCHAR **)(&pGroupMacAddr), ETH_P_IP);
+-		return pIPMacTable->curMcastAddr;
++		return pGroupMacAddr;
+ 	}
+ 
+ 	/* Use hash to find out the location of that entry and get the Mac address. */
+@@ -346,7 +347,7 @@ static PUCHAR MATProto_ARP_Rx(
+ 	isGoodIP = (*(UINT *)tgtIP != 0);
+ 
+ 	if (isUcastMac && isGoodIP)
+-		pRealMac = IPMacTableLookUp(pMatCfg, *(UINT *)tgtIP);
++		pRealMac = IPMacTableLookUp(pMatCfg, *(UINT *)tgtIP, pMacAddr);
+ 
+ 	/*
+ 		For need replaced mac, we need to replace the targetMAC as correct one to make
+@@ -457,7 +458,7 @@ static PUCHAR MATProto_IP_Rx(
+ 	UINT  	dstIP = 0;
+ 	/* Fetch the IP addres from the packet header. */
+ 	getDstIPFromIpPkt(pLayerHdr, &dstIP);
+-	pMacAddr = IPMacTableLookUp(pMatCfg, dstIP);
++	pMacAddr = IPMacTableLookUp(pMatCfg, dstIP, pDevMacAdr);
+ #ifdef MAC_REPEATER_SUPPORT
+ 
+ 	if (pAd == NULL) {
+diff -Naurp a/mt_wifi/common/cmm_mat_ipv6.c b/mt_wifi/common/cmm_mat_ipv6.c
+--- a/mt_wifi/common/cmm_mat_ipv6.c	2026-11-25 07:54:13.468948861 +0800
++++ b/mt_wifi/common/cmm_mat_ipv6.c	2026-11-27 20:05:57.078404135 +0800
+@@ -32,7 +32,7 @@
+ #include "ipv6.h"
+ 
+ /*#include <asm/checksum.h> */
+-/*#include <net/ip6_checksum.h> */
++#include <net/ip6_checksum.h>
+ 
+ const UCHAR IPV6_LOOPBACKADDR[] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+ 
+@@ -249,7 +249,8 @@ static NDIS_STATUS IPv6MacTableUpdate(
+ 
+ static PUCHAR IPv6MacTableLookUp(
+ 	IN	MAT_STRUCT		*pMatCfg,
+-	IN	PUCHAR			pIPv6Addr)
++	IN	PUCHAR			pIPv6Addr,
++	IN	PUCHAR			pMcastMac)
+ {
+ 	UINT				hashIdx;
+ 	IPv6MacMappingTable	*pIPv6MacTable;
+@@ -264,9 +265,9 @@ static PUCHAR IPv6MacTableLookUp(
+ 
+ 	/*if IPV6 multicast address, need converting multicast group address to ethernet address. */
+ 	if (IS_MULTICAST_IPV6_ADDR(*(RT_IPV6_ADDR *)pIPv6Addr)) {
+-		pGroupMacAddr = (PUCHAR)&pIPv6MacTable->curMcastAddr;
++		pGroupMacAddr = pMcastMac ? pMcastMac : (PUCHAR)pIPv6MacTable->curMcastAddr;
+ 		ConvertMulticastIP2MAC(pIPv6Addr, (UCHAR **)(&pGroupMacAddr), ETH_P_IPV6);
+-		return pIPv6MacTable->curMcastAddr;
++		return pGroupMacAddr;
+ 	}
+ 
+ 	/* Use hash to find out the location of that entry and get the Mac address. */
+@@ -294,48 +295,10 @@ INLINE unsigned short int icmpv6_csum(
+ 	UCHAR		  proto,
+ 	UCHAR		 *pICMPMsg)
+ {
+-	int	carry;
+-	UINT32	ulen;
+-	UINT32	uproto;
+-	int i;
+-	unsigned int csum = 0;
+-	unsigned short int chksum;
+-
+-	if (len % 4)
+-		return 0;
+-
+-	for (i = 0; i < 4; i++) {
+-		csum += saddr->ipv6_addr32[i];
+-		carry = (csum < saddr->ipv6_addr32[i]);
+-		csum += carry;
+-	}
+-
+-	for (i = 0; i < 4; i++) {
+-		csum += daddr->ipv6_addr32[i];
+-		carry = (csum < daddr->ipv6_addr32[i]);
+-		csum += carry;
+-	}
+-
+-	ulen = OS_HTONL((UINT32)len);
+-	csum += ulen;
+-	carry = (csum < ulen);
+-	csum += carry;
+-	uproto = OS_HTONL((UINT32)proto);
+-	csum += uproto;
+-	carry = (csum < uproto);
+-	csum += carry;
+-
+-	for (i = 0; i < len; i += 4) {
+-		csum += get_unaligned32(((UINT32 *)&pICMPMsg[i]));
+-		carry = (csum < get_unaligned32(((UINT32 *)&pICMPMsg[i])));
+-		csum += carry;
+-	}
+-
+-	while (csum >> 16)
+-		csum = (csum & 0xffff) + (csum >> 16);
+-
+-	chksum = ~csum;
+-	return chksum;
++	return (__force unsigned short int)csum_ipv6_magic(
++		(const struct in6_addr *)saddr,
++		(const struct in6_addr *)daddr,
++		len, proto, csum_partial(pICMPMsg, len, 0));
+ }
+ 
+ 
+@@ -350,7 +313,7 @@ static PUCHAR MATProto_IPv6_Rx(
+ 	PUCHAR pDstIPv6Addr;
+ 	/* Fetch the IPv6 addres from the packet header. */
+ 	pDstIPv6Addr = (UCHAR *)(&((RT_IPV6_HDR *)pLayerHdr)->dstAddr);
+-	pMacAddr = IPv6MacTableLookUp(pMatCfg, pDstIPv6Addr);
++	pMacAddr = IPv6MacTableLookUp(pMatCfg, pDstIPv6Addr, pDevMacAdr);
+ 	return pMacAddr;
+ }
+ 
+@@ -365,59 +328,62 @@ PNDIS_PACKET ICMPv6_Handle_Tx(
+ 	RT_ICMPV6_HDR			*pICMPv6Hdr;
+ 	RT_ICMPV6_OPTION_HDR	*pOptHdr;
+ 	USHORT payloadLen;
+-	UINT32 ICMPOffset = 0, ICMPMsgLen = 0;
++	UINT32 ICMPOffset = 0, ICMPMsgLen = 0, layerOff, maxLayerLen;
+ 	INT32 leftLen;
+ 	PNDIS_PACKET newSkb = NULL;
+ 	BOOLEAN needModify = FALSE;
+ 	PUCHAR pSrcMac;
+ 	INT32 pkt_len = (INT32)GET_OS_PKT_LEN(pSkb);
+-	INT32 addr_offset;
+ 	UCHAR *pkt_addr = GET_OS_PKT_DATAPTR(pSkb);
+ 
++	if (!pkt_addr || !pLayerHdr || pLayerHdr < pkt_addr || !pDevMacAdr)
++		return NULL;
++	layerOff = (UINT32)(pLayerHdr - pkt_addr);
++	maxLayerLen = (pkt_len > (INT32)layerOff) ? ((UINT32)pkt_len - layerOff) : 0;
++	if (maxLayerLen < IPV6_HDR_LEN)
++		return NULL;
++
+ 	pIPv6Hdr = (RT_IPV6_HDR *)pLayerHdr;
+ 	payloadLen = OS_NTOHS(pIPv6Hdr->payload_len);
+-	addr_offset = (pLayerHdr+offset+payloadLen) - pkt_addr;
+-
+-	if ((addr_offset > pkt_len)
+-		|| (addr_offset <= 0)) {
++	if ((UINT32)payloadLen + IPV6_HDR_LEN > maxLayerLen) {
+ 		MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_MAT, DBG_LVL_DEBUG,
+ 			"Invalid packet1, drop\n");
+-		return newSkb;
++		return NULL;
+ 	}
++	if (offset < IPV6_HDR_LEN ||
++	    offset + sizeof(RT_ICMPV6_HDR) > (UINT32)payloadLen + IPV6_HDR_LEN)
++		return NULL;
+ 
+ 	pICMPv6Hdr = (RT_ICMPV6_HDR *)(pLayerHdr + offset);
+ 	ICMPOffset = offset;
+-	if (ICMPOffset > IPV6_HDR_LEN)
+-		ICMPOffset = IPV6_HDR_LEN;
+-	ICMPMsgLen = payloadLen + IPV6_HDR_LEN - ICMPOffset;
+-	leftLen = ICMPMsgLen;
+-	if (leftLen < 0 || leftLen >= U16_MAX) {
+-		MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_MAT, DBG_LVL_ERROR,
+-			"Invalid left len:%d\n", leftLen);
+-		return newSkb;
+-	}
++	ICMPMsgLen = (UINT32)payloadLen + IPV6_HDR_LEN - ICMPOffset;
++	leftLen = (INT32)ICMPMsgLen;
+ 
+ 	switch (pICMPv6Hdr->type) {
+ 	case ICMPV6_MSG_TYPE_ROUTER_SOLICITATION:
++		if (ICMPMsgLen <= ROUTER_SOLICITATION_FIXED_LEN)
++			break;
+ 		offset += ROUTER_SOLICITATION_FIXED_LEN;
+ 		leftLen -= ROUTER_SOLICITATION_FIXED_LEN;
+ 		/* for unspecified source address, it should not include the option about link-layer address. */
+-		if (!(IS_UNSPECIFIED_IPV6_ADDR(pIPv6Hdr->srcAddr)) &&
+-			(ICMPMsgLen > ROUTER_SOLICITATION_FIXED_LEN)) {
+-			while (leftLen > (INT32)sizeof(RT_ICMPV6_OPTION_HDR)) {
++		if (!(IS_UNSPECIFIED_IPV6_ADDR(pIPv6Hdr->srcAddr))) {
++			while (leftLen >= (INT32)sizeof(RT_ICMPV6_OPTION_HDR)) {
++				UINT32 optBytes;
++
+ 				pOptHdr = (RT_ICMPV6_OPTION_HDR *)(pLayerHdr + offset);
++				optBytes = (UINT32)pOptHdr->len * 8;
+ 
+-				if (pOptHdr->len == 0)
++				if (pOptHdr->len == 0 || optBytes > (UINT32)leftLen)
+ 					break;  /* discard it, because it's invalid. */
+ 
+-				if (pOptHdr->type == TYPE_SRC_LL_ADDR) {
++				if (pOptHdr->type == TYPE_SRC_LL_ADDR && optBytes >= 2 + MAC_ADDR_LEN) {
+ 					/*replace the src link-layer address as ours. */
+ 					needModify = TRUE;
+ 					offset += 2;	/* 2 = "type, len" fields. Here indicate to the place of src mac. */
+ 					break;
+ 				} else {
+-					offset += (pOptHdr->len * 8);  /* in unit of 8 octets. */
+-					leftLen -= (pOptHdr->len * 8);
++					offset += optBytes;  /* in unit of 8 octets. */
++					leftLen -= (INT32)optBytes;
+ 				}
+ 			}
+ 		}
+@@ -425,25 +391,29 @@ PNDIS_PACKET ICMPv6_Handle_Tx(
+ 		break;
+ 
+ 	case ICMPV6_MSG_TYPE_ROUTER_ADVERTISEMENT:
++		if (ICMPMsgLen <= ROUTER_ADVERTISEMENT_FIXED_LEN)
++			break;
+ 		offset += ROUTER_ADVERTISEMENT_FIXED_LEN;
+ 		leftLen -= ROUTER_ADVERTISEMENT_FIXED_LEN;
+ 		/* for unspecified source address, it should not include the option about link-layer address. */
+-		if (!(IS_UNSPECIFIED_IPV6_ADDR(pIPv6Hdr->srcAddr)) &&
+-			(ICMPMsgLen > ROUTER_ADVERTISEMENT_FIXED_LEN)) {
+-			while (leftLen > (INT32)sizeof(RT_ICMPV6_OPTION_HDR)) {
++		if (!(IS_UNSPECIFIED_IPV6_ADDR(pIPv6Hdr->srcAddr))) {
++			while (leftLen >= (INT32)sizeof(RT_ICMPV6_OPTION_HDR)) {
++				UINT32 optBytes;
++
+ 				pOptHdr = (RT_ICMPV6_OPTION_HDR *)(pLayerHdr + offset);
++				optBytes = (UINT32)pOptHdr->len * 8;
+ 
+-				if (pOptHdr->len == 0)
++				if (pOptHdr->len == 0 || optBytes > (UINT32)leftLen)
+ 					break;  /* discard it, because it's invalid. */
+ 
+-				if (pOptHdr->type == TYPE_SRC_LL_ADDR) {
++				if (pOptHdr->type == TYPE_SRC_LL_ADDR && optBytes >= 2 + MAC_ADDR_LEN) {
+ 					/*replace the src link-layer address as ours. */
+ 					needModify = TRUE;
+ 					offset += 2;	/* 2 = "type, len" fields. Here indicate to the place of src mac. */
+ 					break;
+ 				} else {
+-					offset += (pOptHdr->len * 8);  /* in unit of 8 octets. */
+-					leftLen -= (pOptHdr->len * 8);
++					offset += optBytes;  /* in unit of 8 octets. */
++					leftLen -= (INT32)optBytes;
+ 				}
+ 			}
+ 		}
+@@ -451,25 +421,29 @@ PNDIS_PACKET ICMPv6_Handle_Tx(
+ 		break;
+ 
+ 	case ICMPV6_MSG_TYPE_NEIGHBOR_SOLICITATION:
++		if (ICMPMsgLen <= NEIGHBOR_SOLICITATION_FIXED_LEN)
++			break;
+ 		offset += NEIGHBOR_SOLICITATION_FIXED_LEN;
+ 		leftLen -= NEIGHBOR_SOLICITATION_FIXED_LEN;
+ 		/* for unspecified source address, it should not include the option about link-layer address. */
+-		if (!(IS_UNSPECIFIED_IPV6_ADDR(pIPv6Hdr->srcAddr)) &&
+-			(ICMPMsgLen > NEIGHBOR_SOLICITATION_FIXED_LEN)) {
+-			while (leftLen > (INT32)sizeof(RT_ICMPV6_OPTION_HDR)) {
++		if (!(IS_UNSPECIFIED_IPV6_ADDR(pIPv6Hdr->srcAddr))) {
++			while (leftLen >= (INT32)sizeof(RT_ICMPV6_OPTION_HDR)) {
++				UINT32 optBytes;
++
+ 				pOptHdr = (RT_ICMPV6_OPTION_HDR *)(pLayerHdr + offset);
++				optBytes = (UINT32)pOptHdr->len * 8;
+ 
+-				if (pOptHdr->len == 0)
++				if (pOptHdr->len == 0 || optBytes > (UINT32)leftLen)
+ 					break;  /* discard it, because it's invalid. */
+ 
+-				if (pOptHdr->type == TYPE_SRC_LL_ADDR) {
++				if (pOptHdr->type == TYPE_SRC_LL_ADDR && optBytes >= 2 + MAC_ADDR_LEN) {
+ 					/*replace the src link-layer address as ours. */
+ 					needModify = TRUE;
+ 					offset += 2;	/* 2 = "type, len" fields. Here indicate to the place of src mac. */
+ 					break;
+ 				} else {
+-					offset += (pOptHdr->len * 8);  /* in unit of 8 octets. */
+-					leftLen -= (pOptHdr->len * 8);
++					offset += optBytes;  /* in unit of 8 octets. */
++					leftLen -= (INT32)optBytes;
+ 				}
+ 			}
+ 		}
+@@ -477,25 +451,29 @@ PNDIS_PACKET ICMPv6_Handle_Tx(
+ 		break;
+ 
+ 	case ICMPV6_MSG_TYPE_NEIGHBOR_ADVERTISEMENT:
++		if (ICMPMsgLen <= NEIGHBOR_ADVERTISEMENT_FIXED_LEN)
++			break;
+ 		offset += NEIGHBOR_ADVERTISEMENT_FIXED_LEN;
+ 		leftLen -= NEIGHBOR_ADVERTISEMENT_FIXED_LEN;
+ 		/* for unspecified source address, it should not include the option about link-layer address. */
+-		if (!(IS_UNSPECIFIED_IPV6_ADDR(pIPv6Hdr->srcAddr)) &&
+-			(ICMPMsgLen > NEIGHBOR_ADVERTISEMENT_FIXED_LEN)) {
+-			while (leftLen > (INT32)sizeof(RT_ICMPV6_OPTION_HDR)) {
++		if (!(IS_UNSPECIFIED_IPV6_ADDR(pIPv6Hdr->srcAddr))) {
++			while (leftLen >= (INT32)sizeof(RT_ICMPV6_OPTION_HDR)) {
++				UINT32 optBytes;
++
+ 				pOptHdr = (RT_ICMPV6_OPTION_HDR *)(pLayerHdr + offset);
++				optBytes = (UINT32)pOptHdr->len * 8;
+ 
+-				if (pOptHdr->len == 0)
++				if (pOptHdr->len == 0 || optBytes > (UINT32)leftLen)
+ 					break;  /* discard it, because it's invalid. */
+ 
+-				if (pOptHdr->type == TYPE_TGT_LL_ADDR) {
++				if (pOptHdr->type == TYPE_TGT_LL_ADDR && optBytes >= 2 + MAC_ADDR_LEN) {
+ 					/*replace the src link-layer address as ours. */
+ 					needModify = TRUE;
+ 					offset += 2;	/* 2 = "type, len" fields. */
+ 					break;
+ 				} else {
+-					offset += (pOptHdr->len * 8);  /* in unit of 8 octets. */
+-					leftLen -= (pOptHdr->len * 8);
++					offset += optBytes;  /* in unit of 8 octets. */
++					leftLen -= (INT32)optBytes;
+ 				}
+ 			}
+ 		}
+@@ -503,26 +481,30 @@ PNDIS_PACKET ICMPv6_Handle_Tx(
+ 		break;
+ 
+ 	case ICMPV6_MSG_TYPE_REDIRECT:
++		if (ICMPMsgLen <= REDIRECT_FIXED_LEN)
++			break;
+ 		offset += REDIRECT_FIXED_LEN;
+ 		leftLen -= REDIRECT_FIXED_LEN;
+ 		/* for unspecified source address, it should not include the options about link-layer address. */
+-		if (!(IS_UNSPECIFIED_IPV6_ADDR(pIPv6Hdr->srcAddr))  &&
+-			(ICMPMsgLen > REDIRECT_FIXED_LEN)) {
+-			while (leftLen > (INT32)sizeof(RT_ICMPV6_OPTION_HDR)) {
++		if (!(IS_UNSPECIFIED_IPV6_ADDR(pIPv6Hdr->srcAddr))) {
++			while (leftLen >= (INT32)sizeof(RT_ICMPV6_OPTION_HDR)) {
++				UINT32 optBytes;
++
+ 				pOptHdr = (RT_ICMPV6_OPTION_HDR *)(pLayerHdr + offset);
++				optBytes = (UINT32)pOptHdr->len * 8;
+ 
+-				if (pOptHdr->len == 0)
++				if (pOptHdr->len == 0 || optBytes > (UINT32)leftLen)
+ 					break;  /* discard it, because it's invalid. */
+ 
+-				if (pOptHdr->type == TYPE_TGT_LL_ADDR) {
++				if (pOptHdr->type == TYPE_TGT_LL_ADDR && optBytes >= 2 + MAC_ADDR_LEN) {
+ 					/* TODO: Need to check if the TGT_LL_ADDR is the inner MAC. */
+ 					/*replace the src link-layer address as ours. */
+ 					needModify = TRUE;
+ 					offset += 2;	/* 2 = "type, len" fields. */
+ 					break;
+ 				} else {
+-					offset += (pOptHdr->len * 8);  /* in unit of 8 octets. */
+-					leftLen -= (pOptHdr->len * 8);
++					offset += optBytes;  /* in unit of 8 octets. */
++					leftLen -= (INT32)optBytes;
+ 				}
+ 			}
+ 		}
+@@ -536,15 +518,23 @@ PNDIS_PACKET ICMPv6_Handle_Tx(
+ 
+ 	/* We need to handle about the solicitation/Advertisement packets. */
+ 	if (needModify) {
+-		if (OS_PKT_CLONED(pSkb)) {
++		if (offset + MAC_ADDR_LEN > (UINT32)payloadLen + IPV6_HDR_LEN)
++			return NULL;
++
++		if (OS_PKT_CLONED(pSkb) || skb_is_nonlinear(RTPKT_TO_OSPKT(pSkb))) {
+ 			OS_PKT_COPY(RTPKT_TO_OSPKT(pSkb), newSkb);
+ 
+-			if (newSkb) {
+-				if (IS_VLAN_PACKET(GET_OS_PKT_DATAPTR(newSkb)))
+-					pIPv6Hdr = (RT_IPV6_HDR *)(GET_OS_PKT_DATAPTR(newSkb) + MAT_VLAN_ETH_HDR_LEN);
+-				else
+-					pIPv6Hdr = (RT_IPV6_HDR *)(GET_OS_PKT_DATAPTR(newSkb) + MAT_ETHER_HDR_LEN);
++			if (!newSkb)
++				return NULL;
++			if (skb_linearize(RTPKT_TO_OSPKT(newSkb)) != 0) {
++				kfree_skb(RTPKT_TO_OSPKT(newSkb));
++				return NULL;
+ 			}
++			pIPv6Hdr = (RT_IPV6_HDR *)(GET_OS_PKT_DATAPTR(newSkb) + layerOff);
++		} else {
++			if (skb_ensure_writable(RTPKT_TO_OSPKT(pSkb), RTPKT_TO_OSPKT(pSkb)->len) != 0)
++				return NULL;
++			pIPv6Hdr = (RT_IPV6_HDR *)(GET_OS_PKT_DATAPTR(pSkb) + layerOff);
+ 		}
+ 
+ 		pICMPv6Hdr = (RT_ICMPV6_HDR *)((PUCHAR)pIPv6Hdr + ICMPOffset);
+@@ -554,6 +544,7 @@ PNDIS_PACKET ICMPv6_Handle_Tx(
+ 		pICMPv6Hdr->chksum = 0;
+ 		pICMPv6Hdr->chksum = icmpv6_csum(&pIPv6Hdr->srcAddr, &pIPv6Hdr->dstAddr, ICMPMsgLen,
+ 										 IPV6_NEXT_HEADER_ICMPV6, (PUCHAR)pICMPv6Hdr);
++		RTPKT_TO_OSPKT(newSkb ? newSkb : pSkb)->ip_summed = CHECKSUM_NONE;
+ 	}
+ 
+ 	return newSkb;
+@@ -569,16 +560,28 @@ static PUCHAR MATProto_IPv6_Tx(
+ 	PUCHAR pSrcMac, pSrcIP;
+ 	BOOLEAN needUpdate;
+ 	UCHAR nextProtocol;
+-	UINT32 offset;
++	UINT32 offset, layerOff, maxLayerLen, extCnt = 0;
+ 	HEADER_802_3 *pEthHdr;
+ 	RT_IPV6_HDR *pIPv6Hdr;
+ 	PNDIS_PACKET newSkb = NULL;
+ 	UCHAR *pkt_addr = GET_OS_PKT_DATAPTR(pSkb);
+ 	UINT32 pkt_len = GET_OS_PKT_LEN(pSkb);
+-	INT32 addr_offset;
++
++	if (!pkt_addr || !pLayerHdr || pLayerHdr < pkt_addr)
++		return NULL;
++	layerOff = (UINT32)(pLayerHdr - pkt_addr);
++	if (skb_is_nonlinear(RTPKT_TO_OSPKT(pSkb))) {
++		if (skb_linearize(RTPKT_TO_OSPKT(pSkb)) != 0)
++			return NULL;
++		pkt_addr = GET_OS_PKT_DATAPTR(pSkb);
++		pLayerHdr = pkt_addr + layerOff;
++		pkt_len = GET_OS_PKT_LEN(pSkb);
++	}
++	if (pkt_len < layerOff + IPV6_HDR_LEN)
++		return NULL;
+ 
+ 	pIPv6Hdr = (RT_IPV6_HDR *)pLayerHdr;
+-	pEthHdr = (HEADER_802_3 *)(GET_OS_PKT_DATAPTR(pSkb));
++	pEthHdr = (HEADER_802_3 *)pkt_addr;
+ 	pSrcMac = (UCHAR *)&pEthHdr->SAAddr2;
+ 	pSrcIP = (UCHAR *)&pIPv6Hdr->srcAddr;
+ 	needUpdate = needUpdateIPv6MacTB(pSrcMac, (RT_IPV6_ADDR *)(&pIPv6Hdr->srcAddr));
+@@ -589,22 +592,23 @@ static PUCHAR MATProto_IPv6_Tx(
+ 	/* We need to traverse the whole IPv6 Header and extend headers to check about the ICMPv6 pacekt. */
+ 	nextProtocol = pIPv6Hdr->nextHdr;
+ 	offset = IPV6_HDR_LEN;
+-	addr_offset = (pLayerHdr+offset) - pkt_addr;
+-	if ((addr_offset >= pkt_len)
+-		|| (addr_offset <= 0))
+-		return NULL;
++	maxLayerLen = (UINT32)OS_NTOHS(pIPv6Hdr->payload_len) + IPV6_HDR_LEN;
++	if (maxLayerLen > pkt_len - layerOff)
++		maxLayerLen = pkt_len - layerOff;
+ 	/*MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_MAT, DBG_LVL_DEBUG, "NextProtocol=0x%x! payloadLen=%d! offset=%d!\n", nextProtocol, payloadLen, offset); */
+ 	while (nextProtocol != IPV6_NEXT_HEADER_ICMPV6 &&
+ 		   nextProtocol != IPV6_NEXT_HEADER_UDP &&
+ 		   nextProtocol != IPV6_NEXT_HEADER_TCP &&
+ 		   nextProtocol != IPV6_NEXT_HEADER_NONE) {
++		UINT32 prevOffset = offset;
++
++		if (extCnt++ >= 8 || offset + 8 > maxLayerLen)
++			return NULL;
+ 		if (IPv6ExtHdrHandle((RT_IPV6_EXT_HDR *)(pLayerHdr + offset), &nextProtocol, &offset) == FALSE) {
+ 			MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_MAT, DBG_LVL_INFO, "IPv6ExtHdrHandle failed!\n");
+ 			break;
+ 		}
+-		addr_offset = (pLayerHdr+offset) - pkt_addr;
+-		if ((addr_offset >= pkt_len)
+-			|| (addr_offset <= 0))
++		if (offset <= prevOffset || offset > maxLayerLen)
+ 			return NULL;
+ 	}
+ 
+diff -Naurp a/mt_wifi/feature/igmp/igmp_snoop.c b/mt_wifi/feature/igmp/igmp_snoop.c
+--- a/mt_wifi/feature/igmp/igmp_snoop.c	2026-11-25 07:54:13.496874006 +0800
++++ b/mt_wifi/feature/igmp/igmp_snoop.c	2026-11-27 20:05:57.079258770 +0800
+@@ -1899,11 +1899,16 @@ VOID IGMPSnooping(
+ 			}
+ 
+ 			for (i = 0; i < numOfGroup; i++) {
++				UINT32 recLen;
++
+ 				if ((pGroup + 7) >= pDataEnd)
+ 					return;
+ 				GroupType = (UCHAR)(*pGroup);
+ 				AuxDataLen = (UCHAR)(*(pGroup + 1));
+ 				numOfSources = ntohs(*((UINT16 *)(pGroup + 2)));
++				recLen = 8U + ((UINT32)numOfSources * 4U) + ((UINT32)AuxDataLen * 4U);
++				if (recLen > (UINT32)(pDataEnd - pGroup))
++					return;
+ 				pGroupIpAddr = (PUCHAR)(pGroup + 4);
+ 				MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_IGMP, DBG_LVL_INFO,
+ 						"IGMPv3 Type=%d, ADL=%d, numOfSource=%d\n", GroupType, AuxDataLen, numOfSources);
+@@ -1961,7 +1966,7 @@ VOID IGMPSnooping(
+ 					}
+ 				} while (FALSE);
+ 
+-				pGroup += (8 + (numOfSources * 4) + AuxDataLen);
++				pGroup += recLen;
+ 			}
+ 
+ 			break;
+@@ -3947,23 +3952,29 @@ BOOLEAN isMldPkt(
+ 
+ 	/* skip protocol (2 Bytes). */
+ 	pIpHeader += 2;
++	if ((pIpHeader + IPV6_HDR_LEN) > pDataEnd)
++		return FALSE;
+ 
+ 	do {
+ 		PRT_IPV6_HDR pIpv6Hdr = (PRT_IPV6_HDR)(pIpHeader);
+ 		UINT8 nextProtocol = pIpv6Hdr->nextHdr;
+ 		UINT32 offset = IPV6_HDR_LEN;
++		UINT32 extCnt = 0;
+ 
+ 		while (nextProtocol != IPV6_NEXT_HEADER_ICMPV6) {
+-			if ((pIpHeader + offset + 1) >= pDataEnd)
++			UINT32 prevOffset = offset;
++
++			if (extCnt++ >= 8 || (pIpHeader + offset + 8) > pDataEnd)
+ 				return FALSE;
+-			if (IPv6ExtHdrHandle((RT_IPV6_EXT_HDR *)(pIpHeader + offset), &nextProtocol, &offset) == FALSE)
++			if (IPv6ExtHdrHandle((RT_IPV6_EXT_HDR *)(pIpHeader + offset), &nextProtocol, &offset) == FALSE ||
++			    offset <= prevOffset || (pIpHeader + offset) > pDataEnd)
+ 				break;
+ 		}
+ 
+ 		if (nextProtocol == IPV6_NEXT_HEADER_ICMPV6) {
+ 			PRT_ICMPV6_HDR pICMPv6Hdr = (PRT_ICMPV6_HDR)(pIpHeader + offset);
+ 
+-			if ((pIpHeader + offset + sizeof(PRT_ICMPV6_HDR) - 1) >= pDataEnd)
++			if ((pIpHeader + offset + sizeof(RT_ICMPV6_HDR)) > pDataEnd)
+ 				return FALSE;
+ 			if (IsSupportedMldMsg(pICMPv6Hdr->type) == TRUE) {
+ 				if (pProtoType != NULL)
+@@ -4003,19 +4014,29 @@ BOOLEAN IPv6MulticastFilterExcluded(
+ 
+ 	if (pkt_len < LENGTH_802_3_IPV6) /* LENGTH_802_3 + IPV6_HDR_LEN */
+ 		return FALSE;
++	if (pIpHeader < pkt_data || (pIpHeader + IPV6_HDR_LEN) > (pkt_data + pkt_len))
++		return FALSE;
+ 	do {
+ 		PRT_IPV6_HDR pIpv6Hdr = (PRT_IPV6_HDR)(pIpHeader);
+-		INT32 offset = IPV6_HDR_LEN;
++		UINT32 offset = IPV6_HDR_LEN;
++		UCHAR *pkt_end = pkt_data + pkt_len;
++		UINT32 extCnt = 0;
+ 		nextProtocol = pIpv6Hdr->nextHdr;
+ 
+ 		if (!pIpv6Hdr->payload_len)
+ 			return FALSE;
+ 
+-		remain_len = pkt_len - LENGTH_802_3_IPV6;
+-		while ((remain_len >= 2) && (nextProtocol == IPV6_NEXT_HEADER_HOP_BY_HOP)) {
+-			if (IPv6ExtHdrHandle((RT_IPV6_EXT_HDR *)(pIpHeader + offset), &nextProtocol, &offset) == FALSE)
++		(void)remain_len;
++		while (nextProtocol == IPV6_NEXT_HEADER_HOP_BY_HOP) {
++			UINT32 prevOffset = offset;
++
++			if (extCnt++ >= 8 || (pIpHeader + offset + 8) > pkt_end) {
++				nextProtocol = 0xFF;
++				break;
++			}
++			if (IPv6ExtHdrHandle((RT_IPV6_EXT_HDR *)(pIpHeader + offset), &nextProtocol, &offset) == FALSE ||
++			    offset <= prevOffset || (pIpHeader + offset) > pkt_end)
+ 				break;
+-			remain_len -= (offset+LENGTH_802_3);
+ 		}
+ 	} while (FALSE);
+ 
+@@ -4170,6 +4191,8 @@ VOID MLDSnooping(
+ #endif /* IGMP_TVM_SUPPORT */
+ 		switch (MldType) {
+ 		case MLD_V1_LISTENER_REPORT:
++			if ((pMldHeader + 8 + IPV6_ADDR_LEN) > pDataEnd)
++				break;
+ 			/* skip Type(1 Byte), code(1 Byte), checksum(2 Bytes), Maximum Rsp Delay(2 Bytes), Reserve(2 Bytes). */
+ 			pGroupIpAddr = (PUCHAR)(pMldHeader + 8);
+ 			MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_IGMP, DBG_LVL_INFO,
+@@ -4190,6 +4213,8 @@ VOID MLDSnooping(
+ 			break;
+ 
+ 		case MLD_V1_LISTENER_DONE:
++			if ((pMldHeader + 8 + IPV6_ADDR_LEN) > pDataEnd)
++				break;
+ 			/* skip Type(1 Byte), code(1 Byte), checksum(2 Bytes), Maximum Rsp Delay(2 Bytes), Reserve(2 Bytes). */
+ 			pGroupIpAddr = (PUCHAR)(pMldHeader + 8);
+ 			MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_IGMP, DBG_LVL_INFO,
+@@ -4200,7 +4225,9 @@ VOID MLDSnooping(
+ 			AsicMcastEntryDelete(pAd, pGroupIpAddr, wdev->bss_info_argument.ucBssIndex, pSrcMacAddr, wdev->if_dev, Wcid);
+ 			break;
+ 
+-		case MLD_V2_LISTERNER_REPORT: /* IGMP version 3 membership report. */
++		case MLD_V2_LISTERNER_REPORT: /* MLDv2 listener report. */
++			if ((pMldHeader + 8) > pDataEnd)
++				break;
+ 			numOfGroup = ntohs(*((UINT16 *)(pMldHeader + 6)));
+ 			pGroup = (PUCHAR)(pMldHeader + 8);
+ 
+@@ -4212,9 +4239,16 @@ VOID MLDSnooping(
+ 			}
+ 
+ 			for (i = 0; i < numOfGroup; i++) {
++				UINT32 recLen;
++
++				if ((pGroup + 4 + IPV6_ADDR_LEN) > pDataEnd)
++					break;
+ 				GroupType = (UCHAR)(*pGroup);
+ 				AuxDataLen = (UCHAR)(*(pGroup + 1));
+ 				numOfSources = ntohs(*((UINT16 *)(pGroup + 2)));
++				recLen = 4U + IPV6_ADDR_LEN + ((UINT32)numOfSources * 16U) + ((UINT32)AuxDataLen * 4U);
++				if (recLen > (UINT32)(pDataEnd - pGroup))
++					break;
+ 				pGroupIpAddr = (PUCHAR)(pGroup + 4);
+ 				MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_IGMP, DBG_LVL_INFO, "MLDv2 Type=%d, ADL=%d, numOfSource=%d\n",
+ 						 GroupType, AuxDataLen, numOfSources);
+@@ -4273,8 +4307,8 @@ VOID MLDSnooping(
+ 					}
+ 				} while (FALSE);
+ 
+-				/* skip 4 Bytes (Record Type, Aux Data Len, Number of Sources) + a IPv6 address. */
+-				pGroup += (4 + IPV6_ADDR_LEN + (numOfSources * 16) + AuxDataLen);
++				/* skip 4 Bytes (Record Type, Aux Data Len, Number of Sources) + IPv6 group + sources + AuxDataLen*4. */
++				pGroup += recLen;
+ 			}
+ 
+ 			break;
+diff -Naurp a/mt_wifi/include/ipv6.h b/mt_wifi/include/ipv6.h
+--- a/mt_wifi/include/ipv6.h	2026-11-25 07:54:13.996957902 +0800
++++ b/mt_wifi/include/ipv6.h	2026-11-27 20:05:57.078058353 +0800
+@@ -161,10 +161,19 @@ static inline BOOLEAN IPv6ExtHdrHandle(
+ 		break;
+ 
+ 	case IPV6_NEXT_HEADER_FRAGMENT:
++	{
++		UINT16 fragOffM = OS_NTOHS(get_unaligned((PUINT16)((PUCHAR)pExtHdr + 2)));
++
++		if ((fragOffM & 0xFFF9) != 0) {
++			nextProto = 0xFF;
++			status = FALSE;
++			break;
++		}
+ 		/* IPv6ExtFragmentHandle(); */
+ 		nextProto = pExtHdr->nextProto;
+ 		extLen = 8; /* The Fragment header length is fixed to 8 bytes. */
+ 		break;
++	}
+ 
+ 	case IPV6_NEXT_HEADER_AUTHENTICATION:
+ 		/*   IPV6_NEXT_HEADER_ENCAPSULATION: */

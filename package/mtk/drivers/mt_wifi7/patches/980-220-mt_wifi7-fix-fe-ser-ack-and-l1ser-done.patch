@@ -1,0 +1,608 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi7: emit MTK_WIFI_L1SER_DONE and handle down primary adapter in FE SER
+
+1. Define MTK_WIFI_L1SER_DONE (0x200a) and FE_WIFI_L1SER_DONE (BIT(15)) and emit
+   MTK_WIFI_L1SER_DONE once L1 SER completes (or on terminal/error paths) so the
+   FE reset thread does not block for the full completion timeout.
+2. Check all physical_device adapters instead of dropping FE reset events when
+   the primary band-0 interface (ra0) is down, preserve per-band UP masks in
+   started_mask, and synchronize notifier handoff when band-0 unregisters.
+3. Synchronize mtk_fe_event() / ser_ack_event() against rtnl_lock and handle
+   all-interfaces-down synchronous acknowledgements safely.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff -uNr a/mt_wifi/chip/mt7990/mt7990_ser.c b/mt_wifi/chip/mt7990/mt7990_ser.c
+--- a/mt_wifi/chip/mt7990/mt7990_ser.c	2026-12-05 13:15:57.027567649 +0800
++++ b/mt_wifi/chip/mt7990/mt7990_ser.c	2026-12-05 13:15:57.029805591 +0800
+@@ -39,6 +39,9 @@
+ 	struct wifi_dev *wdev = NULL;
+ 	int i, pAd_num;
+ 	INT8 ret = 0;
++#ifdef MTK_FE_RESET_RECOVER
++	BOOLEAN ack_fe_l1ser = FALSE;
++#endif
+ 
+ 	if (!ser_cb || ser_is_terminal_failed(ser_cb)) {
+ 		MTWF_DBG(NULL, DBG_CAT_HW, CATHW_SER, DBG_LVL_ERROR,
+@@ -81,6 +84,14 @@
+ 	switch (state) {
+ 	case SER_LV_1_0_STATE_STOP_IDLE:
+ 	case SER_LV_1_0_STATE_EVENT_REENTRY:
++#ifdef MTK_FE_RESET_RECOVER
++		if (state == SER_LV_1_0_STATE_STOP_IDLE &&
++		    (event & SER_LV_1_0_EVT_STOP_PDMA_PRE) == SER_LV_1_0_EVT_STOP_PDMA_PRE) {
++			ser_cb->fe_l1ser_ack_pending = FALSE;
++			ser_ack_event(ser_cb, FE_WIFI_L1SER_DONE);
++			break;
++		}
++#endif
+ 		/* Start L1 SER and notify Hwifi change state */
+ 		asic_ser_handler(main_pAd, SER_ACTION_L1_START_END, 1);
+ 
+@@ -97,6 +108,14 @@
+ 			RTMPSetTimer(&ser_cb->ser_timer, SER_LV_1_0_TIMEOUT);
+ 			ser_tans_ser_state(ser_cb, SER_LV_1_0_STATE_STOP_IDLE_DONE);
+ 
++			if (!ser_cb->started_mask) {
++				for (i = 0; i < pAd_num; i++) {
++					pAd = pAd_list[i];
++					if (pAd && i < 32 &&
++					    RTMP_TEST_FLAG(pAd, fRTMP_ADAPTER_START_UP))
++						ser_cb->started_mask |= BIT(i);
++				}
++			}
+ 			for (i = 0; i < pAd_num; i++) {
+ 				pAd = pAd_list[i];
+ 				if (pAd) {
+@@ -147,12 +166,8 @@
+ 	case SER_LV_1_0_STATE_STOP_IDLE_DONE:
+ #ifdef MTK_FE_RESET_RECOVER
+ 		if (atomic_read(&pErrRecoveryCtrl->notify_fe)) {
+-			struct _RTMP_ADAPTER *pAd2;
+-
+ 			atomic_set(&pErrRecoveryCtrl->notify_fe, 0);
+ 			ser_ack_event(ser_cb, FE_WIFI_RESET_DONE);
+-			pAd2 = ser_get_fe_pAd_by_mainpAd(main_pAd);
+-			RTMP_SET_FLAG(pAd2, fRTMP_ADAPTER_START_UP);
+ 			ser_tans_ser_state(ser_cb, SER_LV_1_0_STATE_STOP_PDMA0_PRE);
+ 		} else
+ #endif
+@@ -164,6 +179,7 @@
+ 		case  SER_LV_1_0_STATE_STOP_PDMA0_PRE:
+ 
+ 		if ((event & SER_LV_1_0_EVT_STOP_PDMA_PRE) == SER_LV_1_0_EVT_STOP_PDMA_PRE) {
++			ser_cb->fe_l1ser_ack_pending = TRUE;
+ 			ser_tans_ser_state(ser_cb, SER_LV_1_0_STATE_STOP_PDMA0);
+ 			ser_cb->ser_event = SER_LV_1_0_EVT_RESET_DONE;
+ 			mt7990_ser_1_0_v1(ser_cb);
+@@ -207,7 +223,7 @@
+ 			}
+ 			for (i = 0; i < pAd_num; i++) {
+ 				pAd = pAd_list[i];
+-				if (pAd) {
++				if (pAd && i < 32 && (ser_cb->started_mask & BIT(i))) {
+ 					/* restore flags */
+ 					RTMP_SET_FLAG(pAd, fRTMP_ADAPTER_START_UP | fRTMP_ADAPTER_MCU_SEND_IN_BAND_CMD);
+ 				}
+@@ -230,9 +246,14 @@
+ 		{
+ 			BOOLEAN Cancelled = TRUE;
+ 
++			ser_cb->started_mask = 0;
+ 			ser_latch_terminal_failure(ser_cb, ser_get_ser_state(ser_cb), ret);
+ #ifdef MTK_FE_RESET_RECOVER
+ 			ser_cb->need_reset = TRUE;
++			if (ser_cb->fe_l1ser_ack_pending) {
++				ser_cb->fe_l1ser_ack_pending = FALSE;
++				ser_ack_event(ser_cb, FE_WIFI_L1SER_DONE);
++			}
+ #endif
+ 			RTMPReleaseTimer(&ser_cb->ser_timer, &Cancelled);
+ 		}
+@@ -306,6 +327,13 @@
+ 			MTWF_DBG(NULL, DBG_CAT_HW, CATHW_SER, DBG_LVL_INFO,
+ 					 "RELEASE SER TIMEOUT TIMER\n");
+ 			RTMPReleaseTimer(&ser_cb->ser_timer, &Cancelled);
++			ser_cb->started_mask = 0;
++#ifdef MTK_FE_RESET_RECOVER
++			if (ser_cb->fe_l1ser_ack_pending) {
++				ser_cb->fe_l1ser_ack_pending = FALSE;
++				ack_fe_l1ser = TRUE;
++			}
++#endif
+ 		} else {
+ 			MTWF_DBG(NULL, DBG_CAT_HW, CATHW_SER, DBG_LVL_INFO,
+ 				"!!! SER CurStat=%u Event=0x%x !!!\n",
+@@ -315,6 +343,8 @@
+ 		/* End L1 SER and notify Hwifi change state */
+ 		asic_ser_handler(main_pAd, SER_ACTION_L1_START_END, 0);
+ #ifdef MTK_FE_RESET_RECOVER
++		if (ack_fe_l1ser)
++			ser_ack_event(ser_cb, FE_WIFI_L1SER_DONE);
+ 		if (ser_cb->need_reset) {
+ 			ser_cb->need_reset = FALSE;
+ 			if (atomic_read(&pErrRecoveryCtrl->notify_fe)) {
+@@ -543,7 +573,7 @@
+ 	struct _RTMP_ADAPTER *pAd_list[MAX_NUM_OF_INF] = {NULL};
+ 	struct _RTMP_ADAPTER *pAd;
+ 	UINT32 event = ser_cb->ser_event;
+-	int pAd_num;
++	int i, pAd_num;
+ 
+ 	pAd_num = ser_get_all_pAd_by_chipid_hwid(pAd_list, chip_id, hw_id);
+ 	pAd = pAd_list[0];
+@@ -553,6 +583,14 @@
+ 		return;
+ 	}
+ 
++	for (i = 0; i < pAd_num; i++) {
++		if (pAd_list[i] &&
++		    RTMP_TEST_FLAG(pAd_list[i], fRTMP_ADAPTER_START_UP)) {
++			pAd = pAd_list[i];
++			break;
++		}
++	}
++
+ 	if (event == SER_FE_STOP)
+ 		UniCmdSER(pAd, UNI_SER_ACTION_SET_TRIGGER, SER_SET_ETH_HANDLER_RECOVER, DBDC_BAND0);
+ }
+diff -uNr a/mt_wifi/chip/mt7992/mt7992_ser.c b/mt_wifi/chip/mt7992/mt7992_ser.c
+--- a/mt_wifi/chip/mt7992/mt7992_ser.c	2026-12-05 13:15:57.024801153 +0800
++++ b/mt_wifi/chip/mt7992/mt7992_ser.c	2026-12-05 13:15:57.026765434 +0800
+@@ -39,6 +39,9 @@
+ 	struct wifi_dev *wdev = NULL;
+ 	int i, pAd_num;
+ 	INT8 ret = 0;
++#ifdef MTK_FE_RESET_RECOVER
++	BOOLEAN ack_fe_l1ser = FALSE;
++#endif
+ 
+ 	if (!ser_cb || ser_is_terminal_failed(ser_cb)) {
+ 		MTWF_DBG(NULL, DBG_CAT_HW, CATHW_SER, DBG_LVL_ERROR,
+@@ -81,6 +84,14 @@
+ 	switch (state) {
+ 	case SER_LV_1_0_STATE_STOP_IDLE:
+ 	case SER_LV_1_0_STATE_EVENT_REENTRY:
++#ifdef MTK_FE_RESET_RECOVER
++		if (state == SER_LV_1_0_STATE_STOP_IDLE &&
++		    (event & SER_LV_1_0_EVT_STOP_PDMA_PRE) == SER_LV_1_0_EVT_STOP_PDMA_PRE) {
++			ser_cb->fe_l1ser_ack_pending = FALSE;
++			ser_ack_event(ser_cb, FE_WIFI_L1SER_DONE);
++			break;
++		}
++#endif
+ 		/* Start L1 SER and notify Hwifi change state */
+ 		asic_ser_handler(main_pAd, SER_ACTION_L1_START_END, 1);
+ 
+@@ -97,6 +108,14 @@
+ 			RTMPSetTimer(&ser_cb->ser_timer, SER_LV_1_0_TIMEOUT);
+ 			ser_tans_ser_state(ser_cb, SER_LV_1_0_STATE_STOP_IDLE_DONE);
+ 
++			if (!ser_cb->started_mask) {
++				for (i = 0; i < pAd_num; i++) {
++					pAd = pAd_list[i];
++					if (pAd && i < 32 &&
++					    RTMP_TEST_FLAG(pAd, fRTMP_ADAPTER_START_UP))
++						ser_cb->started_mask |= BIT(i);
++				}
++			}
+ 			for (i = 0; i < pAd_num; i++) {
+ 				pAd = pAd_list[i];
+ 				if (pAd) {
+@@ -146,12 +165,8 @@
+ 	case SER_LV_1_0_STATE_STOP_IDLE_DONE:
+ #ifdef MTK_FE_RESET_RECOVER
+ 		if (atomic_read(&pErrRecoveryCtrl->notify_fe)) {
+-			struct _RTMP_ADAPTER *pAd2;
+-
+ 			atomic_set(&pErrRecoveryCtrl->notify_fe, 0);
+ 			ser_ack_event(ser_cb, FE_WIFI_RESET_DONE);
+-			pAd2 = ser_get_fe_pAd_by_mainpAd(main_pAd);
+-			RTMP_SET_FLAG(pAd2, fRTMP_ADAPTER_START_UP);
+ 			ser_tans_ser_state(ser_cb, SER_LV_1_0_STATE_STOP_PDMA0_PRE);
+ 		} else
+ #endif
+@@ -163,6 +178,7 @@
+ 		case  SER_LV_1_0_STATE_STOP_PDMA0_PRE:
+ 
+ 		if ((event & SER_LV_1_0_EVT_STOP_PDMA_PRE) == SER_LV_1_0_EVT_STOP_PDMA_PRE) {
++			ser_cb->fe_l1ser_ack_pending = TRUE;
+ 			ser_tans_ser_state(ser_cb, SER_LV_1_0_STATE_STOP_PDMA0);
+ 			ser_cb->ser_event = SER_LV_1_0_EVT_RESET_DONE;
+ 			mt7992_ser_1_0_v1(ser_cb);
+@@ -206,7 +222,7 @@
+ 			}
+ 			for (i = 0; i < pAd_num; i++) {
+ 				pAd = pAd_list[i];
+-				if (pAd) {
++				if (pAd && i < 32 && (ser_cb->started_mask & BIT(i))) {
+ 					/* restore flags */
+ 					RTMP_SET_FLAG(pAd, fRTMP_ADAPTER_START_UP | fRTMP_ADAPTER_MCU_SEND_IN_BAND_CMD);
+ 				}
+@@ -229,9 +245,14 @@
+ 		{
+ 			BOOLEAN Cancelled = TRUE;
+ 
++			ser_cb->started_mask = 0;
+ 			ser_latch_terminal_failure(ser_cb, ser_get_ser_state(ser_cb), ret);
+ #ifdef MTK_FE_RESET_RECOVER
+ 			ser_cb->need_reset = TRUE;
++			if (ser_cb->fe_l1ser_ack_pending) {
++				ser_cb->fe_l1ser_ack_pending = FALSE;
++				ser_ack_event(ser_cb, FE_WIFI_L1SER_DONE);
++			}
+ #endif
+ 			RTMPReleaseTimer(&ser_cb->ser_timer, &Cancelled);
+ 		}
+@@ -305,6 +326,13 @@
+ 			MTWF_DBG(NULL, DBG_CAT_HW, CATHW_SER, DBG_LVL_INFO,
+ 					 "RELEASE SER TIMEOUT TIMER\n");
+ 			RTMPReleaseTimer(&ser_cb->ser_timer, &Cancelled);
++			ser_cb->started_mask = 0;
++#ifdef MTK_FE_RESET_RECOVER
++			if (ser_cb->fe_l1ser_ack_pending) {
++				ser_cb->fe_l1ser_ack_pending = FALSE;
++				ack_fe_l1ser = TRUE;
++			}
++#endif
+ 		} else {
+ 			MTWF_DBG(NULL, DBG_CAT_HW, CATHW_SER, DBG_LVL_INFO,
+ 				"!!! SER CurStat=%u Event=0x%x !!!\n",
+@@ -314,6 +342,8 @@
+ 		/* End L1 SER and notify Hwifi change state */
+ 		asic_ser_handler(main_pAd, SER_ACTION_L1_START_END, 0);
+ #ifdef MTK_FE_RESET_RECOVER
++		if (ack_fe_l1ser)
++			ser_ack_event(ser_cb, FE_WIFI_L1SER_DONE);
+ 		if (ser_cb->need_reset) {
+ 			ser_cb->need_reset = FALSE;
+ 			if (atomic_read(&pErrRecoveryCtrl->notify_fe)) {
+@@ -542,7 +572,7 @@
+ 	struct _RTMP_ADAPTER *pAd_list[MAX_NUM_OF_INF] = {NULL};
+ 	struct _RTMP_ADAPTER *pAd;
+ 	UINT32 event = ser_cb->ser_event;
+-	int pAd_num;
++	int i, pAd_num;
+ 
+ 	pAd_num = ser_get_all_pAd_by_chipid_hwid(pAd_list, chip_id, hw_id);
+ 	pAd = pAd_list[0];
+@@ -552,6 +582,14 @@
+ 		return;
+ 	}
+ 
++	for (i = 0; i < pAd_num; i++) {
++		if (pAd_list[i] &&
++		    RTMP_TEST_FLAG(pAd_list[i], fRTMP_ADAPTER_START_UP)) {
++			pAd = pAd_list[i];
++			break;
++		}
++	}
++
+ 	if (event == SER_FE_STOP)
+ 		UniCmdSER(pAd, UNI_SER_ACTION_SET_TRIGGER, SER_SET_ETH_HANDLER_RECOVER, DBDC_BAND0);
+ }
+diff -uNr a/mt_wifi/hw_ctrl/hw_ctrl_basic.c b/mt_wifi/hw_ctrl/hw_ctrl_basic.c
+--- a/mt_wifi/hw_ctrl/hw_ctrl_basic.c	2026-12-05 13:15:57.030010952 +0800
++++ b/mt_wifi/hw_ctrl/hw_ctrl_basic.c	2026-12-05 13:15:57.030215283 +0800
+@@ -337,43 +337,113 @@
+ static int mtk_fe_event(struct notifier_block *this, unsigned long event, void *ptr)
+ {
+ 	struct mtk_notifier_block *nb = (struct mtk_notifier_block *)this;
+-	RTMP_ADAPTER *pAd = nb->priv;
+-	struct physical_device *device = pAd->physical_dev;
+-	P_ERR_RECOVERY_CTRL_T pErrRecoveryCtrl = &device->ErrRecoveryCtl;
++	RTMP_ADAPTER *pAd = nb ? nb->priv : NULL;
++	struct physical_device *device;
++	P_ERR_RECOVERY_CTRL_T pErrRecoveryCtrl;
++	RTMP_ADAPTER *pAd_list[MAX_NUM_OF_INF] = {NULL};
++	struct net_device *ack_dev = NULL;
++	BOOLEAN any_up = FALSE;
++	int i, pAd_num;
++
++	switch (event) {
++	case MTK_FE_START_RESET:
++	case MTK_FE_RESET_DONE:
++	case MTK_FE_STOP_TRAFFIC:
++	case MTK_FE_START_TRAFFIC:
++		break;
++	default:
++		return NOTIFY_DONE;
++	}
+ 
+-	if (!RTMP_TEST_FLAG(pAd, fRTMP_ADAPTER_START_UP))
++	if (!pAd || !pAd->physical_dev)
+ 		return NOTIFY_DONE;
+ 
++	device = pAd->physical_dev;
++	pErrRecoveryCtrl = &device->ErrRecoveryCtl;
++	ack_dev = pAd->net_dev;
++
++	pAd_num = ser_get_all_pAd_by_chipid_hwid(pAd_list, device->chip_id, device->hw_id);
++	for (i = 0; i < pAd_num; i++) {
++		if (!pAd_list[i])
++			continue;
++		if (!ack_dev && pAd_list[i]->net_dev)
++			ack_dev = pAd_list[i]->net_dev;
++		if (RTMP_TEST_FLAG(pAd_list[i], fRTMP_ADAPTER_START_UP)) {
++			if (!any_up && pAd_list[i]->net_dev)
++				ack_dev = pAd_list[i]->net_dev;
++			any_up = TRUE;
++		}
++	}
++
+ 	switch (event) {
+ 	case MTK_FE_START_RESET:
++		if (!any_up) {
++			atomic_set(&pErrRecoveryCtrl->notify_fe, 0);
++			atomic_set(&pErrRecoveryCtrl->fe_reset_armed, 0);
++			if (ack_dev)
++				call_netdevice_notifiers(MTK_WIFI_RESET_DONE, ack_dev);
++			break;
++		}
+ 		MTWF_DBG(pAd, DBG_CAT_HW, CATHW_SER, DBG_LVL_ERROR,
+ 			"receive fe reset(hang) event, trigger ser by FE\n");
+ 		atomic_set(&pErrRecoveryCtrl->notify_fe, 1);
+-		ser_event_enq(device->chip_id, FE_WDMA_RESET, SER_FE_STOP, device->hw_id);
++		atomic_set(&pErrRecoveryCtrl->fe_reset_armed, 1);
++		if (ser_event_enq(device->chip_id, FE_WDMA_RESET, SER_FE_STOP, device->hw_id) !=
++		    NDIS_STATUS_SUCCESS) {
++			atomic_set(&pErrRecoveryCtrl->notify_fe, 0);
++			atomic_set(&pErrRecoveryCtrl->fe_reset_armed, 0);
++			MTWF_DBG(pAd, DBG_CAT_HW, CATHW_SER, DBG_LVL_ERROR,
++				"failed to enqueue FE_WDMA_RESET\n");
++			if (ack_dev)
++				call_netdevice_notifiers(MTK_WIFI_RESET_DONE, ack_dev);
++		}
+ 		break;
+ 
+ 	case MTK_FE_RESET_DONE:
++		if (!atomic_xchg(&pErrRecoveryCtrl->fe_reset_armed, 0)) {
++			if (ack_dev)
++				call_netdevice_notifiers(MTK_WIFI_L1SER_DONE, ack_dev);
++			break;
++		}
+ 		MTWF_DBG(pAd, DBG_CAT_HW, CATHW_SER, DBG_LVL_ERROR,
+ 			"receive fe reset done event, continue SER\n");
+ 		/* use SER_L1 ser_cb */
+-		ser_event_enq(device->chip_id, SER_LV_1_0, SER_LV_1_0_EVT_STOP_PDMA_PRE, device->hw_id);
++		if (ser_event_enq(device->chip_id, SER_LV_1_0, SER_LV_1_0_EVT_STOP_PDMA_PRE,
++				  device->hw_id) != NDIS_STATUS_SUCCESS) {
++			MTWF_DBG(pAd, DBG_CAT_HW, CATHW_SER, DBG_LVL_ERROR,
++				"failed to enqueue SER_LV_1_0_EVT_STOP_PDMA_PRE\n");
++			if (ack_dev)
++				call_netdevice_notifiers(MTK_WIFI_L1SER_DONE, ack_dev);
++		}
+ 		break;
+ 
+ 	case MTK_FE_STOP_TRAFFIC:
++		if (!any_up) {
++			if (ack_dev)
++				call_netdevice_notifiers(MTK_FE_STOP_TRAFFIC_DONE, ack_dev);
++			break;
++		}
+ 		MTWF_DBG(pAd, DBG_CAT_HW, CATHW_SER, DBG_LVL_ERROR,
+ 			"receive fe stop traffic event, stop wifi traffic\n");
+-		ser_event_enq(device->chip_id, FE_RESET, SER_FE_STOP, device->hw_id);
++		if (ser_event_enq(device->chip_id, FE_RESET, SER_FE_STOP, device->hw_id) !=
++		    NDIS_STATUS_SUCCESS) {
++			MTWF_DBG(pAd, DBG_CAT_HW, CATHW_SER, DBG_LVL_ERROR,
++				"failed to enqueue FE_RESET stop traffic\n");
++			if (ack_dev)
++				call_netdevice_notifiers(MTK_FE_STOP_TRAFFIC_DONE_FAIL, ack_dev);
++		}
+ 		break;
+ 
+ 	case MTK_FE_START_TRAFFIC:
+-		 MTWF_DBG(pAd, DBG_CAT_HW, CATHW_SER, DBG_LVL_ERROR,
++		if (!any_up)
++			break;
++		MTWF_DBG(pAd, DBG_CAT_HW, CATHW_SER, DBG_LVL_ERROR,
+ 			"receive fe start traffic event, start wifi traffic\n");
+ 		ser_event_enq(device->chip_id, FE_RESET, SER_FE_START, device->hw_id);
+ 		break;
+ 
+ 	default:
+ 		break;
+-
+ 	}
+ 
+ 	return NOTIFY_DONE;
+@@ -386,14 +456,20 @@
+ 	struct mtk_notifier_block *mtk_nb = &pErrRecoveryCtrl->mtk_nb;
+ 	struct _RTMP_ADAPTER *pAd = physical_device_get_first_mac_adapter(device);
+ 
++	if (!pAd || !pAd->net_dev)
++		return NDIS_STATUS_FAILURE;
++
+ 	atomic_set(&pErrRecoveryCtrl->notify_fe, 0);
++	atomic_set(&pErrRecoveryCtrl->fe_reset_armed, 0);
+ 
+ 	mtk_nb->priv = pAd;
+ 	mtk_nb->nb.notifier_call = mtk_fe_event;
+ 	err = register_netdevice_notifier(&mtk_nb->nb);
+ 
+-	if (err)
++	if (err) {
++		mtk_nb->priv = NULL;
+ 		return err;
++	}
+ 
+ 	rtnl_lock();
+ 	call_netdevice_notifiers(MTK_WIFI_CHIP_ONLINE, pAd->net_dev);
+@@ -406,15 +482,17 @@
+ {
+ 	P_ERR_RECOVERY_CTRL_T pErrRecoveryCtrl = &device->ErrRecoveryCtl;
+ 	struct mtk_notifier_block *mtk_nb = &pErrRecoveryCtrl->mtk_nb;
+-	struct _RTMP_ADAPTER *pAd = physical_device_get_first_mac_adapter(device);
++	struct _RTMP_ADAPTER *pAd;
+ 
+ 	rtnl_lock();
+-	call_netdevice_notifiers(MTK_WIFI_CHIP_OFFLINE, pAd->net_dev);
++	pAd = mtk_nb->priv;
++	mtk_nb->priv = NULL;
++	atomic_set(&pErrRecoveryCtrl->notify_fe, 0);
++	atomic_set(&pErrRecoveryCtrl->fe_reset_armed, 0);
++	if (pAd && pAd->net_dev)
++		call_netdevice_notifiers(MTK_WIFI_CHIP_OFFLINE, pAd->net_dev);
+ 	rtnl_unlock();
+ 	unregister_netdevice_notifier(&mtk_nb->nb);
+-
+-	mtk_nb->priv = NULL;
+-
+ }
+ #endif
+ 
+diff -uNr a/mt_wifi/hw_ctrl/hwifi_main.c b/mt_wifi/hw_ctrl/hwifi_main.c
+--- a/mt_wifi/hw_ctrl/hwifi_main.c	2026-12-05 13:15:57.030363384 +0800
++++ b/mt_wifi/hw_ctrl/hwifi_main.c	2026-12-05 13:15:57.030756996 +0800
+@@ -2708,11 +2708,36 @@
+ 	struct net_device *net_dev = ad->net_dev;
+ #ifdef MTK_FE_RESET_RECOVER
+ 	struct physical_device *device = ad->physical_dev;
+-	P_ERR_RECOVERY_CTRL_T pErrRecoveryCtrl = &device->ErrRecoveryCtl;
+-	struct mtk_notifier_block *mtk_nb = &pErrRecoveryCtrl->mtk_nb;
+ 
+-	if (mtk_nb->priv == ad)
+-		mtk_fe_reset_notifier_exit(device);
++	if (device) {
++		P_ERR_RECOVERY_CTRL_T pErrRecoveryCtrl = &device->ErrRecoveryCtl;
++		struct mtk_notifier_block *mtk_nb = &pErrRecoveryCtrl->mtk_nb;
++
++		if (mtk_nb->priv == ad) {
++			RTMP_ADAPTER *pAd_list[MAX_NUM_OF_INF] = {NULL};
++			RTMP_ADAPTER *next_ad = NULL;
++			int i, pAd_num;
++
++			pAd_num = ser_get_all_pAd_by_chipid_hwid(pAd_list,
++								 device->chip_id,
++								 device->hw_id);
++			for (i = 0; i < pAd_num; i++) {
++				if (pAd_list[i] && pAd_list[i] != ad &&
++				    pAd_list[i]->net_dev) {
++					next_ad = pAd_list[i];
++					break;
++				}
++			}
++			if (next_ad) {
++				rtnl_lock();
++				if (mtk_nb->priv == ad)
++					mtk_nb->priv = next_ad;
++				rtnl_unlock();
++			} else {
++				mtk_fe_reset_notifier_exit(device);
++			}
++		}
++	}
+ #endif
+ 
+ 	MTWF_DBG(ad, DBG_CAT_HIF, CATHIF_HWIFI, DBG_LVL_NOTICE,
+diff -uNr a/mt_wifi/hw_ctrl/ser_mngr/ser_mngr.c b/mt_wifi/hw_ctrl/ser_mngr/ser_mngr.c
+--- a/mt_wifi/hw_ctrl/ser_mngr/ser_mngr.c	2026-12-05 13:15:57.022403220 +0800
++++ b/mt_wifi/hw_ctrl/ser_mngr/ser_mngr.c	2026-12-05 13:15:57.023267095 +0800
+@@ -306,16 +306,20 @@
+ 
+ 	if (ack_event > BIT(10)) {
+ #ifdef MTK_FE_RESET_RECOVER
+-		pAd2 = ser_get_fe_pAd_by_mainpAd(main_pAd);
+ 		rtnl_lock();
+-		if (ack_event == FE_WIFI_RESET_DONE)
+-			call_netdevice_notifiers(MTK_WIFI_RESET_DONE, pAd2->net_dev);
+-		if (ack_event == FE_WIFI_TARFFIC_DONE)
+-			call_netdevice_notifiers(MTK_FE_STOP_TRAFFIC_DONE, pAd2->net_dev);
+-		if (ack_event == FE_WIFI_TARFFIC_DONE_FAIL)
+-			call_netdevice_notifiers(MTK_FE_STOP_TRAFFIC_DONE_FAIL, pAd2->net_dev);
+-		if (ack_event == FE_WIFI_WDMA_FAIL_RESET)
+-			call_netdevice_notifiers(MTK_FE_START_RESET_INIT, pAd2->net_dev);
++		pAd2 = ser_get_fe_pAd_by_mainpAd(main_pAd);
++		if (pAd2 && pAd2->net_dev) {
++			if (ack_event == FE_WIFI_RESET_DONE)
++				call_netdevice_notifiers(MTK_WIFI_RESET_DONE, pAd2->net_dev);
++			else if (ack_event == FE_WIFI_TARFFIC_DONE)
++				call_netdevice_notifiers(MTK_FE_STOP_TRAFFIC_DONE, pAd2->net_dev);
++			else if (ack_event == FE_WIFI_TARFFIC_DONE_FAIL)
++				call_netdevice_notifiers(MTK_FE_STOP_TRAFFIC_DONE_FAIL, pAd2->net_dev);
++			else if (ack_event == FE_WIFI_WDMA_FAIL_RESET)
++				call_netdevice_notifiers(MTK_FE_START_RESET_INIT, pAd2->net_dev);
++			else if (ack_event == FE_WIFI_L1SER_DONE)
++				call_netdevice_notifiers(MTK_WIFI_L1SER_DONE, pAd2->net_dev);
++		}
+ 		rtnl_unlock();
+ #endif
+ 	} else {
+@@ -809,7 +813,9 @@
+ 	ser_cb->last_err = 0;
+ 	if (ser_cb->ser_level == SER_LV_1_0) {
+ 		ser_cb->ser_state = SER_LV_1_0_STATE_STOP_IDLE;
++		ser_cb->started_mask = 0;
+ #ifdef MTK_FE_RESET_RECOVER
++		ser_cb->fe_l1ser_ack_pending = FALSE;
+ 		ser_cb->need_reset = FALSE;
+ #endif
+ 	}
+@@ -822,7 +828,9 @@
+ 			iter_cb->last_err = 0;
+ 			if (iter_cb->ser_level == SER_LV_1_0) {
+ 				iter_cb->ser_state = SER_LV_1_0_STATE_STOP_IDLE;
++				iter_cb->started_mask = 0;
+ #ifdef MTK_FE_RESET_RECOVER
++				iter_cb->fe_l1ser_ack_pending = FALSE;
+ 				iter_cb->need_reset = FALSE;
+ #endif
+ 			}
+@@ -907,6 +915,12 @@
+ 	}
+ 
+ 	if (level == SER_LV_1_0 && ser_is_terminal_failed(ser_cb)) {
++#ifdef MTK_FE_RESET_RECOVER
++		if ((event & SER_LV_1_0_EVT_STOP_PDMA_PRE) == SER_LV_1_0_EVT_STOP_PDMA_PRE) {
++			ser_cb->fe_l1ser_ack_pending = FALSE;
++			ser_ack_event(ser_cb, FE_WIFI_L1SER_DONE);
++		}
++#endif
+ 		MTWF_DBG(NULL, DBG_CAT_HW, CATHW_SER, DBG_LVL_ERROR,
+ 			"SER L1 rejected: chip=0x%x,hw_id=%u,failed_state=%u,last_err=%d\n",
+ 			chip_id, hw_id, ser_cb->failed_state, ser_cb->last_err);
+diff -uNr a/mt_wifi/include/hif/mt_hif_pci.h b/mt_wifi/include/hif/mt_hif_pci.h
+--- a/mt_wifi/include/hif/mt_hif_pci.h	2026-12-05 13:15:57.019359986 +0800
++++ b/mt_wifi/include/hif/mt_hif_pci.h	2026-12-05 13:15:57.019585368 +0800
+@@ -36,6 +36,7 @@
+ #define FE_WIFI_TARFFIC_DONE	BIT(12)
+ #define FE_WIFI_TARFFIC_DONE_FAIL BIT(13)
+ #define FE_WIFI_WDMA_FAIL_RESET	BIT(14)
++#define FE_WIFI_L1SER_DONE	BIT(15)
+ #endif /* ERR_RECOVERY .*/
+ 
+ #ifdef ERR_RECOVERY
+diff -uNr a/mt_wifi/include/hw_ctrl/ser_mngr.h b/mt_wifi/include/hw_ctrl/ser_mngr.h
+--- a/mt_wifi/include/hw_ctrl/ser_mngr.h	2026-12-05 13:15:57.020579014 +0800
++++ b/mt_wifi/include/hw_ctrl/ser_mngr.h	2026-12-05 13:15:57.020771905 +0800
+@@ -113,7 +113,9 @@
+ 	UINT32 hw_id;
+ #ifdef MTK_FE_RESET_RECOVER
+ 	BOOLEAN need_reset;
++	BOOLEAN fe_l1ser_ack_pending;
+ #endif
++	UINT32 started_mask;
+ 	BOOLEAN terminal_failed;
+ 	UINT8 failed_state;
+ 	INT32 last_err;
+diff -uNr a/mt_wifi/include/hw_ctrl.h b/mt_wifi/include/hw_ctrl.h
+--- a/mt_wifi/include/hw_ctrl.h	2026-12-05 13:15:57.017652506 +0800
++++ b/mt_wifi/include/hw_ctrl.h	2026-12-05 13:15:57.018324380 +0800
+@@ -896,6 +896,7 @@
+ #define MTK_FE_START_TRAFFIC	0x2007
+ #define MTK_FE_STOP_TRAFFIC_DONE_FAIL 0x2008
+ #define MTK_FE_START_RESET_INIT 0x2009
++#define MTK_WIFI_L1SER_DONE 0x200a
+ 
+ struct mtk_notifier_block {
+ 	struct notifier_block nb;
+@@ -923,6 +924,7 @@
+ 	struct _RTMP_ADAPTER *ad;
+ #ifdef MTK_FE_RESET_RECOVER
+ 	atomic_t notify_fe;
++	atomic_t fe_reset_armed;
+ 	struct mtk_notifier_block mtk_nb;
+ #endif
+ } ERR_RECOVERY_CTRL_T, *P_ERR_RECOVERY_CTRL_T;

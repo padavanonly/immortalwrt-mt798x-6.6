@@ -1,0 +1,309 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] usbnet, cdc_ncm: inline BH tx_complete, shrink idle linear NTB, pad prev SG tail, and tune timer/rx_max
+
+- usbnet: in tx_complete(), when urb->status == 0 and the host controller
+  gives back URBs in BH context (hcd_giveback_urb_in_bh), call
+  usb_autopm_put_interface_async(), unlink and wake queue/waiters inside
+  txq.lock, then free sg/urb/skb directly instead of queuing to dev->done
+  and rescheduling usbnet_bh tasklet (all error paths fall back to defer_bh).
+- cdc_ncm: evaluate will_idle_flush and idle_pkt_len before swap(skb,
+  ctx->tx_rem_skb) on non-MBIM idle single-datagram NCM16 flushes (NDP at
+  head, idle_sz <= min_tx_pkt), shrink single-packet NDP16 allocation from
+  ctx->max_ndp_size to CDC_NCM_SINGLE_NDP16_SIZE (16 bytes) via
+  cdc_ncm_ndp16_alloc() with underflow-safe tail checks, cap the frame loop
+  to 1 datagram so n advances properly, and always flush shrunken skb_out.
+- cdc_ncm: reuse trailing tailroom on an uncloned, unshared, non-zcopy,
+  linear tx_sg_tail fragment (without const qualifier) for inter-datagram
+  alignment padding before falling back to cdc_ncm_zero_page child skbs.
+- cdc_ncm: raise initial SuperSpeed tx_timer_usecs from 150 to
+  CDC_NCM_TIMER_INTERVAL_USEC (400 us, updating cdc_ncm_timer_pending_cnt()
+  so SuperSpeed fires in a single window instead of 3x timer restarts) and
+  clamp initial default rx_max from 16384 to 15360 for order-2 RX URBs.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff -ruN a/drivers/net/usb/cdc_ncm.c b/drivers/net/usb/cdc_ncm.c
+--- a/drivers/net/usb/cdc_ncm.c	2026-12-07 22:51:21.166400228 +0800
++++ b/drivers/net/usb/cdc_ncm.c	2026-12-07 22:51:21.171469010 +0800
+@@ -72,6 +72,9 @@
+ MODULE_PARM_DESC(tx_idle_flush_us,
+ 		 "Idle gap in microseconds to immediately flush a single-datagram NTB (default 1000, 0=off)");
+ 
++#define CDC_NCM_SINGLE_NDP16_SIZE \
++	(sizeof(struct usb_cdc_ncm_ndp16) + 2 * sizeof(struct usb_cdc_ncm_dpe16))
++
+ static unsigned int __read_mostly tx_sg_min_len = 512;
+ module_param(tx_sg_min_len, uint, 0644);
+ MODULE_PARM_DESC(tx_sg_min_len,
+@@ -699,7 +702,7 @@
+ 
+ 	/* initial coalescing timer interval */
+ 	if (dev->udev->speed >= USB_SPEED_SUPER)
+-		ctx->timer_interval = 150UL * NSEC_PER_USEC;
++		ctx->timer_interval = CDC_NCM_TIMER_INTERVAL_USEC * NSEC_PER_USEC;
+ 	else
+ 		ctx->timer_interval = CDC_NCM_TIMER_INTERVAL_USEC * NSEC_PER_USEC;
+ 
+@@ -819,6 +822,8 @@
+ 	 */
+ 	def_rx = min_t(u32, cap_rx,
+ 		       le32_to_cpu(ctx->ncm_parm.dwNtbInMaxSize));
++	if (def_rx == 16384U)
++		def_rx = 15360U;
+ 	def_tx = min_t(u32, cap_tx,
+ 		       le32_to_cpu(ctx->ncm_parm.dwNtbOutMaxSize));
+ 
+@@ -1220,7 +1225,7 @@
+ /* return a pointer to a valid struct usb_cdc_ncm_ndp16 of type sign, possibly
+  * allocating a new one within skb
+  */
+-static struct usb_cdc_ncm_ndp16 *cdc_ncm_ndp16(struct cdc_ncm_ctx *ctx, struct sk_buff *skb, __le32 sign, size_t reserve)
++static struct usb_cdc_ncm_ndp16 *cdc_ncm_ndp16_alloc(struct cdc_ncm_ctx *ctx, struct sk_buff *skb, __le32 sign, size_t reserve, size_t ndp_size)
+ {
+ 	struct usb_cdc_ncm_ndp16 *ndp16 = NULL;
+ 	struct usb_cdc_ncm_nth16 *nth16 = (void *)skb->data;
+@@ -1256,13 +1261,18 @@
+ 			return NULL;
+ 		cdc_ncm_align_tail(skb, ctx->tx_ndp_modulus, 0,
+ 				   ctx->tx_curr_size);
+-		if (skb_tailroom(skb) < ctx->max_ndp_size)
++		if (skb_tailroom(skb) < ndp_size)
+ 			return NULL;
+ 	}
+ 
+ 	/* verify that there is room for the NDP and the datagram (reserve) */
+-	if ((ctx->tx_curr_size - skb->len - reserve) < ctx->max_ndp_size)
+-		return NULL;
++	{
++		size_t avail = ctx->tx_curr_size > skb->len ?
++			       ctx->tx_curr_size - skb->len : 0;
++
++		if (avail < reserve || avail - reserve < ndp_size)
++			return NULL;
++	}
+ 
+ 	/* link to it */
+ 	if (ndp16)
+@@ -1272,7 +1282,7 @@
+ 
+ 	/* push a new empty NDP */
+ 	if (!(ctx->drvflags & CDC_NCM_FLAG_NDP_TO_END))
+-		ndp16 = skb_put_zero(skb, ctx->max_ndp_size);
++		ndp16 = skb_put_zero(skb, ndp_size);
+ 	else
+ 		ndp16 = ctx->delayed_ndp16;
+ 
+@@ -1281,6 +1291,11 @@
+ 	return ndp16;
+ }
+ 
++static struct usb_cdc_ncm_ndp16 *cdc_ncm_ndp16(struct cdc_ncm_ctx *ctx, struct sk_buff *skb, __le32 sign, size_t reserve)
++{
++	return cdc_ncm_ndp16_alloc(ctx, skb, sign, reserve, ctx->max_ndp_size);
++}
++
+ static struct usb_cdc_ncm_ndp32 *cdc_ncm_ndp32(struct cdc_ncm_ctx *ctx, struct sk_buff *skb, __le32 sign, size_t reserve)
+ {
+ 	struct usb_cdc_ncm_ndp32 *ndp32 = NULL;
+@@ -1387,6 +1402,14 @@
+ 	return count;
+ }
+ 
++static inline bool cdc_ncm_sg_can_pad_prev(struct sk_buff *prev,
++					   size_t len)
++{
++	return prev && len > 0 && !skb_is_nonlinear(prev) &&
++	       !skb_cloned(prev) && !skb_shared(prev) &&
++	       !skb_zcopy(prev) && skb_tailroom(prev) >= len;
++}
++
+ static unsigned int cdc_ncm_sg_zero_sgs_needed(const struct cdc_ncm_ctx *ctx,
+ 					       const struct sk_buff *skb_out,
+ 					       size_t len)
+@@ -1398,6 +1421,9 @@
+ 	    skb_tailroom(skb_out) >= len)
+ 		return 0;
+ 
++	if (cdc_ncm_sg_can_pad_prev(ctx->tx_sg_tail, len))
++		return 0;
++
+ 	return DIV_ROUND_UP(len, PAGE_SIZE);
+ }
+ 
+@@ -1420,15 +1446,24 @@
+ static int cdc_ncm_sg_append_zero(struct cdc_ncm_ctx *ctx,
+ 				  struct sk_buff *skb_out, size_t len)
+ {
++	struct sk_buff *prev = ctx->tx_sg_tail;
++
+ 	if (!len)
+ 		return 0;
+ 
+-	if (!ctx->tx_sg_tail && !skb_is_nonlinear(skb_out) &&
++	if (!prev && !skb_is_nonlinear(skb_out) &&
+ 	    skb_tailroom(skb_out) >= len) {
+ 		skb_put_zero(skb_out, len);
+ 		return 0;
+ 	}
+ 
++	if (cdc_ncm_sg_can_pad_prev(prev, len)) {
++		skb_put_zero(prev, len);
++		skb_out->len += len;
++		skb_out->data_len += len;
++		return 0;
++	}
++
+ 	while (len) {
+ 		struct sk_buff *pad_skb;
+ 		unsigned int frags = 0;
+@@ -1656,7 +1691,7 @@
+ 				    const struct cdc_ncm_ctx *ctx)
+ {
+ 	if (dev->udev->speed >= USB_SPEED_SUPER &&
+-	    ctx->timer_interval <= 200UL * NSEC_PER_USEC)
++	    ctx->timer_interval <= CDC_NCM_TIMER_INTERVAL_USEC * NSEC_PER_USEC)
+ 		return 0;
+ 
+ 	return CDC_NCM_TIMER_PENDING_CNT;
+@@ -2089,6 +2124,9 @@
+ 	size_t padding_count;
+ 	bool fresh_ntb = (ctx->tx_curr_skb == NULL);
+ 	bool xmit_more = skb ? netdev_xmit_more() : false;
++	bool will_idle_flush = false;
++	bool single_idle_skb = false;
++	size_t idle_pkt_len = 0;
+ 
+ 	/* When our NDP gets written in cdc_ncm_ndp(), then skb_out->len gets updated
+ 	 * accordingly. Otherwise, we should check here.
+@@ -2104,6 +2142,17 @@
+ 	if (!skb && !ctx->tx_curr_skb && !ctx->tx_rem_skb)
+ 		return NULL;
+ 
++	if (fresh_ntb && skb && !ctx->tx_rem_skb && ctx->is_ndp16 &&
++	    !(ctx->drvflags & CDC_NCM_FLAG_NDP_TO_END) &&
++	    ctx->tx_low_mem_val == 0 &&
++	    ctx->max_ndp_size >= CDC_NCM_SINGLE_NDP16_SIZE &&
++	    ctx->control &&
++	    !cdc_ncm_comm_intf_is_mbim(ctx->control->cur_altsetting) &&
++	    cdc_ncm_should_idle_flush(dev, ctx, true, 1, xmit_more)) {
++		will_idle_flush = true;
++		idle_pkt_len = skb->len;
++	}
++
+ 	/* if there is a remaining skb, it gets priority */
+ 	if (skb != NULL) {
+ 		swap(skb, ctx->tx_rem_skb);
+@@ -2119,6 +2168,18 @@
+ 	if (!skb_out) {
+ 		if (ctx->tx_low_mem_val == 0) {
+ 			ctx->tx_curr_size = ctx->tx_max;
++			if (will_idle_flush) {
++				size_t idle_sz = sizeof(struct usb_cdc_ncm_nth16) +
++					ctx->tx_ndp_modulus + CDC_NCM_SINGLE_NDP16_SIZE +
++					ctx->tx_modulus + ctx->tx_remainder +
++					idle_pkt_len + 1;
++
++				if (idle_sz < ctx->tx_max &&
++				    idle_sz <= ctx->min_tx_pkt) {
++					ctx->tx_curr_size = idle_sz;
++					single_idle_skb = true;
++				}
++			}
+ 			skb_out = alloc_skb(ctx->tx_curr_size, GFP_ATOMIC);
+ 			/* If the memory allocation fails we will wait longer
+ 			 * each time before attempting another full size
+@@ -2135,6 +2196,7 @@
+ 			}
+ 		}
+ 		if (skb_out == NULL) {
++			single_idle_skb = false;
+ 			/* See if a very small allocation is possible.
+ 			 * We will send this packet immediately and hope
+ 			 * that there is more memory available later.
+@@ -2173,7 +2235,8 @@
+ 		ctx->tx_curr_is_sg = false;
+ 	}
+ 
+-	for (n = ctx->tx_curr_frame_num; n < ctx->tx_max_datagrams; n++) {
++	for (n = ctx->tx_curr_frame_num;
++	     n < (single_idle_skb ? 1 : ctx->tx_max_datagrams); n++) {
+ 		/* send any remaining skb first */
+ 		if (skb == NULL) {
+ 			skb = ctx->tx_rem_skb;
+@@ -2187,7 +2250,9 @@
+ 
+ 		/* get the appropriate NDP for this skb */
+ 		if (ctx->is_ndp16)
+-			ndp.ndp16 = cdc_ncm_ndp16(ctx, skb_out, sign, skb->len + ctx->tx_modulus + ctx->tx_remainder);
++			ndp.ndp16 = cdc_ncm_ndp16_alloc(ctx, skb_out, sign,
++						 skb->len + ctx->tx_modulus + ctx->tx_remainder,
++						 single_idle_skb ? CDC_NCM_SINGLE_NDP16_SIZE : ctx->max_ndp_size);
+ 		else
+ 			ndp.ndp32 = cdc_ncm_ndp32(ctx, skb_out, sign, skb->len + ctx->tx_modulus + ctx->tx_remainder);
+ 
+@@ -2293,7 +2358,8 @@
+ 		return NULL;
+ 
+ 	} else if ((n < ctx->tx_max_datagrams) && (ready2send == 0) && (ctx->timer_interval > 0)) {
+-		if (cdc_ncm_should_idle_flush(dev, ctx, fresh_ntb, n, xmit_more)) {
++		if (single_idle_skb ||
++		    cdc_ncm_should_idle_flush(dev, ctx, fresh_ntb, n, xmit_more)) {
+ 			ctx->tx_reason_xmit_flush++;
+ 		} else {
+ 			/* wait for more frames */
+diff -ruN a/drivers/net/usb/usbnet.c b/drivers/net/usb/usbnet.c
+--- a/drivers/net/usb/usbnet.c	2026-12-07 22:51:21.166019993 +0800
++++ b/drivers/net/usb/usbnet.c	2026-12-07 22:51:21.169867223 +0800
+@@ -27,6 +27,7 @@
+ #include <linux/mii.h>
+ #include <linux/usb.h>
+ #include <linux/usb/usbnet.h>
++#include <linux/usb/hcd.h>
+ #include <linux/slab.h>
+ #include <linux/kernel.h>
+ #include <linux/pm_runtime.h>
+@@ -1362,6 +1363,44 @@
+ 	}
+ 
+ 	usb_autopm_put_interface_async(dev->intf);
++	if (likely(urb->status == 0) &&
++	    dev->udev && dev->udev->bus &&
++	    hcd_giveback_urb_in_bh(bus_to_hcd(dev->udev->bus))) {
++		unsigned long flags;
++		enum skb_state old_state;
++		struct scatterlist *sg;
++
++		spin_lock_irqsave(&dev->txq.lock, flags);
++		old_state = entry->state;
++		entry->state = tx_done;
++		__skb_unlink(skb, &dev->txq);
++		sg = urb->sg;
++		urb->sg = NULL;
++
++		if (waitqueue_active(&dev->wait)) {
++			if (old_state == unlink_start ||
++			    dev->txq.qlen + dev->rxq.qlen + dev->done.qlen == 0)
++				wake_up_all(&dev->wait);
++		} else if (old_state != unlink_start &&
++			   dev->txq.qlen < TX_QLEN(dev) &&
++			   netif_running(dev->net) &&
++			   netif_device_present(dev->net) &&
++			   netif_carrier_ok(dev->net) &&
++			   test_bit(EVENT_DEV_OPEN, &dev->flags) &&
++			   !usbnet_going_away(dev) &&
++			   !timer_pending(&dev->delay) &&
++			   !test_bit(EVENT_TX_HALT, &dev->flags) &&
++			   !test_bit(EVENT_DEV_ASLEEP, &dev->flags)) {
++			netif_wake_queue(dev->net);
++		}
++		spin_unlock_irqrestore(&dev->txq.lock, flags);
++
++		kfree(sg);
++		usb_free_urb(urb);
++		dev_kfree_skb_any(skb);
++		return;
++	}
++
+ 	(void) defer_bh(dev, skb, &dev->txq, tx_done);
+ }
+ 

@@ -1,0 +1,301 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi: support full FE SER handshake, deadlock guard, and L1SER ack
+
+Implement MTK_FE_STOP_TRAFFIC/START_TRAFFIC/L1SER_DONE handling under
+#ifdef MTK_FE_RESET_RECOVER, move RTNL notifier emission off ser_ctrl_task
+into a dedicated work item, bound fe_reset_done waits to 5s, and abort/ack
+pending FE SER waits cleanly on chip-down or driver teardown.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/mt_wifi/embedded/include/hw_ctrl.h
++++ b/mt_wifi/embedded/include/hw_ctrl.h
+@@ -541,6 +541,8 @@
+ #ifdef MTK_FE_RESET_RECOVER
+ unsigned int mtk_fe_reset_notifier_init(struct _RTMP_ADAPTER *pAd);
+ void mtk_fe_reset_notifier_exit(struct _RTMP_ADAPTER *pAd);
++void mtk_fe_reset_queue_ack(struct _RTMP_ADAPTER *pAd, unsigned int ack_bits);
++void mtk_fe_reset_abort(struct _RTMP_ADAPTER *pAd);
+ #endif
+ 
+ NDIS_STATUS HwCtrlEnqueueCmd(
+@@ -763,6 +765,15 @@
+ #define MTK_WIFI_RESET_DONE 0x2002
+ #define MTK_WIFI_CHIP_ONLINE 0x2003
+ #define MTK_WIFI_CHIP_OFFLINE 0x2004
++#define MTK_FE_STOP_TRAFFIC 0x2005
++#define MTK_FE_STOP_TRAFFIC_DONE 0x2006
++#define MTK_FE_START_TRAFFIC 0x2007
++#define MTK_FE_STOP_TRAFFIC_DONE_FAIL 0x2008
++#define MTK_FE_START_RESET_INIT 0x2009
++#define MTK_WIFI_L1SER_DONE 0x200a
++
++#define MTK_FE_ACK_RESET_DONE BIT(0)
++#define MTK_FE_ACK_L1SER_DONE BIT(1)
+ 
+ struct mtk_notifier_block {
+ 	struct notifier_block nb;
+@@ -788,6 +799,11 @@
+ #ifdef MTK_FE_RESET_RECOVER
+ 	struct completion fe_reset_done;
+ 	atomic_t notify_fe;
++	atomic_t fe_reset_armed;
++	atomic_t fe_l1ser_ack_pending;
++	atomic_t fe_ack_mask;
++	atomic_t fe_exiting;
++	struct work_struct fe_ack_work;
+ 	struct mtk_notifier_block mtk_nb;
+ #endif
+ } ERR_RECOVERY_CTRL_T, *P_ERR_RECOVERY_CTRL_T;
+--- a/mt_wifi/embedded/hw_ctrl/hw_ctrl_basic.c
++++ b/mt_wifi/embedded/hw_ctrl/hw_ctrl_basic.c
+@@ -384,35 +384,162 @@
+ 
+ #ifdef MTK_FE_RESET_RECOVER
+ 
++static void mtk_fe_ack_work_fn(struct work_struct *work)
++{
++	P_ERR_RECOVERY_CTRL_T pErrRecoveryCtrl =
++		container_of(work, ERR_RECOVERY_CTRL_T, fe_ack_work);
++	RTMP_ADAPTER *pAd = pErrRecoveryCtrl->mtk_nb.priv;
++	unsigned int mask = atomic_xchg(&pErrRecoveryCtrl->fe_ack_mask, 0);
++
++	if (!mask || atomic_read(&pErrRecoveryCtrl->fe_exiting) || !pAd || !pAd->net_dev)
++		return;
++
++	rtnl_lock();
++	if (!atomic_read(&pErrRecoveryCtrl->fe_exiting) && pAd->net_dev) {
++		if (mask & MTK_FE_ACK_RESET_DONE)
++			call_netdevice_notifiers(MTK_WIFI_RESET_DONE, pAd->net_dev);
++		if (mask & MTK_FE_ACK_L1SER_DONE)
++			call_netdevice_notifiers(MTK_WIFI_L1SER_DONE, pAd->net_dev);
++	}
++	rtnl_unlock();
++}
++
++void mtk_fe_reset_queue_ack(struct _RTMP_ADAPTER *pAd, unsigned int ack_bits)
++{
++	P_ERR_RECOVERY_CTRL_T pErrRecoveryCtrl;
++
++	if (!pAd || !ack_bits)
++		return;
++
++	pErrRecoveryCtrl = &pAd->ErrRecoveryCtl;
++	if (atomic_read(&pErrRecoveryCtrl->fe_exiting))
++		return;
++
++	atomic_or(ack_bits, &pErrRecoveryCtrl->fe_ack_mask);
++	schedule_work(&pErrRecoveryCtrl->fe_ack_work);
++}
++
++void mtk_fe_reset_abort(struct _RTMP_ADAPTER *pAd)
++{
++	P_ERR_RECOVERY_CTRL_T pErrRecoveryCtrl;
++	unsigned int ack = 0;
++
++	if (!pAd)
++		return;
++
++	pErrRecoveryCtrl = &pAd->ErrRecoveryCtl;
++	if (atomic_xchg(&pErrRecoveryCtrl->notify_fe, 0))
++		ack |= MTK_FE_ACK_RESET_DONE;
++	if (atomic_xchg(&pErrRecoveryCtrl->fe_l1ser_ack_pending, 0))
++		ack |= MTK_FE_ACK_L1SER_DONE;
++	atomic_set(&pErrRecoveryCtrl->fe_reset_armed, 0);
++	complete_all(&pErrRecoveryCtrl->fe_reset_done);
++	if (ack)
++		mtk_fe_reset_queue_ack(pAd, ack);
++}
++
+ static int mtk_fe_event(struct notifier_block *this, unsigned long event, void *ptr)
+ {
+ 	struct mtk_notifier_block *nb = (struct mtk_notifier_block *)this;
+-	RTMP_ADAPTER *pAd = nb->priv;
+-	P_ERR_RECOVERY_CTRL_T pErrRecoveryCtrl = &pAd->ErrRecoveryCtl;
+-#ifdef WIFI_UNIFIED_COMMAND
+-	struct _RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
+-#endif /* WIFI_UNIFIED_COMMAND */
++	RTMP_ADAPTER *pAd = nb ? nb->priv : NULL;
++	P_ERR_RECOVERY_CTRL_T pErrRecoveryCtrl;
+ 
+-	if (!RTMP_TEST_FLAG(pAd, fRTMP_ADAPTER_START_UP))
++	switch (event) {
++	case MTK_FE_START_RESET:
++	case MTK_FE_RESET_DONE:
++	case MTK_FE_STOP_TRAFFIC:
++	case MTK_FE_START_TRAFFIC:
++		break;
++	default:
++		return NOTIFY_DONE;
++	}
++
++	if (!pAd)
++		return NOTIFY_DONE;
++
++	pErrRecoveryCtrl = &pAd->ErrRecoveryCtl;
++	if (atomic_read(&pErrRecoveryCtrl->fe_exiting))
++		return NOTIFY_DONE;
++
++	if (!RTMP_TEST_FLAG(pAd, fRTMP_ADAPTER_START_UP)) {
++		switch (event) {
++		case MTK_FE_STOP_TRAFFIC:
++			if (pAd->net_dev)
++				call_netdevice_notifiers(MTK_FE_STOP_TRAFFIC_DONE, pAd->net_dev);
++			break;
++		case MTK_FE_START_RESET:
++			atomic_set(&pErrRecoveryCtrl->notify_fe, 0);
++			atomic_set(&pErrRecoveryCtrl->fe_reset_armed, 0);
++			atomic_set(&pErrRecoveryCtrl->fe_l1ser_ack_pending, 0);
++			complete_all(&pErrRecoveryCtrl->fe_reset_done);
++			if (pAd->net_dev)
++				call_netdevice_notifiers(MTK_WIFI_RESET_DONE, pAd->net_dev);
++			break;
++		case MTK_FE_RESET_DONE:
++			atomic_set(&pErrRecoveryCtrl->fe_reset_armed, 0);
++			atomic_set(&pErrRecoveryCtrl->fe_l1ser_ack_pending, 0);
++			if (pAd->net_dev)
++				call_netdevice_notifiers(MTK_WIFI_L1SER_DONE, pAd->net_dev);
++			break;
++		default:
++			break;
++		}
+ 		return NOTIFY_DONE;
++	}
+ 
+ 	switch (event) {
+-	case MTK_FE_START_RESET:
++	case MTK_FE_START_RESET: {
++#ifdef WIFI_UNIFIED_COMMAND
++		struct _RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
++#endif /* WIFI_UNIFIED_COMMAND */
++		INT32 ret;
++
+ 		MTWF_DBG(pAd, DBG_CAT_HW, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
+ 			"receive fe reset(hang) event, trigger ser by FE\n");
++		reinit_completion(&pErrRecoveryCtrl->fe_reset_done);
+ 		atomic_set(&pErrRecoveryCtrl->notify_fe, 1);
++		atomic_set(&pErrRecoveryCtrl->fe_reset_armed, 1);
++		atomic_set(&pErrRecoveryCtrl->fe_l1ser_ack_pending, 1);
+ #ifdef WIFI_UNIFIED_COMMAND
+-		if (cap->uni_cmd_support)
+-			UniCmdSER(pAd, UNI_SER_ACTION_SET_TRIGGER, SER_SET_L1_RECOVER, DBDC_BAND0);
++		if (cap && cap->uni_cmd_support)
++			ret = UniCmdSER(pAd, UNI_SER_ACTION_SET_TRIGGER, SER_SET_L1_RECOVER, DBDC_BAND0);
+ 		else
+ #endif /* WIFI_UNIFIED_COMMAND */
+-			CmdExtSER(pAd, SER_ACTION_RECOVER, SER_SET_L1_RECOVER, DBDC_BAND0);
++			ret = CmdExtSER(pAd, SER_ACTION_RECOVER, SER_SET_L1_RECOVER, DBDC_BAND0);
++		if (ret != NDIS_STATUS_SUCCESS &&
++		    pErrRecoveryCtrl->errRecovStage != ERR_RECOV_STAGE_STOP_IDLE_DONE) {
++			atomic_set(&pErrRecoveryCtrl->notify_fe, 0);
++			atomic_set(&pErrRecoveryCtrl->fe_reset_armed, 0);
++			atomic_set(&pErrRecoveryCtrl->fe_l1ser_ack_pending, 0);
++			complete_all(&pErrRecoveryCtrl->fe_reset_done);
++			MTWF_DBG(pAd, DBG_CAT_HW, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
++				"trigger ser by FE failed(%d), ack reset done\n", ret);
++			if (pAd->net_dev)
++				call_netdevice_notifiers(MTK_WIFI_RESET_DONE, pAd->net_dev);
++		}
+ 		break;
++	}
+ 	case MTK_FE_RESET_DONE:
++		if (!atomic_xchg(&pErrRecoveryCtrl->fe_reset_armed, 0)) {
++			atomic_set(&pErrRecoveryCtrl->fe_l1ser_ack_pending, 0);
++			if (pAd->net_dev)
++				call_netdevice_notifiers(MTK_WIFI_L1SER_DONE, pAd->net_dev);
++			break;
++		}
+ 		MTWF_DBG(pAd, DBG_CAT_HW, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
+ 			"receive fe reset done event, continue SER\n");
+ 		complete(&pErrRecoveryCtrl->fe_reset_done);
+ 		break;
++	case MTK_FE_STOP_TRAFFIC:
++		MTWF_DBG(pAd, DBG_CAT_HW, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
++			"receive fe stop traffic event, escalate to FE reset\n");
++		if (pAd->net_dev)
++			call_netdevice_notifiers(MTK_FE_STOP_TRAFFIC_DONE_FAIL, pAd->net_dev);
++		break;
++	case MTK_FE_START_TRAFFIC:
++		MTWF_DBG(pAd, DBG_CAT_HW, DBG_SUBCAT_ALL, DBG_LVL_INFO,
++			"receive fe start traffic event\n");
++		break;
+ 	default:
+ 		break;
+ 	}
+@@ -428,6 +555,11 @@
+ 
+ 	init_completion(&pErrRecoveryCtrl->fe_reset_done);
+ 	atomic_set(&pErrRecoveryCtrl->notify_fe, 0);
++	atomic_set(&pErrRecoveryCtrl->fe_reset_armed, 0);
++	atomic_set(&pErrRecoveryCtrl->fe_l1ser_ack_pending, 0);
++	atomic_set(&pErrRecoveryCtrl->fe_ack_mask, 0);
++	atomic_set(&pErrRecoveryCtrl->fe_exiting, 0);
++	INIT_WORK(&pErrRecoveryCtrl->fe_ack_work, mtk_fe_ack_work_fn);
+ 
+ 	mtk_nb->priv = pAd;
+ 	mtk_nb->nb.notifier_call = mtk_fe_event;
+@@ -449,6 +581,14 @@
+ 	P_ERR_RECOVERY_CTRL_T pErrRecoveryCtrl = &pAd->ErrRecoveryCtl;
+ 	struct mtk_notifier_block *mtk_nb = &pErrRecoveryCtrl->mtk_nb;
+ 
++	atomic_set(&pErrRecoveryCtrl->fe_exiting, 1);
++	atomic_set(&pErrRecoveryCtrl->notify_fe, 0);
++	atomic_set(&pErrRecoveryCtrl->fe_reset_armed, 0);
++	atomic_set(&pErrRecoveryCtrl->fe_l1ser_ack_pending, 0);
++	atomic_set(&pErrRecoveryCtrl->fe_ack_mask, 0);
++	complete_all(&pErrRecoveryCtrl->fe_reset_done);
++	cancel_work_sync(&pErrRecoveryCtrl->fe_ack_work);
++
+ 	rtnl_lock();
+ 	call_netdevice_notifiers(MTK_WIFI_CHIP_OFFLINE, pAd->net_dev);
+ 	rtnl_unlock();
+--- a/mt_wifi/embedded/hw_ctrl/hw_ctrl.c
++++ b/mt_wifi/embedded/hw_ctrl/hw_ctrl.c
+@@ -1216,13 +1216,16 @@
+ 				ErrRecoverySetStopRxDMA(pErrRecoveryCtrl, TRUE);
+ #endif
+ #ifdef MTK_FE_RESET_RECOVER
+-			if (atomic_read(&pErrRecoveryCtrl->notify_fe)) {
++			if (atomic_xchg(&pErrRecoveryCtrl->notify_fe, 0)) {
+ 				/*ser triggered by fe, need to wait fe reset*/
+-				atomic_set(&pErrRecoveryCtrl->notify_fe, 0);
+-				rtnl_lock();
+-				call_netdevice_notifiers(MTK_WIFI_RESET_DONE, pAd->net_dev);
+-				rtnl_unlock();
+-				wait_for_completion(&pErrRecoveryCtrl->fe_reset_done);
++				mtk_fe_reset_queue_ack(pAd, MTK_FE_ACK_RESET_DONE);
++				if (!wait_for_completion_timeout(&pErrRecoveryCtrl->fe_reset_done,
++								 msecs_to_jiffies(5000))) {
++					MTWF_DBG(pAd, DBG_CAT_HW, CATHW_SER, DBG_LVL_ERROR,
++						 "wait for fe_reset_done timeout, continue SER\n");
++					atomic_set(&pErrRecoveryCtrl->fe_reset_armed, 0);
++					atomic_set(&pErrRecoveryCtrl->fe_l1ser_ack_pending, 0);
++				}
+ 			}
+ #endif
+ 			AsicGetTsfTime(pAd, &Highpart, &Lowpart, HW_BSSID_0);
+@@ -1303,6 +1306,12 @@
+ 			AsicGetTsfTime(pAd, &Highpart, &Lowpart, HW_BSSID_0);
+ 			pSerTimes[SER_TIME_ID_T7] = Lowpart;
+ 			ErrRecoveryEndDriverRestore(pAd);
++#ifdef MTK_FE_RESET_RECOVER
++			if (atomic_xchg(&pErrRecoveryCtrl->fe_l1ser_ack_pending, 0)) {
++				atomic_set(&pErrRecoveryCtrl->fe_reset_armed, 0);
++				mtk_fe_reset_queue_ack(pAd, MTK_FE_ACK_L1SER_DONE);
++			}
++#endif
+ 
+ 			/* send BAR to all STAs */
+ 			ba_refresh_bar_all(pAd);
+--- a/mt_wifi/os/linux/rt_main_dev.c
++++ b/mt_wifi/os/linux/rt_main_dev.c
+@@ -240,6 +240,9 @@
+ 	csi_support_deinit(pAd);
+ #endif
+ 
++#ifdef MTK_FE_RESET_RECOVER
++	mtk_fe_reset_abort((struct _RTMP_ADAPTER *)pAd);
++#endif
+ 
+ 	RTMPDrvClose(pAd, net_dev);
+ 

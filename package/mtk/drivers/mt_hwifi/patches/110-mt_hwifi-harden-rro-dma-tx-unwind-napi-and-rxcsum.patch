@@ -1,0 +1,623 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_hwifi: harden RRO/DMA teardown, TX error unwind, NAPI SKB free, and RX checksum
+
+Fix RRO/DMA ring and TX error handling hazards alongside self-guarded
+RX checksum offload propagation:
+- Add missing spin_lock_init(&rro_cfg->lock), convert all RRO and
+  mlo_rx_lock sites to BH-safe spin_lock_bh()/spin_unlock_bh(), fix
+  rro_sw_init() error unwind hash vs page double-free, check
+  particular_session_va, unwind rro_init_ddr() on failure, and NULL
+  freed DMA pointers on exit.
+- Recycle corrupt/mismatched descriptors in pci_dma_get_data_buf_by_copy()
+  instead of stalling the WED RX ring, cap multi-frag/corrupt NAPI poll
+  loops against budget exhaustion, and free rq->rx_frag_head on queue exit.
+- Guard hw_phy->msdu_rx_blk allocation and MLO AMSDU queue depth < 32
+  (purging stale FIRST_AMSDU queues), clear tx_blk->TxPacketList ownership
+  once queued onto tk_entry->tx_q, unmap/free/release TX tokens on write/bus
+  failures, and use context-safe napi_consume_skb() in mtk_hwifi_free_tx().
+- Propagate hardware RX checksum validation via mtk_bus_rx_info::csum_ok
+  to CHECKSUM_UNNECESSARY without altering struct _RX_BLK layout.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+
+diff --git a/wlan_hwifi/bus.h b/wlan_hwifi/bus.h
+--- a/wlan_hwifi/bus.h
++++ b/wlan_hwifi/bus.h
+@@ -204,6 +204,7 @@
+ 	u8 repeat_pkt	:1;
+ 	u8 old_pkt	:1;
+ 	u8 pn_chk_fail	:1;
++	u8 csum_ok	:1;
+ #ifdef CONFIG_HWIFI_DBG
+ 	u8 check_sn	:1;
+ 	u16 sn;
+diff --git a/wlan_hwifi/main.c b/wlan_hwifi/main.c
+--- a/wlan_hwifi/main.c
++++ b/wlan_hwifi/main.c
+@@ -31,6 +31,8 @@
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/etherdevice.h>
++#include <linux/interrupt.h>
++#include <os/hwifi_mac.h>
+ #include "core.h"
+ #include "main.h"
+ #include "hwres_mgmt.h"
+@@ -175,6 +177,7 @@
+ 	struct sk_buff_head *tx_q;
+ 	struct sk_buff *skb, *tmp;
+ 	struct mtk_tk_entry *tk_entry;
++	int napi_budget;
+ 	int ret;
+ 
+ 	tk_entry = mtk_tk_get_entry(dev, token_id);
+@@ -194,9 +197,11 @@
+ 		return -EINVAL;
+ 	}
+ 
++	napi_budget = (in_serving_softirq() && mtk_mac_get_active_rx_napi()) ? 1 : 0;
++
+ 	skb_queue_walk_safe(tx_q, skb, tmp) {
+ 		__skb_unlink(skb, tx_q);
+-		dev_kfree_skb(skb);
++		napi_consume_skb(skb, napi_budget);
+ 	}
+ 
+ 	dbg_tk_free_tkid_inc(tk_entry->tk_mgmt);
+diff --git a/wlan_hwifi/mac_ops_connac.c b/wlan_hwifi/mac_ops_connac.c
+--- a/wlan_hwifi/mac_ops_connac.c
++++ b/wlan_hwifi/mac_ops_connac.c
+@@ -45,14 +45,26 @@
+ 		return -EINVAL;
+ 
+ 	hw_phy->msdu_rx_blk = kmalloc(sizeof(struct _RX_BLK) * 32, GFP_ATOMIC);
+-	return mtk_wsys_register_phy(hw_phy);
++	if (!hw_phy->msdu_rx_blk) {
++		mtk_hwctrl_phy_free(dev, hw_phy);
++		return -ENOMEM;
++	}
++
++	ret = mtk_wsys_register_phy(hw_phy);
++	if (ret) {
++		kfree(hw_phy->msdu_rx_blk);
++		hw_phy->msdu_rx_blk = NULL;
++		mtk_hwctrl_phy_free(dev, hw_phy);
++	}
+ 
++	return ret;
+ }
+ 
+ int
+ mtk_ge_remove_phy(struct mtk_hw_dev *dev, struct mtk_hw_phy *hw_phy)
+ {
+ 	kfree(hw_phy->msdu_rx_blk);
++	hw_phy->msdu_rx_blk = NULL;
+ 	mtk_wsys_unregister_phy(hw_phy);
+ 	mtk_hwctrl_phy_free(dev, hw_phy);
+ 	return 0;
+@@ -121,12 +133,16 @@
+ 	atomic_inc(&tk_res_ctl->used);
+ 	tk_entry->band_idx = phy->band_idx;
+ 
+-	do {
++	while (c_entry) {
+ 		n_entry = QUEUE_GET_NEXT_ENTRY(c_entry);
+ 		__skb_queue_tail(&tk_entry->tx_q,
+ 				(struct sk_buff *)c_entry);
+ 		c_entry = n_entry;
+-	} while (n_entry);
++	}
++
++	tx_blk->TxPacketList.Head = NULL;
++	tx_blk->TxPacketList.Tail = NULL;
++	tx_blk->TxPacketList.Number = 0;
+ 
+ 	return tk_entry;
+ }
+@@ -148,6 +164,7 @@
+ 	struct mtk_tk_entry *tk_entry = NULL;
+ 	struct mtk_bus_tx_info _tx_bus_info = {0}, *tx_bus_info = &_tx_bus_info;
+ 	struct _TX_BLK *tx_blk;
++	struct sk_buff *skb, *tmp;
+ 	int ret = -ENOMEM;
+ 
+ 	if (!txq || !txq->sta) {
+@@ -203,7 +220,13 @@
+ 
+ 	return 0;
+ err_tx_data_queue:
++	mtk_tk_unmap_tx_q(dev, tk_entry);
+ err_write_txp:
++	skb_queue_walk_safe(&tk_entry->tx_q, skb, tmp) {
++		__skb_unlink(skb, &tk_entry->tx_q);
++		dev_kfree_skb_any(skb);
++	}
++	tk_entry->rdy = true;
+ 	mtk_tk_release_entry(dev, tk_entry);
+ err_no_txres:
+ err_null:
+diff --git a/wlan_hwifi/chips/bmac_connac.c b/wlan_hwifi/chips/bmac_connac.c
+--- a/wlan_hwifi/chips/bmac_connac.c
++++ b/wlan_hwifi/chips/bmac_connac.c
+@@ -1667,6 +1667,18 @@
+ 	}
+ 	rx_blk->pRxPacket = skb;
+ 
++	BUILD_BUG_ON(sizeof(struct mtk_bus_rx_info) > sizeof(skb->cb));
++	if (rx_info->csum_ok && !rx_info->drop && !rx_blk->sniffermode &&
++	    !skb_is_nonlinear(skb) &&
++	    RX_BLK_TEST_FLAG(rx_blk, fRX_HDR_TRANS) &&
++	    !(rxd1 & (WF_RX_DESCRIPTOR_I_MASK | WF_RX_DESCRIPTOR_T_MASK |
++		      WF_RX_DESCRIPTOR_CM_MASK | WF_RX_DESCRIPTOR_CLM_MASK)) &&
++	    !(rxd2 & (WF_RX_DESCRIPTOR_FRAG_MASK | WF_RX_DESCRIPTOR_DAF_MASK |
++		      WF_RX_DESCRIPTOR_HTF_MASK)) &&
++	    !(rxd3 & WF_RX_DESCRIPTOR_FC_MASK) &&
++	    (rxd3 & WF_RX_DESCRIPTOR_UT_MASK))
++		skb->ip_summed = CHECKSUM_UNNECESSARY;
++
+ 	return 0;
+ }
+ 
+@@ -1736,7 +1748,12 @@
+ 		int i = 0;
+ 		switch (rx_blk.AmsduState) {
+ 		case FIRST_AMSDU_FORMAT:
+-	   	case MIDDLE_AMSDU_FORMAT:
++			if (!skb_queue_empty(msdu_q))
++				__skb_queue_purge(msdu_q);
++			fallthrough;
++		case MIDDLE_AMSDU_FORMAT:
++			if (!msdu_blk || skb_queue_len(msdu_q) >= 32)
++				goto err;
+ 			cur_blk = msdu_blk + skb_queue_len(msdu_q);
+ 			*cur_blk = rx_blk;
+ 			cur_blk->pRxInfo =
+@@ -1749,7 +1766,7 @@
+ 
+ 			if (saved_napi)
+ 				mtk_mac_set_active_rx_napi(NULL);
+-			spin_lock(&mlo_hw_phy->mlo_rx_lock);
++			spin_lock_bh(&mlo_hw_phy->mlo_rx_lock);
+ 			skb_queue_walk_safe(msdu_q, pre_skb, tmp) {
+ 				__skb_unlink(pre_skb, msdu_q);
+ 				mtk_mac_rx(mlo_hw_phy->mac_hw, NULL, pre_skb,
+@@ -1757,7 +1774,7 @@
+ 				i++;
+ 			}
+ 			mtk_mac_rx(mlo_hw_phy->mac_hw, NULL, skb, &rx_blk);
+-			spin_unlock(&mlo_hw_phy->mlo_rx_lock);
++			spin_unlock_bh(&mlo_hw_phy->mlo_rx_lock);
+ 			if (saved_napi)
+ 				mtk_mac_set_active_rx_napi(saved_napi);
+ 			break;
+@@ -1767,9 +1784,9 @@
+ 
+ 			if (saved_napi)
+ 				mtk_mac_set_active_rx_napi(NULL);
+-			spin_lock(&mlo_hw_phy->mlo_rx_lock);
++			spin_lock_bh(&mlo_hw_phy->mlo_rx_lock);
+ 			mtk_mac_rx(mlo_hw_phy->mac_hw, NULL, skb, &rx_blk);
+-			spin_unlock(&mlo_hw_phy->mlo_rx_lock);
++			spin_unlock_bh(&mlo_hw_phy->mlo_rx_lock);
+ 			if (saved_napi)
+ 				mtk_mac_set_active_rx_napi(saved_napi);
+ 			break;
+diff --git a/wlan_hwifi/bus/mtk_pci_dma.c b/wlan_hwifi/bus/mtk_pci_dma.c
+--- a/wlan_hwifi/bus/mtk_pci_dma.c
++++ b/wlan_hwifi/bus/mtk_pci_dma.c
+@@ -992,6 +992,11 @@
+ 		}
+ 	}
+ 
++	if (rq->rx_frag_head) {
++		dev_kfree_skb_any(rq->rx_frag_head);
++		rq->rx_frag_head = NULL;
++	}
++
+ 	pci_rx_queue_page_drain(rq);
+ }
+ 
+@@ -1034,6 +1039,11 @@
+ 			q->cb[i].pkt = NULL;
+ 	}
+ 
++	if (rq->rx_frag_head) {
++		dev_kfree_skb_any(rq->rx_frag_head);
++		rq->rx_frag_head = NULL;
++	}
++
+ 	pci_rx_queue_page_drain(rq);
+ 	rq->initialized_descs = 0;
+ 	rq->rx_init_started = false;
+@@ -1471,6 +1481,11 @@
+ 	rx_info->len = GET_FIELD(RXDMAD_SDL0, dw1);
+ 	rx_info->more = !GET_FIELD(RXDMAD_LS0, dw1);
+ 	rx_info->ip_frag = GET_FIELD(RXDMAD_F, dw3);
++	if (GET_FIELD(RXDMAD_CS_TYPE, dw3) &&
++	    !(GET_FIELD(RXDMAD_CS_STATUS, dw3) & 0x0d) &&
++	    !(dw3 & (RXDMAD_C_MASK | RXDMAD_F_MASK | RXDMAD_UN_MASK)) &&
++	    !rx_info->more)
++		rx_info->csum_ok = 1;
+ 
+ 	if (dw3 & RXDMAD_PPE_VLD_MASK) {
+ 		rx_info->ppe_entry = GET_FIELD(RXDMAD_PPE_ENTRY, dw3);
+@@ -1669,7 +1684,12 @@
+ 	return 0;
+ err:
+ 	put_page(virt_to_head_page(new_pkt));
+-	return -EINVAL;
++	dma_buf->alloc_va = pkt_va;
++	dma_buf->alloc_pa = pkt_pa;
++	clear_ddone(cb->alloc_va);
++	fill_rxd(cb, rx_info->id, rq->magic_cnt);
++	rx_info->pkt = NULL;
++	return 0;
+ }
+ 
+ 
+@@ -1783,8 +1803,10 @@
+ 
+ 		prefetch(q->cb[(q->head + 1) % q->q_size].alloc_va);
+ 
+-		if (!rx_info.pkt)
++		if (!rx_info.pkt) {
++			done++;
+ 			continue;
++		}
+ 
+ 		if (q->q_attr == Q_RX_DATA_RRO ||
+ 			q->q_attr == Q_RX_DATA_MSDU_PG) {
+@@ -1794,9 +1816,12 @@
+ 
+ 		if (rq->rx_frag_head) {
+ 			pci_dma_gather_frag(trans, rq, &rx_info);
++			((struct mtk_bus_rx_info *)rq->rx_frag_head->cb)->csum_ok = 0;
+ 
+-			if (rx_info.more)
++			if (rx_info.more) {
++				done++;
+ 				continue;
++			}
+ 
+ 			skb = rq->rx_frag_head;
+ 			rq->rx_frag_head = NULL;
+@@ -1830,6 +1855,7 @@
+ 
+ 		if (rx_info.more) {
+ 			rq->rx_frag_head = skb;
++			done++;
+ 			continue;
+ 		}
+ 
+diff --git a/wlan_hwifi/bus/mtk_rro.c b/wlan_hwifi/bus/mtk_rro.c
+--- a/wlan_hwifi/bus/mtk_rro.c
++++ b/wlan_hwifi/bus/mtk_rro.c
+@@ -104,7 +104,7 @@
+ 	if (trans->rro_mode == HW_RRO_V3_0_PRE_LINK) {
+ 		cur_id = GET_FIELD(RXDMAD_TOKEN_ID, desc->dw2);
+ 
+-		spin_lock(&rro_cfg->lock);
++		spin_lock_bh(&rro_cfg->lock);
+ 		deq_id = rro_cfg->fp_head_sid;
+ #ifdef CONFIG_HWIFI_DBG
+ 		rro_dbg->refill_cnt++;
+@@ -120,7 +120,7 @@
+ #ifdef CONFIG_HWIFI_DBG
+ 			rro_dbg->fp_full_cnt++;
+ #endif
+-			spin_unlock(&rro_cfg->lock);
++			spin_unlock_bh(&rro_cfg->lock);
+ 			return ret;
+ 		}
+ 		rro_cfg->fp_head_sid = next_id;
+@@ -134,7 +134,7 @@
+ 				rro_dbg->max_rro_token_used = rro_dbg->rro_token_used;
+ 		}
+ #endif
+-		spin_unlock(&rro_cfg->lock);
++		spin_unlock_bh(&rro_cfg->lock);
+ 	}
+ #endif
+ 
+@@ -329,7 +329,7 @@
+ 	u32 hash_idx =  msdu_page_hash(pa);
+ 	u8 found = 0;
+ 
+-	spin_lock(&rro_cfg->lock);
++	spin_lock_bh(&rro_cfg->lock);
+ 	list_for_each(p, &rro_cfg->pg_hash_head[hash_idx]) {
+ 		pg_addr = list_entry(p, struct msdu_page_addr, list);
+ 		if (pg_addr->pa == pa) {
+@@ -338,7 +338,7 @@
+ 			break;
+ 		}
+ 	}
+-	spin_unlock(&rro_cfg->lock);
++	spin_unlock_bh(&rro_cfg->lock);
+ 
+ 	return (found == 1) ? pg_addr : NULL;
+ }
+@@ -451,12 +451,12 @@
+ 
+ 			for (j = 0; j < elem->seg_cnt; j++) {
+ 				memset(&rx_info, 0, sizeof(rx_info));
+-				spin_lock(&rro_cfg->lock);
++				spin_lock_bh(&rro_cfg->lock);
+ 				mtk_rx_tk_entry_get_state(
+ 					to_rx_tk_mgmt(trans),
+ 					token_id, &status);
+ 				if (status != TOKEN_STATE_IN_RRO) {
+-					spin_unlock(&rro_cfg->lock);
++					spin_unlock_bh(&rro_cfg->lock);
+ 					dev_err(to_device(trans),
+ 						"%s() wrong token_id %d status %d\n",
+ 						__func__, token_id, status);
+@@ -470,7 +470,7 @@
+ 				mtk_rx_tk_entry_update_state(
+ 					to_rx_tk_mgmt(trans),
+ 					token_id, TOKEN_STATE_IN_FREE_POOL);
+-				spin_unlock(&rro_cfg->lock);
++				spin_unlock_bh(&rro_cfg->lock);
+ 				rx_info.pkt = mtk_rx_tk_release_entry(
+ 					to_rx_tk_mgmt(trans), token_id);
+ 
+@@ -1010,6 +1010,9 @@
+ 				rx_info.more = !rxd->ls;
+ 				rx_info.len = rxd->sdl;
+ 				rx_info.ip_frag = rxd->f;
++				if (rxd->cs_type && !(rxd->cs_status & 0x0d) &&
++				    !rxd->c && !rxd->f && !rxd->un && !rx_info.more)
++					rx_info.csum_ok = 1;
+ #ifdef CONFIG_HWIFI_DBG
+ 				token_id = rxd->rx_token_id;
+ 				rro_dbg->last_tkid = token_id;
+@@ -1056,6 +1059,7 @@
+ 
+ 					skb = rq->rx_frag_head;
+ 					info = (struct mtk_bus_rx_info *) skb->cb;
++					info->csum_ok = 0;
+ 					info->len += rxd->sdl;
+ 
+ 					if (rx_info.more)
+@@ -1241,6 +1245,9 @@
+ 			to_rx_tk_mgmt(trans), token_id);
+ 		rx_info.len = dmad->sdl0;
+ 		rx_info.more = !dmad->ls;
++		if (dmad->cs_type && !(dmad->cs_status & 0x0d) &&
++		    !dmad->c && !dmad->f && !dmad->un && !rx_info.more)
++			rx_info.csum_ok = 1;
+ 
+ 		if (!rx_info.pkt)
+ 			goto next;
+@@ -1250,10 +1257,13 @@
+ 
+ 			skb = rq->rx_frag_head;
+ 			info = (struct mtk_bus_rx_info *) skb->cb;
++			info->csum_ok = 0;
+ 			info->len += dmad->sdl0;
+ 
+-			if (rx_info.more)
++			if (rx_info.more) {
++				done++;
+ 				continue;
++			}
+ 
+ 			rq->rx_frag_head = NULL;
+ 			goto process;
+@@ -1294,6 +1304,7 @@
+ 
+ 		if (rx_info.more) {
+ 			rq->rx_frag_head = skb;
++			done++;
+ 			continue;
+ 		}
+ 
+@@ -1348,6 +1359,8 @@
+ 			rro_cfg->win_sz * sizeof(struct addr_elem),
+ 			&rro_cfg->particular_session_pa,
+ 			GFP_KERNEL);
++	if (!rro_cfg->particular_session_va)
++		goto err;
+ 	ptr = (struct addr_elem *) rro_cfg->particular_session_va;
+ 	for (j = 0; j < rro_cfg->win_sz; j++) {
+ 		ptr->signature = 0xff;
+@@ -1477,6 +1490,8 @@
+ }
+ 
+ 
++static int rro_exit_ddr(struct pci_trans *trans);
++
+ static int rro_init_ddr(struct pci_trans *trans)
+ {
+ 	int ret;
+@@ -1503,6 +1518,7 @@
+ 
+ 	return 0;
+ err:
++	rro_exit_ddr(trans);
+ 	return -EINVAL;
+ }
+ 
+@@ -1512,26 +1528,35 @@
+ 	u16 i;
+ 
+ 	for (i = 0; i < HW_RRO_ADDR_ELEM_CR_CNT; i++) {
+-	     if (rro_cfg->addr_elem_alloc_va[i])
++		if (rro_cfg->addr_elem_alloc_va[i]) {
+ 			dma_free_coherent(to_device(trans),
+ 				HW_RRO_SESSION_CNT_PER_CR *
+ 				rro_cfg->win_sz * sizeof(struct addr_elem),
+ 				rro_cfg->addr_elem_alloc_va[i],
+ 				rro_cfg->addr_elem_alloc_pa[i]);
++			rro_cfg->addr_elem_alloc_va[i] = NULL;
++			rro_cfg->addr_elem_alloc_pa[i] = 0;
++		}
+ 	}
+ 
+-	if (rro_cfg->particular_session_va)
++	if (rro_cfg->particular_session_va) {
+ 		dma_free_coherent(to_device(trans),
+ 			rro_cfg->win_sz * sizeof(struct addr_elem),
+ 			rro_cfg->particular_session_va,
+ 			rro_cfg->particular_session_pa);
++		rro_cfg->particular_session_va = NULL;
++		rro_cfg->particular_session_pa = 0;
++	}
+ 
+ #ifdef CONFIG_HWIFI_DBG
+-	if (rro_cfg->addr_elem_cp_va)
++	if (rro_cfg->addr_elem_cp_va) {
+ 		dma_free_coherent(to_device(trans),
+ 			rro_cfg->win_sz * sizeof(struct addr_elem),
+ 			rro_cfg->addr_elem_cp_va,
+ 			rro_cfg->addr_elem_cp_pa);
++		rro_cfg->addr_elem_cp_va = NULL;
++		rro_cfg->addr_elem_cp_pa = 0;
++	}
+ #endif
+ 
+ 	return 0;
+@@ -1544,11 +1569,14 @@
+ 	u16 i;
+ 
+ 	for (i = 0; i < HW_RRO_BA_BITMAP_CR_CNT; i++) {
+-		if (rro_cfg->ba_bitmap_cache_va[i])
++		if (rro_cfg->ba_bitmap_cache_va[i]) {
+ 			dma_free_coherent(to_device(trans),
+ 			BA_BITMAP_CACHE_SIZE_PER_CR,
+ 			rro_cfg->ba_bitmap_cache_va[i],
+ 			rro_cfg->ba_bitmap_cache_pa[i]);
++			rro_cfg->ba_bitmap_cache_va[i] = NULL;
++			rro_cfg->ba_bitmap_cache_pa[i] = 0;
++		}
+ 	}
+ 
+ 	return 0;
+@@ -1560,11 +1588,14 @@
+ 	u16 i;
+ 
+ 	for (i = 0; i < HW_RRO_MSDU_PG_CR_CNT; i++) {
+-		if (rro_cfg->msdu_pg_alloc_va[i])
++		if (rro_cfg->msdu_pg_alloc_va[i]) {
+ 			dma_free_coherent(to_device(trans),
+ 			HW_RRO_MSDU_PG_SIZE_PER_CR,
+ 			rro_cfg->msdu_pg_alloc_va[i],
+ 			rro_cfg->msdu_pg_alloc_pa[i]);
++			rro_cfg->msdu_pg_alloc_va[i] = NULL;
++			rro_cfg->msdu_pg_alloc_pa[i] = 0;
++		}
+ 	}
+ 
+ 	return 0;
+@@ -1574,17 +1605,23 @@
+ {
+ 	struct hw_rro_cfg *rro_cfg = trans->rro_cfg;
+ 
+-	if (rro_cfg->cidx_va)
++	if (rro_cfg->cidx_va) {
+ 		dma_free_coherent(to_device(trans),
+ 			sizeof(struct rro_cidx_didx_emi),
+ 			rro_cfg->cidx_va,
+ 			rro_cfg->cidx_pa);
++		rro_cfg->cidx_va = NULL;
++		rro_cfg->cidx_pa = 0;
++	}
+ 
+-	if (rro_cfg->didx_va)
++	if (rro_cfg->didx_va) {
+ 		dma_free_coherent(to_device(trans),
+ 			sizeof(struct rro_cidx_didx_emi),
+ 			rro_cfg->didx_va,
+ 			rro_cfg->didx_pa);
++		rro_cfg->didx_va = NULL;
++		rro_cfg->didx_pa = 0;
++	}
+ 
+ 	return 0;
+ }
+@@ -1661,11 +1698,11 @@
+ 	next_id = rro_cfg->fp_head_sid;
+ 
+ 	while (deq_id != next_id) {
+-		spin_lock(&rro_cfg->lock);
++		spin_lock_bh(&rro_cfg->lock);
+ 		deq_id = next_id;
+ 		mtk_rx_tk_dequeue_id_from_list(to_rx_tk_mgmt(trans), deq_id, &next_id);
+ 		rro_cfg->fp_head_sid = next_id;
+-		spin_unlock(&rro_cfg->lock);
++		spin_unlock_bh(&rro_cfg->lock);
+ 		mtk_rx_tk_free_entry(to_rx_tk_mgmt(trans), deq_id);
+ 	}
+ 
+@@ -1689,10 +1726,10 @@
+ 	pg_addr->pa = pa;
+ 	pg_addr->va = va;
+ 
+-	spin_lock(&rro_cfg->lock);
++	spin_lock_bh(&rro_cfg->lock);
+ 	list_add_tail(&pg_addr->list,
+ 		&rro_cfg->pg_hash_head[msdu_page_hash(pa)]);
+-	spin_unlock(&rro_cfg->lock);
++	spin_unlock_bh(&rro_cfg->lock);
+ 
+ 	return 0;
+ err:
+@@ -1710,7 +1747,7 @@
+ 		return;
+ 
+ 	hash_idx = msdu_page_hash(pa);
+-	spin_lock(&rro_cfg->lock);
++	spin_lock_bh(&rro_cfg->lock);
+ 	list_for_each_entry_safe(pg_addr, tmp,
+ 				 &rro_cfg->pg_hash_head[hash_idx], list) {
+ 		if (pg_addr->pa == pa) {
+@@ -1719,7 +1756,7 @@
+ 			break;
+ 		}
+ 	}
+-	spin_unlock(&rro_cfg->lock);
++	spin_unlock_bh(&rro_cfg->lock);
+ }
+ 
+ static int rro_init_msdu_page_list(struct pci_trans *trans)
+@@ -1740,7 +1777,7 @@
+ 	struct list_head *p, *q;
+ 	struct msdu_page_addr *pg_addr = NULL;
+ 
+-	spin_lock(&rro_cfg->lock);
++	spin_lock_bh(&rro_cfg->lock);
+ 	for (i = 0; i < MSDU_PAGE_HASH_SIZE; i++) {
+ 		list_for_each_safe(p, q, &rro_cfg->pg_hash_head[i]) {
+ 			pg_addr = list_entry(p, struct msdu_page_addr, list);
+@@ -1748,7 +1785,7 @@
+ 			kfree(pg_addr);
+ 		}
+ 	}
+-	spin_unlock(&rro_cfg->lock);
++	spin_unlock_bh(&rro_cfg->lock);
+ 
+ 	return 0;
+ }
+@@ -1849,10 +1886,11 @@
+ 
+ 	return 0;
+ err_init_dbg:
+-	rro_exit_msdu_page(trans);
++	rro_exit_msdu_page_hash(trans);
+ err_init_msdu_page:
+ #ifdef CONFIG_RRO_PRELINK
+-	rro_exit_free_pool_tk(trans);
++	if (trans->rro_mode == HW_RRO_V3_0_PRE_LINK)
++		rro_exit_free_pool_tk(trans);
+ err_init_free_pool:
+ #endif
+ 	rro_exit_ddr(trans);
+@@ -1902,6 +1940,7 @@
+ 		return -ENOMEM;
+ 
+ 	rro_cfg = trans->rro_cfg;
++	spin_lock_init(&rro_cfg->lock);
+ 	rro_cfg->sign_base_0_addr = profile->sign_base_0_addr;
+ 	rro_cfg->sign_base_1_addr = profile->sign_base_1_addr;
+ 	rro_cfg->sign_base_1_en_shift = profile->sign_base_1_en_shift;

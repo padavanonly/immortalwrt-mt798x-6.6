@@ -1,0 +1,408 @@
+#!/bin/sh
+
+JSHN_SH="${CRASH_DIAG_JSHN_SH:-/usr/share/libubox/jshn.sh}"
+FUNCTIONS_SH="${CRASH_DIAG_FUNCTIONS_SH:-/lib/functions.sh}"
+PSTORE_DIR="${CRASH_DIAG_PSTORE_DIR:-/sys/fs/pstore}"
+CRASH_DIR="${CRASH_DIAG_CRASH_DIR:-/etc/crash-logs}"
+RAM_CONSOLE_LOG="${CRASH_DIAG_RAM_LOG:-/tmp/last-console-ramoops.log}"
+NETCONSOLE_CTL="${CRASH_DIAG_NETCONSOLE_CTL:-/usr/sbin/netconsole-ctl}"
+NETCONSOLE_INIT="${CRASH_DIAG_NETCONSOLE_INIT:-/etc/init.d/netconsole}"
+
+[ -f "$FUNCTIONS_SH" ] && . "$FUNCTIONS_SH"
+[ -f "$JSHN_SH" ] && . "$JSHN_SH"
+
+_valid_ipv4() {
+	printf '%s\n' "$1" | awk -F. '
+		NF!=4 { exit 1 }
+		{
+			for (i=1; i<=4; i++) {
+				if ($i !~ /^[0-9]+$/ || $i < 0 || $i > 255) exit 1
+			}
+			exit 0
+		}
+	'
+}
+
+_valid_iface() {
+	printf '%s\n' "$1" | grep -Eq '^[a-zA-Z0-9._-]{1,32}$'
+}
+
+_file_size() {
+	wc -c < "$1" 2>/dev/null | tr -d ' \t\r\n' || echo 0
+}
+
+_file_mtime() {
+	date -r "$1" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo '-'
+}
+
+_resolve_log_path() {
+	local name="$1"
+	[ -n "$name" ] || return 1
+	case "$name" in
+		*/*|*..*) return 1 ;;
+	esac
+	if [ "$name" = "last-console-ramoops.log" ]; then
+		[ -f "$RAM_CONSOLE_LOG" ] || return 1
+		printf '%s\n' "$RAM_CONSOLE_LOG"
+		return 0
+	fi
+	if printf '%s\n' "$name" | grep -Eq '^crash-[0-9A-Za-z._-]+\.log$'; then
+		[ -f "$CRASH_DIR/$name" ] || return 1
+		printf '%s\n' "$CRASH_DIR/$name"
+		return 0
+	fi
+	return 1
+}
+
+do_status() {
+	local mod_loaded=0 target="" pstore_mounted=0
+	local cfg_enabled=0 cfg_iface="br-lan" cfg_lport="6665" cfg_rip="" cfg_rport="6666" cfg_rmac="" cfg_oops=0
+	local ram_exists=0 ram_size=0 ram_mtime="-"
+
+	if [ -d /sys/module/netconsole ] || lsmod 2>/dev/null | grep -q '^netconsole[[:space:]]'; then
+		mod_loaded=1
+	fi
+
+	if [ -f /etc/config/netconsole ] && type config_load >/dev/null 2>&1; then
+		config_load netconsole
+		config_get_bool cfg_enabled default enabled 0
+		config_get cfg_iface default iface "br-lan"
+		config_get cfg_lport default local_port "6665"
+		config_get cfg_rip default remote_ip ""
+		config_get cfg_rport default remote_port "6666"
+		config_get cfg_rmac default remote_mac ""
+		config_get_bool cfg_oops default oops_only 0
+	fi
+
+	if [ "$mod_loaded" -eq 1 ] && [ -n "$cfg_rip" ]; then
+		target="${cfg_lport}@${cfg_iface} -> ${cfg_rip}:${cfg_rport}"
+		[ -n "$cfg_rmac" ] && target="${target} (${cfg_rmac})"
+	fi
+
+	grep -qs " $PSTORE_DIR " /proc/mounts 2>/dev/null && pstore_mounted=1
+
+	if [ -f "$RAM_CONSOLE_LOG" ]; then
+		ram_exists=1
+		ram_size=$(_file_size "$RAM_CONSOLE_LOG")
+		ram_mtime=$(_file_mtime "$RAM_CONSOLE_LOG")
+	fi
+
+	json_init
+	json_add_boolean "module_loaded" "$mod_loaded"
+	json_add_string "active_target" "$target"
+	json_add_boolean "pstore_mounted" "$pstore_mounted"
+	json_add_boolean "ram_console_exists" "$ram_exists"
+	json_add_int "ram_console_size" "$ram_size"
+	json_add_string "ram_console_mtime" "$ram_mtime"
+
+	json_add_object "sysctls"
+	local key short_key val
+	for key in \
+		kernel.panic \
+		kernel.panic_on_oops \
+		kernel.softlockup_panic \
+		kernel.softlockup_all_cpu_backtrace \
+		kernel.nmi_watchdog \
+		kernel.hardlockup_panic \
+		kernel.hardlockup_all_cpu_backtrace \
+		kernel.panic_on_rcu_stall \
+		kernel.watchdog_thresh \
+		kernel.hung_task_timeout_secs \
+		kernel.hung_task_panic \
+		kernel.hung_task_all_cpu_backtrace
+	do
+		short_key="${key#kernel.}"
+		val=$(sysctl -n "$key" 2>/dev/null || cat "/proc/sys/kernel/${short_key}" 2>/dev/null || echo "-")
+		json_add_string "$short_key" "$val"
+	done
+	json_close_object
+
+	json_add_array "pstore_files"
+	if [ -d "$PSTORE_DIR" ]; then
+		local pf
+		for pf in "$PSTORE_DIR"/*; do
+			[ -f "$pf" ] || continue
+			json_add_object ""
+			json_add_string "name" "$(basename "$pf")"
+			json_add_int "size" "$(_file_size "$pf")"
+			json_close_object
+		done
+	fi
+	json_close_array
+
+	json_add_array "archived_logs"
+	if [ -d "$CRASH_DIR" ]; then
+		local lf
+		for lf in $(ls -1t "$CRASH_DIR"/crash-*.log 2>/dev/null); do
+			[ -f "$lf" ] || continue
+			json_add_object ""
+			json_add_string "name" "$(basename "$lf")"
+			json_add_int "size" "$(_file_size "$lf")"
+			json_add_string "mtime" "$(_file_mtime "$lf")"
+			json_close_object
+		done
+	fi
+	json_close_array
+
+	json_dump
+	json_cleanup
+}
+
+do_read_log() {
+	local input="$1"
+	local name="" path="" total=0 max_read=65536 truncated=0 content=""
+
+	if ! jshn -r "$input" >/dev/null 2>&1; then
+		json_init
+		json_add_boolean "ok" 0
+		json_add_string "error" "Invalid JSON payload"
+		json_dump
+		json_cleanup
+		return 0
+	fi
+
+	json_init
+	json_load "$input"
+	json_get_var name "name"
+	json_cleanup
+
+	if ! path=$(_resolve_log_path "$name"); then
+		json_init
+		json_add_boolean "ok" 0
+		json_add_string "error" "Log file not found or rejected"
+		json_dump
+		json_cleanup
+		return 0
+	fi
+
+	total=$(_file_size "$path")
+	if [ "$total" -gt "$max_read" ]; then
+		truncated=1
+		content=$(tail -c "$max_read" "$path" 2>/dev/null)
+	else
+		content=$(cat "$path" 2>/dev/null)
+	fi
+
+	json_init
+	json_add_boolean "ok" 1
+	json_add_string "name" "$name"
+	json_add_int "total_bytes" "$total"
+	json_add_boolean "truncated" "$truncated"
+	json_add_string "content" "$content"
+	json_dump
+	json_cleanup
+}
+
+do_clear_logs() {
+	local input="$1"
+	local include_ram=0 removed=0 lf
+
+	if [ -n "$input" ] && jshn -r "$input" >/dev/null 2>&1; then
+		json_init
+		json_load "$input"
+		json_get_var include_ram "include_ram"
+		json_cleanup
+	fi
+
+	if [ -d "$CRASH_DIR" ]; then
+		for lf in "$CRASH_DIR"/crash-*.log; do
+			[ -f "$lf" ] || continue
+			if rm -f "$lf" 2>/dev/null; then
+				removed=$((removed + 1))
+			fi
+		done
+	fi
+
+	if [ "$include_ram" = "1" ] || [ "$include_ram" = "true" ]; then
+		[ -f "$RAM_CONSOLE_LOG" ] && rm -f "$RAM_CONSOLE_LOG" 2>/dev/null && removed=$((removed + 1))
+	fi
+
+	json_init
+	json_add_boolean "ok" 1
+	json_add_int "removed" "$removed"
+	json_dump
+	json_cleanup
+}
+
+do_test_netconsole() {
+	local loaded=0 msg="" rc=0
+	if [ -d /sys/module/netconsole ] || lsmod 2>/dev/null | grep -q '^netconsole[[:space:]]'; then
+		loaded=1
+	fi
+
+	if [ -x "$NETCONSOLE_CTL" ]; then
+		msg=$("$NETCONSOLE_CTL" test 2>&1) || rc=$?
+	else
+		rc=1
+		msg="netconsole-ctl not found"
+	fi
+
+	json_init
+	json_add_boolean "ok" "$([ "$rc" -eq 0 ] && echo 1 || echo 0)"
+	json_add_boolean "loaded" "$loaded"
+	json_add_string "message" "$msg"
+	json_dump
+	json_cleanup
+}
+
+do_restart_netconsole() {
+	local out="" rc=0 loaded=0
+	if [ -x "$NETCONSOLE_INIT" ]; then
+		out=$("$NETCONSOLE_INIT" restart 2>&1) || rc=$?
+	else
+		rc=1
+		out="init script not found"
+	fi
+
+	if [ -d /sys/module/netconsole ] || lsmod 2>/dev/null | grep -q '^netconsole[[:space:]]'; then
+		loaded=1
+	fi
+
+	json_init
+	json_add_boolean "ok" "$([ "$rc" -eq 0 ] && echo 1 || echo 0)"
+	json_add_boolean "module_loaded" "$loaded"
+	json_add_string "message" "$out"
+	json_dump
+	json_cleanup
+}
+
+do_resolve_mac() {
+	local input="$1"
+	local ip="" iface="br-lan" mac="" first_byte first_dec wifi_warn=0 wifi_dev=""
+
+	if ! jshn -r "$input" >/dev/null 2>&1; then
+		json_init
+		json_add_boolean "ok" 0
+		json_add_string "error" "Invalid JSON payload"
+		json_dump
+		json_cleanup
+		return 0
+	fi
+
+	json_init
+	json_load "$input"
+	json_get_var ip "ip"
+	json_get_var iface "iface"
+	json_cleanup
+
+	[ -n "$iface" ] || iface="br-lan"
+	if ! _valid_ipv4 "$ip"; then
+		json_init
+		json_add_boolean "ok" 0
+		json_add_string "error" "Valid IPv4 address is required"
+		json_dump
+		json_cleanup
+		return 0
+	fi
+	if ! _valid_iface "$iface"; then
+		json_init
+		json_add_boolean "ok" 0
+		json_add_string "error" "Invalid interface name"
+		json_dump
+		json_cleanup
+		return 0
+	fi
+
+	ping -c 1 -W 2 "$ip" >/dev/null 2>&1 || true
+	mac=$(ip neigh show "$ip" dev "$iface" 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i=="lladdr") {print $(i+1); exit}}')
+	if [ -z "$mac" ] && [ -r /proc/net/arp ]; then
+		mac=$(awk -v ip="$ip" -v dev="$iface" '$1==ip && $6==dev && $4!="00:00:00:00:00:00" {print $4; exit}' /proc/net/arp)
+	fi
+
+	case "$mac" in
+		[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F])
+			case "$(printf '%s' "$mac" | tr 'A-F' 'a-f')" in
+				00:00:00:00:00:00|ff:ff:ff:ff:ff:ff) mac="" ;;
+				*)
+					first_byte="${mac%%:*}"
+					first_dec=$((0x$first_byte))
+					[ "$((first_dec & 1))" -eq 0 ] || mac=""
+					;;
+			esac
+			;;
+		*)
+			mac=""
+			;;
+	esac
+
+	if [ -n "$mac" ] && command -v bridge >/dev/null 2>&1; then
+		wifi_dev=$(bridge fdb show 2>/dev/null | awk -v m="$(printf '%s' "$mac" | tr 'A-F' 'a-f')" 'tolower($1)==m {for (i=1;i<=NF;i++) if ($i=="dev") {print $(i+1); exit}}')
+		case "$wifi_dev" in
+			ra*|rai*|rax*|apcli*|wlan*) wifi_warn=1 ;;
+		esac
+	fi
+
+	json_init
+	if [ -n "$mac" ]; then
+		json_add_boolean "ok" 1
+		json_add_string "mac" "$mac"
+		json_add_boolean "wifi_warn" "$wifi_warn"
+		json_add_string "wifi_dev" "$wifi_dev"
+	else
+		json_add_boolean "ok" 0
+		json_add_string "error" "Could not resolve unicast MAC for target IP on this interface"
+	fi
+	json_dump
+	json_cleanup
+}
+
+case "$1" in
+	list)
+		json_init
+		json_add_object "status"
+		json_close_object
+		json_add_object "read_log"
+		json_add_string "name" "string"
+		json_close_object
+		json_add_object "clear_logs"
+		json_add_boolean "include_ram" 0
+		json_close_object
+		json_add_object "test_netconsole"
+		json_close_object
+		json_add_object "restart_netconsole"
+		json_close_object
+		json_add_object "resolve_mac"
+		json_add_string "ip" "string"
+		json_add_string "iface" "string"
+		json_close_object
+		json_dump
+		json_cleanup
+		;;
+	call)
+		case "$2" in
+			status)
+				do_status
+				;;
+			read_log)
+				input=$(cat)
+				do_read_log "$input"
+				;;
+			clear_logs)
+				input=$(cat)
+				do_clear_logs "$input"
+				;;
+			test_netconsole)
+				do_test_netconsole
+				;;
+			restart_netconsole)
+				do_restart_netconsole
+				;;
+			resolve_mac)
+				input=$(cat)
+				do_resolve_mac "$input"
+				;;
+			*)
+				json_init
+				json_add_boolean "ok" 0
+				json_add_string "error" "Unsupported method"
+				json_dump
+				json_cleanup
+				exit 1
+				;;
+		esac
+		;;
+	*)
+		echo "Usage: $0 {list|call <method>}"
+		exit 1
+		;;
+esac

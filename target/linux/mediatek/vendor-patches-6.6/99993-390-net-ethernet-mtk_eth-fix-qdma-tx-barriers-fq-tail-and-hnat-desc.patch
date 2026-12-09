@@ -1,0 +1,217 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk_eth, mtk_hnat: fix QDMA TX ordering, barriers, FQ tail, and uninit HNAT desc
+
+1. Write QDMA TX descriptor txd3 (clearing TX_DMA_OWNER_CPU) last in
+   mtk_tx_set_dma_desc_v2() after dma_wmb() so FPORT/SWC_V2/QID/TPORT/
+   TSO/VLAN/CDRT are visible before QDMA can fetch the descriptor.
+2. Drain the producing CPU's SRAM (Device-nGnRE) stores with wmb()
+   before releasing eth->page_lock when netdev_xmit_more() defers the
+   QDMA ctx_ptr doorbell, closing the cross-CPU shared-tx_ring race.
+3. Add dma_rmb(), single READ_ONCE(desc->txd2), and smp_wmb() before
+   advancing ring->last_free in mtk_poll_tx_qdma() (paired with
+   READ_ONCE(ring->last_free) in mtk_tx_map()).
+4. Fix off-by-one fq_ring[4095].txd2 link into adjacent tx_ring[0] in
+   mtk_init_fq_dma() and issue wmb() before programming fq_head.
+5. Protect qdma_sched_write() tx_sch_rate RMW with mtk_qdma_window_lock.
+6. Zero-init skb_hnat_info() and clear magic_tag on error returns in
+   do_hnat_cpu_to_ge(), and drop uninit stack tmp[] read in
+   hnat_qos_toggle_write().
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -1747,9 +1747,11 @@
+ 
+ 			txd = eth->fq_ring.scratch_ring + (j * MTK_FQ_DMA_LENGTH + i) * soc->tx.desc_size;
+ 			txd->txd1 = dma_addr + i * MTK_QDMA_PAGE_SIZE;
+-			if (j * MTK_FQ_DMA_LENGTH + i < cnt)
++			if (j * MTK_FQ_DMA_LENGTH + i < cnt - 1)
+ 				txd->txd2 = eth->fq_ring.phy_scratch_ring +
+ 					    (j * MTK_FQ_DMA_LENGTH + i + 1) * soc->tx.desc_size;
++			else
++				txd->txd2 = 0;
+ 
+ 			txd->txd3 = TX_DMA_PLEN0(MTK_QDMA_PAGE_SIZE);
+ 			if (MTK_HAS_CAPS(soc->caps, MTK_36BIT_DMA))
+@@ -1765,6 +1767,7 @@
+ 		}
+ 	}
+ 
++	wmb();
+ 	mtk_w32(eth, eth->fq_ring.phy_scratch_ring, soc->reg_map->qdma.fq_head);
+ 	mtk_w32(eth, phy_ring_tail, soc->reg_map->qdma.fq_tail);
+ 	mtk_w32(eth, (cnt << 16) | cnt, soc->reg_map->qdma.fq_count);
+@@ -1923,18 +1926,16 @@
+ 	struct mtk_mac *mac = netdev_priv(dev);
+ 	struct mtk_tx_dma_v2 *desc = txd;
+ 	struct mtk_eth *eth = mac->hw;
+-	u32 data;
++	u32 data, txd3_val;
+ 
+ 	WRITE_ONCE(desc->txd1, info->addr);
+ 
+-	data = TX_DMA_PLEN0(info->size);
++	txd3_val = TX_DMA_PLEN0(info->size);
+ 	if (info->last)
+-		data |= TX_DMA_LS0;
++		txd3_val |= TX_DMA_LS0;
+ 
+ 	if (MTK_HAS_CAPS(eth->soc->caps, MTK_36BIT_DMA))
+-		data |= TX_DMA_PREP_ADDR64(info->addr);
+-
+-	WRITE_ONCE(desc->txd3, data);
++		txd3_val |= TX_DMA_PREP_ADDR64(info->addr);
+ 
+ 	 /* set forward port */
+ 	switch (mac->id) {
+@@ -1983,6 +1984,10 @@
+ 	data |= FIELD_PREP(TX_DMA_TOPS_ENTRY_MASK, info->tops_entry);
+ 	data |= FIELD_PREP(TX_DMA_CDRT_MASK, info->cdrt);
+ 	WRITE_ONCE(desc->txd8, data);
++
++	/* Publish all descriptor fields before clearing TX_DMA_OWNER_CPU. */
++	dma_wmb();
++	WRITE_ONCE(desc->txd3, txd3_val);
+ }
+ 
+ static void mtk_tx_set_dma_desc(struct net_device *dev, void *txd,
+@@ -2051,7 +2056,7 @@
+ 	txq = netdev_get_tx_queue(dev, queue);
+ 	itxd = ring->next_free;
+ 	itxd_pdma = qdma_to_pdma(ring, itxd);
+-	if (itxd == ring->last_free)
++	if (itxd == READ_ONCE(ring->last_free))
+ 		return -ENOMEM;
+ 
+ 	if (mtk_is_netsys_v3_or_greater(eth) &&
+@@ -2100,7 +2105,7 @@
+ 			    (i & 0x1)) {
+ 				txd = mtk_qdma_phys_to_virt(ring, txd->txd2);
+ 				txd_pdma = qdma_to_pdma(ring, txd);
+-				if (txd == ring->last_free)
++				if (txd == READ_ONCE(ring->last_free))
+ 					goto err_dma;
+ 
+ 				n_desc++;
+@@ -2420,9 +2425,12 @@
+ 			atomic_inc(&ring->full_count);
+ 	}
+ 
+-	if (MTK_HAS_CAPS(eth->soc->caps, MTK_QDMA) &&
+-	    (netif_xmit_stopped(txq) || !netdev_xmit_more()))
+-		mtk_qdma_flush_tx(eth, ring);
++	if (MTK_HAS_CAPS(eth->soc->caps, MTK_QDMA)) {
++		if (netif_xmit_stopped(txq) || !netdev_xmit_more())
++			mtk_qdma_flush_tx(eth, ring);
++		else if (ring->ctx_ptr_pending)
++			wmb();
++	}
+ 
+ 	spin_unlock(&eth->page_lock);
+ 
+@@ -3210,12 +3218,14 @@
+ 	xdp_frame_bulk_init(&bq);
+ 
+ 	while ((cpu != dma) && budget) {
+-		u32 next_cpu = desc->txd2;
++		u32 next_cpu = READ_ONCE(desc->txd2);
+ 
+-		desc = mtk_qdma_phys_to_virt(ring, desc->txd2);
+-		if ((desc->txd3 & TX_DMA_OWNER_CPU) == 0)
++		desc = mtk_qdma_phys_to_virt(ring, next_cpu);
++		if ((READ_ONCE(desc->txd3) & TX_DMA_OWNER_CPU) == 0)
+ 			break;
+ 
++		dma_rmb();
++
+ 		tx_buf = mtk_desc_to_tx_buf(ring, desc,
+ 					    eth->soc->tx.desc_size);
+ 		if (!tx_buf->data)
+@@ -3239,7 +3249,8 @@
+ 		}
+ 		mtk_tx_unmap(eth, tx_buf, &bq, true);
+ 
+-		ring->last_free = desc;
++		smp_wmb();
++		WRITE_ONCE(ring->last_free, desc);
+ 		freed++;
+ 
+ 		cpu = next_cpu;
+--- a/drivers/net/ethernet/mediatek/mtk_eth_dbg.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_dbg.c
+@@ -241,6 +241,7 @@
+ 	char line[64] = {0}, scheduling[32];
+ 	int enable, rate, exp = 0, shift = 0;
+ 	size_t size;
++	unsigned long flags;
+ 	u32 qdma_tx_sch, val = 0;
+ 
+ 	if (length >= sizeof(line))
+@@ -281,6 +282,7 @@
+ 	if (id & 0x1)
+ 		shift = 16;
+ 
++	spin_lock_irqsave(&mtk_qdma_window_lock, flags);
+ 	if (mtk_is_netsys_v2_or_greater(eth))
+ 		qdma_tx_sch = mtk_r32(eth, soc->reg_map->qdma.tx_sch_rate + (id >> 1) * 0x4);
+ 	else
+@@ -292,6 +294,7 @@
+ 		mtk_w32(eth, qdma_tx_sch, soc->reg_map->qdma.tx_sch_rate + (id >> 1) * 0x4);
+ 	else
+ 		mtk_w32(eth, qdma_tx_sch, soc->reg_map->qdma.tx_sch_rate);
++	spin_unlock_irqrestore(&mtk_qdma_window_lock, flags);
+ 
+ 	size = strlen(line);
+ 	*offset += size;
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -2588,12 +2588,14 @@
+         if (unlikely(skb_cow_head(skb, need_headroom)))
+                 return -1;
+ 
++	memset(skb_hnat_info(skb), 0, FOE_INFO_LEN);
+ 	skb_hnat_alg(skb) = 0;
+ 	skb_hnat_magic_tag(skb) = HNAT_MAGIC_TAG;
+ 	skb_hnat_filled(skb) = 0;
+ 
+ 	if (unlikely(!is_ppe_support_type(skb))) {
+                 skb_hnat_alg(skb) = 1;
++                skb_hnat_magic_tag(skb) = 0;
+                 return -1;
+         }
+         {
+@@ -2618,6 +2620,7 @@
+                         return 0;
+                 }
+         }
++	skb_hnat_magic_tag(skb) = 0;
+ 	return -1;
+ }
+ 
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
+@@ -2966,7 +2966,7 @@
+ static ssize_t hnat_qos_toggle_write(struct file *file, const char __user *buffer,
+ 				     size_t count, loff_t *data)
+ {
+-	char buf[32] = {0}, tmp[32];
++	char buf[32] = {0};
+ 	int len = count;
+ 	char *p_buf = NULL, *p_token = NULL;
+ 	int new_ul = qos_ul_toggle, new_dl = qos_dl_toggle;
+@@ -2991,12 +2991,10 @@
+ 		p_buf = buf;
+ 		p_token = strsep(&p_buf, " \t");
+ 		if (p_buf) {
+-			memcpy(tmp, p_buf, strlen(p_buf));
+-			tmp[len] = '\0';
+-			if (!strncmp(tmp, "uplink", 6)) {
++			if (!strncmp(p_buf, "uplink", 6)) {
+ 				new_dl = 0;
+ 				new_ul = 1;
+-			} else if (!strncmp(tmp, "downlink", 8)) {
++			} else if (!strncmp(p_buf, "downlink", 8)) {
+ 				new_ul = 0;
+ 				new_dl = 1;
+ 			} else {

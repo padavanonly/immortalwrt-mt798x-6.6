@@ -1,0 +1,60 @@
+From: Peter Chiu <chui-hao.chiu@mediatek.com>
+Subject: [PATCH] wifi: mt76: fix tx_pending requeue and route disassoc/unauthorized TX to ALTXQ
+
+Absorbed from mtk-openwrt-feeds (MTK-ACT-041 d7f08762a56 / 4d47b3eaad8,
+MTK-ACT-042 19cce9abb9e / a3da8301f90):
+
+1. Requeue wcid in mt76_txq_schedule_pending() when either tx_pending or
+   tx_offchannel still holds frames, avoiding stranded EAPOL/mgmt frames
+   when queue stop or MT76_RESET leaves only one queue non-empty.
+2. Put disassoc frames in MT_TXQ_PSD (tx.c) and route packets for WCIDs
+   without MT_WCID_TX_INFO_SET to ALTX0 (mt7996/mac.c), clearing
+   MT_WCID_TX_INFO_SET on MT76_STA_EVENT_DISASSOC in mt7996/main.c so
+   deauth/disassoc frames to PSM STAs do not stall ACQ/PLE.
+
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+Signed-off-by: Peter Chiu <chui-hao.chiu@mediatek.com>
+---
+
+--- a/mt7996/mac.c	2025-11-06 19:34:56.000000000 +0800
++++ b/mt7996/mac.c	2026-12-06 22:53:26.305224008 +0800
+@@ -936,7 +936,7 @@
+ 	} else if (beacon) {
+ 		p_fmt = MT_TX_TYPE_FW;
+ 		q_idx = MT_LMAC_BCN0;
+-	} else if (qid >= MT_TXQ_PSD) {
++	} else if (qid >= MT_TXQ_PSD || !(wcid->tx_info & MT_WCID_TX_INFO_SET)) {
+ 		p_fmt = MT_TX_TYPE_CT;
+ 		q_idx = MT_LMAC_ALTX0;
+ 	} else {
+--- a/mt7996/main.c	2026-12-06 22:46:19.528627235 +0800
++++ b/mt7996/main.c	2026-12-06 22:53:26.305575400 +0800
+@@ -1199,6 +1199,7 @@
+ 				return err;
+ 			break;
+ 		case MT76_STA_EVENT_DISASSOC:
++			msta_link->wcid.tx_info &= ~MT_WCID_TX_INFO_SET;
+ 			for (i = 0; i < ARRAY_SIZE(msta_link->twt.flow); i++)
+ 				mt7996_mac_twt_teardown_flow(dev, link,
+ 							     msta_link, i);
+--- a/tx.c	2026-12-06 22:53:26.217746673 +0800
++++ b/tx.c	2026-12-06 22:53:26.304980806 +0800
+@@ -631,6 +631,7 @@
+ 		    !ieee80211_is_data(hdr->frame_control) &&
+ 		    (!ieee80211_is_bufferable_mmpdu(skb) ||
+ 		     ieee80211_is_deauth(hdr->frame_control) ||
++		     ieee80211_is_disassoc(hdr->frame_control) ||
+ 		     head == &wcid->tx_offchannel))
+ 			qid = MT_TXQ_PSD;
+ 
+@@ -682,8 +683,8 @@
+ 			ret = mt76_txq_schedule_pending_wcid(phy, wcid, &wcid->tx_pending);
+ 		spin_lock(&phy->tx_lock);
+ 
+-		if (!skb_queue_empty(&wcid->tx_pending) &&
+-		    !skb_queue_empty(&wcid->tx_offchannel) &&
++		if ((!skb_queue_empty(&wcid->tx_pending) ||
++		     !skb_queue_empty(&wcid->tx_offchannel)) &&
+ 		    list_empty(&wcid->tx_list))
+ 			list_add_tail(&wcid->tx_list, &phy->tx_list);
+ 	}

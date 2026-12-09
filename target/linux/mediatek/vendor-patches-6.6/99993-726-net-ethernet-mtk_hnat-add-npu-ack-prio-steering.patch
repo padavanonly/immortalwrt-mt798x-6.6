@@ -1,0 +1,387 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mtk_hnat: add NPU WAN-UL pure TCP ACK priority steering (tops_entry=26)
+
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -36,6 +36,7 @@
+ #include <asm/unaligned.h>
+ #include <linux/jhash.h>
+ #include <linux/atomic.h>
++#include <linux/module.h>
+ #include <linux/phy.h>
+ 
+ #include "nf_hnat_mtk.h"
+@@ -4238,6 +4239,357 @@
+ }
+ #endif /* defined(CONFIG_MEDIATEK_NETSYS_V3) */
+ 
++static bool hnat_npu_ack_prio = true;
++static unsigned int hnat_npu_ack_qid = 13;
++static unsigned int hnat_npu_ack_max_flows = 64;
++static DEFINE_MUTEX(hnat_npu_ack_lock);
++static bool hnat_npu_ack_synced;
++static unsigned long hnat_npu_ack_next_try;
++static unsigned long hnat_npu_ack_cnt_ts;
++static u32 hnat_npu_ack_cached_cnt;
++static unsigned int hnat_npu_ack_sqm_qid = 16;
++static u32 hnat_npu_ack_synced_qid;
++
++extern int mtk_npu_mod_sync_flag(u32 flag_bit, u32 param_val, bool enable);
++
++static inline bool hnat_npu_ack_qid_valid(u32 qid)
++{
++	return qid <= 63U && qid != 14U && qid != 15U;
++}
++
++static u32 hnat_npu_ack_effective_qid(void)
++{
++	u32 qid = READ_ONCE(sqm_toggle) ?
++		  READ_ONCE(hnat_npu_ack_sqm_qid) :
++		  READ_ONCE(hnat_npu_ack_qid);
++
++	if (!hnat_npu_ack_qid_valid(qid))
++		return READ_ONCE(sqm_toggle) ? 16U : 13U;
++	return qid;
++}
++
++static int hnat_npu_ack_sync_now(bool enable)
++{
++	int (*fn)(u32 flag_bit, u32 param_val, bool enable);
++	u32 qid;
++	int ret;
++
++	mutex_lock(&hnat_npu_ack_lock);
++	fn = symbol_get(mtk_npu_mod_sync_flag);
++	if (!fn) {
++		WRITE_ONCE(hnat_npu_ack_synced, false);
++		mutex_unlock(&hnat_npu_ack_lock);
++		return -ENOENT;
++	}
++
++	qid = hnat_npu_ack_effective_qid();
++	ret = fn(BIT(0), qid, enable);
++	symbol_put(mtk_npu_mod_sync_flag);
++	if (enable && ret == 0) {
++		WRITE_ONCE(hnat_npu_ack_synced_qid, qid);
++		WRITE_ONCE(hnat_npu_ack_synced, true);
++	} else {
++		WRITE_ONCE(hnat_npu_ack_synced, false);
++	}
++	mutex_unlock(&hnat_npu_ack_lock);
++	return ret;
++}
++
++static void hnat_npu_ack_sync_work_fn(struct work_struct *work)
++{
++	hnat_npu_ack_sync_now(READ_ONCE(hnat_npu_ack_prio));
++}
++static DECLARE_WORK(hnat_npu_ack_sync_work, hnat_npu_ack_sync_work_fn);
++
++static u8 hnat_npu_ack_get_tops_entry(const struct foe_entry *entry)
++{
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++	switch (entry->bfib1.pkt_type) {
++	case IPV4_HNAPT:
++	case IPV4_HNAT:
++		return entry->ipv4_hnapt.tops_entry;
++	case IPV4_DSLITE:
++		return entry->ipv4_dslite.tops_entry;
++	case IPV4_MAP_E:
++	case IPV4_MAP_T:
++		return entry->ipv4_mape.tops_entry;
++	case IPV6_3T_ROUTE:
++		return entry->ipv6_3t_route.tops_entry;
++	case IPV6_5T_ROUTE:
++		return entry->ipv6_5t_route.tops_entry;
++	case IPV6_6RD:
++		return entry->ipv6_6rd.tops_entry;
++	case IPV6_HNAPT:
++	case IPV6_HNAT:
++		return entry->ipv6_hnapt.tops_entry;
++	default:
++		return 0;
++	}
++#else
++	return 0;
++#endif
++}
++
++static void hnat_npu_ack_flush_entries(void)
++{
++	struct mtk_hnat *h = READ_ONCE(hnat_priv);
++	bool flushed = false;
++	u32 ppe_id, i;
++
++	if (!h)
++		return;
++
++	spin_lock_bh(&h->entry_lock);
++	hnat_npu_ack_cnt_ts = 0;
++	hnat_npu_ack_cached_cnt = 0;
++	for (ppe_id = 0; ppe_id < CFG_PPE_NUM; ppe_id++) {
++		if (!h->foe_table_cpu[ppe_id])
++			continue;
++		for (i = 0; i < h->foe_etry_num; i++) {
++			struct foe_entry *e = &h->foe_table_cpu[ppe_id][i];
++
++			if (!entry_hnat_is_bound(e))
++				continue;
++			if (hnat_npu_ack_get_tops_entry(e) == 26) {
++				__entry_delete(e);
++				flushed = true;
++			}
++		}
++	}
++	spin_unlock_bh(&h->entry_lock);
++
++	if (flushed) {
++		wmb();
++		hnat_cache_ebl(1);
++	}
++}
++
++static int hnat_npu_ack_prio_set(const char *val, const struct kernel_param *kp)
++{
++	bool prev = READ_ONCE(hnat_npu_ack_prio);
++	bool next;
++	int ret;
++
++	ret = kstrtobool(val, &next);
++	if (ret)
++		return ret;
++
++	WRITE_ONCE(hnat_npu_ack_prio, next);
++	if (next) {
++		hnat_npu_ack_sync_now(true);
++	} else if (prev) {
++		WRITE_ONCE(hnat_npu_ack_synced, false);
++		hnat_npu_ack_sync_now(false);
++		hnat_npu_ack_flush_entries();
++	}
++
++	return 0;
++}
++
++static const struct kernel_param_ops hnat_npu_ack_prio_ops = {
++	.set = hnat_npu_ack_prio_set,
++	.get = param_get_bool,
++};
++module_param_cb(hnat_npu_ack_prio, &hnat_npu_ack_prio_ops,
++		&hnat_npu_ack_prio, 0644);
++MODULE_PARM_DESC(hnat_npu_ack_prio,
++		 "Steer WAN-UL TCP flows to NPU tops_entry=26 for pure ACK priority (Wave 4C)");
++
++static int hnat_npu_ack_qid_set(const char *val, const struct kernel_param *kp)
++{
++	unsigned int qid;
++	int ret;
++
++	ret = kstrtouint(val, 0, &qid);
++	if (ret)
++		return ret;
++	if (!hnat_npu_ack_qid_valid(qid))
++		return -EINVAL;
++
++	WRITE_ONCE(hnat_npu_ack_qid, qid);
++	if (READ_ONCE(hnat_npu_ack_prio))
++		hnat_npu_ack_sync_now(true);
++	return 0;
++}
++
++static const struct kernel_param_ops hnat_npu_ack_qid_ops = {
++	.set = hnat_npu_ack_qid_set,
++	.get = param_get_uint,
++};
++module_param_cb(hnat_npu_ack_qid, &hnat_npu_ack_qid_ops,
++		&hnat_npu_ack_qid, 0644);
++MODULE_PARM_DESC(hnat_npu_ack_qid,
++		 "Target QDMA QID (0..13, 16..63) when sqm_toggle=0 (default 13)");
++
++static int hnat_npu_ack_sqm_qid_set(const char *val,
++				    const struct kernel_param *kp)
++{
++	unsigned int qid;
++	int ret;
++
++	ret = kstrtouint(val, 0, &qid);
++	if (ret)
++		return ret;
++	if (!hnat_npu_ack_qid_valid(qid))
++		return -EINVAL;
++
++	WRITE_ONCE(hnat_npu_ack_sqm_qid, qid);
++	if (READ_ONCE(hnat_npu_ack_prio))
++		hnat_npu_ack_sync_now(true);
++	return 0;
++}
++
++static const struct kernel_param_ops hnat_npu_ack_sqm_qid_ops = {
++	.set = hnat_npu_ack_sqm_qid_set,
++	.get = param_get_uint,
++};
++module_param_cb(hnat_npu_ack_sqm_qid, &hnat_npu_ack_sqm_qid_ops,
++		&hnat_npu_ack_sqm_qid, 0644);
++MODULE_PARM_DESC(hnat_npu_ack_sqm_qid,
++		 "Target QDMA SQM QID when sqm_toggle=1 (default 16 UL realtime)");
++
++module_param(hnat_npu_ack_max_flows, uint, 0644);
++MODULE_PARM_DESC(hnat_npu_ack_max_flows,
++		 "Maximum concurrent FOE flows steered to NPU tops_entry=26 (default 64)");
++
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++static u32 hnat_npu_ack_count_active_locked(u32 limit)
++{
++	unsigned long now = jiffies;
++	struct mtk_hnat *h = hnat_priv;
++	u32 ppe_id, i, cnt = 0;
++
++	if (!h)
++		return 0;
++
++	if (hnat_npu_ack_cnt_ts &&
++	    time_before(now, hnat_npu_ack_cnt_ts + msecs_to_jiffies(500)))
++		return hnat_npu_ack_cached_cnt;
++
++	for (ppe_id = 0; ppe_id < CFG_PPE_NUM && cnt < limit; ppe_id++) {
++		if (!h->foe_table_cpu[ppe_id])
++			continue;
++		for (i = 0; i < h->foe_etry_num && cnt < limit; i++) {
++			const struct foe_entry *e = &h->foe_table_cpu[ppe_id][i];
++
++			if (entry_hnat_is_bound(e) &&
++			    hnat_npu_ack_get_tops_entry(e) == 26)
++				cnt++;
++		}
++	}
++
++	hnat_npu_ack_cnt_ts = now;
++	hnat_npu_ack_cached_cnt = cnt;
++	return cnt;
++}
++
++static inline bool hnat_npu_ack_qid_eligible(u32 cur_qid, u32 desired_qid)
++{
++	if (cur_qid == 14U || cur_qid == 15U || cur_qid > 63U ||
++	    cur_qid == desired_qid)
++		return false;
++	if (READ_ONCE(sqm_toggle))
++		return cur_qid < 14U || (cur_qid >= 17U && cur_qid <= 31U);
++	return cur_qid < 14U;
++}
++
++static void hnat_npu_ack_maybe_steer(struct sk_buff *skb,
++				     struct foe_entry *entry,
++				     const struct net_device *dev,
++				     bool whnat)
++{
++	u32 max_flows, desired_qid;
++
++	if (!READ_ONCE(hnat_npu_ack_prio) || !dev || !IS_WAN(dev) ||
++	    IS_EXT(dev) || whnat || entry->bfib1.udp)
++		return;
++
++	desired_qid = hnat_npu_ack_effective_qid();
++	if (!READ_ONCE(hnat_npu_ack_synced) ||
++	    READ_ONCE(hnat_npu_ack_synced_qid) != desired_qid) {
++		unsigned long next_try = READ_ONCE(hnat_npu_ack_next_try);
++
++		if (!next_try || time_after(jiffies, next_try)) {
++			WRITE_ONCE(hnat_npu_ack_next_try, jiffies + 2 * HZ);
++			schedule_work(&hnat_npu_ack_sync_work);
++		}
++		return;
++	}
++
++	switch (entry->bfib1.pkt_type) {
++	case IPV4_HNAPT:
++	case IPV4_HNAT:
++		if (entry->ipv4_hnapt.tops_entry || entry->ipv4_hnapt.cdrt_id ||
++		    (entry->ipv4_hnapt.tport_id &&
++		     entry->ipv4_hnapt.tport_id != NR_QDMA_TPORT) ||
++		    entry->ipv4_hnapt.iblk2.mcast ||
++		    entry->ipv4_hnapt.iblk2.winfoi ||
++		    !hnat_npu_ack_qid_eligible(entry->ipv4_hnapt.iblk2.qid,
++						desired_qid))
++			return;
++		break;
++	case IPV6_5T_ROUTE:
++		if (entry->ipv6_5t_route.tops_entry || entry->ipv6_5t_route.cdrt_id ||
++		    (entry->ipv6_5t_route.tport_id &&
++		     entry->ipv6_5t_route.tport_id != NR_QDMA_TPORT) ||
++		    entry->ipv6_5t_route.iblk2.mcast ||
++		    entry->ipv6_5t_route.iblk2.winfoi ||
++		    !hnat_npu_ack_qid_eligible(entry->ipv6_5t_route.iblk2.qid,
++						desired_qid))
++			return;
++		break;
++	case IPV6_HNAPT:
++	case IPV6_HNAT:
++		if (entry->ipv6_hnapt.tops_entry || entry->ipv6_hnapt.cdrt_id ||
++		    (entry->ipv6_hnapt.tport_id &&
++		     entry->ipv6_hnapt.tport_id != NR_QDMA_TPORT) ||
++		    entry->ipv6_hnapt.iblk2.mcast ||
++		    entry->ipv6_hnapt.iblk2.winfoi ||
++		    !hnat_npu_ack_qid_eligible(entry->ipv6_hnapt.iblk2.qid,
++						desired_qid))
++			return;
++		break;
++	default:
++		return;
++	}
++
++	max_flows = READ_ONCE(hnat_npu_ack_max_flows);
++	if (!max_flows || hnat_npu_ack_count_active_locked(max_flows) >= max_flows)
++		return;
++
++	switch (entry->bfib1.pkt_type) {
++	case IPV4_HNAPT:
++	case IPV4_HNAT:
++		entry->ipv4_hnapt.tops_entry = 26;
++		entry->ipv4_hnapt.tport_id = NR_TDMA_QDMA_TPORT;
++		entry->ipv4_hnapt.iblk2.fqos = 1;
++		break;
++	case IPV6_5T_ROUTE:
++		entry->ipv6_5t_route.tops_entry = 26;
++		entry->ipv6_5t_route.tport_id = NR_TDMA_QDMA_TPORT;
++		entry->ipv6_5t_route.iblk2.fqos = 1;
++		break;
++	case IPV6_HNAPT:
++	case IPV6_HNAT:
++		entry->ipv6_hnapt.tops_entry = 26;
++		entry->ipv6_hnapt.tport_id = NR_TDMA_QDMA_TPORT;
++		entry->ipv6_hnapt.iblk2.fqos = 1;
++		break;
++	default:
++		return;
++	}
++
++	hnat_npu_ack_cached_cnt++;
++}
++#else
++static inline void hnat_npu_ack_maybe_steer(struct sk_buff *skb,
++					    struct foe_entry *entry,
++					    const struct net_device *dev,
++					    bool whnat)
++{
++}
++#endif
++
+ static inline int hnat_offload_engine_done(struct sk_buff *skb,
+ 					   struct flow_offload_hw_path *hw_path)
+ {
+@@ -5569,6 +5921,7 @@
+ 		    !IS_BR(master_dev) && !IS_EXT(master_dev))
+ 			rate_dev = master_dev;
+ 		hnat_fill_offload_engine_entry(skb, &entry, rate_dev);
++		hnat_npu_ack_maybe_steer(skb, &entry, dev, whnat);
+ 	}
+ 
+ 	if (hnat_mcast_enabled() &&
+@@ -7709,6 +8062,7 @@
+ void hnat_unregister_nf_hooks(void)
+ {
+ 	nf_unregister_net_hooks(&init_net, mtk_hnat_nf_ops, ARRAY_SIZE(mtk_hnat_nf_ops));
++	cancel_work_sync(&hnat_npu_ack_sync_work);
+ }
+ 
+ int whnat_adjust_nf_hooks(void)

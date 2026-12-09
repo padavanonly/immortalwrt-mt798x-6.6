@@ -1,0 +1,94 @@
+#!/bin/sh /etc/rc.common
+
+START=98
+STOP=10
+
+_is_unicast_mac() {
+	local mac="$1"
+	local first_byte first_dec
+
+	case "$mac" in
+		[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]) ;;
+		*) return 1 ;;
+	esac
+
+	case "$(printf '%s' "$mac" | tr 'A-F' 'a-f')" in
+		00:00:00:00:00:00|ff:ff:ff:ff:ff:ff) return 1 ;;
+	esac
+
+	first_byte="${mac%%:*}"
+	first_dec=$((0x$first_byte))
+	# Multicast bit (LSB of first octet) must be 0
+	[ "$((first_dec & 1))" -eq 0 ]
+}
+
+_resolve_mac() {
+	local ip="$1"
+	local iface="$2"
+	local mac
+
+	ping -c 1 -W 2 "$ip" >/dev/null 2>&1 || true
+	mac=$(ip neigh show "$ip" dev "$iface" 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i=="lladdr") {print $(i+1); exit}}')
+	if [ -z "$mac" ] && [ -r /proc/net/arp ]; then
+		mac=$(awk -v ip="$ip" -v dev="$iface" '$1==ip && $6==dev && $4!="00:00:00:00:00:00" {print $4; exit}' /proc/net/arp)
+	fi
+	printf '%s\n' "$mac"
+}
+
+stop() {
+	rmmod netconsole 2>/dev/null || true
+}
+
+start() {
+	local enabled iface local_port remote_ip remote_port remote_mac oops_only allow_bcast local_ip param
+
+	config_load netconsole
+	config_get_bool enabled default enabled 0
+	if [ "$enabled" -ne 1 ]; then
+		rmmod netconsole 2>/dev/null || true
+		return 0
+	fi
+
+	config_get iface default iface "br-lan"
+	config_get local_port default local_port "6665"
+	config_get remote_ip default remote_ip ""
+	config_get remote_port default remote_port "6666"
+	config_get remote_mac default remote_mac ""
+	config_get_bool oops_only default oops_only 0
+	config_get_bool allow_bcast default allow_broadcast 0
+
+	if [ -z "$remote_ip" ]; then
+		logger -t netconsole "Refusing to start: netconsole.default.remote_ip is empty"
+		return 1
+	fi
+
+	local_ip=$(ip -4 -o addr show dev "$iface" scope global 2>/dev/null | awk '{print $4; exit}' | cut -d/ -f1)
+	if [ -z "$local_ip" ]; then
+		logger -t netconsole "Cannot resolve local IPv4 on interface '$iface'"
+		return 1
+	fi
+
+	if [ -z "$remote_mac" ]; then
+		remote_mac=$(_resolve_mac "$remote_ip" "$iface")
+	fi
+
+	if [ "$allow_bcast" -ne 1 ]; then
+		if ! _is_unicast_mac "$remote_mac"; then
+			logger -t netconsole "Refusing non-unicast or unresolved remote_mac ('$remote_mac') for $remote_ip on $iface (flood risk during Wi-Fi deadlock)"
+			return 1
+		fi
+	elif [ -z "$remote_mac" ]; then
+		remote_mac="ff:ff:ff:ff:ff:ff"
+	fi
+
+	param="${local_port}@${local_ip}/${iface},${remote_port}@${remote_ip}/${remote_mac}"
+	rmmod netconsole 2>/dev/null || true
+	if modprobe netconsole "netconsole=${param}" "oops_only=${oops_only}" 2>/dev/null; then
+		logger -t netconsole "Loaded netconsole: ${param} oops_only=${oops_only}"
+		printf '<6>crash-diag: netconsole active -> %s (%s)\n' "$param" "oops_only=${oops_only}" > /dev/kmsg 2>/dev/null || true
+		return 0
+	fi
+
+	logger -t netconsole "Failed to load netconsole module with param: ${param}"
+	return 1
+}

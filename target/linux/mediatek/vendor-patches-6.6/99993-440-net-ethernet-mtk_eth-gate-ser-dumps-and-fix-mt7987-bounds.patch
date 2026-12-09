@@ -1,0 +1,201 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk_eth: gate SER register dumps and fix MT7987 bounds
+
+Gate verbose SER register dumps behind ser_dump_regs (module param +
+debugfs, default 0), and bound WDMA2/PPE2/XGMAC1 register accesses by
+hardware capabilities while preserving GMAC3 (0x10300).
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -2230,4 +2230,6 @@
+ void mtk_eth_set_dsa_pppq_offset(struct mtk_eth *eth);
+ void mtk_eth_set_dsa_user_idx(struct mtk_eth *eth, struct net_device *dev);
+ 
++extern int mtk_ser_dump_regs;
++
+ #endif /* MTK_ETH_H */
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -90,6 +90,10 @@
+ module_param_named(msg_level, mtk_msg_level, int, 0);
+ MODULE_PARM_DESC(msg_level, "Message level (-1=defaults,0=none,...,16=all)");
+ 
++int mtk_ser_dump_regs;
++module_param_named(ser_dump_regs, mtk_ser_dump_regs, int, 0644);
++MODULE_PARM_DESC(ser_dump_regs, "Dump FE/ADMA/QDMA/WDMA/PPE/GMAC registers during SER (default 0)");
++
+ #define MTK_ETHTOOL_STAT(x) { #x, \
+ 			      offsetof(struct mtk_hw_stats, x) / sizeof(u64) }
+ 
+@@ -5261,6 +5265,9 @@
+ {
+ 	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
+ 
++	if (!READ_ONCE(mtk_ser_dump_regs))
++		return;
++
+ 	mtk_hw_dump_reg(eth, "FE", 0x0, 0x600);
+ 	mtk_hw_dump_reg(eth, "FE", 0x1400, 0x300);
+ 	mtk_hw_dump_reg(eth, "ADMA", reg_map->pdma.rx_ptr, 0x300);
+@@ -5291,19 +5298,22 @@
+ 	if (!MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7628)) {
+ 		mtk_hw_dump_reg(eth, "WDMA0", reg_map->wdma_base[0], 0x400);
+ 		mtk_hw_dump_reg(eth, "WDMA1", reg_map->wdma_base[1], 0x400);
+-		if (mtk_is_netsys_v3_or_greater(eth))
++		if (mtk_is_netsys_v3_or_greater(eth) &&
++		    MTK_HAS_CAPS(eth->soc->caps, MTK_RSTCTRL_PPE2))
+ 			mtk_hw_dump_reg(eth, "WDMA2", reg_map->wdma_base[2], 0x400);
+ 	}
+ 	mtk_hw_dump_reg(eth, "PPE0", reg_map->ppe_base + 0x200, 0x200);
+ 	if (!mtk_is_netsys_v1(eth))
+ 		mtk_hw_dump_reg(eth, "PPE1", reg_map->ppe_base + 0x600, 0x200);
+-	if (mtk_is_netsys_v3_or_greater(eth))
++	if (mtk_is_netsys_v3_or_greater(eth) &&
++	    MTK_HAS_CAPS(eth->soc->caps, MTK_RSTCTRL_PPE2) &&
++	    eth->soc->ppe_num >= 3)
+ 		mtk_hw_dump_reg(eth, "PPE2", reg_map->ppe_base + 0xE00, 0x200);
+ 	mtk_hw_dump_reg(eth, "GMAC", 0x10000, 0x300);
+-	if (mtk_is_netsys_v3_or_greater(eth))
+-		mtk_hw_dump_reg(eth, "GMAC", 0x10300, 0x100);
+ 	if (mtk_is_netsys_v3_or_greater(eth)) {
+-		mtk_hw_dump_reg(eth, "XGMAC1", 0x12000, 0x300);
++		mtk_hw_dump_reg(eth, "GMAC", 0x10300, 0x100);
++		if (MTK_HAS_CAPS(eth->soc->caps, MTK_GMAC2_USXGMII))
++			mtk_hw_dump_reg(eth, "XGMAC1", 0x12000, 0x300);
+ 		if (MTK_HAS_CAPS(eth->soc->caps, MTK_GMAC3_USXGMII))
+ 			mtk_hw_dump_reg(eth, "XGMAC2", 0x13000, 0x300);
+ 	}
+@@ -5313,6 +5323,9 @@
+ {
+ 	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
+ 
++	if (!READ_ONCE(mtk_ser_dump_regs))
++		return;
++
+ 	mtk_hw_dump_reg(eth, "FE", 0x180, 0x1C0);
+ 	mtk_hw_dump_reg(eth, "ADMA", reg_map->pdma.rx_ptr + 0x100, 0x40);
+ 	mtk_hw_dump_reg(eth, "QDMA", reg_map->qdma.rx_ptr + 0x100, 0x10);
+@@ -5322,7 +5335,8 @@
+ 	mtk_hw_dump_reg(eth, "WDMA1", reg_map->wdma_base[1], 0x10);
+ 	mtk_hw_dump_reg(eth, "WDMA1", reg_map->wdma_base[1] + 0x100, 0x10);
+ 	mtk_hw_dump_reg(eth, "WDMA1", reg_map->wdma_base[1] + 0x200, 0x10);
+-	if (mtk_is_netsys_v3_or_greater(eth)) {
++	if (mtk_is_netsys_v3_or_greater(eth) &&
++	    MTK_HAS_CAPS(eth->soc->caps, MTK_RSTCTRL_PPE2)) {
+ 		mtk_hw_dump_reg(eth, "WDMA2", reg_map->wdma_base[2], 0x10);
+ 		mtk_hw_dump_reg(eth, "WDMA2", reg_map->wdma_base[2] + 0x100, 0x10);
+ 		mtk_hw_dump_reg(eth, "WDMA2", reg_map->wdma_base[2] + 0x200, 0x10);
+@@ -5333,7 +5347,9 @@
+ 		mtk_hw_dump_reg(eth, "PPE1", reg_map->ppe_base + 0x600, 0x10);
+ 		mtk_hw_dump_reg(eth, "PPE1", reg_map->ppe_base + 0x780, 0x20);
+ 	}
+-	if (mtk_is_netsys_v3_or_greater(eth)) {
++	if (mtk_is_netsys_v3_or_greater(eth) &&
++	    MTK_HAS_CAPS(eth->soc->caps, MTK_RSTCTRL_PPE2) &&
++	    eth->soc->ppe_num >= 3) {
+ 		mtk_hw_dump_reg(eth, "PPE2", reg_map->ppe_base + 0xe00, 0x10);
+ 		mtk_hw_dump_reg(eth, "PPE2", reg_map->ppe_base + 0xf80, 0x20);
+ 	}
+@@ -5341,7 +5357,8 @@
+ 	mtk_hw_dump_reg(eth, "GMAC2", 0x10200, 0x10);
+ 	if (mtk_is_netsys_v3_or_greater(eth)) {
+ 		mtk_hw_dump_reg(eth, "GMAC3", 0x10300, 0x10);
+-		mtk_hw_dump_reg(eth, "XGMAC1", 0x12000, 0x20);
++		if (MTK_HAS_CAPS(eth->soc->caps, MTK_GMAC2_USXGMII))
++			mtk_hw_dump_reg(eth, "XGMAC1", 0x12000, 0x20);
+ 		if (MTK_HAS_CAPS(eth->soc->caps, MTK_GMAC3_USXGMII))
+ 			mtk_hw_dump_reg(eth, "XGMAC2", 0x13000, 0x20);
+ 	}
+@@ -6472,7 +6489,8 @@
+ 		return false;
+ 
+ 	/* WDMA sanity checks */
+-	for (i = 0; i < 3; i++) {
++	for (i = 0; i < (mtk_is_netsys_v3_or_greater(eth) &&
++			 MTK_HAS_CAPS(eth->soc->caps, MTK_RSTCTRL_PPE2) ? 3 : 2); i++) {
+ 		if (!mtk_r32(eth, reg_map->wdma_base[i] + 0xc))
+ 			continue;
+ 
+@@ -6486,10 +6504,13 @@
+ 
+ 		oq_free  = (!(mtk_get_oq_sta(eth, PSE_GDM1_PORT)) &&
+ 			    !(mtk_get_oq_sta(eth, PSE_GDM2_PORT)) &&
+-			    !(mtk_get_oq_sta(eth, PSE_GDM3_PORT)) &&
++			    !(mtk_is_netsys_v3_or_greater(eth) &&
++			      mtk_get_oq_sta(eth, PSE_GDM3_PORT)) &&
+ 			    !(mtk_get_oq_sta(eth, PSE_WDMA0_PORT)) &&
+ 			    !(mtk_get_oq_sta(eth, PSE_WDMA1_PORT)) &&
+-			    !(mtk_get_oq_sta(eth, PSE_WDMA2_PORT)));
++			    !(mtk_is_netsys_v3_or_greater(eth) &&
++			      MTK_HAS_CAPS(eth->soc->caps, MTK_RSTCTRL_PPE2) &&
++			      mtk_get_oq_sta(eth, PSE_WDMA2_PORT)));
+ 
+ 		if (wdidx == eth->reset.wdidx[i] &&
+ 		    wtx_busy && cdm_busy && oq_free) {
+@@ -6524,7 +6545,8 @@
+ 			dev_warn(eth->dev, "detect QDMA Tx hang !\n");
+ 			mtk_stats_update(eth);
+ 			mtk_hw_dump_qdma_summary(eth, qfsm_val, qfwd_val, fe_int_val);
+-			if (!atomic_read(&eth->reset.force) &&
++			if (READ_ONCE(mtk_ser_dump_regs) &&
++			    !atomic_read(&eth->reset.force) &&
+ 			    __ratelimit(&qdma_hang_dump_rs))
+ 				mtk_hw_dump_partial(eth);
+ 			if (event)
+--- a/drivers/net/ethernet/mediatek/mtk_eth_dbg.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_dbg.c
+@@ -949,6 +949,43 @@
+ 	.release = single_release,
+ };
+ 
++static ssize_t mtketh_ser_dump_regs_read(struct file *file, char __user *user_buf,
++					 size_t count, loff_t *ppos)
++{
++	char buf[8];
++	int len;
++
++	len = scnprintf(buf, sizeof(buf), "%d\n", READ_ONCE(mtk_ser_dump_regs));
++	return simple_read_from_buffer(user_buf, count, ppos, buf, len);
++}
++
++static ssize_t mtketh_ser_dump_regs_write(struct file *file,
++					  const char __user *ptr,
++					  size_t len, loff_t *off)
++{
++	char buf[16];
++	size_t n = min(len, sizeof(buf) - 1);
++	int val;
++
++	if (copy_from_user(buf, ptr, n))
++		return -EFAULT;
++
++	buf[n] = '\0';
++	if (kstrtoint(strim(buf), 0, &val))
++		return -EINVAL;
++
++	WRITE_ONCE(mtk_ser_dump_regs, !!val);
++	return len;
++}
++
++static const struct file_operations fops_ser_dump_regs = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.read = mtketh_ser_dump_regs_read,
++	.write = mtketh_ser_dump_regs_write,
++	.llseek = default_llseek,
++};
++
+ void mtketh_debugfs_exit(struct mtk_eth *eth)
+ {
+ 	debugfs_remove_recursive(eth_debug.root);
+@@ -974,6 +1011,8 @@
+ 			    eth_debug.root, eth, &fops_eth_reset);
+ 	debugfs_create_file("tx_full_cnt", 0444,
+ 			    eth_debug.root, eth, &fops_tx_full_cnt);
++	debugfs_create_file("ser_dump_regs", 0644,
++			    eth_debug.root, eth, &fops_ser_dump_regs);
+ 	if (mt7530_exist(eth)) {
+ 		debugfs_create_file("mt7530sw_regs", 0444,
+ 				    eth_debug.root, eth,

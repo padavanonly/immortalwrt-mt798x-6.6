@@ -1806,6 +1806,7 @@ define KernelPackage/usb3
   TITLE:=Support for USB3 controllers
   DEPENDS:= \
 	+kmod-usb-xhci-hcd \
+	+TARGET_airoha_an7581:kmod-usb-xhci-mtk \
 	+TARGET_bcm53xx:kmod-usb-bcma \
 	+TARGET_bcm53xx:kmod-phy-bcm-ns-usb3 \
 	+TARGET_ramips_mt7621:kmod-usb-xhci-mtk \
@@ -1882,7 +1883,9 @@ $(eval $(call KernelPackage,usb-xhci-hcd))
 define KernelPackage/usb-xhci-mtk
   TITLE:=xHCI support for MediaTek SoCs
   DEPENDS:=+kmod-usb-xhci-hcd
-  KCONFIG:=CONFIG_USB_XHCI_MTK
+  KCONFIG:= \
+	CONFIG_USB_XHCI_MTK \
+	CONFIG_USB_XHCI_MTK_DEBUGFS=n
   HIDDEN:=1
   FILES:= \
 	 $(LINUX_DIR)/drivers/usb/host/xhci-mtk-hcd.ko

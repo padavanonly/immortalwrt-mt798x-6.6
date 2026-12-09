@@ -1,0 +1,100 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] quectel_cm_5G: fix MBIM MTU endian, IPv6 scope-global flush, dual-stack MTU, and resolv.conf symlink guard
+
+- Fix double byte swap on MBIM IPv4/IPv6 MTU (mtu is already converted with le32toh).
+- Flush only scope global IPv6 addresses in update_ipv6_address() to preserve link-local fe80::,
+  add noprefixroute, and replace the default route cleanly with metric 2048.
+- Apply interface MTU on raw-IP interfaces for IPv4, IPv6-only, and dual-stack bearers.
+- Preserve OpenWrt's /etc/resolv.conf -> /tmp/resolv.conf local dnsmasq stub symlink.
+
+---
+diff -Naurp a/mbim-cm.c b/mbim-cm.c
+--- a/mbim-cm.c	2026-09-22 12:11:20.871042189 +0800
++++ b/mbim-cm.c	2026-11-27 19:57:29.921958243 +0800
+@@ -2068,7 +2068,7 @@ static int mbim_ip_config(PROFILE_T *pro
+             	profile->ipv4.DnsPrimary = mbim2qmi_ipv4addr(*(uint32_t *)dns1);
+ 			if(dns2 != NULL)
+             	profile->ipv4.DnsSecondary = mbim2qmi_ipv4addr(*(uint32_t *)dns2);
+-            profile->ipv4.Mtu = mbim2qmi_ipv4addr(mtu);
++            profile->ipv4.Mtu = mtu;
+         }
+ 
+         /* IPv6 network configration */
+@@ -2100,7 +2100,7 @@ static int mbim_ip_config(PROFILE_T *pro
+             	mbim2qmi_ipv6addr(dns2, profile->ipv6.DnsSecondary);
+             profile->ipv6.PrefixLengthIPAddr = prefix;
+             profile->ipv6.PrefixLengthGateway = prefix;
+-            profile->ipv6.Mtu = mbim2qmi_ipv4addr(mtu);
++            profile->ipv6.Mtu = mtu;
+         }
+     }
+     return err;
+diff -Naurp a/udhcpc.c b/udhcpc.c
+--- a/udhcpc.c	2026-09-22 12:11:20.871042189 +0800
++++ b/udhcpc.c	2026-11-27 19:57:29.922086073 +0800
+@@ -279,14 +279,14 @@ void update_ipv6_address(const char *ifn
+ 
+     (void)gw;
+     if (!access("/sbin/ip", X_OK)) {
+-        snprintf(shell_cmd, sizeof(shell_cmd), "ip -%d address flush dev %s", 6, ifname);
++        snprintf(shell_cmd, sizeof(shell_cmd), "ip -%d address flush dev %s scope global", 6, ifname);
+         ql_system(shell_cmd);
+ 
+-        snprintf(shell_cmd, sizeof(shell_cmd), "ip -%d address add %s/%u dev %s", 6, ip, prefix, ifname);
++        snprintf(shell_cmd, sizeof(shell_cmd), "ip -%d address add %s/%u dev %s noprefixroute", 6, ip, prefix, ifname);
+         ql_system(shell_cmd);
+ 
+         //ping6 www.qq.com
+-        snprintf(shell_cmd, sizeof(shell_cmd), "ip -%d route add default dev %s", 6, ifname);
++        snprintf(shell_cmd, sizeof(shell_cmd), "ip -%d route replace default dev %s metric 2048", 6, ifname);
+         ql_system(shell_cmd);
+     } else {
+         snprintf(shell_cmd, sizeof(shell_cmd), "ifconfig %s %s/%d", ifname, ip, prefix);
+@@ -478,8 +478,17 @@ void udhcpc_start(PROFILE_T *profile) {
+         ifname = profile->qmapnet_adapter;
+     }
+ 
+-    if (profile->rawIP && profile->ipv4.Address && profile->ipv4.Mtu) {
+-        ql_set_mtu(ifname, (profile->ipv4.Mtu));
++    if (profile->rawIP) {
++        unsigned int mtu = 0;
++
++        if (profile->ipv4.Address && profile->ipv4.Mtu >= 576 && profile->ipv4.Mtu <= 65535)
++            mtu = profile->ipv4.Mtu;
++        if (profile->ipv6.Address[0] && profile->ipv6.Mtu >= 1280 && profile->ipv6.Mtu <= 65535) {
++            if (!mtu || profile->ipv6.Mtu < mtu)
++                mtu = profile->ipv6.Mtu;
++        }
++        if (mtu)
++            ql_set_mtu(ifname, mtu);
+     }
+ 
+     if (strcmp(ifname, profile->usbnet_adapter)) {
+diff -Naurp a/util.c b/util.c
+--- a/util.c	2026-09-22 12:11:20.871042189 +0800
++++ b/util.c	2026-11-27 19:57:29.922154024 +0800
+@@ -16,6 +16,7 @@
+ 
+ #include <sys/time.h>
+ #include <net/if.h>
++#include <unistd.h>
+ typedef unsigned short sa_family_t;
+ #include <linux/un.h>
+ 
+@@ -172,7 +173,16 @@ FILE *logfilefp = NULL;
+ 
+ void update_resolv_conf(int iptype, const char *ifname, const char *dns1, const char *dns2) {
+     const char *dns_file = "/etc/resolv.conf";
++    char link_target[64];
++    ssize_t link_len;
+     FILE *dns_fp;
++
++    link_len = readlink(dns_file, link_target, sizeof(link_target) - 1);
++    if (link_len > 0) {
++        link_target[link_len] = '\0';
++        if (strcmp(link_target, "/tmp/resolv.conf") == 0)
++            return;
++    }
+     char dns_line[256];
+     #define MAX_DNS 16
+     char *dns_info[MAX_DNS];

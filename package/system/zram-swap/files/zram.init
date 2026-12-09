@@ -58,15 +58,24 @@ zram_comp_algo()
 {
 	local dev="$1"
 	local zram_comp_algo="$( uci -q get system.@system[0].zram_comp_algo )"
+	local algo_file="/sys/block/$( basename $dev )/comp_algorithm"
+	local cand
 
 	if [ -z "$zram_comp_algo" ]; then
-		# default to lzo, which is always available
-		zram_comp_algo="lzo"
+		if [ -r "$algo_file" ]; then
+			for cand in zstd lzo-rle lzo; do
+				if tr ' ' '\n' < "$algo_file" | tr -d '[]' | grep -qx "$cand"; then
+					zram_comp_algo="$cand"
+					break
+				fi
+			done
+		fi
+		[ -n "$zram_comp_algo" ] || zram_comp_algo="lzo"
 	fi
 
-	if [ $(grep -c "$zram_comp_algo" /sys/block/$( basename $dev )/comp_algorithm) -ne 0 ]; then
+	if [ -r "$algo_file" ] && tr ' ' '\n' < "$algo_file" | tr -d '[]' | grep -qx "$zram_comp_algo"; then
 		logger -s -t zram_comp_algo -p daemon.debug "set compression algorithm '$zram_comp_algo' for zram '$dev'"
-		echo $zram_comp_algo > "/sys/block/$( basename $dev )/comp_algorithm"
+		echo $zram_comp_algo > "$algo_file"
 	else
 		logger -s -t zram_comp_algo -p daemon.debug "compression algorithm '$zram_comp_algo' is not supported for '$dev'"
 	fi

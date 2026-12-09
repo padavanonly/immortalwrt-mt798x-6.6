@@ -12,7 +12,7 @@ INITRAMFS_EXTRA_FILES ?= $(GENERIC_PLATFORM_DIR)/image/initramfs-base-files.txt
 export HOST_EXTRACFLAGS=-I$(STAGING_DIR_HOST)/include
 
 # defined in quilt.mk
-Kernel/Patch:=$(Kernel/Patch/Default)
+Kernel/Patch=$(Kernel/Patch/Default)
 
 ifneq (,$(findstring .xz,$(LINUX_SOURCE)))
   LINUX_CAT:=xzcat
@@ -143,7 +143,7 @@ define Kernel/CompileModules/Default
 	$(CP) $(LINUX_DIR)/.config $(LINUX_DIR)/.config.modules.save
 endef
 
-OBJCOPY_STRIP = -R .reginfo -R .notes -R .note -R .comment -R .mdebug -R .note.gnu.build-id
+OBJCOPY_STRIP = -R .reginfo -R .comment -R .mdebug
 
 # AMD64 shares the location with x86
 ifeq ($(LINUX_KARCH),x86_64)

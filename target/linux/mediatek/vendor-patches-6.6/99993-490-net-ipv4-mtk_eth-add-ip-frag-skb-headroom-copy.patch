@@ -1,0 +1,66 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ipv4: mtk_eth_soc: preserve HNAT/TOPS headroom across IP fragmentation
+
+Adapt MTK-ACT-003 (mtk/main 2e849eb962b / 999-eth-52) onto existing
+mtk_hnat_skb_headroom_copy and 999-2744: add mtk_ip_frag_skb_copy_head
+hook in ip_frag_next() and wire/clear it alongside
+mtk_skb_headroom_copy in mtk_probe() and mtk_remove().
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -36,6 +36,7 @@
+ #include <net/dsa.h>
+ #include <net/dst_metadata.h>
+ #include <net/gso.h>
++#include <net/ip.h>
+ #include <net/page_pool/helpers.h>
+ 
+ #include "mtk_eth_soc.h"
+@@ -9101,6 +9102,7 @@
+ 			      MTK_DMA_MONITOR_TIMEOUT);
+ 
+ 	mtk_skb_headroom_copy = mtk_hnat_skb_headroom_copy;
++	mtk_ip_frag_skb_copy_head = mtk_hnat_skb_headroom_copy;
+ 
+ 	return 0;
+ 
+@@ -9152,6 +9154,7 @@
+ 	spin_unlock_irqrestore(&eth->reset.lock, flags);
+ 
+ 	mtk_skb_headroom_copy = NULL;
++	mtk_ip_frag_skb_copy_head = NULL;
+ 
+ 	mtk_eth_provider_offline(eth);
+ 
+--- a/include/net/ip.h
++++ b/include/net/ip.h
+@@ -832,4 +832,5 @@
+ void ip_sock_set_tos(struct sock *sk, int val);
+ void  __ip_sock_set_tos(struct sock *sk, int val);
+ 
++extern int (*mtk_ip_frag_skb_copy_head)(struct sk_buff *new, struct sk_buff *old);
+ #endif	/* _IP_H */
+--- a/net/ipv4/ip_output.c
++++ b/net/ipv4/ip_output.c
+@@ -84,6 +84,9 @@
+ #include <linux/netlink.h>
+ #include <linux/tcp.h>
+ 
++int (*mtk_ip_frag_skb_copy_head)(struct sk_buff *new, struct sk_buff *old) = NULL;
++EXPORT_SYMBOL(mtk_ip_frag_skb_copy_head);
++
+ static int
+ ip_fragment(struct net *net, struct sock *sk, struct sk_buff *skb,
+ 	    unsigned int mtu,
+@@ -753,6 +756,9 @@
+ 
+ 	ip_send_check(iph);
+ 
++	if (mtk_ip_frag_skb_copy_head)
++		mtk_ip_frag_skb_copy_head(skb2, skb);
++
+ 	return skb2;
+ }
+ EXPORT_SYMBOL(ip_frag_next);

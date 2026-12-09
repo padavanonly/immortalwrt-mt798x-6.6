@@ -4,13 +4,14 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-modem
-LUCI_TITLE:=LuCI support for Modem
+LUCI_TITLE:=LuCI JS support for 5G Modem
 LUCI_PKGARCH:=all
 PKG_VERSION:=1.4.5
+PKG_RELEASE:=7
 PKG_LICENSE:=GPLv3
-PKG_LINCESE_FILES:=LICENSE
-PKF_MAINTAINER:=Siriling <siriling@qq.com>
-LUCI_DEPENDS:=+luci-compat \
+PKG_LICENSE_FILES:=LICENSE
+PKG_MAINTAINER:=Siriling <siriling@qq.com>
+LUCI_DEPENDS:=+ucode +ucode-mod-fs +ucode-mod-uci +ucode-mod-ubus \
 		+kmod-usb2 +kmod-usb3 \
 		+kmod-usb-net-sierrawireless +kmod-usb-ohci \
 		+kmod-usb-serial-option +kmod-usb-serial +kmod-usb-serial-qualcomm \
@@ -25,7 +26,8 @@ LUCI_DEPENDS:=+luci-compat \
 		+pciutils \
 		+quectel-CM-5G \
 		+sms-tool \
-		+bc +jq +rdisc6 +ndisc6
+		+bc +jq
+DEPENDS+=+ucode +ucode-mod-fs +ucode-mod-uci +ucode-mod-ubus
 
 define Package/luci-app-modem/conffiles
 /etc/config/modem
