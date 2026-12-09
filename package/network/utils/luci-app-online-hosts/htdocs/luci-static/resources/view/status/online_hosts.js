@@ -42,6 +42,12 @@ const callClientWeb = rpc.declare({
 	expect: { '': {} }
 });
 
+const callClientNeighbors = rpc.declare({
+	object: 'luci.client-neighbors',
+	method: 'get',
+	expect: { '': {} }
+});
+
 const callUfpList = rpc.declare({
 	object: 'fingerprint',
 	method: 'fingerprint',
@@ -100,6 +106,8 @@ return baseclass.extend({
 		if (direction == 'connections') {
 			if (online === false)
 				return [0, '0'];
+			if (online == null)
+				return [-1, '-'];
 			const value = data?.connections?.[mac?.toUpperCase()];
 			return value != null ? [Number(value), String(value)] : [-1, '-'];
 		}
@@ -138,7 +146,7 @@ return baseclass.extend({
 			'class': 'luci-client-rate',
 			'data-addresses': JSON.stringify(addresses),
 			'data-direction': direction,
-			'data-online': online === false ? '0' : '1',
+			'data-online': online === false ? '0' : online == null ? '-1' : '1',
 			'data-mac': lease.macaddr || ''
 		}, value[1]) ];
 	},
@@ -216,7 +224,9 @@ return baseclass.extend({
 			this.rateData = data;
 			// Query again: the normal overview refresh may have replaced the rows.
 			document.querySelectorAll('.luci-client-rate').forEach(cell => {
-				const value = this.rateValue(JSON.parse(cell.dataset.addresses), data, cell.dataset.direction, cell.dataset.mac, cell.dataset.online !== '0');
+				const online = cell.dataset.online === '0' ? false :
+					cell.dataset.online === '-1' ? null : true;
+				const value = this.rateValue(JSON.parse(cell.dataset.addresses), data, cell.dataset.direction, cell.dataset.mac, online);
 				cell.textContent = value[1];
 				cell.closest('td')?.setAttribute('data-value', value[0]);
 			});
@@ -232,17 +242,18 @@ return baseclass.extend({
 			L.resolveDefault(uci.load('dhcp')),
 			L.resolveDefault(callClientWeb(), {}),
 			L.resolveDefault(fs.exec_direct('/usr/libexec/luci-arp'), ''),
-			L.resolveDefault(fs.read('/tmp/luci-client-history.json').then(JSON.parse), {})
+			L.resolveDefault(fs.read('/tmp/luci-client-history.json').then(JSON.parse), {}),
+			L.resolveDefault(callClientNeighbors(), null)
 		]);
 	},
 
-	render([dhcp_leases, host_hints, ufp_list, dhcp_config, web, arp, history]) {
+	render([dhcp_leases, host_hints, ufp_list, dhcp_config, web, arp, history, neighbors]) {
 		if (!this.ratePoll) {
 			this.ratePoll = L.bind(this.refreshRates, this);
 			poll.add(this.ratePoll, 2);
 		}
 		if (L.hasSystemFeature('dnsmasq') || L.hasSystemFeature('odhcpd'))
-			return this.renderLeases(dhcp_leases, host_hints, ufp_list, web, arp, history);
+			return this.renderLeases(dhcp_leases, host_hints, ufp_list, web, arp, history, neighbors);
 
 		return null;
 	},
@@ -287,11 +298,12 @@ return baseclass.extend({
 			.then(L.bind(L.ui.changes.displayChanges, L.ui.changes));
 	},
 
-	arpLeases(arp) {
+	arpLeases(arp, approvedInterfaces) {
 		const leases = [];
+		const allowed = new Set(Array.isArray(approvedInterfaces) ? approvedInterfaces : []);
 		for (const line of String(arp || '').trim().split(/\n/)) {
 			const fields = line.trim().split(/\s+/);
-			if (fields.length != 6 || fields[5] != 'br-lan' ||
+			if (fields.length != 6 || !allowed.has(fields[5]) ||
 			    !(parseInt(fields[2], 16) & 2) || !validation.parseIPv4(fields[0]) ||
 			    !/^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(fields[3]) ||
 			    fields[3] == '00:00:00:00:00:00' || (parseInt(fields[3].slice(0, 2), 16) & 1))
@@ -299,6 +311,185 @@ return baseclass.extend({
 			leases.push({ ipaddr: fields[0], macaddr: fields[3].toUpperCase(), interface: fields[5] });
 		}
 		return leases;
+	},
+
+	/* The rpcd process owns the only last-good cache; this view only validates
+	 * its reply and never carries neighbour entries across polls. */
+	neighborSnapshot(reply) {
+		const legacy = reply == null;
+		const invalid = {
+			entries: [], trusted: false, current: false, stale: false,
+			status: legacy ? 'unavailable' : 'invalid', interfaces: [],
+			scopeChanged: false
+		};
+		const statuses = new Set(['ok', 'partial', 'timeout', 'interrupted', 'overrun',
+			'malformed', 'incomplete', 'truncated', 'scope_unavailable',
+			'scope_changed', 'no_memory', 'netlink_error']);
+		const validIfname = name => typeof name == 'string' &&
+			/^[A-Za-z0-9_.:-]{1,15}$/.test(name);
+		const validMac = mac => typeof mac == 'string' &&
+			/^(?:[0-9A-F]{2}:){5}[0-9A-F]{2}$/i.test(mac) &&
+			mac != '00:00:00:00:00:00' && !(parseInt(mac.slice(0, 2), 16) & 1);
+
+		if (legacy)
+			return invalid;
+		if (!reply || typeof reply != 'object' || Array.isArray(reply) ||
+		    !statuses.has(reply.status) || typeof reply.ok != 'boolean' ||
+		    typeof reply.stale != 'boolean' || typeof reply.partial != 'boolean' ||
+		    typeof reply.truncated != 'boolean' || typeof reply.scope_changed != 'boolean' ||
+		    !Number.isInteger(reply.skipped_records) || reply.skipped_records < 0 ||
+		    !Number.isInteger(reply.age_ms) || reply.age_ms < 0 || reply.age_ms > 180000 ||
+		    !Array.isArray(reply.interfaces) || reply.interfaces.length > 64 ||
+		    reply.interfaces.some(name => !validIfname(name)) ||
+		    new Set(reply.interfaces).size != reply.interfaces.length ||
+		    !Array.isArray(reply.neighbors) || reply.neighbors.length > 4096)
+			return invalid;
+
+		const allowed = new Set(reply.interfaces);
+		const validStates = new Set(['permanent', 'reachable', 'stale', 'delay', 'probe']);
+		for (const entry of reply.neighbors) {
+			if (!entry || typeof entry != 'object' || Array.isArray(entry) ||
+			    typeof entry.ifname != 'string' || !allowed.has(entry.ifname) ||
+			    typeof entry.family != 'number' || !Number.isInteger(entry.family) ||
+			    (entry.family !== 4 && entry.family !== 6) ||
+			    typeof entry.address != 'string' ||
+			    !(entry.family == 4 ? validation.parseIPv4(entry.address) : validation.parseIPv6(entry.address)) ||
+			    !validMac(entry.mac) || !validStates.has(entry.state) || entry.valid !== true)
+				return invalid;
+		}
+
+		const scopeChanged = reply.scope_changed || reply.status == 'scope_changed' ||
+			reply.status == 'scope_unavailable';
+		const current = reply.status == 'ok' && reply.ok === true &&
+			reply.stale === false && reply.partial === false && reply.truncated === false &&
+			reply.scope_changed === false && reply.skipped_records === 0 &&
+			reply.age_ms < 1500 && reply.interfaces.length > 0;
+		const stale = reply.stale === true && reply.ok === false &&
+			!scopeChanged && reply.age_ms <= 180000 && reply.interfaces.length > 0;
+		if (reply.partial !== (reply.status == 'partial') ||
+		    (reply.partial && reply.skipped_records == 0) ||
+		    (reply.truncated !== (reply.status == 'truncated')) ||
+		    reply.ok !== current ||
+		    (reply.status == 'ok' && !current) ||
+		    (reply.stale && !stale) ||
+		    (!current && !stale && reply.neighbors.length > 0) ||
+		    (scopeChanged && reply.stale))
+			return invalid;
+
+		return {
+			entries: current || stale ? reply.neighbors : [],
+			trusted: current || stale,
+			current: current,
+			stale: stale,
+			status: reply.status,
+			interfaces: reply.status == 'scope_unavailable' ? [] : reply.interfaces,
+			scopeChanged: scopeChanged
+		};
+	},
+
+	neighborStatusMessage(snapshot) {
+		if (snapshot.current)
+			return null;
+
+		switch (snapshot.status) {
+		case 'timeout':
+			return _('Neighbor scan timed out; offline status is unknown.');
+		case 'truncated':
+			return _('Neighbor list was truncated; offline status is unknown.');
+		case 'partial':
+			return _('Neighbor scan was partial. Offline status is unknown.');
+		case 'scope_unavailable':
+		case 'scope_changed':
+			return _('LAN interface scope is unavailable; offline status is unknown.');
+		case 'unavailable':
+			return _('Neighbor scan is unavailable. Offline status is unknown.');
+		default:
+			return _('Neighbor scan failed; offline status is unknown.');
+		}
+	},
+
+	indexNeighbors(entries, trustedScope) {
+		const byMAC = new Map();
+		for (const entry of entries || []) {
+			const mac = String(entry.mac || '').toUpperCase();
+			if (!entry.valid || !/^(?:[0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(mac) ||
+			    (!trustedScope && !/^br-[A-Za-z0-9_]+(?:\.\d+)?$/.test(entry.ifname || '')))
+				continue;
+			if (!byMAC.has(mac))
+				byMAC.set(mac, { ip4: [], ip6: [], interfaces: [], reachable: false, reachableAddresses: [] });
+			const item = byMAC.get(mac);
+			if (!item.interfaces.includes(entry.ifname))
+				item.interfaces.push(entry.ifname);
+			if (entry.state == 'reachable')
+				item.reachable = true;
+			if (entry.family == 4 && validation.parseIPv4(entry.address)) {
+				if (!item.ip4.includes(entry.address))
+					item.ip4.push(entry.address);
+				const address = this.normalizeRateAddress(entry.address);
+				if (entry.state == 'reachable' && address && !item.reachableAddresses.includes(address))
+					item.reachableAddresses.push(address);
+			}
+			if (entry.family == 6 && this.isDisplayIPv6(entry.address)) {
+				if (!item.ip6.some(ip => this.normalizeRateAddress(ip) == this.normalizeRateAddress(entry.address)))
+					item.ip6.push(entry.address);
+				const address = this.normalizeRateAddress(entry.address);
+				if (entry.state == 'reachable' && address && !item.reachableAddresses.includes(address))
+					item.reachableAddresses.push(address);
+			}
+		}
+		return byMAC;
+	},
+
+	applyNeighbors(clients, neighborIndex, hints, current) {
+		const byMAC = new Map(clients.filter(client => client.macaddr).map(client => [client.macaddr, client]));
+		for (const [mac, item] of neighborIndex) {
+			let client = byMAC.get(mac);
+			if (!client) {
+				/* A neighbor can identify a host without a DHCP lease (SLAAC or ARP). */
+				if (!item.ip4.length && !item.ip6.length)
+					continue;
+				client = { macaddr: mac, hostname: null, ipaddrs: [], ip6addrs: [],
+					interfaces: item.interfaces.slice(), leases: [], leases6: [], activeAddresses: [], rateAddresses: [] };
+				clients.push(client);
+				byMAC.set(mac, client);
+			}
+			for (const ip4 of item.ip4) {
+				const address = this.normalizeRateAddress(ip4);
+				if (current && address && !client.activeAddresses.includes(address))
+					client.activeAddresses.push(address);
+				if (address && !client.ipaddrs.some(value => this.normalizeRateAddress(value) == address))
+					client.ipaddrs.push(ip4);
+			}
+			for (const ip6 of item.ip6) {
+				const address = this.normalizeRateAddress(ip6);
+				if (current && address && !client.activeAddresses.includes(address))
+					client.activeAddresses.push(address);
+				if (address && !client.ip6addrs.some(value => this.normalizeRateAddress(value) == address))
+					client.ip6addrs.push(ip6);
+			}
+			client.reachableAddresses = current ? item.reachableAddresses.slice() : [];
+			if (current) {
+				delete client.rateAddresses;
+				client.rateAddresses = client.activeAddresses.length ?
+					this.clientAddresses({ macaddr: client.macaddr, ipaddrs: client.activeAddresses }, hints) : [];
+			}
+		}
+	},
+
+	clientOnlineState(mac, snapshot, neighborIndex, arpMACs) {
+		if (!mac || !snapshot.current)
+			return null;
+
+		const neighbor = neighborIndex.get(mac);
+		if (neighbor?.reachable)
+			return true;
+
+		// A cached neighbor mapping or /proc/net/arp's completed mapping does
+		// not confirm that the client is still present on the LAN.
+		if (neighbor || arpMACs.has(mac))
+			return null;
+
+		return false;
 	},
 
 	mergeLeases(leases, leases6, hints) {
@@ -402,15 +593,17 @@ return baseclass.extend({
 		return E('div', { 'style': 'display:flex;flex-direction:column;gap:4px;align-items:center' }, actions);
 	},
 
-	renderLeases(dhcp_leases, host_hints, macaddr, web, arp, history) {
-		const arpClients = this.arpLeases(arp);
+	renderLeases(dhcp_leases, host_hints, macaddr, web, arp, history, neighborReply) {
+		const neighborState = this.neighborSnapshot(neighborReply);
+		const arpClients = this.arpLeases(arp, neighborState.interfaces);
+		const neighborIndex = this.indexNeighbors(neighborState.entries, neighborState.trusted);
 		const leases = [...(Array.isArray(dhcp_leases.dhcp_leases) ? dhcp_leases.dhcp_leases : []),
 			...arpClients,
 			...(Array.isArray(history?.dhcp_leases) ? history.dhcp_leases : []).map(lease => ({ ...lease, _historical: true }))];
 		const leases6 = [...(Array.isArray(dhcp_leases.dhcp6_leases) ? dhcp_leases.dhcp6_leases : []),
 			...(Array.isArray(history?.dhcp6_leases) ? history.dhcp6_leases : []).map(lease => ({ ...lease, _historical: true }))];
-		if (leases.length == 0 && leases6.length == 0)
-			return E('em', _('No active leases found'));
+		if (leases.length == 0 && leases6.length == 0 && neighborIndex.size == 0)
+			return E('em', neighborState.current ? _('No active leases found') : this.neighborStatusMessage(neighborState));
 		const machints = host_hints.getMACHints(false);
 		const isReadonlyView = !L.hasViewPermission();
 
@@ -433,8 +626,9 @@ return baseclass.extend({
 		};
 
 		const clients = this.mergeLeases(leases, leases6, host_hints);
-		// Failed neighbours can retain their MAC in /proc/net/arp with flags 0x0.
-		const onlineMACs = new Set(arpClients.map(client => client.macaddr));
+		this.applyNeighbors(clients, neighborIndex, host_hints, neighborState.current);
+		// ARP still supplies IPv4 rows and rate identities, but does not prove online.
+		const arpMACs = new Set(arpClients.map(client => client.macaddr));
 		const table = E('table', { 'id': 'status_leases', 'class': 'table leases' }, [
 			E('tr', { 'class': 'tr table-titles' }, [
 				E('th', { 'class': 'th' }, _('Online')),
@@ -455,20 +649,22 @@ return baseclass.extend({
 			const hint = machints.find(h => h[0].toUpperCase() == client.macaddr);
 			const host = client.hostname || hint?.[1];
 			const vendor = macaddr?.[client.macaddr?.toLowerCase()]?.vendor;
-			const online = onlineMACs.has(client.macaddr);
-			const status = online ? _('Online') : _('Offline');
+			const online = this.clientOnlineState(client.macaddr, neighborState, neighborIndex, arpMACs);
+			const status = online === true ? _('Online') : online === false ? _('Offline') : _('Unknown');
+			const inactiveTitle = _('Unknown');
 			const columns = [
-				[online ? 1 : 0, E('span', {
+				[online === true ? 1 : online === false ? 0 : -1, E('span', {
 					'class': 'luci-client-online',
 					'role': 'img', 'aria-label': status, 'title': status,
-					'style': 'display:inline-block;width:10px;height:10px;border-radius:50%;background-color:' + (online ? '#28a745' : '#dc3545')
+					'style': 'display:inline-block;width:10px;height:10px;border-radius:50%;background-color:' +
+						(online === true ? '#28a745' : online === false ? '#dc3545' : '#6c757d')
 				})],
 				this.renderHostname(host),
 				client.ipaddrs.length ? E('div', {}, client.ipaddrs.map(ipaddr =>
-					E('div', client.activeAddresses.includes(this.normalizeRateAddress(ipaddr)) ? {} : { 'style': 'opacity:.55', 'title': _('Expired') },
-						client.activeAddresses.includes(this.normalizeRateAddress(ipaddr)) ? this.renderClientIP({ ipaddr, macaddr: client.macaddr }, web) : ipaddr))) : '-',
+					E('div', client.reachableAddresses?.includes(this.normalizeRateAddress(ipaddr)) ? {} : { 'style': 'opacity:.55', 'title': inactiveTitle },
+						client.reachableAddresses?.includes(this.normalizeRateAddress(ipaddr)) ? this.renderClientIP({ ipaddr, macaddr: client.macaddr }, web) : ipaddr))) : '-',
 				client.ip6addrs.length ? E('div', { 'style': 'overflow-wrap:anywhere' },
-					client.ip6addrs.map(ip => E('div', client.activeAddresses.includes(this.normalizeRateAddress(ip)) ? {} : { 'style': 'opacity:.55', 'title': _('Expired') }, ip))) : '-',
+					client.ip6addrs.map(ip => E('div', client.reachableAddresses?.includes(this.normalizeRateAddress(ip)) ? {} : { 'style': 'opacity:.55', 'title': inactiveTitle }, ip))) : '-',
 				vendor ? `${client.macaddr} (${vendor})` : client.macaddr || '-',
 				this.rateCell(client, host_hints, 'upload'),
 				this.rateCell(client, host_hints, 'download'),
@@ -480,7 +676,11 @@ return baseclass.extend({
 			return columns;
 		}), E('em', _('No active leases found')));
 		this.updateLeaseOrder(table);
-		return table;
+		const statusMessage = this.neighborStatusMessage(neighborState);
+		return statusMessage ? E('div', {}, [
+			E('div', { 'class': 'alert-message warning' }, statusMessage),
+			table
+		]) : table;
 	},
 
 });
