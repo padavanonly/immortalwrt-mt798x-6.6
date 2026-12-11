@@ -1,0 +1,82 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mediatek: hnat: validate in-band PPPoE session envelopes
+
+Validate session framing and the inner IP length before publishing any
+in-band PPPoE metadata. The bridge and stacked VLAN paths should leave
+unsupported frames on the existing software forwarding path.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -2900,27 +2900,56 @@
+ 			struct pppoe_hdr hdr;
+ 			__be16 proto;
+ 		} _ph, *ph;
+-
+-		ph = skb_header_pointer(skb, skb_mac_offset(skb) + ETH_HLEN + offset,
+-					sizeof(_ph), &_ph);
+-		if (!ph)
++		int ph_offset = skb_mac_offset(skb) + ETH_HLEN + offset;
++		int ip_offset = ph_offset + PPPOE_SES_HLEN;
++		int payload_len;
++
++		if (ph_offset < -(int)skb_headroom(skb))
+ 			return -EPROTO;
+ 
+-		/* Record PPPoE session for binding */
++		ph = skb_header_pointer(skb, ph_offset, sizeof(_ph), &_ph);
++		if (!ph || ph->hdr.ver != 1 || ph->hdr.type != 1 ||
++		    ph->hdr.code || !ph->hdr.sid)
++			return -EPROTO;
++
++		payload_len = ntohs(ph->hdr.length);
++		if (payload_len < (int)sizeof(ph->proto) ||
++		    payload_len > (int)skb->len - ph_offset -
++				  (int)sizeof(ph->hdr))
++			return -EPROTO;
++		payload_len -= sizeof(ph->proto);
++
++		/* Ethernet padding must not be treated as part of the session. */
++		if (ph->proto == htons(PPP_IP)) {
++			struct iphdr _iph, *iph;
++
++			if (payload_len < (int)sizeof(_iph))
++				return -EPROTO;
++			iph = skb_header_pointer(skb, ip_offset, sizeof(_iph), &_iph);
++			if (!iph || iph->version != 4 || iph->ihl < 5 ||
++			    ntohs(iph->tot_len) < iph->ihl * 4 ||
++			    ntohs(iph->tot_len) > payload_len)
++				return -EPROTO;
++			proto = htons(ETH_P_IP);
++		} else if (ph->proto == htons(PPP_IPV6)) {
++			struct ipv6hdr _ip6h, *ip6h;
++
++			if (payload_len < (int)sizeof(_ip6h))
++				return -EPROTO;
++			ip6h = skb_header_pointer(skb, ip_offset, sizeof(_ip6h), &_ip6h);
++			if (!ip6h || ip6h->version != 6 ||
++			    ntohs(ip6h->payload_len) > payload_len - (int)sizeof(*ip6h))
++				return -EPROTO;
++			proto = htons(ETH_P_IPV6);
++		} else {
++			return -EPROTO;
++		}
++
+ 		if (hw_path) {
+ 			hw_path->flags |= BIT(DEV_PATH_PPPOE);
+ 			hw_path->pppoe_sid = ntohs(ph->hdr.sid);
+ 		}
+-
+-		proto = ph->proto;
+ 		offset += PPPOE_SES_HLEN;
+-
+-		if (proto == htons(PPP_IP))
+-			proto = htons(ETH_P_IP);
+-		else if (proto == htons(PPP_IPV6))
+-			proto = htons(ETH_P_IPV6);
+-		else
+-			return -EPROTO;
+ 	}
+ 
+ 	if (offset < pulled)

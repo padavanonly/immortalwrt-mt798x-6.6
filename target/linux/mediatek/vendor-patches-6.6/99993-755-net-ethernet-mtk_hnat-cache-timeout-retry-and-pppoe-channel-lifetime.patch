@@ -1,0 +1,526 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mtk_hnat: propagate CAH failures and drain PPPoE readers
+
+Propagate CAH request and idle timeouts instead of treating a cache clear as
+complete. Wait for outstanding CAH_REQ before any cache-enable write, retain
+per-PPE dirty and requested-enable state on failure, and restore the actual
+clean CAH_EN state only after a successful preserved-line write. Retry pending
+clears from count-gated cleanup paths even when a prior pass removed the last
+BIND entry. Skip and retry V1.3 timestamp maintenance when cache transitions
+fail.
+
+Keep pppoe_dev referenced until pppox_unbind_sock() unregisters the PPP channel
+and drains in-flight transmit and RCU flow-offload readers during release and
+PADT teardown.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+
+---
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+@@ -43,6 +43,8 @@
+ 
+ struct mtk_hnat *hnat_priv;
+ 
++static bool hnat_cache_clear_pending(u32 ppe_id);
++
+ static DEFINE_MUTEX(_hnat_roam_lock);
+ static struct workqueue_struct *_hnat_roam_wq;
+ 
+@@ -467,7 +469,7 @@
+ 			}
+ 			spin_unlock_bh(&h->entry_lock);
+ 
+-			if (changed) {
++			if (changed || hnat_cache_clear_pending(ppe_id)) {
+ 				wmb();
+ 				hnat_cache_clr(ppe_id);
+ 			}
+@@ -565,7 +567,7 @@
+ 			}
+ 			spin_unlock_bh(&h->entry_lock);
+ 
+-			if (flushed) {
++			if (flushed || hnat_cache_clear_pending(ppe_id)) {
+ 				wmb();
+ 				hnat_cache_clr(ppe_id);
+ 			}
+@@ -654,60 +656,68 @@
+ }
+ EXPORT_SYMBOL(hnat_get_foe_entry);
+ 
+-static int is_cah_ctrl_request_done(u32 ppe_id)
++static int hnat_wait_cah_ctrl_request(u32 ppe_id)
+ {
+ 	int count = 1000;
+ 
+ 	if (!hnat_priv || ppe_id >= CFG_PPE_NUM || !hnat_priv->ppe_base[ppe_id])
+-		return 0;
++		return -EINVAL;
+ 
+ 	do {
+ 		if ((readl(hnat_priv->ppe_base[ppe_id] + PPE_CAH_CTRL) & CAH_REQ) == 0)
+-			return 1;
++			return 0;
+ 		udelay(10);
+ 	} while (--count);
+ 
+-	return 0;
++	return -ETIMEDOUT;
+ }
+ 
+-static void __hnat_write_cache_line(u32 ppe_id, u32 line, u32 tag, u32 state, u32 *data)
++static int __hnat_write_cache_line(u32 ppe_id, u32 line, u32 tag, u32 state,
++				   u32 *data)
+ {
+-	int i;
++	int i, ret;
+ 
+ 	if (!hnat_priv || ppe_id >= CFG_PPE_NUM || line >= MAX_PPE_CACHE_NUM ||
+ 	    !hnat_priv->ppe_base[ppe_id]) {
+ 		pr_warn("%s: invalid ppe_id or line %d_%d\n", __func__, ppe_id, line);
+-		return;
++		return -EINVAL;
+ 	}
+ 
+ 	if (state > 3) {
+ 		pr_warn("%s: invalid cache line state %d\n", __func__, state);
+-		return;
++		return -EINVAL;
+ 	}
+ 
+-	if (data == NULL)
+-		goto skip_data_write;
+-
+-	/* write data field of the cache line */
+-	for (i = 0; i < sizeof(struct foe_entry) / 4; i++) {
+-		cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_LINE_RW, LINE_RW, line);
++	if (data) {
++		/* write data field of the cache line */
++		for (i = 0; i < sizeof(struct foe_entry) / 4; i++) {
++			cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_LINE_RW,
++				     LINE_RW, line);
+ #if defined(CONFIG_MEDIATEK_NETSYS_V3)
+-		cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_LINE_RW, OFFSET_RW, i / 4);
+-		cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_CTRL, CAH_DATA_SEL, i % 4);
++			cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_LINE_RW,
++				     OFFSET_RW, i / 4);
++			cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_CTRL,
++				     CAH_DATA_SEL, i % 4);
+ #else
+-		cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_LINE_RW, OFFSET_RW, i);
++			cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_LINE_RW,
++				     OFFSET_RW, i);
+ #endif
+-		writel(data[i], hnat_priv->ppe_base[ppe_id] + PPE_CAH_WDATA);
+-		/* software access cache command = write */
+-		cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_CTRL, CAH_CMD, 3);
+-		/* trigger software access cache request */
+-		cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_CTRL, CAH_REQ, 1);
+-		if (!is_cah_ctrl_request_done(ppe_id))
+-			pr_warn("%s write data timeout in line %d_%d\n",
+-				__func__, ppe_id, line);
++			writel(data[i], hnat_priv->ppe_base[ppe_id] + PPE_CAH_WDATA);
++			/* software access cache command = write */
++			cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_CTRL,
++				     CAH_CMD, 3);
++			/* trigger software access cache request */
++			cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_CTRL,
++				     CAH_REQ, 1);
++			ret = hnat_wait_cah_ctrl_request(ppe_id);
++			if (ret) {
++				pr_warn("%s: data write timeout in line %d_%d\n",
++					__func__, ppe_id, line);
++				return ret;
++			}
++		}
+ 	}
+ 
+-skip_data_write:
+ 	/* write tag field of the cache line */
+ 	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_LINE_RW, LINE_RW, line);
+ 	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_LINE_RW, OFFSET_RW, 0x1F);
+@@ -717,12 +727,22 @@
+ 	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_CTRL, CAH_CMD, 3);
+ 	/* trigger software access cache request */
+ 	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_CTRL, CAH_REQ, 1);
+-	if (!is_cah_ctrl_request_done(ppe_id))
+-		pr_warn("%s write tag timeout in line %d_%d\n",
++	ret = hnat_wait_cah_ctrl_request(ppe_id);
++	if (ret)
++		pr_warn("%s: tag write timeout in line %d_%d\n",
+ 			__func__, ppe_id, line);
++
++	return ret;
+ }
+ 
+-void __hnat_cache_clr(u32 ppe_id)
++/* Caller holds cah_lock and has drained any outstanding CAH_REQ. */
++static void hnat_cache_set_enabled_locked(u32 ppe_id, bool enable)
++{
++	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_CTRL, CAH_EN, enable);
++}
++
++/* Caller holds cah_lock. */
++static int hnat_cache_clr_locked(u32 ppe_id)
+ {
+ 	static const u32 mask = BIT_ALERT_TCP_FIN_RST_SYN |
+ 				BIT_MD_TOAP_BYP_CRSN0 |
+@@ -735,11 +755,38 @@
+ 				BIT_CS0_RM_ALL_IP6_IP_EN |
+ 				BIT_L2_HASH_ETH |
+ 				BIT_L2_HASH_VID;
+-	u32 cah_en, flow_cfg, scan_mode;
++	bool was_dirty, restore_enabled;
++	u32 flow_cfg, scan_mode;
+ 	u32 i, idle, retry;
++	int ret;
+ 
+ 	if (!hnat_priv || ppe_id >= CFG_PPE_NUM || !hnat_priv->ppe_base[ppe_id])
+-		return;
++		return -EINVAL;
++
++	was_dirty = hnat_priv->ppe_cache_dirty[ppe_id];
++	if (was_dirty) {
++		restore_enabled = hnat_priv->ppe_cache_restore_enabled[ppe_id];
++	} else {
++		/* Preserve a fallback if the outstanding request itself times out. */
++		restore_enabled = !!(readl(hnat_priv->ppe_base[ppe_id] +
++					   PPE_CAH_CTRL) & CAH_EN);
++		hnat_priv->ppe_cache_restore_enabled[ppe_id] = restore_enabled;
++	}
++	hnat_priv->ppe_cache_dirty[ppe_id] = true;
++
++	/* A previous timed-out software request must complete before we touch CAH. */
++	ret = hnat_wait_cah_ctrl_request(ppe_id);
++	if (ret) {
++		pr_warn_ratelimited("%s: PPE%u outstanding CAH request timed out\n",
++				    __func__, ppe_id);
++		return ret;
++	}
++	if (!was_dirty) {
++		/* Replace the fallback with the clean CAH_EN hardware readback. */
++		restore_enabled = !!(readl(hnat_priv->ppe_base[ppe_id] +
++					   PPE_CAH_CTRL) & CAH_EN);
++		hnat_priv->ppe_cache_restore_enabled[ppe_id] = restore_enabled;
++	}
+ 
+ 	/* disable table learning */
+ 	flow_cfg = readl(hnat_priv->ppe_base[ppe_id] + PPE_FLOW_CFG);
+@@ -749,7 +796,8 @@
+ 
+ 	for (retry = 0; retry < 10; retry++) {
+ 		for (i = 0, idle = 0; i < 3; i++) {
+-			if ((readl(hnat_priv->ppe_base[ppe_id] + PPE_CAH_DBG) & CAH_DBG_BUSY) == 0)
++			if ((readl(hnat_priv->ppe_base[ppe_id] + PPE_CAH_DBG) &
++			     CAH_DBG_BUSY) == 0)
+ 				idle++;
+ 		}
+ 
+@@ -760,16 +808,18 @@
+ 	}
+ 
+ 	if (retry >= 10) {
+-		pr_info("%s: ppe cache idle check timeout!\n", __func__);
+-		goto out;
++		pr_warn_ratelimited("%s: PPE%u cache idle check timed out\n",
++				    __func__, ppe_id);
++		ret = -ETIMEDOUT;
++		goto out_restore_flow;
+ 	}
+ 
+ 	/* disable scan mode */
+-	scan_mode = FIELD_GET(SCAN_MODE, readl(hnat_priv->ppe_base[ppe_id] + PPE_TB_CFG));
++	scan_mode = FIELD_GET(SCAN_MODE,
++			      readl(hnat_priv->ppe_base[ppe_id] + PPE_TB_CFG));
+ 	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_TB_CFG, SCAN_MODE, 0);
+ 	/* disable cache */
+-	cah_en = readl(hnat_priv->ppe_base[ppe_id] + PPE_CAH_CTRL) & CAH_EN;
+-	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_CTRL, CAH_EN, 0);
++	hnat_cache_set_enabled_locked(ppe_id, false);
+ 
+ 	/* invalidate PPE cache lines */
+ 	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_CTRL, CAH_X_MODE, 1);
+@@ -777,47 +827,105 @@
+ 
+ 	/* lock the preserved cache line */
+ 	if (hnat_priv->data->version >= MTK_HNAT_V2)
+-		__hnat_write_cache_line(ppe_id, 0, 0x7FFF, 3, NULL);
++		ret = __hnat_write_cache_line(ppe_id, 0, 0x7FFF, 3, NULL);
+ 	else
+-		__hnat_write_cache_line(ppe_id, 0, 0x3FFF, 3, NULL);
++		ret = __hnat_write_cache_line(ppe_id, 0, 0x3FFF, 3, NULL);
++
++	if (ret) {
++		/* Keep the cache disabled until a later retry completes. */
++		cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_TB_CFG,
++			     SCAN_MODE, scan_mode);
++		goto out_restore_flow;
++	}
+ 
+-	/* restore cache enable */
+-	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_CTRL, CAH_EN, cah_en);
+-	/* restore scan mode */
++	hnat_cache_set_enabled_locked(ppe_id, restore_enabled);
+ 	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_TB_CFG, SCAN_MODE, scan_mode);
+-out:
++
++out_restore_flow:
+ 	/* restore table learning */
+ 	writel(flow_cfg, hnat_priv->ppe_base[ppe_id] + PPE_FLOW_CFG);
++	if (!ret)
++		hnat_priv->ppe_cache_dirty[ppe_id] = false;
++
++	return ret;
+ }
+ 
+-void hnat_cache_clr(u32 ppe_id)
++static int hnat_cache_clr_status(u32 ppe_id)
+ {
+ 	unsigned long flags;
++	int ret;
+ 
+ 	if (!hnat_priv || ppe_id >= CFG_PPE_NUM || !hnat_priv->ppe_base[ppe_id])
+-		return;
++		return -EINVAL;
+ 
+ 	spin_lock_irqsave(&hnat_priv->cah_lock, flags);
+-	__hnat_cache_clr(ppe_id);
++	ret = hnat_cache_clr_locked(ppe_id);
+ 	spin_unlock_irqrestore(&hnat_priv->cah_lock, flags);
+ 
+-	if (debug_level >= 2)
++	return ret;
++}
++
++static bool hnat_cache_clear_pending(u32 ppe_id)
++{
++	unsigned long flags;
++	bool pending;
++
++	if (!hnat_priv || ppe_id >= CFG_PPE_NUM)
++		return false;
++
++	spin_lock_irqsave(&hnat_priv->cah_lock, flags);
++	pending = hnat_priv->ppe_cache_dirty[ppe_id];
++	spin_unlock_irqrestore(&hnat_priv->cah_lock, flags);
++
++	return pending;
++}
++
++void hnat_cache_clr(u32 ppe_id)
++{
++	int ret = hnat_cache_clr_status(ppe_id);
++
++	if (ret)
++		pr_warn_ratelimited("%s: PPE%u cache clear failed: %d\n",
++				    __func__, ppe_id, ret);
++	else if (debug_level >= 2)
+ 		pr_info("%s: Clear cache of PPE%d\n", __func__, ppe_id);
+ }
+ EXPORT_SYMBOL(hnat_cache_clr);
+ 
+-void __hnat_cache_ebl(u32 ppe_id, int enable)
++static int hnat_cache_ebl_status(u32 ppe_id, bool enable)
+ {
+ 	unsigned long flags;
++	int ret = 0;
+ 
+ 	if (!hnat_priv || ppe_id >= CFG_PPE_NUM || !hnat_priv->ppe_base[ppe_id])
+-		return;
++		return -EINVAL;
+ 
+ 	spin_lock_irqsave(&hnat_priv->cah_lock, flags);
+-	if (enable)
+-		__hnat_cache_clr(ppe_id);
+-	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_CTRL, CAH_EN, enable);
++	if (enable) {
++		ret = hnat_cache_clr_locked(ppe_id);
++		hnat_priv->ppe_cache_restore_enabled[ppe_id] = true;
++		if (!ret)
++			hnat_cache_set_enabled_locked(ppe_id, true);
++	} else {
++		hnat_priv->ppe_cache_restore_enabled[ppe_id] = false;
++		ret = hnat_wait_cah_ctrl_request(ppe_id);
++		if (ret)
++			hnat_priv->ppe_cache_dirty[ppe_id] = true;
++		else
++			hnat_cache_set_enabled_locked(ppe_id, false);
++	}
+ 	spin_unlock_irqrestore(&hnat_priv->cah_lock, flags);
++
++	return ret;
++}
++
++void __hnat_cache_ebl(u32 ppe_id, int enable)
++{
++	int ret = hnat_cache_ebl_status(ppe_id, enable);
++
++	if (ret)
++		pr_warn_ratelimited("%s: PPE%u cache %s deferred: %d\n",
++				    __func__, ppe_id, enable ? "enable" : "disable", ret);
+ }
+ 
+ void hnat_cache_ebl(int enable)
+@@ -831,16 +939,27 @@
+ 		__hnat_cache_ebl(i, enable);
+ 
+ 	if (debug_level >= 2)
+-		pr_info("%s: %s cache of all PPE\n", __func__, (enable) ? "Enable" : "Disable");
++		pr_info("%s: %s cache of all PPE\n", __func__,
++			(enable) ? "Enable" : "Disable");
+ }
+ EXPORT_SYMBOL(hnat_cache_ebl);
+ 
+ static void hnat_reset_timestamp(struct timer_list *t)
+ {
+ 	struct foe_entry *entry;
+-	int hash_index;
++	int hash_index, ppe_id, ret;
++
++	for (ppe_id = 0; ppe_id < CFG_PPE_NUM; ppe_id++) {
++		ret = hnat_cache_ebl_status(ppe_id, false);
++		if (ret) {
++			pr_warn_ratelimited("%s: unable to disable PPE%u cache; retrying\n",
++					    __func__, ppe_id);
++			mod_timer(&hnat_priv->hnat_reset_timestamp_timer,
++				  jiffies + HZ);
++			return;
++		}
++	}
+ 
+-	hnat_cache_ebl(0);
+ 	cr_set_field(hnat_priv->ppe_base[0] + PPE_TB_CFG, TCP_AGE, 0);
+ 	cr_set_field(hnat_priv->ppe_base[0] + PPE_TB_CFG, UDP_AGE, 0);
+ 	writel(0, hnat_priv->fe_base + 0x0010);
+@@ -854,7 +973,16 @@
+ 
+ 	cr_set_field(hnat_priv->ppe_base[0] + PPE_TB_CFG, TCP_AGE, 1);
+ 	cr_set_field(hnat_priv->ppe_base[0] + PPE_TB_CFG, UDP_AGE, 1);
+-	hnat_cache_ebl(1);
++	for (ppe_id = 0; ppe_id < CFG_PPE_NUM; ppe_id++) {
++		ret = hnat_cache_ebl_status(ppe_id, true);
++		if (ret) {
++			pr_warn_ratelimited("%s: unable to enable PPE%u cache; retrying\n",
++					    __func__, ppe_id);
++			mod_timer(&hnat_priv->hnat_reset_timestamp_timer,
++				  jiffies + 14400 * HZ);
++			return;
++		}
++	}
+ 
+ 	mod_timer(&hnat_priv->hnat_reset_timestamp_timer, jiffies + 14400 * HZ);
+ }
+@@ -1060,7 +1188,7 @@
+ 			}
+ 		}
+ 		spin_unlock_bh(&hnat_priv->entry_lock);
+-		if (cnt > 0)
++		if (cnt > 0 || hnat_cache_clear_pending(i))
+ 			hnat_cache_clr(i);
+ 		ret += cnt;
+ 	}
+@@ -1122,7 +1250,7 @@
+ 		spin_unlock_bh(&hnat_priv->entry_lock);
+ 
+ 		/* clear HWNAT cache */
+-		if (cnt > 0)
++		if (cnt > 0 || hnat_cache_clear_pending(i))
+ 			hnat_cache_clr(i);
+ 	}
+ }
+@@ -1338,7 +1466,7 @@
+ 	}
+ 
+ 	for (i = 0; i < CFG_PPE_NUM && i < MAX_PPE_NUM; i++) {
+-		if (dirty_mask & BIT(i))
++		if ((dirty_mask & BIT(i)) || hnat_cache_clear_pending(i))
+ 			hnat_cache_clr(i);
+ 	}
+ 
+@@ -2169,7 +2297,7 @@
+ 	if (!h || !tx || !tx->locked || ppe_id >= CFG_PPE_NUM || !h->ppe_base[ppe_id])
+ 		return -EINVAL;
+ 
+-	/* send all traffic back to the DMA engine */
++	/* Return traffic to PDMA before cache handling and PPE stop below. */
+ 	set_gmac_ppe_fwd(NR_GMAC1_PORT, 0);
+ 	set_gmac_ppe_fwd(NR_GMAC2_PORT, 0);
+ 	set_gmac_ppe_fwd(NR_GMAC3_PORT, 0);
+@@ -2488,7 +2616,7 @@
+ 		}
+ 		spin_unlock_bh(&hnat_priv->entry_lock);
+ 
+-		if (cnt > 0)
++		if (cnt > 0 || hnat_cache_clear_pending(i))
+ 			hnat_cache_clr(i);
+ 	}
+ 
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+@@ -1109,6 +1109,8 @@
+ 	struct list_head	pppoe_br_list;
+ 	struct list_head	mcast_blist_list;
+ 	spinlock_t		cah_lock;
++	bool ppe_cache_dirty[MAX_PPE_NUM]; /* protected by cah_lock */
++	bool ppe_cache_restore_enabled[MAX_PPE_NUM]; /* protected by cah_lock */
+ 	struct xlat_conf xlat;
+ 	spinlock_t		entry_lock;
+ 	spinlock_t		pppoe_br_lock;
+@@ -1651,7 +1653,6 @@
+ void hnat_cache_ebl(int enable);
+ void __hnat_cache_ebl(u32 ppe_id, int enable);
+ void hnat_cache_clr(u32 ppe_id);
+-void __hnat_cache_clr(u32 ppe_id);
+ void hnat_qos_shaper_ebl(u32 id, u32 enable);
+ void set_gmac_ppe_fwd(int port, int enable);
+ int entry_detail(u32 ppe_id, int index);
+--- a/drivers/net/ppp/pppoe.c
++++ b/drivers/net/ppp/pppoe.c
+@@ -469,13 +469,15 @@
+ 	struct pppox_sock *po = container_of(work, struct pppox_sock,
+ 					     proto.pppoe.padt_work);
+ 	struct sock *sk = sk_pppox(po);
++	struct net_device *dev;
+ 
+ 	lock_sock(sk);
+-	if (po->pppoe_dev) {
+-		dev_put(po->pppoe_dev);
+-		po->pppoe_dev = NULL;
+-	}
++	dev = po->pppoe_dev;
++	/* Unregister the channel and drain readers before dropping this ref. */
+ 	pppox_unbind_sock(sk);
++	po->pppoe_dev = NULL;
++	if (dev)
++		dev_put(dev);
+ 	release_sock(sk);
+ 	sock_put(sk);
+ }
+@@ -574,6 +576,7 @@
+ 	struct sock *sk = sock->sk;
+ 	struct pppox_sock *po;
+ 	struct pppoe_net *pn;
++	struct net_device *dev;
+ 	struct net *net = NULL;
+ 
+ 	if (!sk)
+@@ -586,13 +589,12 @@
+ 	}
+ 
+ 	po = pppox_sk(sk);
+-
+-	if (po->pppoe_dev) {
+-		dev_put(po->pppoe_dev);
+-		po->pppoe_dev = NULL;
+-	}
+-
++	dev = po->pppoe_dev;
++	/* Unregister the channel and drain readers before dropping this ref. */
+ 	pppox_unbind_sock(sk);
++	po->pppoe_dev = NULL;
++	if (dev)
++		dev_put(dev);
+ 
+ 	/* Signal the death of the socket. */
+ 	sk->sk_state = PPPOX_DEAD;

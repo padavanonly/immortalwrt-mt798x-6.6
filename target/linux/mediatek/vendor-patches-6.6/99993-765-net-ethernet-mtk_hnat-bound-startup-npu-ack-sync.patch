@@ -1,0 +1,61 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk_hnat: bound startup NPU ACK sync retry
+
+HNAT autoload runs before the NPU module. Retry a missing NPU sync symbol
+during a bounded startup window so early WAN flow binds can use ACK
+steering once the provider loads. Keep unsupported firmware errors and
+the established data path retry behavior unchanged.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -4586,9 +4586,11 @@
+ static bool hnat_npu_ack_hooks_active;
+ static bool hnat_npu_ack_purge_pending;
+ static unsigned long hnat_npu_ack_next_try;
++static unsigned long hnat_npu_ack_boot_sync_deadline;
+ static unsigned int hnat_npu_ack_sqm_qid = 16;
+ static u32 hnat_npu_ack_synced_qid;
+ #define HNAT_NPU_ACK_RETRY_MS	100U
++#define HNAT_NPU_ACK_BOOT_SYNC_MS	10000U
+ 
+ static void hnat_npu_ack_sync_work_fn(struct work_struct *work);
+ static DECLARE_WORK(hnat_npu_ack_sync_work, hnat_npu_ack_sync_work_fn);
+@@ -5493,6 +5495,7 @@
+ static void hnat_npu_ack_sync_work_fn(struct work_struct *work)
+ {
+ 	struct mtk_eth_hnat_tx tx = { 0 };
++	unsigned long boot_deadline;
+ 	bool active;
+ 	int ret;
+ 
+@@ -5501,6 +5504,7 @@
+ 	mutex_unlock(&hnat_npu_ack_lock);
+ 	if (!active)
+ 		return;
++	boot_deadline = READ_ONCE(hnat_npu_ack_boot_sync_deadline);
+ 
+ 	ret = mtk_eth_hnat_try_begin(&tx);
+ 	if (ret) {
+@@ -5512,7 +5516,9 @@
+ 	}
+ 	ret = hnat_npu_ack_sync_tx(&tx);
+ 	mtk_eth_hnat_end(&tx);
+-	if (hnat_npu_ack_sync_retryable(ret) &&
++	if ((hnat_npu_ack_sync_retryable(ret) ||
++	     (ret == -ENOENT && READ_ONCE(hnat_npu_ack_prio) &&
++	      boot_deadline && time_before(jiffies, boot_deadline))) &&
+ 	    READ_ONCE(hnat_npu_ack_hooks_active))
+ 		schedule_delayed_work(&hnat_npu_ack_sync_retry_work,
+ 				      msecs_to_jiffies(HNAT_NPU_ACK_RETRY_MS));
+@@ -9264,6 +9270,9 @@
+ 	WRITE_ONCE(hnat_npu_ack_hooks_active, true);
+ 	WRITE_ONCE(hnat_npu_ack_purge_pending, false);
+ 	WRITE_ONCE(hnat_npu_ack_synced, false);
++	WRITE_ONCE(hnat_npu_ack_boot_sync_deadline,
++		   enable ? jiffies + msecs_to_jiffies(
++			   HNAT_NPU_ACK_BOOT_SYNC_MS) : 0);
+ 	mutex_unlock(&hnat_npu_ack_lock);
+ 	if (enable)
+ 		schedule_work(&hnat_npu_ack_sync_work);
