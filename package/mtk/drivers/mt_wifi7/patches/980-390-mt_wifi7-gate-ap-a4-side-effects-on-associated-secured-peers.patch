@@ -1,0 +1,169 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi7: gate A4 side effects and closed-port RX
+
+Require associated AP clients with a secured per-station controlled port
+before changing CLIENT_WDS/A4 state, learning proxies, updating MWDS/A4
+accounting, applying roaming cleanup, or clearing AP-client transmit-lock
+state. Apply the existing controlled-port gate to A4 and CLIENT_WDS receive
+forwarding. While closed, admit only bounded EAPOL/WAI to the host; secured
+clients retain existing MAP/MWDS forwarding. Static WDS entry types remain
+outside the AP-client gate.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/mt_wifi/ap/ap_data.c
++++ b/mt_wifi/ap/ap_data.c
+@@ -3767,8 +3767,28 @@ static VOID ap_rx_update_replay_attack_cnt(RTMP_ADAPTER *pAd, struct _RX_BLK *pR
+ }
+ #endif /* TXRX_STAT_SUPPORT */
+ 
++#if defined(A4_CONN) || defined(CLIENT_WDS)
++static BOOLEAN ap_rx_a4_side_effects_allowed(
++	PRTMP_ADAPTER pAd,
++	MAC_TABLE_ENTRY *pEntry)
++{
++	STA_TR_ENTRY *tr_entry;
++
++	if (!pEntry || !IS_ENTRY_CLIENT(pEntry) || (pEntry->Sst != SST_ASSOC) ||
++		!IS_WCID_VALID(pAd, pEntry->tr_tb_idx))
++		return FALSE;
++
++	tr_entry = tr_entry_get(pAd, pEntry->tr_tb_idx);
++	return tr_entry &&
++		(READ_ONCE(tr_entry->PortSecured) == WPA_802_1X_PORT_SECURED);
++}
++#endif /* A4_CONN || CLIENT_WDS */
++
+ INT ap_rx_pkt_allowed(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, struct _RX_BLK *pRxBlk)
+ {
++#if defined(A4_CONN) || defined(CLIENT_WDS)
++	BOOLEAN bA4PeerAuthorized = FALSE;
++#endif
+ #ifdef A4_CONN
+ #if defined(MWDS) || defined(CONFIG_MAP_SUPPORT)
+ 	struct _RXINFO_STRUC *pRxInfo = pRxBlk->pRxInfo;
+@@ -3783,18 +3803,28 @@ INT ap_rx_pkt_allowed(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, struct _RX_BLK *
+ #if defined(WDS_SUPPORT) || defined(CLIENT_WDS) || defined(A4_CONN)
+ 
+ 	if ((pFmeCtrl->FrDs == 1) && (pFmeCtrl->ToDs == 1)) {
++#ifdef CLIENT_WDS
++		if (pEntry && IS_ENTRY_CLIENT(pEntry)) {
++			if (pEntry->Sst != SST_ASSOC)
++				return FALSE;
++			bA4PeerAuthorized =
++				ap_rx_a4_side_effects_allowed(pAd, pEntry);
++		}
++#endif /* CLIENT_WDS */
+ #ifdef CLIENT_WDS
+ 
+ 		if (pEntry) {
+-			/* The CLIENT WDS must be a associated STA */
+-			if (IS_ENTRY_CLIWDS(pEntry))
+-				;
+-			else if (IS_ENTRY_CLIENT(pEntry) && (pEntry->Sst == SST_ASSOC))
+-				SET_ENTRY_CLIWDS(pEntry);
+-			else
++			/* The CLIENT WDS peer must be associated. */
++			if (pEntry->Sst != SST_ASSOC ||
++				(!IS_ENTRY_CLIWDS(pEntry) && !IS_ENTRY_CLIENT(pEntry)))
+ 				return FALSE;
+ 
+-			CliWds_ProxyTabUpdate(pAd, pEntry->wcid, pRxBlk->Addr4);
++			/* Wait for key readiness before promotion or proxy learning. */
++			if (bA4PeerAuthorized) {
++				if (!IS_ENTRY_CLIWDS(pEntry))
++					SET_ENTRY_CLIWDS(pEntry);
++				CliWds_ProxyTabUpdate(pAd, pEntry->wcid, pRxBlk->Addr4);
++			}
+ 		}
+ 
+ #endif /* CLIENT_WDS */
+@@ -3802,6 +3832,12 @@ INT ap_rx_pkt_allowed(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, struct _RX_BLK *
+ #ifdef A4_CONN
+ 		if (!pEntry)
+ 			pEntry = MacTableLookup(pAd, pRxBlk->Addr2);
++		if (pEntry && IS_ENTRY_CLIENT(pEntry)) {
++			if (pEntry->Sst != SST_ASSOC)
++				return FALSE;
++			bA4PeerAuthorized =
++				ap_rx_a4_side_effects_allowed(pAd, pEntry);
++		}
+ 
+ 		if (pEntry && (IS_ENTRY_A4(pEntry)
+ #ifdef MWDS
+@@ -3811,25 +3847,31 @@ INT ap_rx_pkt_allowed(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, struct _RX_BLK *
+ 			MAC_TABLE_ENTRY *pMovedEntry = NULL;
+ 			UINT16 ProtoType = 0;
+ 			UINT32 ARPSenderIP = 0;
+-			UCHAR *Pos = (pRxBlk->pData + 12);
+ 			BOOLEAN bTAMatchSA = MAC_ADDR_EQUAL(pEntry->Addr, pRxBlk->Addr4);
++			BOOLEAN bA4SideEffectsAllowed = bA4PeerAuthorized;
+ 
+ #ifdef DOT11_EHT_BE
+-			if (pEntry->mlo.mlo_en && !bTAMatchSA)
++			if (bA4SideEffectsAllowed && pEntry->mlo.mlo_en && !bTAMatchSA)
+ 				bTAMatchSA = mld_entry_match_to_source_addr(pEntry, pRxBlk->Addr4);
+ #endif
+ #ifdef MWDS
+-			pEntry->MWDSInfo.Addr4PktNum++;
++			if (bA4SideEffectsAllowed)
++				pEntry->MWDSInfo.Addr4PktNum++;
+ #endif
+-			ProtoType = OS_NTOHS(*((UINT16 *)Pos));
+-			if (ProtoType == 0x0806) /* ETH_P_ARP */
+-				NdisCopyMemory(&ARPSenderIP, (Pos + 16), 4);
++			if (bA4SideEffectsAllowed) {
++				UCHAR *Pos = pRxBlk->pData + 12;
++
++				ProtoType = OS_NTOHS(*((UINT16 *)Pos));
++				if (ProtoType == 0x0806) /* ETH_P_ARP */
++					NdisCopyMemory(&ARPSenderIP, Pos + 16, 4);
++			}
+ 
+ 			/*
+ 			   It means this source entry has moved to another one and hidden behind it.
+ 			   So delete this source entry!
+ 			*/
+-			if (!bTAMatchSA) { /* TA isn't same with SA case*/
++			if (bA4SideEffectsAllowed && !bTAMatchSA) {
++				/* TA isn't same with SA case */
+ 				pMovedEntry = MacTableLookup(pAd, pRxBlk->Addr4);
+ 				if (pMovedEntry
+ #ifdef AIR_MONITOR
+@@ -3875,7 +3917,9 @@ INT ap_rx_pkt_allowed(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, struct _RX_BLK *
+ #endif
+ 			}
+ 		}
+-			a4_proxy_update(pAd, pEntry->func_tb_idx, pEntry->wcid, pRxBlk->Addr4, ARPSenderIP);
++			if (bA4SideEffectsAllowed)
++				a4_proxy_update(pAd, pEntry->func_tb_idx, pEntry->wcid,
++					pRxBlk->Addr4, ARPSenderIP);
+ 		} else {
+ 			if (pEntry != NULL) {
+ #if defined(CONFIG_BS_SUPPORT) || defined(CONFIG_MAP_SUPPORT)
+@@ -3941,7 +3985,11 @@ INT ap_rx_pkt_allowed(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, struct _RX_BLK *
+ 			}
+ 
+ 			/*receive corresponding WDS packet, disable TX lock state (fix WDS jam issue) */
+-			if (pEntry && (pEntry->LockEntryTx == TRUE)) {
++			if (pEntry && (pEntry->LockEntryTx == TRUE)
++#if defined(A4_CONN) || defined(CLIENT_WDS)
++				&& (!IS_ENTRY_CLIENT(pEntry) || bA4PeerAuthorized)
++#endif /* A4_CONN || CLIENT_WDS */
++			   ) {
+ 				tr_entry = tr_entry_get(pAd, pEntry->wcid);
+ 				MTWF_DBG(pAd, DBG_CAT_RX, CATRX_RXINFO, DBG_LVL_INFO, "[band%d]Receive WDS packet, disable TX lock state!\n", pRxBlk->band);
+ 				pEntry->ContinueTxFailCnt = 0;
+@@ -4149,11 +4197,9 @@ INT ap_rx_pkt_foward(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, PNDIS_PACKET pPac
+ 
+ 		if (VALID_UCAST_ENTRY_WCID(pAd, rx_wcid))
+ 			pRxEntry = entry_get(pAd, rx_wcid);
++		/* A4 and CLIENT_WDS clients also use the AP controlled port. */
+ 		if (pRxEntry && IS_ENTRY_CLIENT(pRxEntry) &&
+ 		    pRxEntry->Sst == SST_ASSOC && pRxEntry->wdev == wdev
+-#ifdef A4_CONN
+-		    && !IS_ENTRY_A4(pRxEntry)
+-#endif /* A4_CONN */
+ #ifdef DOT11_EHT_BE
+ 		    && !IS_ENTRY_MLO(pRxEntry)
+ #endif /* DOT11_EHT_BE */

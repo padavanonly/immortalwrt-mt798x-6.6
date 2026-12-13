@@ -1,0 +1,85 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi7: validate fragment completion ownership and layout
+
+Before exposing a reassembled packet, validate the accumulated buffer and
+current header offset before deriving output lengths. Stop receive callers
+when reassembly consumed the input without producing an owned packet.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/mt_wifi/common/cmm_data.c
++++ b/mt_wifi/common/cmm_data.c
+@@ -3528,6 +3528,33 @@
+ 			bReassDone = TRUE;
+ 	}
+ 
++	if (bReassDone) {
++		ULONG total_size = pAd->FragFrame.RxSize;
++		BOOLEAN invalid_reass = FALSE;
++
++		if (!pAd->FragFrame.pFragPacket || total_size < RXWISize ||
++			!frag_buffer_has_room(pAd->FragFrame.pFragPacket, 0, total_size)) {
++			invalid_reass = TRUE;
++		} else {
++#ifdef HDR_TRANS_RX_SUPPORT
++			if (!pAd->FragFrame.Header_802_3)
++#endif /* HDR_TRANS_RX_SUPPORT */
++			{
++				if (HeaderRoom > total_size - RXWISize ||
++					total_size - RXWISize - HeaderRoom < sizeof(FRAME_CONTROL))
++					invalid_reass = TRUE;
++			}
++		}
++
++		if (invalid_reass) {
++			MTWF_DBG(pAd, DBG_CAT_RX, CATRX_FRAG_RX, DBG_LVL_ERROR,
++				"Reassembled fragment has inconsistent header length\n");
++			tr_cnt->rx_invalid_frag_drop++;
++			RESET_FRAGFRAME(pAd->FragFrame);
++			bReassDone = FALSE;
++		}
++	}
++
+ done:
+ 	/* always release rx fragmented packet*/
+ 	RELEASE_NDIS_PACKET(pAd, pRxBlk->pRxPacket, NDIS_STATUS_FAILURE);
+--- a/mt_wifi/ap/ap_data.c
++++ b/mt_wifi/ap/ap_data.c
+@@ -4527,6 +4527,8 @@
+ 	if ((pRxBlk->FN == 0) && (pFmeCtrl->MoreFrag != 0)) {
+ 		bFragment = TRUE;
+ 		de_fragment_data_pkt(pAd, pRxBlk);
++		if (!pRxBlk->pRxPacket)
++			return TRUE;
+ 	}
+ 
+ 	if (pRxInfo->U2M)
+@@ -4975,6 +4977,8 @@
+ 	if ((pRxBlk->FN != 0) || (pFmeCtrl->MoreFrag != 0)) {
+ 		bFragment = TRUE;
+ 		de_fragment_data_pkt(pAd, pRxBlk);
++		if (!pRxBlk->pRxPacket)
++			return TRUE;
+ 		pFmeCtrl = (FRAME_CONTROL *)pRxBlk->FC;
+ 	}
+ 
+--- a/mt_wifi/sta/sta_data.c
++++ b/mt_wifi/sta/sta_data.c
+@@ -456,6 +456,8 @@
+ 	if ((pRxBlk->FN == 0) && (pFmeCtrl->MoreFrag != 0)) {
+ 		bFragment = TRUE;
+ 		de_fragment_data_pkt(pAd, pRxBlk);
++		if (!pRxBlk->pRxPacket)
++			return TRUE;
+ 	}
+ 
+ 	if (pRxInfo->U2M)
+@@ -764,6 +766,8 @@
+ 	if ((pRxBlk->FN != 0) || (pFmeCtrl->MoreFrag != 0)) {
+ 		bFragment = TRUE;
+ 		de_fragment_data_pkt(pAd, pRxBlk);
++		if (!pRxBlk->pRxPacket)
++			return TRUE;
+ 	}
+ 
+ 	if (pRxBlk->pRxPacket) {

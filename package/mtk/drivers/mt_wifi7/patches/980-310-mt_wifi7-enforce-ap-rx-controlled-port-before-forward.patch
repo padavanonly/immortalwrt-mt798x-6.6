@@ -1,0 +1,120 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi7: enforce AP RX controlled port before forwarding
+
+Check the validated RX WCID and per-station controlled-port state before
+calling the AP forwarding hook. This covers AP host-bound and group data
+that bypasses the existing inter-station forwarding check, while preserving
+EAPOL/WAI delivery to the host authenticator. Apply the gate only to normal,
+associated AP clients outside A4 and MLO. GO, mesh, WDS, APCLI, MLO and
+non-AP paths continue through their existing handlers. Open AP associations already mark the
+per-station port secured.
+
+The hook operates on the host RX path. This does not change or qualify WED/PPE
+RX bypass behavior.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/mt_wifi/ap/ap_data.c
++++ b/mt_wifi/ap/ap_data.c
+@@ -4092,11 +4092,49 @@
+ 	return hdr_len;
+ }
+ 
++/* Return TRUE only for EAPOL/WAI packets that may use an unsecured AP port. */
++static BOOLEAN ap_rx_controlled_port_auth_pkt(PNDIS_PACKET pPacket)
++{
++	struct sk_buff *skb = RTPKT_TO_OSPKT(pPacket);
++	UCHAR proto_buf[2];
++	UCHAR *proto_data;
++	UINT32 len = skb->len;
++	UINT32 type_offset = 12;
++	UINT16 proto;
++	UINT8 vlan_depth = 0;
++
++	if (len < LENGTH_802_3)
++		return FALSE;
++
++	proto_data = skb_header_pointer(skb, type_offset, sizeof(proto_buf), proto_buf);
++	if (!proto_data)
++		return FALSE;
++	proto = ((UINT16)proto_data[0] << 8) | proto_data[1];
++	while ((proto == ETH_TYPE_VLAN || proto == 0x88a8) && vlan_depth < 2) {
++		if (len < type_offset + LENGTH_802_1Q + sizeof(proto_buf))
++			return FALSE;
++
++		type_offset += LENGTH_802_1Q;
++		proto_data = skb_header_pointer(skb, type_offset, sizeof(proto_buf), proto_buf);
++		if (!proto_data)
++			return FALSE;
++		proto = ((UINT16)proto_data[0] << 8) | proto_data[1];
++		vlan_depth++;
++	}
++
++	if (proto == ETH_TYPE_VLAN || proto == 0x88a8)
++		return FALSE;
++
++	return (proto == ETH_TYPE_EAPOL || proto == ETH_TYPE_WAI);
++}
++
+ INT ap_rx_pkt_foward(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, PNDIS_PACKET pPacket)
+ {
+ 	MAC_TABLE_ENTRY *pEntry = NULL;
+ 	MAC_TABLE_ENTRY *pSrcEntry = NULL;
++	MAC_TABLE_ENTRY *pRxEntry = NULL;
+ 	BOOLEAN to_os, to_air;
++	BOOLEAN auth_only = FALSE;
+ 	UCHAR *pHeader802_3;
+ 	PNDIS_PACKET pForwardPacket;
+ 	BSS_STRUCT *pMbss = NULL;
+@@ -4104,7 +4142,40 @@
+ 	UINT16 wcid;
+ 	PHEADER_802_3 pHDR = NULL;
+ 
+-	WLAN_HOOK_CALL(WLAN_HOOK_RX_DRIVER_FORWARD, pAd, pPacket);
++#ifdef CONFIG_AP_SUPPORT
++	if (wdev && wdev->wdev_type == WDEV_TYPE_AP) {
++		UINT16 rx_wcid = RTMP_GET_PACKET_WCID(pPacket);
++		STA_TR_ENTRY *rx_tr_entry = NULL;
++
++		if (VALID_UCAST_ENTRY_WCID(pAd, rx_wcid))
++			pRxEntry = entry_get(pAd, rx_wcid);
++		if (pRxEntry && IS_ENTRY_CLIENT(pRxEntry) &&
++		    pRxEntry->Sst == SST_ASSOC && pRxEntry->wdev == wdev
++#ifdef A4_CONN
++		    && !IS_ENTRY_A4(pRxEntry)
++#endif /* A4_CONN */
++#ifdef DOT11_EHT_BE
++		    && !IS_ENTRY_MLO(pRxEntry)
++#endif /* DOT11_EHT_BE */
++		   ) {
++			if (IS_WCID_VALID(pAd, pRxEntry->tr_tb_idx))
++				rx_tr_entry = tr_entry_get(pAd, pRxEntry->tr_tb_idx);
++			if (!rx_tr_entry ||
++			    READ_ONCE(rx_tr_entry->PortSecured) != WPA_802_1X_PORT_SECURED) {
++				if (!ap_rx_controlled_port_auth_pkt(pPacket)) {
++					MTWF_DBG(pAd, DBG_CAT_RX, CATRX_RXINFO, DBG_LVL_DEBUG,
++						"Drop data from unsecured AP station wcid=%d\n",
++						rx_wcid);
++					return FALSE;
++				}
++				auth_only = TRUE;
++			}
++		}
++	}
++#endif /* CONFIG_AP_SUPPORT */
++
++	if (!auth_only)
++		WLAN_HOOK_CALL(WLAN_HOOK_RX_DRIVER_FORWARD, pAd, pPacket);
+ 
+ 	if (!VALID_MBSS(pAd, wdev->func_idx)) {
+ 		MTWF_DBG(pAd, DBG_CAT_RX, CATRX_RXINFO, DBG_LVL_ERROR,
+@@ -4113,6 +4184,9 @@
+ 		return FALSE;
+ 	}
+ 
++	if (auth_only)
++		return TRUE;
++
+ 	/* TODO: shiang-usw, remove pMbss structure here to make it more generic! */
+ 	if ((wdev->func_idx >= 0) && (wdev->func_idx < MAX_BEACON_NUM))
+ 		pMbss = &pAd->ApCfg.MBSSID[wdev->func_idx];
