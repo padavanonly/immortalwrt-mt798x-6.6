@@ -1,0 +1,42 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] quectel_QMI_WWAN: schedule usbnet BH on carrier-on transitions
+
+When qmi_wwan_open(), qmap_open(), or link_state_store() turns carrier on
+after usbnet_open(), schedule usbnet's BH tasklet immediately so RX URBs
+are queued even if TX completions do not invoke defer_bh(). Also ensure
+qmi_wwan_open() handles qmap_mode > 1 consistently with qmap_mode == 1.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/qmi_wwan_q.c
++++ b/qmi_wwan_q.c
+@@ -531,6 +531,7 @@ static ssize_t link_state_store(struct d
+ 		if (usbnetdev->net->flags & IFF_UP) {
+ 			if (pQmapDev->link_state) {
+ 				netif_carrier_on(usbnetdev->net);
++				tasklet_schedule(&usbnetdev->bh);
+ 			}
+ 		}
+ 
+@@ -699,6 +700,7 @@ static int qmap_open(struct net_device *
+ 
+ 	if (priv->link_state) {
+ 		netif_carrier_on(real_dev);
++		tasklet_schedule(&priv->dev->bh);
+ 		netif_carrier_on(qmap_net);
+ 		if (netif_queue_stopped(qmap_net) && !netif_queue_stopped(real_dev))
+ 			netif_wake_queue(qmap_net);
+@@ -2254,9 +2256,11 @@ static int qmi_wwan_open (struct net_dev
+ 	retval = usbnet_open(net);
+ 
+ 	if (!retval) {
+-		if (pQmapDev && pQmapDev->qmap_mode == 1) {
+-			if (pQmapDev->link_state)
++		if (pQmapDev && pQmapDev->qmap_mode >= 1) {
++			if (pQmapDev->link_state) {
+ 				netif_carrier_on(net);
++				tasklet_schedule(&usbnetdev->bh);
++			}
+ 		}
+ 	}
+ 
