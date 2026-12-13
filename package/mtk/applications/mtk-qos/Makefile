@@ -4,7 +4,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=mtk-qos
 PKG_VERSION:=2.0
-PKG_RELEASE:=14
+PKG_RELEASE:=15
 PKG_LICENSE:=GPL-2.0-only
 PKG_ARCH:=all
 
@@ -48,7 +48,7 @@ define Package/mtk-qos/install
 	$(INSTALL_DIR) $(1)/etc/hotplug.d/dhcp
 	$(INSTALL_DATA) ./files/95-mtk-qos.dhcp $(1)/etc/hotplug.d/dhcp/95-mtk-qos
 	$(INSTALL_DIR) $(1)/etc/uci-defaults
-	$(INSTALL_DATA) ./files/95-mtk-qos-cleanup $(1)/etc/uci-defaults/95-mtk-qos-cleanup
+	$(INSTALL_BIN) ./files/95-mtk-qos-cleanup $(1)/etc/uci-defaults/95-mtk-qos-cleanup
 endef
 
 $(eval $(call BuildPackage,mtk-qos))
