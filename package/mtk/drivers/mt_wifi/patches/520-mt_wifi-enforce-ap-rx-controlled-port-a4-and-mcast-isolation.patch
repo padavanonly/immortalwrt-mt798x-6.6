@@ -1,0 +1,339 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi: harden AP RX port, A4 bounds, and mcast isolation
+
+Enforce AP controlled port checks before the single-client shortcut in ap_rx_pkt_foward(), block A4/CLIENT_WDS proxy learning and forced client eviction until PortSecured is open, validate A4 EAPOL and ARP offsets within DataSize bounds, and gate multicast air reflection on IsolateInterStaTraffic.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+ mt_wifi/embedded/ap/ap_data.c | 235 +++++++++++++++++++++++++++++-----
+ 1 file changed, 200 insertions(+), 35 deletions(-)
+
+diff --git a/mt_wifi/embedded/ap/ap_data.c b/mt_wifi/embedded/ap/ap_data.c
+index 135619d..5ebe491 100644
+--- a/mt_wifi/embedded/ap/ap_data.c
++++ b/mt_wifi/embedded/ap/ap_data.c
+@@ -3567,12 +3567,66 @@ BOOLEAN ap_check_valid_frame(RTMP_ADAPTER *pAd, RX_BLK *pRxBlk)
+ 	return isVaild;
+ }
+ 
++#if defined(A4_CONN) || defined(CLIENT_WDS)
++static BOOLEAN ap_rx_a4_side_effects_allowed(
++	IN PRTMP_ADAPTER pAd,
++	IN MAC_TABLE_ENTRY *pEntry)
++{
++	struct tx_rx_ctl *tr_ctl = &pAd->tr_ctl;
++	STA_TR_ENTRY *tr_entry = NULL;
++
++	if (!pAd || !pEntry || !IS_ENTRY_CLIENT(pEntry) ||
++	    pEntry->Sst != SST_ASSOC)
++		return FALSE;
++
++	if (!IS_WCID_VALID(pAd, pEntry->tr_tb_idx))
++		return FALSE;
++
++	tr_entry = &tr_ctl->tr_entry[pEntry->tr_tb_idx];
++	return tr_entry &&
++		(READ_ONCE(tr_entry->PortSecured) == WPA_802_1X_PORT_SECURED);
++}
++
++#ifdef A4_CONN
++static BOOLEAN ap_rx_a4_is_eapol(
++	IN const RX_BLK *pRxBlk,
++	IN const FRAME_CONTROL *pFmeCtrl)
++{
++	UINT off;
++
++	if (!pRxBlk || !pRxBlk->pData || !pFmeCtrl)
++		return FALSE;
++
++	if (RX_BLK_TEST_FLAG(pRxBlk, fRX_HDR_TRANS)) {
++		if (pRxBlk->DataSize < LENGTH_802_3)
++			return FALSE;
++		return RTMPEqualMemory(EAPOL, pRxBlk->pData + 12, 2);
++	}
++
++	off = LENGTH_802_11_WITH_ADDR4;
++	if (pFmeCtrl->SubType & 0x08)
++		off += LENGTH_WMMQOS_H;
++	if (pFmeCtrl->Order)
++		off += 4;
++
++	if (pRxBlk->DataSize < (off + LENGTH_802_1_H))
++		return FALSE;
++
++	return (RTMPEqualMemory(SNAP_802_1H, pRxBlk->pData + off, 6) &&
++		RTMPEqualMemory(EAPOL, pRxBlk->pData + off + 6, 2));
++}
++#endif /* A4_CONN */
++#endif /* A4_CONN || CLIENT_WDS */
++
+ INT ap_rx_pkt_allowed(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, RX_BLK *pRxBlk)
+ {
+ 	RXINFO_STRUC *pRxInfo = pRxBlk->pRxInfo;
+ 	FRAME_CONTROL *pFmeCtrl = (FRAME_CONTROL *)pRxBlk->FC;
+ 	MAC_TABLE_ENTRY *pEntry = NULL;
+ 	INT hdr_len = 0;
++#if defined(A4_CONN) || defined(CLIENT_WDS)
++	BOOLEAN bA4PeerAuthorized = FALSE;
++#endif
+ #if	defined(WDS_SUPPORT)
+ 	struct tx_rx_ctl *tr_ctl = &pAd->tr_ctl;
+ #endif
+@@ -3583,15 +3637,24 @@ INT ap_rx_pkt_allowed(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, RX_BLK *pRxBlk)
+ #ifdef CLIENT_WDS
+ 
+ 		if (pEntry) {
+-			/* The CLIENT WDS must be a associated STA */
+-			if (IS_ENTRY_CLIWDS(pEntry))
+-				;
+-			else if (IS_ENTRY_CLIENT(pEntry) && (pEntry->Sst == SST_ASSOC))
+-				SET_ENTRY_CLIWDS(pEntry);
+-			else
++			if (IS_ENTRY_CLIENT(pEntry)) {
++				if (pEntry->Sst != SST_ASSOC)
++					return FALSE;
++				bA4PeerAuthorized =
++					ap_rx_a4_side_effects_allowed(pAd, pEntry);
++			}
++
++			/* The CLIENT WDS peer must be associated. */
++			if (pEntry->Sst != SST_ASSOC ||
++			    (!IS_ENTRY_CLIWDS(pEntry) && !IS_ENTRY_CLIENT(pEntry)))
+ 				return FALSE;
+ 
+-			CliWds_ProxyTabUpdate(pAd, pEntry->wcid, pRxBlk->Addr4);
++			/* Wait for key readiness before promotion or proxy learning. */
++			if (bA4PeerAuthorized) {
++				if (!IS_ENTRY_CLIWDS(pEntry))
++					SET_ENTRY_CLIWDS(pEntry);
++				CliWds_ProxyTabUpdate(pAd, pEntry->wcid, pRxBlk->Addr4);
++			}
+ 		}
+ 
+ #endif /* CLIENT_WDS */
+@@ -3600,48 +3663,75 @@ INT ap_rx_pkt_allowed(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, RX_BLK *pRxBlk)
+ 		if (!pEntry)
+ 			pEntry = MacTableLookup(pAd, pRxBlk->Addr2);
+ 
+-		if (pEntry && (IS_ENTRY_A4(pEntry)
++		if (pEntry && IS_ENTRY_CLIENT(pEntry)) {
++			if (pEntry->Sst != SST_ASSOC)
++				return FALSE;
++			bA4PeerAuthorized =
++				ap_rx_a4_side_effects_allowed(pAd, pEntry);
++		}
++
++		if (pEntry && (IS_ENTRY_A4(pEntry) ||
++			((0
+ #ifdef MWDS
+-			|| ((pFmeCtrl->SubType & 0x08) && RTMPEqualMemory(EAPOL, pRxBlk->pData+LENGTH_802_11_WITH_ADDR4+LENGTH_WMMQOS_H+6, 2))
++			  || pEntry->bSupportMWDS
++#endif
++#ifdef CONFIG_MAP_SUPPORT
++			  || (IS_MAP_ENABLE(pAd) &&
++			      (pEntry->DevPeerRole & BIT(MAP_ROLE_BACKHAUL_STA)))
+ #endif
+-		) ) {
++			 ) && ap_rx_a4_is_eapol(pRxBlk, pFmeCtrl))
++		)) {
+ 			MAC_TABLE_ENTRY *pMovedEntry = NULL;
+ 			UINT16 ProtoType = 0;
+ 			UINT32 ARPSenderIP = 0;
+-			UCHAR *Pos = (pRxBlk->pData + 12);
+ 			BOOLEAN bTAMatchSA = MAC_ADDR_EQUAL(pEntry->Addr, pRxBlk->Addr4);
++			BOOLEAN bA4SideEffectsAllowed = bA4PeerAuthorized;
+ #ifdef MWDS
+-			pEntry->MWDSInfo.Addr4PktNum++;
++			if (bA4SideEffectsAllowed)
++				pEntry->MWDSInfo.Addr4PktNum++;
+ #endif
+-			/* MTWF_LOG(DBG_CAT_ALL, DBG_SUBCAT_ALL, DBG_LVL_WARN,
+-				("APRxPktAllow: wdev_idx=0x%x, wdev_type=0x%x, func_idx=0x%x Recvd MWDS Pkt\n",
+-				pEntry->wdev->wdev_idx,pEntry->wdev->wdev_type,pEntry->wdev->func_idx);
+-			*/
+-
+-			/* if ((((PUCHAR)pRxBlk->pData)[4])& 0x1 == 0x1)
+-			{
+-				MTWF_LOG(DBG_CAT_ALL, DBG_SUBCAT_ALL, DBG_LVL_WARN,("APRxPktAllow: MWDS Pkt=> wdev_idx=0x%x, wdev_type=0x%x, func_idx=0x%x\nEth Hdr: Dest[%02x-%02x-%02x-%02x-%02x-%02x] Source[%02x-%02x-%02x-%02x-%02x-%02x] Type[%02x-%02x]\n",
+-				pEntry->wdev->wdev_idx,pEntry->wdev->wdev_type,pEntry->wdev->func_idx,
+-				((PUCHAR)pRxBlk->pData)[4],((PUCHAR)pRxBlk->pData)[5],((PUCHAR)pRxBlk->pData)[6],((PUCHAR)pRxBlk->pData)[7],((PUCHAR)pRxBlk->pData)[8],((PUCHAR)pRxBlk->pData)[9],
+-				((PUCHAR)pRxBlk->pData)[10],((PUCHAR)pRxBlk->pData)[11],((PUCHAR)pRxBlk->pData)[12],((PUCHAR)pRxBlk->pData)[13],((PUCHAR)pRxBlk->pData)[14],((PUCHAR)pRxBlk->pData)[15],
+-				((PUCHAR)pRxBlk->pData)[16],((PUCHAR)pRxBlk->pData)[17]));
+-			}*/
+-
+-			ProtoType = OS_NTOHS(*((UINT16 *)Pos));
+-			if (ProtoType == 0x0806) /* ETH_P_ARP */
+-				NdisCopyMemory(&ARPSenderIP, (Pos + 16), 4);
++			if (bA4SideEffectsAllowed && pRxBlk->pData) {
++				if (RX_BLK_TEST_FLAG(pRxBlk, fRX_HDR_TRANS)) {
++					if (pRxBlk->DataSize >= LENGTH_802_3) {
++						NdisMoveMemory(&ProtoType,
++							       pRxBlk->pData + 12, 2);
++						ProtoType = OS_NTOHS(ProtoType);
++						if (ProtoType == ETH_TYPE_ARP &&
++						    pRxBlk->DataSize >= 32)
++							NdisCopyMemory(&ARPSenderIP,
++								       pRxBlk->pData + 28, 4);
++					}
++				} else {
++					UINT off = LENGTH_802_11_WITH_ADDR4 +
++						((pFmeCtrl->SubType & 0x08) ? LENGTH_WMMQOS_H : 0) +
++						(pFmeCtrl->Order ? 4 : 0);
++
++					if (pRxBlk->DataSize >= off + LENGTH_802_1_H) {
++						NdisMoveMemory(&ProtoType,
++							       pRxBlk->pData + off + 6, 2);
++						ProtoType = OS_NTOHS(ProtoType);
++						if (ProtoType == ETH_TYPE_ARP &&
++						    pRxBlk->DataSize >=
++						    (off + LENGTH_802_1_H + 18))
++							NdisCopyMemory(&ARPSenderIP,
++								       pRxBlk->pData + off +
++								       LENGTH_802_1_H + 14, 4);
++					}
++				}
++			}
+ 
+ 			/*
+ 			   It means this source entry has moved to another one and hidden behind it.
+ 			   So delete this source entry!
+ 			*/
+-			if (!bTAMatchSA) { /* TA isn't same with SA case*/
++			if (bA4SideEffectsAllowed && !bTAMatchSA) { /* TA isn't same with SA case*/
+ 				pMovedEntry = MacTableLookup(pAd, pRxBlk->Addr4);
+ 				if (pMovedEntry
+ #ifdef AIR_MONITOR
+ 					&& !IS_ENTRY_MONITOR(pMovedEntry)
+ #endif /* AIR_MONITOR */
+ 					&& IS_ENTRY_CLIENT(pMovedEntry)
++					&& !IS_ENTRY_A4(pMovedEntry)
+ 			) {
+ 				/*
+ 				MTWF_LOG(DBG_CAT_ALL, DBG_SUBCAT_ALL, DBG_LVL_OFF,
+@@ -3670,7 +3760,8 @@ INT ap_rx_pkt_allowed(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, RX_BLK *pRxBlk)
+ 				}
+ 			}
+ 		}
+-			a4_proxy_update(pAd, pEntry->func_tb_idx, pEntry->wcid, pRxBlk->Addr4, ARPSenderIP);
++			if (bA4SideEffectsAllowed)
++				a4_proxy_update(pAd, pEntry->func_tb_idx, pEntry->wcid, pRxBlk->Addr4, ARPSenderIP);
+ 		} else {
+ 			if (pEntry != NULL) {
+ #if defined(CONFIG_BS_SUPPORT) || defined(CONFIG_MAP_SUPPORT)
+@@ -3734,7 +3825,7 @@ INT ap_rx_pkt_allowed(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, RX_BLK *pRxBlk)
+ 			}
+ 
+ 			/*receive corresponding WDS packet, disable TX lock state (fix WDS jam issue) */
+-			if (pEntry && (pEntry->LockEntryTx == TRUE)) {
++			if (pEntry && IS_ENTRY_WDS(pEntry) && (pEntry->LockEntryTx == TRUE)) {
+ 				MTWF_DBG(pAd, DBG_CAT_AP, DBG_SUBCAT_ALL, DBG_LVL_INFO, "[band%d]Receive WDS packet, disable TX lock state!\n", pRxBlk->band);
+ 				pEntry->ContinueTxFailCnt = 0;
+ 				pEntry->LockEntryTx = FALSE;
+@@ -3933,11 +4024,49 @@ INT ap_rx_ps_handle(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, RX_BLK *pRxBlk)
+ 	return TRUE;
+ }
+ 
++/* Return TRUE only for EAPOL/WAI packets that may use an unsecured AP port. */
++static BOOLEAN ap_rx_controlled_port_auth_pkt(PNDIS_PACKET pPacket)
++{
++	struct sk_buff *skb = RTPKT_TO_OSPKT(pPacket);
++	UCHAR proto_buf[2];
++	UCHAR *proto_data;
++	UINT32 len = skb->len;
++	UINT32 type_offset = 12;
++	UINT16 proto;
++	UINT8 vlan_depth = 0;
++
++	if (len < LENGTH_802_3)
++		return FALSE;
++
++	proto_data = skb_header_pointer(skb, type_offset, sizeof(proto_buf), proto_buf);
++	if (!proto_data)
++		return FALSE;
++	proto = ((UINT16)proto_data[0] << 8) | proto_data[1];
++	while ((proto == ETH_TYPE_VLAN || proto == 0x88a8) && vlan_depth < 2) {
++		if (len < type_offset + LENGTH_802_1Q + sizeof(proto_buf))
++			return FALSE;
++
++		type_offset += LENGTH_802_1Q;
++		proto_data = skb_header_pointer(skb, type_offset, sizeof(proto_buf), proto_buf);
++		if (!proto_data)
++			return FALSE;
++		proto = ((UINT16)proto_data[0] << 8) | proto_data[1];
++		vlan_depth++;
++	}
++
++	if (proto == ETH_TYPE_VLAN || proto == 0x88a8)
++		return FALSE;
++
++	return (proto == ETH_TYPE_EAPOL || proto == ETH_TYPE_WAI);
++}
++
+ INT ap_rx_pkt_foward(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, PNDIS_PACKET pPacket)
+ {
+ 	MAC_TABLE_ENTRY *pEntry = NULL;
+ 	MAC_TABLE_ENTRY *pSrcEntry = NULL;
++	MAC_TABLE_ENTRY *pRxEntry = NULL;
+ 	BOOLEAN to_os, to_air;
++	BOOLEAN auth_only = FALSE;
+ 	UCHAR *pHeader802_3;
+ 	PNDIS_PACKET pForwardPacket;
+ 	BSS_STRUCT *pMbss;
+@@ -3948,6 +4077,41 @@ INT ap_rx_pkt_foward(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, PNDIS_PACKET pPac
+ #endif /* A4_CONN */
+ 	PHEADER_802_3 pHDR = NULL;
+ 
++#ifdef CONFIG_AP_SUPPORT
++	if (wdev && wdev->wdev_type == WDEV_TYPE_AP) {
++		UINT16 rx_wcid = RTMP_GET_PACKET_WCID(pPacket);
++		struct tx_rx_ctl *tr_ctl = &pAd->tr_ctl;
++		STA_TR_ENTRY *rx_tr_entry = NULL;
++
++		if (VALID_UCAST_ENTRY_WCID(pAd, rx_wcid))
++			pRxEntry = &pAd->MacTab.Content[rx_wcid];
++		/* A4 and CLIENT_WDS clients also use the AP controlled port. */
++		if (pRxEntry && IS_ENTRY_CLIENT(pRxEntry)) {
++			if (pRxEntry->wdev != wdev || pRxEntry->Sst != SST_ASSOC) {
++				MTWF_DBG(pAd, DBG_CAT_AP, DBG_SUBCAT_ALL, DBG_LVL_DEBUG,
++					"Drop data from mismatched/unassociated AP station wcid=%d\n",
++					rx_wcid);
++				return FALSE;
++			}
++			if (IS_WCID_VALID(pAd, pRxEntry->tr_tb_idx))
++				rx_tr_entry = &tr_ctl->tr_entry[pRxEntry->tr_tb_idx];
++			if (!rx_tr_entry ||
++			    READ_ONCE(rx_tr_entry->PortSecured) != WPA_802_1X_PORT_SECURED) {
++				if (!ap_rx_controlled_port_auth_pkt(pPacket)) {
++					MTWF_DBG(pAd, DBG_CAT_AP, DBG_SUBCAT_ALL, DBG_LVL_DEBUG,
++						"Drop data from unsecured AP station wcid=%d\n",
++						rx_wcid);
++					return FALSE;
++				}
++				auth_only = TRUE;
++			}
++		}
++	}
++#endif /* CONFIG_AP_SUPPORT */
++
++	if (auth_only)
++		return TRUE;
++
+ 	if (!VALID_MBSS(pAd, wdev->func_idx)) {
+ 		MTWF_DBG(pAd, DBG_CAT_AP, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "Invalid func_idx(%d), type(%d)!\n",
+ 				 wdev->func_idx, wdev->wdev_type);
+@@ -3967,11 +4131,12 @@ INT ap_rx_pkt_foward(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, PNDIS_PACKET pPac
+ 	to_air = FALSE;
+ 
+ 	if (pHeader802_3[0] & 0x01) {
+-		if ((pMbss->StaCount > 1)
++		if ((pMbss->IsolateInterStaTraffic == 0) &&
++		    ((pMbss->StaCount > 1)
+ #ifdef P2P_SUPPORT
+-			|| (pAd->P2pCfg.bSigmaEnabled == TRUE)
++		     || (pAd->P2pCfg.bSigmaEnabled == TRUE)
+ #endif /* P2P_SUPPORT */
+-		   ) {
++		    )) {
+ 			/* forward the M/Bcast packet back to air if connected STA > 1 */
+ 			to_air = TRUE;
+ 		}

@@ -1,0 +1,484 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi: bound ATE/QA and priv ioctl copies and WDS guards
+
+Validate ATE/HQA and private VLAN/11R ioctl buffer pointers and bounds before copy_from_user, fix hqa_frame leaks and inverted access_ok(), require CAP_NET_ADMIN for privileged private ioctls while keeping read-only public OID queries, bound WDS lazy-learning frame headroom, validate WDS UC action length, and abort WDS key install on invalid PSKs.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+ mt_wifi/embedded/ap/ap_wds.c      | 31 ++++++++--
+ mt_wifi/embedded/common/cmm_cfg.c | 22 ++++++-
+ mt_wifi/os/linux/ap_ioctl.c       | 99 ++++++++++++++++++++++++-------
+ mt_wifi/os/linux/sta_ioctl.c      | 50 ++++++++++++++++
+ 4 files changed, 176 insertions(+), 26 deletions(-)
+
+diff --git a/mt_wifi/embedded/ap/ap_wds.c b/mt_wifi/embedded/ap/ap_wds.c
+index 4bd127e..976e038 100644
+--- a/mt_wifi/embedded/ap/ap_wds.c
++++ b/mt_wifi/embedded/ap/ap_wds.c
+@@ -658,9 +658,22 @@ MAC_TABLE_ENTRY *FindWdsEntry(
+ 
+ 		/*  Report to MLME, add WDS entry */
+ 		if ((pEntry == NULL) && (pAd->WdsTab.Mode[pRxBlk->band] >= WDS_LAZY_MODE)) {
+-			UCHAR *pTmpBuf = pRxBlk->pData - LENGTH_802_11;
++			UCHAR *pTmpBuf;
+ 			/*struct wifi_dev *wdev = wdev_search_by_address(pAd, pRxBlk->Addr1);*/
+-			struct wifi_dev *wdev = wdev_search_by_address_for_WDS(pAd, pRxBlk->Addr1);
++			struct wifi_dev *wdev;
++
++			if (!pRxBlk->pData || !pRxBlk->FC ||
++			    (pRxBlk->pData < pRxBlk->FC + LENGTH_802_11) ||
++			    (pRxBlk->pRxPacket && (!GET_OS_PKT_HEAD(pRxBlk->pRxPacket) ||
++			     ((pRxBlk->pData - LENGTH_802_11) < GET_OS_PKT_HEAD(pRxBlk->pRxPacket)))) ||
++			    ((ULONG)pRxBlk->DataSize + LENGTH_802_11 > MAX_LEN_OF_MLME_BUFFER)) {
++				MTWF_DBG(pAd, DBG_CAT_AP, CATAP_WDS, DBG_LVL_ERROR,
++					"Invalid WDS frame bounds (DataSize=%u)\n", pRxBlk->DataSize);
++				return NULL;
++			}
++
++			pTmpBuf = pRxBlk->pData - LENGTH_802_11;
++			wdev = wdev_search_by_address_for_WDS(pAd, pRxBlk->Addr1);
+ 
+ 			if (!wdev) {
+ 				MTWF_DBG(pAd, DBG_CAT_AP, CATAP_WDS, DBG_LVL_ERROR,
+@@ -795,7 +808,13 @@ VOID AsicUpdateWdsEncryption(RTMP_ADAPTER *pAd, UINT16 wcid)
+ 			   || IS_CIPHER_GCMP128(pSecConfig->PairwiseCipher)
+ 			   || IS_CIPHER_GCMP256(pSecConfig->PairwiseCipher)) {
+ 		/* Calculate Key */
+-		SetWPAPSKKey(pAd, pSecConfig->PSK, strlen(pSecConfig->PSK), (PUCHAR) RALINK_PASSPHRASE, sizeof(RALINK_PASSPHRASE), pSecConfig->PMK);
++		if (!SetWPAPSKKey(pAd, pSecConfig->PSK, strlen(pSecConfig->PSK),
++				  (PUCHAR)RALINK_PASSPHRASE, sizeof(RALINK_PASSPHRASE),
++				  pSecConfig->PMK)) {
++			MTWF_DBG(pAd, DBG_CAT_AP, CATAP_WDS, DBG_LVL_ERROR,
++				 "Invalid WDS PSK length, aborting key install\n");
++			return;
++		}
+ 		os_move_mem(Info.Key.Key, pSecConfig->PMK, LEN_PMK);
+ 
+ 		if (IS_CIPHER_TKIP(pSecConfig->PairwiseCipher)) {
+@@ -1934,12 +1953,16 @@ VOID ap_wds_rcv_uc_data_action(
+ 	IN struct _RTMP_ADAPTER *pAd,
+ 	IN struct _MLME_QUEUE_ELEM *Elem)
+ {
+-	PFRAME_802_11 pFrame = (PFRAME_802_11)Elem->Msg;
++	PFRAME_802_11 pFrame;
+ 	MAC_TABLE_ENTRY *pEntry;
+ 	RT_802_11_WDS_ENTRY *wds_entry;
+ 	struct wifi_dev *main_wdev;
+ 
+ 	RETURN_IF_PAD_NULL(pAd);
++	if (!Elem || !Elem->wdev || Elem->MsgLen < LENGTH_802_11)
++		return;
++
++	pFrame = (PFRAME_802_11)Elem->Msg;
+ 
+ 	MTWF_DBG(pAd, DBG_CAT_AP, CATAP_WDS, DBG_LVL_DEBUG, "%s: PhyMode = %d\n", __func__, Elem->RxPhyMode);
+ 
+diff --git a/mt_wifi/embedded/common/cmm_cfg.c b/mt_wifi/embedded/common/cmm_cfg.c
+index a3482fa..dda8725 100644
+--- a/mt_wifi/embedded/common/cmm_cfg.c
++++ b/mt_wifi/embedded/common/cmm_cfg.c
+@@ -1835,6 +1835,13 @@ INT RTMP_COM_IoctlHandle(
+ 	case (CMD_RTPRIV_IOCTL_COMMON)CMD_RTPRIV_IOCTL_ATE: {
+ 		struct hqa_frame *hqa_frame;
+ 		struct hqa_frame_ctrl local_hqa;
++		UINT out_len;
++
++		if (!wrq->u.data.pointer || wrq->u.data.length == 0 ||
++		    wrq->u.data.length > sizeof(*hqa_frame)) {
++			Status = -EINVAL;
++			break;
++		}
+ 
+ 		os_alloc_mem_suspend(pAd, (UCHAR **)&hqa_frame, sizeof(*hqa_frame));
+ 
+@@ -1861,9 +1868,14 @@ INT RTMP_COM_IoctlHandle(
+ 			Status = -EFAULT;
+ 			goto IOCTL_TEST_ERROR;
+ 		}
+-		wrq->u.data.length = sizeof((hqa_frame)->magic_no) + sizeof((hqa_frame)->type)
++		out_len = sizeof((hqa_frame)->magic_no) + sizeof((hqa_frame)->type)
+ 					+ sizeof((hqa_frame)->id) + sizeof((hqa_frame)->length)
+ 					+ sizeof((hqa_frame)->sequence) + OS_NTOHS((hqa_frame)->length);
++		if (out_len > sizeof(*hqa_frame)) {
++			Status = -EFAULT;
++			goto IOCTL_TEST_ERROR;
++		}
++		wrq->u.data.length = out_len;
+ 		MTWF_DBG(NULL, DBG_CAT_TEST, DBG_SUBCAT_ALL, DBG_LVL_DEBUG,
+ 			"wrq->u.data.length=%d, usr_addr=%p, hqa_addr=%p\n",
+ 			wrq->u.data.length, wrq->u.data.pointer, hqa_frame);
+@@ -1873,7 +1885,7 @@ INT RTMP_COM_IoctlHandle(
+ 			MTWF_DBG(pAd, DBG_CAT_TEST, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
+ 				"copy_to_user() fail\n");
+ 			Status = -EFAULT;
+-			break;
++			goto IOCTL_TEST_ERROR;
+ 		}
+ 
+ 		/* TODO: Check sanity */
+@@ -1885,6 +1897,12 @@ IOCTL_TEST_ERROR:
+ 	case (CMD_RTPRIV_IOCTL_COMMON)CMD_RTPRIV_IOCTL_ATE: {
+ 		struct _HQA_CMD_FRAME *HqaCmdFrame;
+ 
++		if (!wrq->u.data.pointer || wrq->u.data.length == 0 ||
++		    wrq->u.data.length > sizeof(*HqaCmdFrame)) {
++			Status = -EINVAL;
++			break;
++		}
++
+ 		os_alloc_mem_suspend(pAd, (UCHAR **)&HqaCmdFrame, sizeof(*HqaCmdFrame));
+ 
+ 		if (!HqaCmdFrame) {
+diff --git a/mt_wifi/os/linux/ap_ioctl.c b/mt_wifi/os/linux/ap_ioctl.c
+index ac2e049..a487ba3 100644
+--- a/mt_wifi/os/linux/ap_ioctl.c
++++ b/mt_wifi/os/linux/ap_ioctl.c
+@@ -30,8 +30,33 @@
+ #include "rt_os_util.h"
+ #include "rt_os_net.h"
+ #include <linux/wireless.h>
++#include <linux/capability.h>
+ #include "rtmp_def.h"
+ 
++static BOOLEAN ap_rt_priv_oid_is_public_get(USHORT subcmd)
++{
++	if (subcmd & OID_GET_SET_TOGGLE)
++		return FALSE;
++
++	switch (subcmd) {
++	case OID_802_11_COUNTRYCODE:
++	case OID_802_11_BW:
++	case RT_OID_802_11_PHY_MODE:
++	case OID_802_11_SECURITY_TYPE:
++#ifdef LLTD_SUPPORT
++	case RT_OID_GET_PHY_MODE:
++#endif
++	case OID_802_11_BSSID:
++	case OID_802_11_SSID:
++	case OID_802_11_RSSI:
++	case OID_802_11_STATISTICS:
++	case OID_GEN_MEDIA_CONNECT_STATUS:
++		return TRUE;
++	default:
++		return FALSE;
++	}
++}
++
+ #if (KERNEL_VERSION(4, 12, 0) <= LINUX_VERSION_CODE)
+ static const struct iw_ioctl_description ap_standard_ioctl[] = {
+ 	[IW_IOCTL_IDX(SIOCSIWCOMMIT)] = {
+@@ -643,6 +668,8 @@ INT rt28xx_ap_ioctl(void *net_dev_obj, void *data_obj, int cmd) /* snowpin for a
+ #else
+ 
+ 	case RTPRIV_IOCTL_ATE: {
++		if (!capable(CAP_NET_ADMIN))
++			return -EPERM;
+ 		RTMP_COM_IoctlHandle(pAd, wrq, CMD_RTPRIV_IOCTL_ATE, 0, wrqin->ifr_name, 0);
+ 	}
+ 	break;
+@@ -653,15 +680,21 @@ INT rt28xx_ap_ioctl(void *net_dev_obj, void *data_obj, int cmd) /* snowpin for a
+ 		{
+ 			RT_CMD_AP_STA_VLAN	sta_vlan_param;
+ 			struct iw_point *erq = &wrqin->u.data;
+-			if (erq->pointer) {
+-				if (copy_from_user(&sta_vlan_param, erq->pointer, erq->length)) {
+-					Status = -EFAULT;
+-				} else {
+-					printk("STA Addr "MACSTR" Vlan ID %d\n",
+-						MAC2STR(sta_vlan_param.sta_addr),
+-						sta_vlan_param.vlan_id);
+-					RTMP_AP_IoctlHandle(pAd, wrq, CMD_RTPRIV_IOCTL_SET_STA_VLAN, 0, &sta_vlan_param, sizeof(RT_CMD_AP_STA_VLAN));
+-				}
++
++			if (!capable(CAP_NET_ADMIN))
++				return -EPERM;
++			if (!erq->pointer || erq->length == 0 || erq->length > sizeof(sta_vlan_param)) {
++				Status = -EINVAL;
++				break;
++			}
++			memset(&sta_vlan_param, 0, sizeof(sta_vlan_param));
++			if (copy_from_user(&sta_vlan_param, erq->pointer, erq->length)) {
++				Status = -EFAULT;
++			} else {
++				printk("STA Addr "MACSTR" Vlan ID %d\n",
++					MAC2STR(sta_vlan_param.sta_addr),
++					sta_vlan_param.vlan_id);
++				RTMP_AP_IoctlHandle(pAd, wrq, CMD_RTPRIV_IOCTL_SET_STA_VLAN, 0, &sta_vlan_param, sizeof(RT_CMD_AP_STA_VLAN));
+ 			}
+ 
+ 		}
+@@ -674,18 +707,19 @@ INT rt28xx_ap_ioctl(void *net_dev_obj, void *data_obj, int cmd) /* snowpin for a
+ 			RT_CMD_AP_11R_PARAM ap_11r_params;
+ 			struct iw_point *erq = &wrqin->u.data;
+ 
+-			if (erq->length <= 12) {
+-				Status = 0;
++			if (!capable(CAP_NET_ADMIN))
++				return -EPERM;
++			if (erq->length <= 12 || erq->length > sizeof(ap_11r_params)) {
++				Status = -EINVAL;
+ 				MTWF_DBG(pAd, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_INFO,
+ 						"Set FT Param ioctl call failed due to length:%d\n", erq->length);
+-			} else {
+-				if (erq->pointer) {
+-					if (copy_from_user(&ap_11r_params, erq->pointer, erq->length))
+-						Status = -EFAULT;
+-					else
+-						RTMP_AP_IoctlHandle(pAd, wrq, CMD_RTPRIV_IOCTL_SET_FT_PARAM, 0,
+-									&ap_11r_params, sizeof(RT_CMD_AP_11R_PARAM));
+-				}
++			} else if (erq->pointer) {
++				memset(&ap_11r_params, 0, sizeof(ap_11r_params));
++				if (copy_from_user(&ap_11r_params, erq->pointer, erq->length))
++					Status = -EFAULT;
++				else
++					RTMP_AP_IoctlHandle(pAd, wrq, CMD_RTPRIV_IOCTL_SET_FT_PARAM, 0,
++								&ap_11r_params, sizeof(RT_CMD_AP_11R_PARAM));
+ 			}
+ 		}
+ 		break;
+@@ -887,6 +921,9 @@ INT rt28xx_ap_ioctl(void *net_dev_obj, void *data_obj, int cmd) /* snowpin for a
+ 		wdev = pIoctlConfig->wdev;
+ 		subcmd = wrqin->u.data.flags;
+ 
++		if (!capable(CAP_NET_ADMIN) && !ap_rt_priv_oid_is_public_get(subcmd))
++			return -EPERM;
++
+ 		if ((wdev != NULL) && (wdev->if_up_down_state == FALSE)) {
+ 			if (wdev_down_exec_ioctl(wrq, subcmd) == FALSE) {
+ 				MTWF_DBG(pAd, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
+@@ -919,6 +956,8 @@ INT rt28xx_ap_ioctl(void *net_dev_obj, void *data_obj, int cmd) /* snowpin for a
+ 		break;
+ 
+ 	case RTPRIV_IOCTL_SET: {
++		if (!capable(CAP_NET_ADMIN))
++			return -EPERM;
+ 		wdev = pIoctlConfig->wdev;
+ 
+ 		if ((wdev != NULL) && (wdev->if_up_down_state == FALSE)) {
+@@ -936,6 +975,8 @@ INT rt28xx_ap_ioctl(void *net_dev_obj, void *data_obj, int cmd) /* snowpin for a
+ 	break;
+ 
+ 	case RTPRIV_IOCTL_SHOW: {
++		if (!capable(CAP_NET_ADMIN))
++			return -EPERM;
+ 		wdev = pIoctlConfig->wdev;
+ 
+ 		if ((wdev != NULL) && (wdev->if_up_down_state == FALSE)) {
+@@ -956,7 +997,7 @@ INT rt28xx_ap_ioctl(void *net_dev_obj, void *data_obj, int cmd) /* snowpin for a
+ #if (KERNEL_VERSION(5, 4, 0) > LINUX_VERSION_CODE)
+ 		if (access_ok(VERIFY_READ, wrqin->u.data.pointer, wrqin->u.data.length) == TRUE)
+ #else
+-		if (access_ok(wrqin->u.data.pointer, sizeof(ap_priv_tab)) != TRUE)
++		if (access_ok(wrqin->u.data.pointer, wrqin->u.data.length) == TRUE)
+ #endif
+ 			Status = RTMP_AP_IoctlHandle(pAd, wrq, CMD_RTPRIV_IOCTL_PHY_STATE, 0, NULL, 0);
+ 	}
+@@ -965,6 +1006,8 @@ INT rt28xx_ap_ioctl(void *net_dev_obj, void *data_obj, int cmd) /* snowpin for a
+ #ifdef WSC_AP_SUPPORT
+ 
+ 	case RTPRIV_IOCTL_SET_WSCOOB:
++		if (!capable(CAP_NET_ADMIN))
++			return -EPERM;
+ 		RTMP_AP_IoctlHandle(pAd, wrq, CMD_RTPRIV_IOCTL_SET_WSCOOB, 0, NULL, 0);
+ 		break;
+ #endif/*WSC_AP_SUPPORT*/
+@@ -1005,6 +1048,8 @@ INT rt28xx_ap_ioctl(void *net_dev_obj, void *data_obj, int cmd) /* snowpin for a
+ 		break;
+ 
+ 	case MTPRIV_IOCTL_RD:
++		if (!capable(CAP_NET_ADMIN))
++			return -EPERM;
+ 		RTMP_AP_IoctlHandle(pAd, wrq, CMD_MTPRIV_IOCTL_RD, 0, NULL, 0);
+ 		break;
+ 
+@@ -1014,30 +1059,42 @@ INT rt28xx_ap_ioctl(void *net_dev_obj, void *data_obj, int cmd) /* snowpin for a
+ #ifdef WSC_AP_SUPPORT
+ 
+ 	case RTPRIV_IOCTL_WSC_PROFILE:
++		if (!capable(CAP_NET_ADMIN))
++			return -EPERM;
+ 		RTMP_AP_IoctlHandle(pAd, wrq, CMD_RTPRIV_IOCTL_WSC_PROFILE, 0, NULL, 0);
+ 		break;
+ #endif /* WSC_AP_SUPPORT */
+ #ifdef DOT11_N_SUPPORT
+ 
+ 	case RTPRIV_IOCTL_QUERY_BATABLE:
++		if (!capable(CAP_NET_ADMIN))
++			return -EPERM;
+ 		RTMP_AP_IoctlHandle(pAd, wrq, CMD_RTPRIV_IOCTL_QUERY_BATABLE, 0, NULL, 0);
+ 		break;
+ #endif /* DOT11_N_SUPPORT */
+ 
+ 	case RTPRIV_IOCTL_E2P:
++		if (!capable(CAP_NET_ADMIN))
++			return -EPERM;
+ 		RTMP_AP_IoctlHandle(pAd, wrq, CMD_RTPRIV_IOCTL_E2P, 0, NULL, 0);
+ 		break;
+ #if defined(DBG) || (defined(BB_SOC) && defined(CONFIG_ATE))
+ 	case RTPRIV_IOCTL_BBP:
++		if (!capable(CAP_NET_ADMIN))
++			return -EPERM;
+ 		RTMP_AP_IoctlHandle(pAd, wrq, CMD_RTPRIV_IOCTL_BBP, 0, NULL, 0);
+ 		break;
+ 
+ 	case RTPRIV_IOCTL_MAC:
++		if (!capable(CAP_NET_ADMIN))
++			return -EPERM;
+ 		RTMP_AP_IoctlHandle(pAd, wrq, CMD_RTPRIV_IOCTL_MAC, 0, NULL, 0);
+ 		break;
+ #ifdef RTMP_RF_RW_SUPPORT
+ 
+ 	case RTPRIV_IOCTL_RF:
++		if (!capable(CAP_NET_ADMIN))
++			return -EPERM;
+ 		RTMP_AP_IoctlHandle(pAd, wrq, CMD_RTPRIV_IOCTL_RF, 0, NULL, 0);
+ 		break;
+ #endif /* RTMP_RF_RW_SUPPORT */
+@@ -1045,6 +1102,8 @@ INT rt28xx_ap_ioctl(void *net_dev_obj, void *data_obj, int cmd) /* snowpin for a
+ 
+ #ifdef WIFI_DIAG
+ 	case RTPRIV_IOCTL_GET_PROCESS_INFO:
++		if (!capable(CAP_NET_ADMIN))
++			return -EPERM;
+ 		RTMP_AP_IoctlHandle(pAd, wrq, CMD_RTPRIV_IOCTL_GET_PROCESS_INFO, 0, NULL, 0);
+ 		break;
+ #endif
+diff --git a/mt_wifi/os/linux/sta_ioctl.c b/mt_wifi/os/linux/sta_ioctl.c
+index 6cfafe5..9e53b83 100644
+--- a/mt_wifi/os/linux/sta_ioctl.c
++++ b/mt_wifi/os/linux/sta_ioctl.c
+@@ -32,8 +32,34 @@
+ #include "rtmp_comm.h"
+ #include "rt_os_util.h"
+ #include "rt_os_net.h"
++#include <linux/capability.h>
++#include "rtmp_def.h"
+ /*#include	"rt_config.h" */
+ 
++static BOOLEAN sta_rt_priv_oid_is_public_get(USHORT subcmd)
++{
++	if (subcmd & OID_GET_SET_TOGGLE)
++		return FALSE;
++
++	switch (subcmd) {
++	case OID_802_11_COUNTRYCODE:
++	case OID_802_11_BW:
++	case RT_OID_802_11_PHY_MODE:
++	case OID_802_11_SECURITY_TYPE:
++#ifdef LLTD_SUPPORT
++	case RT_OID_GET_PHY_MODE:
++#endif
++	case OID_802_11_BSSID:
++	case OID_802_11_SSID:
++	case OID_802_11_RSSI:
++	case OID_802_11_STATISTICS:
++	case OID_GEN_MEDIA_CONNECT_STATUS:
++		return TRUE;
++	default:
++		return FALSE;
++	}
++}
++
+ #ifdef DBG
+ extern int   DebugLevel;
+ extern UINT32 DebugCategory;
+@@ -1945,6 +1971,8 @@ int rt_ioctl_setparam(struct net_device *dev, struct iw_request_info *info,
+ 		return -ENETDOWN;
+ 	}
+ 
++	if (!capable(CAP_NET_ADMIN))
++		return -EPERM;
+ 
+ 	if (!*this_char)
+ 		return -EINVAL;
+@@ -2002,6 +2030,9 @@ int rt_ioctl_showparam(struct net_device *dev, struct iw_request_info *info,
+ 		return -ENETDOWN;
+ 	}
+ 
++	if (!capable(CAP_NET_ADMIN))
++		return -EPERM;
++
+ 	if (!*this_char)
+ 		return -EINVAL;
+ 
+@@ -2171,6 +2202,9 @@ rt_private_show(struct net_device *dev, struct iw_request_info *info,
+ 		return -ENETDOWN;
+ 	}
+ 
++	if (!capable(CAP_NET_ADMIN))
++		return -EPERM;
++
+ 	if (DetermineCallerInterface(dev, pAd) != NDIS_STATUS_SUCCESS)
+ 		return -EFAULT;
+ 
+@@ -2905,6 +2939,8 @@ INT rt28xx_sta_ioctl(void *net_dev_obj, void *rq, INT cmd) /* snowpin for ap/sta
+ #ifdef CONFIG_QA
+ 
+ 	case RTPRIV_IOCTL_ATE: {
++		if (!capable(CAP_NET_ADMIN))
++			return -EPERM;
+ 		/* ATE is always controlled by ra0 */
+ 		RTMP_COM_IoctlHandle(pAd, wrq, CMD_RTPRIV_IOCTL_ATE, 0, wrqin->ifr_name, 0);
+ 	}
+@@ -3073,12 +3109,16 @@ INT rt28xx_sta_ioctl(void *net_dev_obj, void *rq, INT cmd) /* snowpin for ap/sta
+ 	case RT_PRIV_IOCTL:
+ #ifdef RT_CFG80211_ANDROID_PRIV_LIB_SUPPORT
+ 			/* YF: Android Private Lib Entry */
++			if (!capable(CAP_NET_ADMIN))
++				return -EPERM;
+ 			rt_android_private_command_entry(pAd, net_dev, (struct ifreq *)rq, cmd);
+ 		break;
+ #endif /* RT_CFG80211_ANDROID_PRIV_LIB_SUPPORT */
+ 
+ 	case RT_PRIV_IOCTL_EXT:
+ 		subcmd = wrqin->u.data.flags;
++		if (!capable(CAP_NET_ADMIN) && !sta_rt_priv_oid_is_public_get(subcmd))
++			return -EPERM;
+ 		Status = RTMP_STA_IoctlHandle(pAd, wrq, CMD_RT_PRIV_IOCTL, subcmd,
+ 									  NULL, 0, RT_DEV_PRIV_FLAGS_GET(net_dev));
+ 		break;
+@@ -3104,6 +3144,8 @@ INT rt28xx_sta_ioctl(void *net_dev_obj, void *rq, INT cmd) /* snowpin for ap/sta
+ 		break;
+ 
+ 	case RTPRIV_IOCTL_SET:
++		if (!capable(CAP_NET_ADMIN))
++			return -EPERM;
+ #if (KERNEL_VERSION(5, 4, 0) > LINUX_VERSION_CODE)
+ 		if (access_ok(VERIFY_READ, wrqin->u.data.pointer, wrqin->u.data.length) != TRUE)
+ #else
+@@ -3114,6 +3156,8 @@ INT rt28xx_sta_ioctl(void *net_dev_obj, void *rq, INT cmd) /* snowpin for ap/sta
+ 		return rt_ioctl_setparam(net_dev, NULL, NULL, wrqin->u.data.pointer);
+ 
+ 	case RTPRIV_IOCTL_STA_SHOW: /* snowpin for ap/sta */
++		if (!capable(CAP_NET_ADMIN))
++			return -EPERM;
+ #if (KERNEL_VERSION(5, 4, 0) > LINUX_VERSION_CODE)
+ 		if (access_ok(VERIFY_READ, wrqin->u.data.pointer, wrqin->u.data.length) != TRUE)
+ #else
+@@ -3131,12 +3175,16 @@ INT rt28xx_sta_ioctl(void *net_dev_obj, void *rq, INT cmd) /* snowpin for ap/sta
+ #ifdef DBG
+ 
+ 	case RTPRIV_IOCTL_MAC:
++		if (!capable(CAP_NET_ADMIN))
++			return -EPERM;
+ 		RTMP_STA_IoctlHandle(pAd, wrq, CMD_RTPRIV_IOCTL_MAC, 0,
+ 							 NULL, 0, RT_DEV_PRIV_FLAGS_GET(net_dev));
+ 		/*			RTMPIoctlMAC(pAd, wrq); */
+ 		break;
+ 
+ 	case RTPRIV_IOCTL_E2P:
++		if (!capable(CAP_NET_ADMIN))
++			return -EPERM;
+ 		RTMP_STA_IoctlHandle(pAd, wrq, CMD_RTPRIV_IOCTL_E2P, 0,
+ 							 NULL, 0, RT_DEV_PRIV_FLAGS_GET(net_dev));
+ 		/*			RTMPIoctlE2PROM(pAd, wrq); */
+@@ -3144,6 +3192,8 @@ INT rt28xx_sta_ioctl(void *net_dev_obj, void *rq, INT cmd) /* snowpin for ap/sta
+ #ifdef RTMP_RF_RW_SUPPORT
+ 
+ 	case RTPRIV_IOCTL_RF:
++		if (!capable(CAP_NET_ADMIN))
++			return -EPERM;
+ 		RTMP_STA_IoctlHandle(pAd, wrq, CMD_RTPRIV_IOCTL_RF, 0,
+ 							 NULL, 0, RT_DEV_PRIV_FLAGS_GET(net_dev));
+ 		/*			RTMPIoctlRF(pAd, wrq); */

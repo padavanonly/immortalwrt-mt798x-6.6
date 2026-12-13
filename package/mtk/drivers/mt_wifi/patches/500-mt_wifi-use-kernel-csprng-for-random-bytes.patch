@@ -1,0 +1,96 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi: use kernel CSPRNG for legacy random bytes
+
+Replace time-seeded LFSR output used by the BIGNUM and MLME byte generators
+with the kernel random-byte API. Preserve BIGNUM bit shaping and range
+rejection behavior.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/mt_wifi/embedded/common/mlme.c
++++ b/mt_wifi/embedded/common/mlme.c
+@@ -6725,27 +6725,11 @@
+  */
+ UCHAR RandomByte(RTMP_ADAPTER *pAd)
+ {
+-	ULONG i;
+-	UCHAR R, Result;
++	UCHAR val;
+ 
+-	R = 0;
+-
+-	if (pAd->Mlme.ShiftReg == 0)
+-		NdisGetSystemUpTime((ULONG *)&pAd->Mlme.ShiftReg);
+-
+-	for (i = 0; i < 8; i++) {
+-		if (pAd->Mlme.ShiftReg & 0x00000001) {
+-			pAd->Mlme.ShiftReg = ((pAd->Mlme.ShiftReg ^ LFSR_MASK) >> 1) | 0x80000000;
+-			Result = 1;
+-		} else {
+-			pAd->Mlme.ShiftReg = pAd->Mlme.ShiftReg >> 1;
+-			Result = 0;
+-		}
+-
+-		R = (R << 1) | Result;
+-	}
+-
+-	return R;
++	(void)pAd;
++	get_random_bytes(&val, sizeof(val));
++	return val;
+ }
+ 
+ 
+--- a/mt_wifi/embedded/security/bn_lib.c
++++ b/mt_wifi/embedded/security/bn_lib.c
+@@ -6372,35 +6372,16 @@
+ 
+ static UCHAR randombyte(void)
+ {
+-	ULONG i;
+-	UCHAR R, Result;
+-	static ULONG ShiftReg;
+-	R = 0;
+-
+-	if (ShiftReg == 0)
+-		NdisGetSystemUpTime((ULONG *)&ShiftReg);
+-
+-	for (i = 0; i < 8; i++) {
+-		if (ShiftReg & 0x00000001) {
+-			ShiftReg = ((ShiftReg ^ LFSR_MASK) >> 1) | 0x80000000;
+-			Result = 1;
+-		} else {
+-			ShiftReg = ShiftReg >> 1;
+-			Result = 0;
+-		}
++	UCHAR val = 0;
+ 
+-		R = (R << 1) | Result;
+-	}
+-
+-	return R;
++	get_random_bytes(&val, sizeof(val));
++	return val;
+ }
+ 
+ static int bnrand(int pseudorand, BIGNUM *rnd, int bits, int top, int bottom)
+ {
+ 	unsigned char *buf = NULL;
+ 	int ret = 0, bit, bytes, mask;
+-	ktime_t tim;
+-	UINT32 i;
+ 
+ 	if (bits == 0) {
+ 		if (top != BN_RAND_TOP_ANY || bottom != BN_RAND_BOTTOM_ANY)
+@@ -6424,10 +6405,7 @@
+ 	}
+ 
+ 	/* make a random number and set the top and bottom bits */
+-	NdisGetSystemUpTime((ULONG *)(&tim));
+-
+-	for (i = 0; i < bytes; i++)
+-		buf[i] = randombyte();
++	get_random_bytes(buf, bytes);
+ 
+ 	if (pseudorand == 2) {
+ 		/*
