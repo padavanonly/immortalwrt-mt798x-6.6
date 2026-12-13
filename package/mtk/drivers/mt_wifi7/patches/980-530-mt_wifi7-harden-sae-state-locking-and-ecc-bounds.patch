@@ -1,0 +1,239 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi7: harden SAE locking, state machine, and ECC bounds
+
+Avoid timer softirq/spinlock deadlocks and H2E SAE_NOTHING slot exhaustion in SAE handling, validate Commit/Confirm error status codes by role and instance state, guard peer ECC commit coordinates against prime p with NULL checks, and always run ecc_point_find_by_x square-root extraction during H&P derivation.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+ mt_wifi/common/security/wpa3/sae.c | 96 ++++++++++++++++++++++++------
+ 1 file changed, 78 insertions(+), 18 deletions(-)
+
+diff --git a/mt_wifi/common/security/wpa3/sae.c b/mt_wifi/common/security/wpa3/sae.c
+index 49a3109..3aba08b 100644
+--- a/mt_wifi/common/security/wpa3/sae.c
++++ b/mt_wifi/common/security/wpa3/sae.c
+@@ -383,6 +383,10 @@ VOID sae_cfg_deinit(
+ /*******************************/
+ /* sae insntance operation related api*/
+ /*******************************/
++static VOID delete_instance(
++	IN SAE_CFG * pSaeCfg,
++	IN SAE_INSTANCE * pSaeIns);
++
+ static UCHAR delete_all_removable_sae_instance(
+ 	IN SAE_CFG * pSaeCfg)
+ {
+@@ -390,26 +394,33 @@ static UCHAR delete_all_removable_sae_instance(
+ 	SAE_INSTANCE *pSaeIns = NULL;
+ 	UINT32 del_ins_cnt = 0;
+ 
++	if (!pSaeCfg)
++		return FALSE;
++
++	NdisAcquireSpinLock(&pSaeCfg->sae_cfg_lock);
+ 	/* for (i = 0; i < WTBL_MAX_NUM(pAd); i++) */
+ 	for (i = 0; i < PD_GET_HW_WTBL_MAX(pSaeCfg->ph_dev); i++) {
+ 		pSaeIns = &pSaeCfg->sae_ins[i];
+ 
+-		if (pSaeCfg->sae_ins[i].valid == FALSE)
++		if (pSaeIns->valid == FALSE)
+ 			continue;
+ 
+ 		if (pSaeIns->same_mac_ins) {
+-			if (pSaeIns->same_mac_ins->valid == TRUE) {
+-				delete_sae_instance(pSaeIns->same_mac_ins);
++			SAE_INSTANCE *peer_ins = pSaeIns->same_mac_ins;
++
++			pSaeIns->same_mac_ins = NULL;
++			if (peer_ins->valid == TRUE) {
++				delete_instance(pSaeCfg, peer_ins);
+ 				del_ins_cnt++;
+ 			}
+-			pSaeIns->same_mac_ins = NULL;
+ 		}
+ 
+-		if (pSaeIns->removable == TRUE) {
+-			delete_sae_instance(pSaeIns);
++		if (pSaeIns->valid == TRUE && pSaeIns->removable == TRUE) {
++			delete_instance(pSaeCfg, pSaeIns);
+ 			del_ins_cnt++;
+ 		}
+ 	}
++	NdisReleaseSpinLock(&pSaeCfg->sae_cfg_lock);
+ 
+ 	if (del_ins_cnt != 0)
+ 		return TRUE;
+@@ -539,7 +550,7 @@ SAE_INSTANCE *create_sae_instance(
+ 		return NULL;
+ 	}
+ 
+-	if ((pSaeCfg->total_ins == PD_GET_HW_WTBL_MAX(pSaeCfg->ph_dev)) &&
++	if ((pSaeCfg->total_ins >= PD_GET_HW_WTBL_MAX(pSaeCfg->ph_dev)) &&
+ 		(delete_all_removable_sae_instance(pSaeCfg) == FALSE)) {
+ 		return NULL;
+ 	}
+@@ -568,9 +579,12 @@ static VOID delete_instance(
+ {
+ 	BOOLEAN Cancelled;
+ 
+-	RTMPReleaseTimer(&pSaeIns->sae_retry_timer, &Cancelled);
++	if (!pSaeCfg || !pSaeIns || pSaeIns->valid == FALSE)
++		return;
++
+ 	pSaeIns->valid = FALSE;
+ 	pSaeIns->removable = FALSE;
++	RTMPReleaseTimer(&pSaeIns->sae_retry_timer, &Cancelled);
+ 	if (pSaeIns->group_op)
+ 		pSaeIns->group_op->sae_group_deinit(pSaeIns);
+ 
+@@ -593,7 +607,8 @@ static VOID delete_instance(
+ 		pSaeIns->key_auth = NULL;
+ 	}
+ 	NdisZeroMemory(pSaeIns, sizeof(SAE_INSTANCE));
+-	pSaeCfg->total_ins--;
++	if (pSaeCfg->total_ins > 0)
++		pSaeCfg->total_ins--;
+ }
+ 
+ 
+@@ -866,22 +881,32 @@ VOID sae_auth_retransmit(
+ {
+ 	SAE_INSTANCE *pSaeIns = (SAE_INSTANCE *) FunctionContext;
+ 	RALINK_TIMER_STRUCT *pTimer = (RALINK_TIMER_STRUCT *) SystemSpecific3;
+-	RTMP_ADAPTER *pAd = (RTMP_ADAPTER *)pTimer->pAd;
++	RTMP_ADAPTER *pAd = pTimer ? (RTMP_ADAPTER *)pTimer->pAd : NULL;
+ 	struct wifi_dev *wdev = NULL;
+ 	UCHAR ret;
++
++	if (!pSaeIns || !pTimer || !pAd)
++		return;
++
+ 	MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_DEBUG, "\n");
+ 
++	if (!pSaeIns->valid || pSaeIns->removable)
++		return;
++
+ 	wdev = wdev_search_by_address(pAd, pSaeIns->own_mac);
+-	if (sae_check_big_sync(pSaeIns)) /* ellis */ {
++	if (pSaeIns->sync > DOT11RSNASAESYNC) {
++		pSaeIns->removable = TRUE;
+ 		if (wdev)
+ 			MlmeEnqueueWithWdev(pAd, AUTH_FSM, AUTH_FSM_AUTH_TIMEOUT, 0, NULL, 0, wdev, FALSE, NULL);
+ 		return;
+ 	}
++	pSaeIns->sync++;
+ 
+ 	switch (pSaeIns->state) {
+ 	case SAE_COMMITTED:
+ 		ret = sae_send_auth_commit(pAd, pSaeIns);
+-		sae_set_retransmit_timer(pSaeIns);
++		if (ret == TRUE)
++			sae_set_retransmit_timer(pSaeIns);
+ 		break;
+ 
+ 	case SAE_CONFIRMED:
+@@ -890,7 +915,8 @@ VOID sae_auth_retransmit(
+ 		  * transmit it to the peer, and set the t0 (retransmission) timer
+ 		  */
+ 		ret = sae_send_auth_confirm(pAd, pSaeIns);
+-		sae_set_retransmit_timer(pSaeIns);
++		if (ret == TRUE)
++			sae_set_retransmit_timer(pSaeIns);
+ 		break;
+ 
+ 	default:
+@@ -1049,8 +1075,14 @@ UCHAR sae_handle_auth(
+ 
+ 	switch (auth_seq) {
+ 	case SAE_COMMIT_SEQ:
++		if (auth_status == MLME_ANTI_CLOGGING_TOKEN_REQ ||
++		    auth_status == MLME_FINITE_CYCLIC_GROUP_NOT_SUPPORTED) {
++			if (!wdev || wdev->wdev_type == WDEV_TYPE_AP ||
++			    !pSaeIns || pSaeIns->state != SAE_COMMITTED)
++				goto unfinished;
++		}
+ 		if (!IS_SAE_COMMIT_STATUS_SUCCESS(auth_status)) {
+-			if (!pSaeIns)
++			if (!pSaeIns || pSaeIns->state == SAE_ACCEPTED)
+ 				goto unfinished;
+ 
+ 			/* 12.4.8.6.3 Upon receipt of a Com event, the protocol instance shall check the Status of the Authentication frame. If the
+@@ -1058,8 +1090,7 @@ UCHAR sae_handle_auth(
+ 			  * process.
+ 			  */
+ 			/* comments: it's not expected to receive the rejection commit msg in NOTHING/ACCEPTED state */
+-			if (pSaeIns->state == SAE_NOTHING
+-				|| pSaeIns->state == SAE_ACCEPTED) {
++			if (pSaeIns->state == SAE_NOTHING) {
+ 				delete_sae_instance(pSaeIns);
+ 				pSaeIns = NULL;
+ 				goto unfinished;
+@@ -1129,11 +1160,18 @@ UCHAR sae_handle_auth(
+ 			  * indicating rejection with the finite cyclic group field set to the rejected group, and shall send the parent process a Del event
+ 			  */
+ 			if (pSaeIns->state == SAE_NOTHING) {
++				if (msg_len < LENGTH_802_11 + 8) {
++					delete_sae_instance(pSaeIns);
++					pSaeIns = NULL;
++					goto unfinished;
++				}
+ 				NdisMoveMemory(data, &Fr->Octet[6], 2); /* copy peer group id */
+ 				data_len = 2;
+ 				if (pSaeIns->connect_type == SAE_CONNECTION_TYPE_LOOPING) {
+ 					delete_sae_instance(pSaeIns);
+ 					pSaeIns = NULL;
++				} else {
++					pSaeIns->removable = TRUE;
+ 				}
+ 				break;
+ 			}
+@@ -1259,6 +1297,12 @@ UCHAR sae_handle_auth(
+ 		/* 12.4.8.6.5 Rejection frames received in Confirmed state shall be silently discarded */
+ 		/* Comment: It is not clear in spec about how to handle confirm message with error status. */
+ 		if (auth_status != MLME_SUCCESS) {
++			if (pSaeIns->state == SAE_CONFIRMED) {
++				sae_set_retransmit_timer(pSaeIns);
++				goto unfinished;
++			}
++			if (pSaeIns->state == SAE_ACCEPTED)
++				goto unfinished;
+ 			MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_ERROR,
+ 					 "receive error status auth confirm msg, so delete the instance\n");
+ 			delete_sae_instance(pSaeIns);
+@@ -4507,7 +4551,21 @@ USHORT sae_parse_commit_element_ecc(
+ 	  * to the ¡§point at the infinity.¡¨ If either of those conditions does not hold, element validation fails; otherwise,
+ 	  * element validation succeeds.
+ 	  */
++	if (!ec_group_bi || !ec_group_bi->prime ||
++	    !peer_element_x || !peer_element_y ||
++	    SAE_BN_UCMP(peer_element_x, ec_group_bi->prime) >= 0 ||
++	    SAE_BN_UCMP(peer_element_y, ec_group_bi->prime) >= 0) {
++		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_ERROR,
++			 "Invalid peer commit element coordinate\n");
++		res = MLME_UNSPECIFY_FAIL;
++		goto fail;
++	}
++
+ 	ecc_point_init(&peer_element);
++	if (!peer_element) {
++		res = MLME_UNSPECIFY_FAIL;
++		goto fail;
++	}
+ 	SAE_BN_COPY(peer_element_x, &peer_element->x);
+ 	SAE_BN_COPY(peer_element_y, &peer_element->y);
+ 	SAE_ECC_SET_Z_TO_1(peer_element);
+@@ -4769,10 +4827,12 @@ USHORT sae_derive_pwe_ecc(
+ 		/* x = pwd-value
+ 		    y^2 = x^3 + ax + b */
+ 		SAE_BN_BIN2BI(pwd_value, pSaeIns->prime_len, &x);
+-		has_y = ecc_point_find_by_x(ec_group_bi, x, &y, (res == NULL));
++		has_y = ecc_point_find_by_x(ec_group_bi, x, &y, TRUE);
+ 
+-		if (has_y == FALSE)
++		if (has_y == FALSE) {
++			SAE_BN_FREE(&y);
+ 			continue;
++		}
+ 
+ 		if (!res) {
+ 			ecc_point_init(&res);

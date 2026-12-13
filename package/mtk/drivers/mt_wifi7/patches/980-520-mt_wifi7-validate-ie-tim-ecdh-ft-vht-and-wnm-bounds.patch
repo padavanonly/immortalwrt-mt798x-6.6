@@ -1,0 +1,522 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi7: validate IE, TIM, ECDH, FT, VHT, and WNM bounds
+
+Validate active interface state and non-zero BSSIDs plus ControlIndex
+before indexing WNM and GAS MBSSID entries, check MsgLen bounds in
+PeerVHTAction(), initialize TimLen and read TIM length before validating in
+GetTimBit() without UCHAR wrap, check bounds before copying or zeroing in
+copy_to_vie()/PeerAssocRspSanity()/FT_ReqActionParse(), and remove the
+one-byte RIC length overread.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+ mt_wifi/common/action.c     |  12 +++-
+ mt_wifi/common/cmm_sanity.c |   6 +-
+ mt_wifi/feature/ft/ft.c     |   6 +-
+ mt_wifi/feature/hs_r2/gas.c |  13 ++++-
+ mt_wifi/feature/hs_r2/wnm.c |  86 +++++++++++++++++++++++-----
+ mt_wifi/sta/sanity.c        | 109 +++++++++++++++++++-----------------
+ 6 files changed, 159 insertions(+), 73 deletions(-)
+
+diff --git a/mt_wifi/common/action.c b/mt_wifi/common/action.c
+index e5183e8..7a18ea6 100644
+--- a/mt_wifi/common/action.c
++++ b/mt_wifi/common/action.c
+@@ -1588,19 +1588,27 @@ VOID PeerHTAction(RTMP_ADAPTER *pAd, MLME_QUEUE_ELEM *Elem)
+ #ifdef DOT11_VHT_AC
+ VOID PeerVHTAction(RTMP_ADAPTER *pAd, MLME_QUEUE_ELEM *Elem)
+ {
+-	UCHAR Action = Elem->Msg[LENGTH_802_11 + 1];
++	UCHAR Action;
+ #ifdef ZERO_PKT_LOSS_SUPPORT
+ 	UINT i = 0;
+ 	INT ZeroLossStaIndex = -1;
+ 	struct DOT11_H *pDot11h = NULL;
+ #endif /*ZERO_PKT_LOSS_SUPPORT*/
+ 
++	if (!Elem || Elem->MsgLen < LENGTH_802_11 + 2)
++		return;
++
++	Action = Elem->Msg[LENGTH_802_11 + 1];
+ 	if (!VALID_UCAST_ENTRY_WCID(pAd, Elem->Wcid))
+ 		return;
+ 
+ 	switch (Action) {
+ 	case ACT_VHT_OPMODE_NOTIFY: {
+-		OPERATING_MODE *op_mode = (OPERATING_MODE *)&Elem->Msg[LENGTH_802_11 + 2];
++		OPERATING_MODE *op_mode;
++
++		if (Elem->MsgLen < LENGTH_802_11 + 3)
++			return;
++		op_mode = (OPERATING_MODE *)&Elem->Msg[LENGTH_802_11 + 2];
+ 		MAC_TABLE_ENTRY *pEntry;
+ 		CMD_STAREC_AUTO_RATE_UPDATE_T rRaParam;
+ 
+diff --git a/mt_wifi/common/cmm_sanity.c b/mt_wifi/common/cmm_sanity.c
+index 2595c22..77eb169 100644
+--- a/mt_wifi/common/cmm_sanity.c
++++ b/mt_wifi/common/cmm_sanity.c
+@@ -668,6 +668,10 @@ void parse_rnr_subelement(
+ #endif
+ static inline void copy_to_vie(UCHAR *ptr, USHORT *len_vie, UCHAR *ptr_eid, EID_STRUCT *eid)
+ {
++	if (!ptr || !len_vie || !ptr_eid || !eid)
++		return;
++	if ((UINT)(*len_vie) + (UINT)eid->Len + 2 > MAX_VIE_LEN)
++		return;
+ 	NdisMoveMemory(ptr + *len_vie, ptr_eid, eid->Len + 2);
+ 	*len_vie += (eid->Len + 2);
+ }
+@@ -746,7 +750,7 @@ BOOLEAN PeerBeaconAndProbeRspSanity(
+ {
+ 	UCHAR *Ptr;
+ #ifdef CONFIG_STA_SUPPORT
+-	UCHAR TimLen;
++	UCHAR TimLen = 0;
+ #endif /* CONFIG_STA_SUPPORT */
+ 	PFRAME_802_11 pFrame;
+ 	PEID_STRUCT pEid;
+diff --git a/mt_wifi/feature/ft/ft.c b/mt_wifi/feature/ft/ft.c
+index 44e7c93..22509c1 100644
+--- a/mt_wifi/feature/ft/ft.c
++++ b/mt_wifi/feature/ft/ft.c
+@@ -229,6 +229,8 @@ BOOLEAN FT_ReqActionParse(
+ 	UCHAR WPA2_OUI[3] = {0x00, 0x0F, 0xAC};
+ 	INT remain_ie_len = Len;
+ 
++	if (!Ptr || !pFtInfo)
++		return FALSE;
+ 	eid_ptr = (PEID_STRUCT) Ptr;
+ 	NdisZeroMemory(pFtInfo, sizeof(FT_INFO));
+ 
+@@ -267,7 +269,7 @@ BOOLEAN FT_ReqActionParse(
+ 			if (pFtInfo->RicInfo.pRicInfo == NULL) {
+ 				pFtInfo->RicInfo.pRicInfo = &eid_ptr->Eid;
+ 				pFtInfo->RicInfo.Len = ((UCHAR *)Ptr + Len)
+-									   - (UCHAR *)eid_ptr + 1;
++									   - (UCHAR *)eid_ptr;
+ 			}
+ 
+ 			break;
+@@ -289,6 +291,8 @@ BOOLEAN FT_ReqActionParse(
+ 			if (parse_rsn_ie(eid_ptr)) {
+ 				if (NdisEqualMemory(eid_ptr->Octet, WPA1_OUI, sizeof(WPA1_OUI))
+ 					|| NdisEqualMemory(&eid_ptr->Octet[2], WPA2_OUI, sizeof(WPA2_OUI))) {
++					if ((eid_ptr->Len + 2) > sizeof(pFtInfo->RSN_IE))
++						return FALSE;
+ 					NdisMoveMemory(pFtInfo->RSN_IE, eid_ptr, eid_ptr->Len + 2);
+ 					pFtInfo->RSNIE_Len = eid_ptr->Len + 2;
+ 				}
+diff --git a/mt_wifi/feature/hs_r2/gas.c b/mt_wifi/feature/hs_r2/gas.c
+index 95a3ff6..4b123e4 100644
+--- a/mt_wifi/feature/hs_r2/gas.c
++++ b/mt_wifi/feature/hs_r2/gas.c
+@@ -243,15 +243,19 @@ VOID SendGASRsp(
+ 	UCHAR WildcardBssid[MAC_ADDR_LEN] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+ 	BOOLEAN bPeerFound = FALSE;
+ #ifdef CONFIG_HOTSPOT
+-	PHOTSPOT_CTRL pHSCtrl = &pAd->ApCfg.MBSSID[Event->ControlIndex].HotSpotCtrl;
++	PHOTSPOT_CTRL pHSCtrl = NULL;
+ #endif
+ 	GAS_QUERY_RSP_FRAGMENT *GASQueryRspFrag, *GASQueryRspFragTmp;
+ 
+ 	MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_WNM, DBG_LVL_INFO, "\n");
+ 
+-	if (Event->ControlIndex < MAX_MBSSID_NUM(pAd))
++	if ((Event->ControlIndex < MAX_MBSSID_NUM(pAd)) &&
++	    pAd->ApCfg.MBSSID[Event->ControlIndex].wdev.if_dev) {
+ 		pGASCtrl = &pAd->ApCfg.MBSSID[Event->ControlIndex].GASCtrl;
+-	else {
++#ifdef CONFIG_HOTSPOT
++		pHSCtrl = &pAd->ApCfg.MBSSID[Event->ControlIndex].HotSpotCtrl;
++#endif
++	} else {
+ 		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_WNM, DBG_LVL_ERROR, "%s:get error wdev idx!\n", __func__);
+ 		return;
+ 	}
+@@ -538,6 +542,9 @@ VOID ReceiveGASInitReq(
+ 		according to 802.11-2012, public action frame may have Wildcard BSSID in addr3,
+ 		use addr1(DA) for searching instead.
+ 		*/
++		if (!pAd->ApCfg.MBSSID[APIndex].wdev.if_dev ||
++		    MAC_ADDR_EQUAL(pAd->ApCfg.MBSSID[APIndex].wdev.bssid, ZERO_MAC_ADDR))
++			continue;
+ 		if (MAC_ADDR_EQUAL(GASFrame->Hdr.Addr1, pAd->ApCfg.MBSSID[APIndex].wdev.bssid)) {
+ 			pGASCtrl = &pAd->ApCfg.MBSSID[APIndex].GASCtrl;
+ 			break;
+diff --git a/mt_wifi/feature/hs_r2/wnm.c b/mt_wifi/feature/hs_r2/wnm.c
+index 432eed6..6ad72c4 100644
+--- a/mt_wifi/feature/hs_r2/wnm.c
++++ b/mt_wifi/feature/hs_r2/wnm.c
+@@ -1722,6 +1722,9 @@ static VOID ReceiveBTMQuery(IN PRTMP_ADAPTER pAd,
+ 	MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_WNM, DBG_LVL_INFO, "\n");
+ 
+ 	for (APIndex = 0; APIndex < MAX_MBSSID_NUM(pAd); APIndex++) {
++		if (!pAd->ApCfg.MBSSID[APIndex].wdev.if_dev ||
++		    MAC_ADDR_EQUAL(pAd->ApCfg.MBSSID[APIndex].wdev.bssid, ZERO_MAC_ADDR))
++			continue;
+ 		if (MAC_ADDR_EQUAL(WNMFrame->Hdr.Addr3, pAd->ApCfg.MBSSID[APIndex].wdev.bssid)) {
+ 			pWNMCtrl = &pAd->ApCfg.MBSSID[APIndex].WNMCtrl;
+ 			break;
+@@ -1816,6 +1819,9 @@ static VOID ReceiveBTMRsp(IN PRTMP_ADAPTER pAd, IN MLME_QUEUE_ELEM * Elem)
+ 	MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_WNM, DBG_LVL_INFO, "\n");
+ 
+ 	for (APIndex = 0; APIndex < MAX_MBSSID_NUM(pAd); APIndex++) {
++		if (!pAd->ApCfg.MBSSID[APIndex].wdev.if_dev ||
++		    MAC_ADDR_EQUAL(pAd->ApCfg.MBSSID[APIndex].wdev.bssid, ZERO_MAC_ADDR))
++			continue;
+ 		if (MAC_ADDR_EQUAL(WNMFrame->Hdr.Addr3, pAd->ApCfg.MBSSID[APIndex].wdev.bssid)) {
+ 			pWNMCtrl = &pAd->ApCfg.MBSSID[APIndex].WNMCtrl;
+ 			break;
+@@ -2096,15 +2102,24 @@ static VOID SendBTMReq(
+ 	IN PRTMP_ADAPTER pAd,
+ 	IN MLME_QUEUE_ELEM * Elem)
+ {
+-	BTM_EVENT_DATA *Event = (BTM_EVENT_DATA *)Elem->Msg;
++	BTM_EVENT_DATA *Event;
+ 	UCHAR *Buf;
+ 	WNM_FRAME *WNMFrame;
+ 	BTM_PEER_ENTRY *BTMPeerEntry = NULL;
+-	PWNM_CTRL pWNMCtrl = &pAd->ApCfg.MBSSID[Event->ControlIndex].WNMCtrl;
+-	UINT32 FrameLen = 0, VarLen = Event->u.BTM_REQ_DATA.BTMReqLen;
++	PWNM_CTRL pWNMCtrl;
++	UINT32 FrameLen = 0, VarLen;
+ 	INT32 Ret;
+ 	BOOLEAN Cancelled;
+-	if (Event->ControlIndex >= MAX_MBSSID_NUM(pAd))
++
++	if (!Elem || Elem->MsgLen < sizeof(BTM_EVENT_DATA))
++		return;
++	Event = (BTM_EVENT_DATA *)Elem->Msg;
++	if (Event->ControlIndex >= MAX_MBSSID_NUM(pAd) ||
++	    !pAd->ApCfg.MBSSID[Event->ControlIndex].wdev.if_dev)
++		return;
++	pWNMCtrl = &pAd->ApCfg.MBSSID[Event->ControlIndex].WNMCtrl;
++	VarLen = Event->u.BTM_REQ_DATA.BTMReqLen;
++	if (VarLen > MAX_LEN_OF_MLME_BUFFER)
+ 		return;
+ 	RTMP_SEM_EVENT_WAIT(&pWNMCtrl->BTMPeerListLock, Ret);
+ 	DlListForEach(BTMPeerEntry, &pWNMCtrl->BTMPeerList,
+@@ -3897,13 +3912,22 @@ VOID WNMSetPeerCurrentState(
+ 	IN MLME_QUEUE_ELEM * Elem,
+ 	IN enum WNM_NOTIFY_STATE State)
+ {
+-	PWNM_CTRL pWNMCtrl;
++	PWNM_CTRL pWNMCtrl = NULL;
+ 	PWNM_NOTIFY_PEER_ENTRY WNMNotifyPeerEntry;
+-	PWNM_NOTIFY_EVENT_DATA Event = (PWNM_NOTIFY_EVENT_DATA)Elem->Msg;
++	PWNM_NOTIFY_EVENT_DATA Event;
+ 	INT32 Ret;
++
++	if (!Elem || Elem->MsgLen < sizeof(WNM_NOTIFY_EVENT_DATA))
++		return;
++	Event = (PWNM_NOTIFY_EVENT_DATA)Elem->Msg;
++	if (Event->ControlIndex >= MAX_MBSSID_NUM(pAd) ||
++	    !pAd->ApCfg.MBSSID[Event->ControlIndex].wdev.if_dev)
++		return;
+ #ifdef CONFIG_AP_SUPPORT
+ 	pWNMCtrl = &pAd->ApCfg.MBSSID[Event->ControlIndex].WNMCtrl;
+ #endif /* CONFIG_AP_SUPPORT */
++	if (!pWNMCtrl)
++		return;
+ 	RTMP_SEM_EVENT_WAIT(&pWNMCtrl->WNMNotifyPeerListLock, Ret);
+ 	DlListForEach(WNMNotifyPeerEntry, &pWNMCtrl->WNMNotifyPeerList,
+ 				  WNM_NOTIFY_PEER_ENTRY, List) {
+@@ -3919,13 +3943,22 @@ enum WNM_NOTIFY_STATE WNMNotifyPeerCurrentState(
+ 	IN PRTMP_ADAPTER pAd,
+ 	IN MLME_QUEUE_ELEM * Elem)
+ {
+-	PWNM_CTRL pWNMCtrl;
++	PWNM_CTRL pWNMCtrl = NULL;
+ 	PWNM_NOTIFY_PEER_ENTRY WNMNotifyPeerEntry;
+-	PWNM_NOTIFY_EVENT_DATA Event = (PWNM_NOTIFY_EVENT_DATA)Elem->Msg;
++	PWNM_NOTIFY_EVENT_DATA Event;
+ 	INT32 Ret;
++
++	if (!Elem || Elem->MsgLen < sizeof(WNM_NOTIFY_EVENT_DATA))
++		return WNM_NOTIFY_UNKNOWN;
++	Event = (PWNM_NOTIFY_EVENT_DATA)Elem->Msg;
++	if (Event->ControlIndex >= MAX_MBSSID_NUM(pAd) ||
++	    !pAd->ApCfg.MBSSID[Event->ControlIndex].wdev.if_dev)
++		return WNM_NOTIFY_UNKNOWN;
+ #ifdef CONFIG_AP_SUPPORT
+ 	pWNMCtrl = &pAd->ApCfg.MBSSID[Event->ControlIndex].WNMCtrl;
+ #endif /* CONFIG_AP_SUPPORT */
++	if (!pWNMCtrl)
++		return WNM_NOTIFY_UNKNOWN;
+ 	RTMP_SEM_EVENT_WAIT(&pWNMCtrl->WNMNotifyPeerListLock, Ret);
+ 	DlListForEach(WNMNotifyPeerEntry, &pWNMCtrl->WNMNotifyPeerList, WNM_NOTIFY_PEER_ENTRY, List) {
+ 		if (MAC_ADDR_EQUAL(WNMNotifyPeerEntry->PeerMACAddr, Event->PeerMACAddr)) {
+@@ -3950,7 +3983,8 @@ static VOID WNMNotifyRspTimeout(
+ 	if (!Elem || Elem->MsgLen < sizeof(WNM_NOTIFY_EVENT_DATA))
+ 		return;
+ 	Event = (WNM_NOTIFY_EVENT_DATA *)Elem->Msg;
+-	if (Event->ControlIndex >= MAX_MBSSID_NUM(pAd))
++	if (Event->ControlIndex >= MAX_MBSSID_NUM(pAd) ||
++	    !pAd->ApCfg.MBSSID[Event->ControlIndex].wdev.if_dev)
+ 		return;
+ 
+ 	pWNMCtrl = &pAd->ApCfg.MBSSID[Event->ControlIndex].WNMCtrl;
+@@ -4034,6 +4068,9 @@ VOID ReceiveWNMNotifyReq(IN PRTMP_ADAPTER pAd,
+ 	OptionalElementLen = (UINT)Elem->MsgLen - sizeof(HEADER_802_11) - 4;
+ #ifdef MAP_R2
+ 	for (APIndex = 0; APIndex < MAX_MBSSID_NUM(pAd); APIndex++) {
++		if (!pAd->ApCfg.MBSSID[APIndex].wdev.if_dev ||
++		    MAC_ADDR_EQUAL(pAd->ApCfg.MBSSID[APIndex].wdev.bssid, ZERO_MAC_ADDR))
++			continue;
+ 		if (MAC_ADDR_EQUAL(WNMFrame->Hdr.Addr3, pAd->ApCfg.MBSSID[APIndex].wdev.bssid)) {
+ 			pWNMCtrl = &pAd->ApCfg.MBSSID[APIndex].WNMCtrl;
+ 			break;
+@@ -4139,6 +4176,9 @@ VOID ReceiveWNMNotifyRsp(IN PRTMP_ADAPTER pAd,
+ 	printk("%s\n", __func__);
+ 
+ 	for (APIndex = 0; APIndex < MAX_MBSSID_NUM(pAd); APIndex++) {
++		if (!pAd->ApCfg.MBSSID[APIndex].wdev.if_dev ||
++		    MAC_ADDR_EQUAL(pAd->ApCfg.MBSSID[APIndex].wdev.bssid, ZERO_MAC_ADDR))
++			continue;
+ 		if (MAC_ADDR_EQUAL(WNMFrame->Hdr.Addr3, pAd->ApCfg.MBSSID[APIndex].wdev.bssid)) {
+ 			pWNMCtrl = &pAd->ApCfg.MBSSID[APIndex].WNMCtrl;
+ 			break;
+@@ -4211,14 +4251,22 @@ static VOID SendWNMNotifyReq(
+ 	IN PRTMP_ADAPTER pAd,
+ 	IN MLME_QUEUE_ELEM * Elem)
+ {
+-	WNM_NOTIFY_EVENT_DATA *Event = (WNM_NOTIFY_EVENT_DATA *)Elem->Msg;
++	WNM_NOTIFY_EVENT_DATA *Event;
+ 	UCHAR *Buf;
+ 	WNM_FRAME *WNMFrame;
+ 	WNM_NOTIFY_PEER_ENTRY *WNMNotifyPeerEntry = NULL;
+-	PWNM_CTRL pWNMCtrl = &pAd->ApCfg.MBSSID[Event->ControlIndex].WNMCtrl;
+-	UINT32 FrameLen = 0, VarLen = Event->u.WNM_NOTIFY_REQ_DATA.WNMNotifyReqLen;
++	PWNM_CTRL pWNMCtrl;
++	UINT32 FrameLen = 0, VarLen;
+ 	INT32 Ret;
+-	if (Event->ControlIndex >= MAX_MBSSID_NUM(pAd))
++
++	if (!Elem || Elem->MsgLen < sizeof(WNM_NOTIFY_EVENT_DATA))
++		return;
++	Event = (WNM_NOTIFY_EVENT_DATA *)Elem->Msg;
++	if (Event->ControlIndex >= MAX_MBSSID_NUM(pAd) ||
++	    !pAd->ApCfg.MBSSID[Event->ControlIndex].wdev.if_dev)
++		return;
++	VarLen = Event->u.WNM_NOTIFY_REQ_DATA.WNMNotifyReqLen;
++	if (VarLen > MAX_LEN_OF_MLME_BUFFER)
+ 		return;
+ 	pWNMCtrl = &pAd->ApCfg.MBSSID[Event->ControlIndex].WNMCtrl;
+ 	RTMP_SEM_EVENT_WAIT(&pWNMCtrl->WNMNotifyPeerListLock, Ret);
+@@ -4344,10 +4392,18 @@ VOID SendWNMNotifyConfirm(
+ 	IN MLME_QUEUE_ELEM * Elem)
+ {
+ 	PWNM_NOTIFY_PEER_ENTRY WNMNotifyPeerEntry, WNMNotifyPeerEntryTmp;
+-	WNM_NOTIFY_EVENT_DATA *Event = (WNM_NOTIFY_EVENT_DATA *)Elem->Msg;
+-	PWNM_CTRL pWNMCtrl = &pAd->ApCfg.MBSSID[Event->ControlIndex].WNMCtrl;
++	WNM_NOTIFY_EVENT_DATA *Event;
++	PWNM_CTRL pWNMCtrl;
+ 	INT32 Ret;
+ 	BOOLEAN Cancelled;
++
++	if (!Elem || Elem->MsgLen < sizeof(WNM_NOTIFY_EVENT_DATA))
++		return;
++	Event = (WNM_NOTIFY_EVENT_DATA *)Elem->Msg;
++	if (Event->ControlIndex >= MAX_MBSSID_NUM(pAd) ||
++	    !pAd->ApCfg.MBSSID[Event->ControlIndex].wdev.if_dev)
++		return;
++	pWNMCtrl = &pAd->ApCfg.MBSSID[Event->ControlIndex].WNMCtrl;
+ 	printk("%s\n", __func__);
+ 	printk("Receive WNM Notify Response Status:%d\n", Event->u.WNM_NOTIFY_RSP_DATA.WNMNotifyRsp[0]);
+ 	/* Delete BTM peer entry */
+diff --git a/mt_wifi/sta/sanity.c b/mt_wifi/sta/sanity.c
+index 22eb918..531d5d0 100644
+--- a/mt_wifi/sta/sanity.c
++++ b/mt_wifi/sta/sanity.c
+@@ -376,13 +376,15 @@ BOOLEAN PeerAssocRspSanity(
+ 					 *   FT 4-Way handshaking
+ 					 */
+ 					if (pStaCfg->Dot11RCommInfo.bInMobilityDomain == FALSE) {
+-						pStaCfg->MlmeAux.InitialFTIE_Len = pEid->Len + 2;
+-						if ((pEid->Len + 2) <= sizeof(pStaCfg->MlmeAux.InitialFTIE))
++						if ((pEid->Len + 2) <= sizeof(pStaCfg->MlmeAux.InitialFTIE)) {
++							pStaCfg->MlmeAux.InitialFTIE_Len = pEid->Len + 2;
+ 							NdisMoveMemory(pStaCfg->MlmeAux.InitialFTIE, pEid, pEid->Len + 2);
+-						else
++						} else {
++							pStaCfg->MlmeAux.InitialFTIE_Len = 0;
+ 							MTWF_DBG(NULL,
+ 							DBG_CAT_MLME, CATMLME_ASSOC, DBG_LVL_WARN,
+ 							"No enough buffer size for FTIE!\n");
++						}
+ 					}
+ 
+ 					FT_FillFtIeInfo(pEid, &pStaCfg->MlmeAux.FtIeInfo);
+@@ -406,14 +408,19 @@ BOOLEAN PeerAssocRspSanity(
+ #endif /* DOT11R_FT_SUPPORT */
+ 
+ 			/* Copy whole RSNIE context */
+-			if ((pEid->Len + 2) <= sizeof(ie_list->RSN_IE))
++			if ((pEid->Len + 2) <= sizeof(ie_list->RSN_IE)) {
+ 				NdisMoveMemory(&ie_list->RSN_IE[0], pEid, pEid->Len + 2);
++				ie_list->RSNIE_Len = pEid->Len + 2;
+ 			} else {
+ 				MTWF_DBG(NULL, DBG_CAT_MLME, CATMLME_ASSOC, DBG_LVL_ERROR,
+ 					"No enough buffer size for ie_list->RSN_IE!\n");
+ 				return FALSE;
+ 			}
+-			ie_list->RSNIE_Len = pEid->Len + 2;
++			} else {
++				MTWF_DBG(NULL, DBG_CAT_MLME, CATMLME_ASSOC, DBG_LVL_ERROR,
++					"Invalid RSNIE!\n");
++				return FALSE;
++			}
+ 			break;
+ 
+ 		case IE_RSNXE:
+@@ -422,12 +429,15 @@ BOOLEAN PeerAssocRspSanity(
+ 			ft_mic_cont.rsnxe_len = pEid->Len + 2;
+ #endif /* DOT11R_FT_SUPPORT */
+ 			/* Copy whole RSNXE context */
+-			if ((pEid->Len + 2) <= sizeof(ie_list->rsnxe_ie))
++			if ((pEid->Len + 2) <= sizeof(ie_list->rsnxe_ie)) {
+ 				NdisMoveMemory(&ie_list->rsnxe_ie, pEid, pEid->Len + 2);
+-			else
++				ie_list->rsnxe_ie_len = pEid->Len + 2;
++			} else {
++				ie_list->rsnxe_ie_len = 0;
+ 				MTWF_DBG(NULL, DBG_CAT_MLME, CATMLME_ASSOC, DBG_LVL_ERROR,
+ 					"No enough buffer size for ie_list->rsnxe_ie!\n");
+-			ie_list->rsnxe_ie_len = pEid->Len + 2;
++				return FALSE;
++			}
+ 			break;
+ 
+ 
+@@ -446,7 +456,11 @@ BOOLEAN PeerAssocRspSanity(
+ 		case IE_WLAN_EXTENSION:
+ 		{
+ 			/*parse EXTENSION EID*/
+-			UCHAR *extension_id = (UCHAR *)pEid + 2;
++			UCHAR *extension_id;
++
++			if (pEid->Len < 1)
++				return FALSE;
++			extension_id = (UCHAR *)pEid + 2;
+ #ifdef DOT11_HE_AX
+ 			parse_he_assoc_rsp_ies((UINT8 *)pEid, ie_list);
+ #endif /* DOT11_HE_AX */
+@@ -459,20 +473,17 @@ BOOLEAN PeerAssocRspSanity(
+ 			case IE_EXTENSION_ID_ECDH:
+ #ifdef CONFIG_OWE_SUPPORT
+ 			{
+-				UCHAR *ext_ie_length = (UCHAR *)pEid + 1;
+-				if (*ext_ie_length <= 3) {
++				if (pEid->Len <= 3 ||
++				    pEid->Len > (1 + 2 + sizeof(ie_list->ecdh_ie.public_key))) {
+ 					MTWF_DBG(NULL, DBG_CAT_MLME, CATMLME_ASSOC, DBG_LVL_DEBUG,
+-					"Ivalid value(*ext_ie_length=%d), drop!\n", *ext_ie_length);
++					"Invalid value(pEid->Len=%d), drop!\n", pEid->Len);
+ 					break;
+ 				}
+-				os_zero_mem(ie_list->ecdh_ie.public_key, *ext_ie_length-3);
++				os_zero_mem(ie_list->ecdh_ie.public_key,
++					    sizeof(ie_list->ecdh_ie.public_key));
+ 				ie_list->ecdh_ie.ext_ie_id = IE_WLAN_EXTENSION;
+ 				ie_list->ecdh_ie.length = pEid->Len;
+-				if (pEid->Len <= (1 + 2 + sizeof(ie_list->ecdh_ie.public_key)))
+-					NdisMoveMemory(&ie_list->ecdh_ie.ext_id_ecdh, pEid->Octet, pEid->Len);
+-				else
+-					MTWF_DBG(NULL, DBG_CAT_MLME, CATMLME_ASSOC, DBG_LVL_ERROR,
+-					"No enough buffer size for ecdh_ie.ext_id_ecdh!\n");
++				NdisMoveMemory(&ie_list->ecdh_ie.ext_id_ecdh, pEid->Octet, pEid->Len);
+ 			}
+ #endif /*CONFIG_OWE_SUPPORT*/
+ 				break;
+@@ -509,6 +520,9 @@ BOOLEAN PeerAssocRspSanity(
+ 		}
+ 
+ 		if (frag_info.is_frag) {
++			if (frag_info.ie_len_all == 0 ||
++			    frag_info.ie_len_all > remain_ie_len)
++				return FALSE;
+ 			remain_ie_len -= frag_info.ie_len_all;
+ 			pEid = (PEID_STRUCT)((UCHAR *)pEid + frag_info.ie_len_all);
+ 			frag_info.is_frag = FALSE;
+@@ -530,6 +544,9 @@ BOOLEAN PeerAssocRspSanity(
+ 		UINT8 ft_mic[16];
+ 		struct _MAC_TABLE_ENTRY *entry = entry_get(pAd, MCAST_WCID);
+ 
++		if (!entry || !ft_mic_cont.ftie_ptr || ft_mic_cont.ftie_len < 20)
++			return FALSE;
++
+ 		NdisZeroMemory(rcvd_mic, 16);
+ 		NdisZeroMemory(ft_mic, 16);
+ 		NdisMoveMemory(rcvd_mic, ft_mic_cont.ftie_ptr + 4, 16);
+@@ -581,47 +598,37 @@ BOOLEAN GetTimBit(
+ 	OUT UCHAR *DtimPeriod,
+ 	OUT UCHAR *MessageToMe)
+ {
+-	UCHAR BitCntl, N1, N2, MyByte, MyBit;
+-	CHAR *IdxPtr;
++	const UCHAR *p = (const UCHAR *)Ptr;
++	UCHAR BitCntl;
++	UINT tim_len, n1, bitmap_len, n2, my_byte, my_bit;
++
++	if (!p || !TimLen || !BcastFlag || !DtimCount || !DtimPeriod || !MessageToMe)
++		return FALSE;
+ 
+-	if (*TimLen < 4) {
++	tim_len = p[1];
++	*TimLen = (UCHAR)tim_len;
++	if (tim_len < 4) {
+ 		MTWF_DBG(NULL, DBG_CAT_TEST, CATTEST_SANITY, DBG_LVL_INFO,
+-			"invalid length %d of IE_TIM\n", *TimLen);
++			"invalid length %u of IE_TIM\n", tim_len);
+ 		return FALSE;
+ 	}
+-	IdxPtr = Ptr;
+-	IdxPtr++;
+-	*TimLen = *IdxPtr;
+-	/* get DTIM Count from TIM element */
+-	IdxPtr++;
+-	*DtimCount = *IdxPtr;
+-	/* get DTIM Period from TIM element */
+-	IdxPtr++;
+-	*DtimPeriod = *IdxPtr;
+-	/* get Bitmap Control from TIM element */
+-	IdxPtr++;
+-	BitCntl = *IdxPtr;
+-
+-	if ((*DtimCount == 0) && (BitCntl & 0x01))
+-		*BcastFlag = TRUE;
+-	else
+-		*BcastFlag = FALSE;
++
++	*DtimCount = p[2];
++	*DtimPeriod = p[3];
++	BitCntl = p[4];
++	*BcastFlag = ((*DtimCount == 0) && (BitCntl & 0x01)) ? TRUE : FALSE;
+ 
+ 	/* Parse Partial Virtual Bitmap from TIM element */
+-	N1 = BitCntl & 0xfe;	/* N1 is the first bitmap byte# */
+-	N2 = *TimLen - 4 + N1;	/* N2 is the last bitmap byte# */
++	n1 = (UINT)(BitCntl & 0xfe);
++	bitmap_len = tim_len - 3;
++	n2 = n1 + bitmap_len - 1;
+ 
+-	if ((Aid < (N1 << 3)) || (Aid >= ((N2 + 1) << 3)))
++	if ((UINT)Aid < (n1 << 3) || (UINT)Aid >= ((n2 + 1) << 3)) {
+ 		*MessageToMe = FALSE;
+-	else {
+-		MyByte = (Aid >> 3) - N1;	/* my byte position in the bitmap byte-stream */
+-		MyBit = Aid % 16 - ((MyByte & 0x01) ? 8 : 0);
+-		IdxPtr += (MyByte + 1);
+-
+-		if (*IdxPtr & (0x01 << MyBit))
+-			*MessageToMe = TRUE;
+-		else
+-			*MessageToMe = FALSE;
++	} else {
++		my_byte = ((UINT)Aid >> 3) - n1;
++		my_bit = (UINT)Aid & 0x07;
++		*MessageToMe = (p[5 + my_byte] & (1U << my_bit)) ? TRUE : FALSE;
+ 	}
+ 
+ 	return TRUE;

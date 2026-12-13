@@ -1,0 +1,242 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi7: use kernel CSPRNG in SAE and bignum helpers
+
+Replace LFSR pseudo-random generators in MtRandom8(), BigInteger_rand_range(),
+and SAE scalar/modifier/PWE generation with get_random_bytes(), drop the
+debug hex dump of generated random scalars, and scrub temporary buffers
+with memzero_explicit() before freeing.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+ mt_wifi/common/rt_os_util.c                | 27 ++++------------
+ mt_wifi/common/security/crypt_biginteger.c | 37 +++++-----------------
+ mt_wifi/common/security/wpa3/sae.c         | 24 +++++++-------
+ 3 files changed, 26 insertions(+), 62 deletions(-)
+
+diff --git a/mt_wifi/common/rt_os_util.c b/mt_wifi/common/rt_os_util.c
+index 3158431..14b5e9a 100644
+--- a/mt_wifi/common/rt_os_util.c
++++ b/mt_wifi/common/rt_os_util.c
+@@ -18,6 +18,9 @@
+ #include "oid.h"
+ #include "oid_struct.h"
+ #include "rtmp_iface.h"
++#ifdef LINUX
++#include <linux/random.h>
++#endif
+ 
+ 
+ extern INT32 getLegacyOFDMMCSIndex(UINT8 MCS);
+@@ -182,28 +185,10 @@ INT32  RtPrivIoctlSetVal(VOID)
+ 
+ UCHAR MtRandom8(VOID)
+ {
+-	ULONG i;
+-	UCHAR R, Result;
+-	static ULONG shift_reg;
+-
+-	R = 0;
+-
+-	if (shift_reg == 0)
+-		NdisGetSystemUpTime((ULONG *)&shift_reg);
+-
+-	for (i = 0; i < 8; i++) {
+-		if (shift_reg & 0x00000001) {
+-			shift_reg = ((shift_reg ^ LFSR_MASK) >> 1) | 0x80000000;
+-			Result = 1;
+-		} else {
+-			shift_reg = shift_reg >> 1;
+-			Result = 0;
+-		}
+-
+-		R = (R << 1) | Result;
+-	}
++	UCHAR val = 0;
+ 
+-	return R;
++	get_random_bytes(&val, sizeof(val));
++	return val;
+ }
+ 
+ UINT32 MtRandom32(VOID)
+diff --git a/mt_wifi/common/security/crypt_biginteger.c b/mt_wifi/common/security/crypt_biginteger.c
+index ed994d0..b8a5988 100644
+--- a/mt_wifi/common/security/crypt_biginteger.c
++++ b/mt_wifi/common/security/crypt_biginteger.c
+@@ -17,6 +17,8 @@
+ #include "rt_config.h"
+ #ifdef LINUX
+ #include <linux/time.h>
++#include <linux/random.h>
++#include <linux/string.h>
+ #endif
+ 
+ 
+@@ -319,34 +321,9 @@ VOID BigInteger_Print (
+ 	DEBUGPRINT("\n\n");
+ }
+ 
+-static UCHAR randombyte(void)
+-{
+-	ULONG i;
+-	UCHAR R = 0, Result;
+-	static ULONG ShiftReg;
+-
+-	if (ShiftReg == 0)
+-		NdisGetSystemUpTime((ULONG *)&ShiftReg);
+-
+-	for (i = 0; i < 8; i++) {
+-		if (ShiftReg & 0x00000001) {
+-			ShiftReg = ((ShiftReg ^ LFSR_MASK) >> 1) | 0x80000000;
+-			Result = 1;
+-		} else {
+-			ShiftReg = ShiftReg >> 1;
+-			Result = 0;
+-		}
+-
+-		R = (R << 1) | Result;
+-	}
+-
+-	return R;
+-}
+-
+ INT BigInteger_rand_range(IN BIG_INTEGER * range, INOUT BIG_INTEGER * r)
+ {
+ 	UINT8 *rand = NULL;
+-	UINT32 i;
+ 	UINT32 iter = 0;
+ 	UINT32 range_len = 0;
+ 	BIG_INTEGER *rand_bi = NULL;
+@@ -355,6 +332,9 @@ INT BigInteger_rand_range(IN BIG_INTEGER * range, INOUT BIG_INTEGER * r)
+ 		return 0;
+ 
+ 	range_len = BigInteger_getlen(range);
++	if (range_len == 0)
++		return 0;
++
+ 	os_alloc_mem(NULL, (UCHAR **)&rand, range_len);
+ 	if (!rand) {
+ 		DEBUGPRINT("==> %s(), fail\n", __func__);
+@@ -362,10 +342,7 @@ INT BigInteger_rand_range(IN BIG_INTEGER * range, INOUT BIG_INTEGER * r)
+ 	}
+ 
+ 	for (iter = 0; iter < 100; iter++) {
+-		for (i = 0; i < range_len; i++)
+-			rand[i] = randombyte();
+-
+-		hex_dump_with_lvl("rand:", (char *)rand, range_len, DBG_LVL_DEBUG);
++		get_random_bytes(rand, range_len);
+ 		BigInteger_Bin2BI(rand, range_len, &rand_bi);
+ 		if (BigInteger_is_zero(rand_bi)
+ 			|| BigInteger_is_one(rand_bi)
+@@ -374,12 +351,14 @@ INT BigInteger_rand_range(IN BIG_INTEGER * range, INOUT BIG_INTEGER * r)
+ 		} else {
+ 			BigInteger_Copy(rand_bi, &r);
+ 			BigInteger_Free(&rand_bi);
++			memzero_explicit(rand, range_len);
+ 			os_free_mem(rand);
+ 			return 1;
+ 		}
+ 	}
+ 
+ 	BigInteger_Free(&rand_bi);
++	memzero_explicit(rand, range_len);
+ 	os_free_mem(rand);
+ 	return 0;
+ 
+diff --git a/mt_wifi/common/security/wpa3/sae.c b/mt_wifi/common/security/wpa3/sae.c
+index efb0322..71b518e 100644
+--- a/mt_wifi/common/security/wpa3/sae.c
++++ b/mt_wifi/common/security/wpa3/sae.c
+@@ -2,6 +2,10 @@
+ #if defined(DOT11_SAE_SUPPORT) || defined(SUPP_SAE_SUPPORT)
+ #include "rt_config.h"
+ #include "security/ecc.h"
++#ifdef LINUX
++#include <linux/random.h>
++#include <linux/string.h>
++#endif
+ 
+ BUILD_TIMER_FUNCTION(sae_auth_retransmit);
+ 
+@@ -2607,13 +2611,13 @@ SAE_BN *sae_gen_rand(
+ 	IN SAE_INSTANCE *pSaeIns)
+ {
+ 	UINT8 *rand = NULL;
+-	UINT32 i;
+ 	SAE_BN *rand_bi = NULL;
+ 	UINT32 iter = 0;
+ 
+ 	MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_DEBUG, "\n");
+ 
+-	if (!pSaeIns->order)
++	if (!pSaeIns->order || pSaeIns->order_len == 0 ||
++	    pSaeIns->order_len > SAE_MAX_PRIME_LEN)
+ 		return NULL;
+ 
+ 	os_alloc_mem(NULL, (UCHAR **)&rand, SAE_MAX_PRIME_LEN);
+@@ -2621,8 +2625,7 @@ SAE_BN *sae_gen_rand(
+ 		return NULL;
+ 
+ 	for (iter = 0; iter < 100; iter++) {
+-		for (i = 0; i < pSaeIns->order_len; i++)
+-			rand[i] = MtRandom8();
++		get_random_bytes(rand, pSaeIns->order_len);
+ 
+ 		/* group 21 ec_group21_order[0] = 0x01 */
+ 		if (is_sae_group_ecc(pSaeIns->group)) {
+@@ -2639,6 +2642,7 @@ SAE_BN *sae_gen_rand(
+ 			|| SAE_BN_UCMP(rand_bi, pSaeIns->order) >= 0)
+ 			continue;
+ 		else {
++			memzero_explicit(rand, SAE_MAX_PRIME_LEN);
+ 			os_free_mem(rand);
+ 			return rand_bi;
+ 		}
+@@ -2647,6 +2651,7 @@ SAE_BN *sae_gen_rand(
+ 	MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_ERROR,
+ 			 "gen rand fail\n");
+ 	SAE_BN_FREE(&rand_bi);
++	memzero_explicit(rand, SAE_MAX_PRIME_LEN);
+ 	os_free_mem(rand);
+ 	return NULL;
+ }
+@@ -4000,7 +4005,6 @@ UCHAR sae_pk_init_ecc(
+ 	INOUT UCHAR *psk)
+ {
+ 	EC_GROUP_INFO_BI *ec_group_bi = NULL;
+-	UCHAR i;
+ 	UCHAR *modifier; /* 128-bit */
+ 	UCHAR finger_print[SAE_PK_MAX_FINGER_PRINT_BYTES_LEN];
+ 	UINT32 len;
+@@ -4096,10 +4100,8 @@ UCHAR sae_pk_init_ecc(
+ 
+ 	if (sae_pk->fixed_start_modifier)
+ 		os_move_mem(modifier, sae_pk->fixed_start_modifier, SAE_PK_MODIFIER_BYTES_LEN);
+-	else {
+-		for (i = 0; i < SAE_PK_MODIFIER_BYTES_LEN; i++)
+-			modifier[i] = MtRandom8();
+-	}
++	else
++		get_random_bytes(modifier, SAE_PK_MODIFIER_BYTES_LEN);
+ 
+ 	sae_pk->modifier = modifier;
+ 
+@@ -4687,7 +4689,6 @@ USHORT sae_derive_pwe_ecc(
+ 	for (counter = 1; counter <= k || !res; counter++) {
+ 		UCHAR shift_idx;
+ 		SAE_BN *y = NULL;
+-		UINT32 i;
+ 		UINT8 lsb_pwd_seed;
+ 		UINT8 lsb_y;
+ 		UCHAR has_y;
+@@ -4764,8 +4765,7 @@ USHORT sae_derive_pwe_ecc(
+ 			SAE_BN_FREE(&y);
+ 
+ 			/* base = new-random-number */
+-			for (i = 0; i < base_len; i++)
+-				base[i] = MtRandom8();
++			get_random_bytes(base, base_len);
+ 		}
+ 	}
+ 

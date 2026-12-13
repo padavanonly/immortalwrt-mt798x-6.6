@@ -1,32 +1,33 @@
 From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
-Subject: [PATCH] mt_wifi7: support distinct configured AP MLD groups on HWIFI
+Subject: [PATCH] mt_wifi7: support distinct configured AP MLD groups and reset state cleanly
 
 Use the existing multi-link group range in HWIFI profiles. Export the
 driver limit to userspace and keep the legacy group-1 profile behavior.
 
 Serialize reuse and joining checks against the existing group address
 and reject conflicting link ownership. Retain an empty group's reservation
-when the hardware release reports failure.
+when the hardware release reports failure, and reset stale MLD group and
+address profile state unconditionally when MldGroup/MldAddrN are cleared.
 
 Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
 ---
 --- a/mt_wifi/common/bss_mngr/bss_mngr.c
 +++ b/mt_wifi/common/bss_mngr/bss_mngr.c
-@@ -18,6 +18,13 @@
- */
+@@ -19,6 +19,13 @@
  #include "rt_config.h"
  #include "bss_mngr.h"
-+
+ 
 +#ifdef HWIFI_SUPPORT
 +uint mlo_group_limit = BMGR_MAX_ML_MLD_CNT;
 +module_param(mlo_group_limit, uint, 0444);
 +MODULE_PARM_DESC(mlo_group_limit,
 +	"Maximum configured AP multi-link MLD group index");
 +#endif
- 
++
  struct bss_manager bss_mngr;
  
-@@ -1981,41 +1988,48 @@
+ static const char * const dev_type_str[] = {
+@@ -1981,41 +1988,48 @@ static int bss_mngr_con_mld_group_create
  		return NDIS_STATUS_INVALID_DATA;
  	}
  
@@ -49,13 +50,12 @@ Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
 +			    MAC_ADDR_EQUAL(mld->mld_addr, mld_addr)) {
 +				mutex_unlock(&bss_mngr.op_mutex);
  				return NDIS_STATUS_SUCCESS;
--
++			}
+ 
 -			case BMGR_MLD_TYPE_SINGLE:
 -				need_reassign = true;
 -				MTWF_DBG(NULL, DBG_CAT_MLO, CATMLO_BMGR, DBG_LVL_NOTICE,
 -					"\tNotice: existed single-link group %d, reassign grp\n\n",
-+			}
-+
 +			if (mld->mld_type != BMGR_MLD_TYPE_SINGLE ||
 +			    mld_type != BMGR_MLD_TYPE_SINGLE) {
 +				MTWF_DBG(NULL, DBG_CAT_MLO, CATMLO_BMGR, DBG_LVL_ERROR,
@@ -95,7 +95,7 @@ Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
  
  	/* re-assign single-link mld group idx */
  	if ((old_grp == 0) || need_reassign) {
-@@ -2111,6 +2125,11 @@
+@@ -2111,6 +2125,11 @@ static int bss_mngr_con_mld_group_destro
  
  	if (BMGR_VALID_MLO_DEV(mld)) {
  		mutex_lock(&bss_mngr.op_mutex);
@@ -107,7 +107,7 @@ Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
  
  		if (mld->mld_link_cnt != 0) {
  			MTWF_DBG(NULL, DBG_CAT_MLO, CATMLO_BMGR, DBG_LVL_ERROR,
-@@ -2120,15 +2139,16 @@
+@@ -2120,16 +2139,17 @@ static int bss_mngr_con_mld_group_destro
  			return NDIS_STATUS_FAILURE;
  		}
  
@@ -120,16 +120,16 @@ Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
  			MTWF_DBG(NULL, DBG_CAT_MLO, CATMLO_BMGR, DBG_LVL_ERROR,
  				"\tError: release hw rsc of mld failed (grp:%d)\n",
  				mld_grp);
--		}
 +			mutex_unlock(&bss_mngr.op_mutex);
 +			return NDIS_STATUS_FAILURE;
-+		}
-+
-+		mld->valid = FALSE;
+ 		}
  
++		mld->valid = FALSE;
++
  		/* free buffer before zero memory to avoid memory leakage */
  		mld_free_reconfig_ml_ie(mld);
-@@ -2395,27 +2415,40 @@
+ 
+@@ -2395,27 +2415,40 @@ static int bss_mngr_con_mld_group_add_li
  
  	entry = get_bss_entry_by_netdev(pNetDev);
  	if (BMGR_VALID_BSS_ENTRY(entry)) {
@@ -183,18 +183,58 @@ Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
  			MTWF_DBG(NULL, DBG_CAT_MLO, CATMLO_BMGR, DBG_LVL_ERROR,
 --- a/mt_wifi/profiles/ap_profile.c
 +++ b/mt_wifi/profiles/ap_profile.c
-@@ -21,6 +21,10 @@
- 
+@@ -22,6 +22,10 @@
  */
  #include "rt_config.h"
-+
+ 
 +#ifdef HWIFI_SUPPORT
 +extern uint mlo_group_limit;
 +#endif
- 
++
  #ifndef CONFIG_PROFILE_OFF
  
-@@ -1010,10 +1014,18 @@
+ #ifdef CONFIG_AP_SUPPORT
+@@ -992,35 +996,59 @@ static void rtmp_read_mld_group_idx_from
+ {
+ 	UINT32 i;
+ 	CHAR *macptr;
++	long parsed;
+ 	u8 mld_grp;
+ 	BSS_STRUCT *pMbss = NULL;
+ 	struct wifi_dev *wdev = NULL;
+ 
+ 	for (i = 0, macptr = rstrtok(Buffer, ";"); macptr;
+ 			macptr = rstrtok(NULL, ";"), i++) {
+-		mld_grp = os_str_tol(macptr, 0, 10);
++		parsed = os_str_tol(macptr, 0, 10);
+ 
+ 		IF_DEV_CONFIG_OPMODE_ON_AP(pAd) {
+ 			if (i >= pAd->ApCfg.BssidNum)
+ 				break;
+ 
+-			pMbss = &pAd->ApCfg.MBSSID[i];
+-			wdev = &pAd->ApCfg.MBSSID[PF_TO_BSS_IDX(pAd, i)].wdev;
+-			if ((mld_grp < BMGR_MAX_MLD_GRP_CNT) && (mld_grp != BMGR_INVALID_MLD_GRP)) {
++			pMbss = &pAd->ApCfg.MBSSID[PF_TO_BSS_IDX(pAd, i)];
++			wdev = &pMbss->wdev;
++			if (parsed == 0) {
++				pMbss->mld_grp_idx = 0;
++				pMbss->mld_grp_by_cfg = FALSE;
++				pMbss->mld_addr_by_cfg = FALSE;
++				COPY_MAC_ADDR(pMbss->pf_mld_addr, ZERO_MAC_ADDR);
++				pMbss->unique_mld_addr_enable = FALSE;
++				COPY_MAC_ADDR(pMbss->multilink_mld_addr, ZERO_MAC_ADDR);
++				wdev->ap_mlo_disable = TRUE;
++				MTWF_PRINT("BSS%d mld_grp_idx=0 AP_MLO_DISABLE=1\n", i);
++			} else if (parsed > 0 &&
++				   parsed <= BMGR_MAX_ML_MLD_CNT &&
++#ifdef HWIFI_SUPPORT
++				   parsed <= mlo_group_limit
++#else
++				   parsed == 1
++#endif
++			) {
++				mld_grp = (u8)parsed;
  				pMbss->mld_grp_idx = mld_grp;
  				pMbss->mld_grp_by_cfg = TRUE;
  				pMbss->unique_mld_addr_enable = TRUE;
@@ -202,18 +242,88 @@ Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
 -                                        wdev->ap_mlo_disable = TRUE;
 -                                else
 -                                        wdev->ap_mlo_disable = FALSE;
-+#ifdef HWIFI_SUPPORT
-+				if (!BMGR_IS_ML_MLD_GRP_IDX(mld_grp) ||
-+				    mld_grp > mlo_group_limit)
-+					wdev->ap_mlo_disable = TRUE;
-+				else
-+					wdev->ap_mlo_disable = FALSE;
-+#else
-+				if (mld_grp != 1)
-+					wdev->ap_mlo_disable = TRUE;
-+				else
-+					wdev->ap_mlo_disable = FALSE;
-+#endif
++				wdev->ap_mlo_disable = FALSE;
  				MTWF_PRINT("BSS%d mld_grp_idx=%d AP_MLO_DISABLE =%d\n",
- 					i, pMbss->mld_grp_idx,wdev->ap_mlo_disable);
- 			} else
+-					i, pMbss->mld_grp_idx,wdev->ap_mlo_disable);
+-			} else
+-			{	
++					i, pMbss->mld_grp_idx, wdev->ap_mlo_disable);
++			} else {
++				pMbss->mld_grp_idx = 0;
++				pMbss->mld_grp_by_cfg = FALSE;
++				pMbss->mld_addr_by_cfg = FALSE;
++				COPY_MAC_ADDR(pMbss->pf_mld_addr, ZERO_MAC_ADDR);
++				pMbss->unique_mld_addr_enable = FALSE;
++				COPY_MAC_ADDR(pMbss->multilink_mld_addr, ZERO_MAC_ADDR);
+ 				wdev->ap_mlo_disable = TRUE;
+-				MTWF_PRINT("INVALID mld_grp_idx: %d (larger than max=%d)\n",
+-					mld_grp, MAX_MLD_GROUP_NUM);
++				MTWF_PRINT("INVALID mld_grp_idx: %ld (allowed=1..%u)\n",
++#ifdef HWIFI_SUPPORT
++					parsed, mlo_group_limit);
++#else
++					parsed, 1U);
++#endif
+ 			}
+ 		}
+ 	}
+@@ -1034,13 +1062,14 @@ static void rtmp_reset_mld_group(
+ 
+ 	for (i = 0; i < pAd->ApCfg.BssidNum; i++) {
+ 		IF_DEV_CONFIG_OPMODE_ON_AP(pAd) {
+-			pMbss = &pAd->ApCfg.MBSSID[i];
++			pMbss = &pAd->ApCfg.MBSSID[PF_TO_BSS_IDX(pAd, i)];
+ 			pMbss->mld_grp_idx = 0;
+ 			pMbss->mld_grp_by_cfg = FALSE;
+ 			pMbss->mld_addr_by_cfg = FALSE;
+ 			COPY_MAC_ADDR(pMbss->pf_mld_addr, ZERO_MAC_ADDR);
+ 			pMbss->unique_mld_addr_enable = FALSE;
+ 			COPY_MAC_ADDR(pMbss->multilink_mld_addr, ZERO_MAC_ADDR);
++			pMbss->wdev.ap_mlo_disable = TRUE;
+ 		}
+ 	}
+ }
+@@ -1057,7 +1086,7 @@ static void rtmp_read_mld_addr_from_file
+ 
+ 	for (i = 0; i < pAd->ApCfg.BssidNum; i++) {
+ 		IF_DEV_CONFIG_OPMODE_ON_AP(pAd) {
+-			pMbss = &pAd->ApCfg.MBSSID[i];
++			pMbss = &pAd->ApCfg.MBSSID[PF_TO_BSS_IDX(pAd, i)];
+ 
+ 			if (!pMbss->mld_grp_idx || !pMbss->mld_grp_by_cfg)
+ 				continue;
+@@ -1074,11 +1103,16 @@ static void rtmp_read_mld_addr_from_file
+ 
+ 				/* Mac address acceptable format 01:02:03:04:05:06 (len=17) */
+ 				mac_len = strlen(tmpbuf);
+-				if (mac_len != 17)
++				if (mac_len == 0) {
++					COPY_MAC_ADDR(pMbss->pf_mld_addr, ZERO_MAC_ADDR);
++					pMbss->mld_addr_by_cfg = FALSE;
++				} else if (mac_len != 17)
+ 					MTWF_PRINT("%s(): invalid length (%d)\n", __func__, mac_len);
+-				else if (strcmp(tmpbuf, "00:00:00:00:00:00") == 0)
+-					MTWF_PRINT("%s(): invalid mac setting\n", __func__);
+-				else {
++				else if (strcmp(tmpbuf, "00:00:00:00:00:00") == 0) {
++					COPY_MAC_ADDR(pMbss->pf_mld_addr, ZERO_MAC_ADDR);
++					pMbss->mld_addr_by_cfg = FALSE;
++					MTWF_PRINT("%s(): cleared invalid mac setting\n", __func__);
++				} else {
+ 					for (j = 0; j < MAC_ADDR_LEN; j++)
+ 						AtoH((tmpbuf + (j*3)), &Address[j], 1);
+ 
+@@ -1130,11 +1164,11 @@ void read_ap_eht_config_from_file(
+ 	struct wifi_dev *wdev = NULL;
+ 	UINT8 band_idx = hc_get_hw_band_idx(pAd);
+ 
++	rtmp_reset_mld_group(pAd);
+ 	if (RTMPGetKeyParameter("MldGroup", tmpbuf, 100, pBuffer, TRUE)) {
+ 		rtmp_read_mld_group_idx_from_file(pAd, tmpbuf);
+ 		rtmp_read_mld_addr_from_file(pAd, tmpbuf, pBuffer);
+-	} else
+-		rtmp_reset_mld_group(pAd);
++	}
+ 
+ 	if (RTMPGetKeyParameter("TidMapping", tmpbuf, 100, pBuffer, TRUE))
+ 		rtmp_read_tid_mapping_from_file(pAd, tmpbuf);
