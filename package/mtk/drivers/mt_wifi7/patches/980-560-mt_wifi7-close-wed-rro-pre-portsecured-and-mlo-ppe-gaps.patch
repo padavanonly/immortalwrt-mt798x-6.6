@@ -1,0 +1,191 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi7: close WED/RRO pre-PortSecured and MLO/A4 PPE gaps
+
+Gate peer_addba_req_action() and AP RX IGMP/MLD snooping on
+PortSecured == WPA_802_1X_PORT_SECURED regardless of PMF, and flush PPE
+entries across MLO MLD MACs and A4 RoutingTab proxy MACs before WCID release.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/mt_wifi/ap/ap_data.c
++++ b/mt_wifi/ap/ap_data.c
+@@ -4525,7 +4525,7 @@
+ #ifdef TXRX_STAT_SUPPORT
+ 	struct hdev_ctrl *ctrl = (struct hdev_ctrl *)pAd->hdev_ctrl;
+ #endif
+-	struct _STA_TR_ENTRY *tr_entry;
++	struct _STA_TR_ENTRY *tr_entry = NULL;
+ 
+ 	wdev_idx = wdev->wdev_idx;
+ 	MTWF_DBG(pAd, DBG_CAT_RX, CATRX_802_3D, DBG_LVL_DEBUG,
+@@ -4748,7 +4748,9 @@
+ 		pEntry->LastRxRate = (ULONG)(pRxBlk->rx_rate.word);
+ 
+ #ifdef IGMP_SNOOP_SUPPORT
+-	if ((IS_ENTRY_CLIENT(pEntry) || IS_ENTRY_WDS(pEntry))
++	if (((IS_ENTRY_CLIENT(pEntry) && tr_entry &&
++	      (READ_ONCE(tr_entry->PortSecured) == WPA_802_1X_PORT_SECURED)) ||
++	     IS_ENTRY_WDS(pEntry))
+ 		&& (wdev->IgmpSnoopEnable)
+ 		&& IS_MULTICAST_MAC_ADDR(pRxBlk->Addr3)
+ 		&& pRxBlk->pData && (pRxBlk->DataSize >= LENGTH_802_3)) {
+@@ -5251,7 +5253,9 @@
+ 
+ #ifdef IGMP_SNOOP_SUPPORT
+ 
+-		if ((IS_ENTRY_CLIENT(pEntry) || IS_ENTRY_WDS(pEntry))
++		if (((IS_ENTRY_CLIENT(pEntry) && tr_entry &&
++		      (READ_ONCE(tr_entry->PortSecured) == WPA_802_1X_PORT_SECURED)) ||
++		     IS_ENTRY_WDS(pEntry))
+ 			&& (wdev->IgmpSnoopEnable)
+ 			&& IS_MULTICAST_MAC_ADDR(pRxBlk->Addr3)
+ 			&& pRxBlk->pData) {
+--- a/mt_wifi/common/ba_action.c
++++ b/mt_wifi/common/ba_action.c
+@@ -2747,8 +2747,8 @@
+ 	MAC_TABLE_ENTRY *pEntry;
+ 	MLME_QUEUE_ELEM *addba_resp_elem;
+ 	UINT8 ba_decline = 0;
++	STA_TR_ENTRY *tr_entry = NULL;
+ #ifdef DOT11W_PMF_SUPPORT
+-	STA_TR_ENTRY *tr_entry;
+ 	PFRAME_802_11 pFrame = NULL;
+ #endif /* DOT11W_PMF_SUPPORT */
+ 	struct ppdu_caps *ppdu = NULL;
+@@ -2779,16 +2779,17 @@
+ 				return;
+ 			}
+ 
+-#ifdef DOT11W_PMF_SUPPORT
+ 			tr_entry = tr_entry_get(pAd, wcid);
+-
+-			if ((pEntry->SecConfig.PmfCfg.UsePMFConnect == TRUE) &&
+-				(tr_entry->PortSecured != WPA_802_1X_PORT_SECURED)) {
+-				MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_BA, DBG_LVL_ERROR,
+-				"PMF Connection IGNORE THIS PKT DUE TO NOT IN PORTSECURED\n");
++			if (!tr_entry ||
++			    READ_ONCE(tr_entry->PortSecured) != WPA_802_1X_PORT_SECURED) {
++				MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_BA, DBG_LVL_WARN,
++					"IGNORE ADDBA REQ DUE TO NOT IN PORTSECURED (wcid=%u)\n",
++					wcid);
+ 				return;
+ 			}
+ 
++#ifdef DOT11W_PMF_SUPPORT
++
+ 			pFrame = (PFRAME_802_11)Elem->Msg;
+ 
+ 			if ((pEntry->SecConfig.PmfCfg.UsePMFConnect == TRUE) &&
+--- a/mt_wifi/common/mgmt/mgmt_entrytb.c
++++ b/mt_wifi/common/mgmt/mgmt_entrytb.c
+@@ -1659,6 +1659,15 @@
+ 	UCHAR i;
+ 	UCHAR ppe_mac[MAC_ADDR_LEN] = {0};
+ 	BOOLEAN del_ppe = FALSE;
++#ifdef DOT11_EHT_BE
++	UCHAR ppe_mld_mac[MAC_ADDR_LEN] = {0};
++	BOOLEAN del_ppe_mld = FALSE;
++#endif /* DOT11_EHT_BE */
++#if defined(CONFIG_AP_SUPPORT) && defined(ROUTING_TAB_SUPPORT) && defined(A4_CONN)
++	UCHAR (*a4_ppe_macs)[MAC_ADDR_LEN] = NULL;
++	UINT32 a4_ppe_cnt = 0;
++	UINT32 a4_ppe_idx;
++#endif /* CONFIG_AP_SUPPORT && ROUTING_TAB_SUPPORT && A4_CONN */
+ #ifdef CONFIG_AP_SUPPORT
+ #if defined(RT_CFG80211_SUPPORT) || defined(MBO_SUPPORT) || defined(WAPP_SUPPORT)
+ 	UCHAR TmpAddrForIndicate[MAC_ADDR_LEN] = {0};
+@@ -1716,6 +1725,37 @@
+ #ifdef CONFIG_AP_SUPPORT
+ 		mbss = &pAd->ApCfg.MBSSID[pEntry->func_tb_idx];
+ #endif /*CONFIG_AP_SUPPORT*/
++#if defined(CONFIG_AP_SUPPORT) && defined(ROUTING_TAB_SUPPORT) && defined(A4_CONN)
++		if (IS_ENTRY_CLIENT(pEntry) &&
++		    pEntry->wdev &&
++		    pEntry->wdev->wdev_type == WDEV_TYPE_AP &&
++		    IS_ENTRY_A4(pEntry) &&
++		    pEntry->func_tb_idx < MAX_BEACON_NUM &&
++		    mbss && mbss->bRoutingTabInit) {
++			os_alloc_mem(NULL, (UCHAR **)&a4_ppe_macs,
++				     sizeof(*a4_ppe_macs) * ROUTING_POOL_SIZE);
++			if (a4_ppe_macs) {
++				INT32 hash_idx;
++				PROUTING_ENTRY pRoutingEntry;
++
++				OS_SEM_LOCK(&mbss->RoutingTabLock);
++				for (hash_idx = 0; hash_idx < ROUTING_HASH_TAB_SIZE; hash_idx++) {
++					pRoutingEntry = GetRoutingTabHead(pAd, pEntry->func_tb_idx, hash_idx);
++					while (pRoutingEntry && a4_ppe_cnt < ROUTING_POOL_SIZE) {
++						if (pRoutingEntry->Valid &&
++						    pRoutingEntry->Wcid == pEntry->wcid &&
++						    ROUTING_ENTRY_TEST_FLAG(pRoutingEntry, ROUTING_ENTRY_A4) &&
++						    !MAC_ADDR_EQUAL(pRoutingEntry->Mac, ZERO_MAC_ADDR)) {
++							COPY_MAC_ADDR(a4_ppe_macs[a4_ppe_cnt], pRoutingEntry->Mac);
++							a4_ppe_cnt++;
++						}
++						pRoutingEntry = pRoutingEntry->pNext;
++					}
++				}
++				OS_SEM_UNLOCK(&mbss->RoutingTabLock);
++			}
++		}
++#endif /* CONFIG_AP_SUPPORT && ROUTING_TAB_SUPPORT && A4_CONN */
+ #ifdef BAND_STEERING
+ 		if ((pAd->ApCfg.BandSteering) && IS_ENTRY_CLIENT(pEntry) && IS_VALID_MAC(pEntry->Addr))
+ 			BndStrg_UpdateEntry(pAd, pEntry, NULL, FALSE);
+@@ -1762,18 +1802,18 @@
+ #ifdef CONFIG_AP_SUPPORT
+ 			if (IS_ENTRY_CLIENT(pEntry) &&
+ 			    pEntry->wdev &&
+-			    pEntry->wdev->wdev_type == WDEV_TYPE_AP &&
+-			    !MAC_ADDR_EQUAL(pEntry->Addr, ZERO_MAC_ADDR)
++			    pEntry->wdev->wdev_type == WDEV_TYPE_AP) {
++				if (!MAC_ADDR_EQUAL(pEntry->Addr, ZERO_MAC_ADDR)) {
++					COPY_MAC_ADDR(ppe_mac, pEntry->Addr);
++					del_ppe = TRUE;
++				}
+ #ifdef DOT11_EHT_BE
+-			    && !pEntry->mlo.mlo_en
++				if (!MAC_ADDR_EQUAL(pEntry->mlo.mld_addr, ZERO_MAC_ADDR) &&
++				    (!del_ppe || !MAC_ADDR_EQUAL(pEntry->mlo.mld_addr, ppe_mac))) {
++					COPY_MAC_ADDR(ppe_mld_mac, pEntry->mlo.mld_addr);
++					del_ppe_mld = TRUE;
++				}
+ #endif /* DOT11_EHT_BE */
+-#ifdef A4_CONN
+-			    && !IS_ENTRY_A4(pEntry)
+-			    && !pEntry->roaming_entry
+-#endif /* A4_CONN */
+-			   ) {
+-				COPY_MAC_ADDR(ppe_mac, pEntry->Addr);
+-				del_ppe = TRUE;
+ 			}
+ #endif /* CONFIG_AP_SUPPORT */
+ 
+@@ -2041,8 +2081,27 @@
+ 	if (bDeleteEntry) {
+ 		if (del_ppe)
+ 			entry_del_hw_ppe_entry(pAd, ppe_mac);
++#ifdef DOT11_EHT_BE
++		if (del_ppe_mld)
++			entry_del_hw_ppe_entry(pAd, ppe_mld_mac);
++#endif /* DOT11_EHT_BE */
++#if defined(CONFIG_AP_SUPPORT) && defined(ROUTING_TAB_SUPPORT) && defined(A4_CONN)
++		for (a4_ppe_idx = 0; a4_ppe_idx < a4_ppe_cnt; a4_ppe_idx++) {
++			if ((del_ppe && MAC_ADDR_EQUAL(a4_ppe_macs[a4_ppe_idx], ppe_mac))
++#ifdef DOT11_EHT_BE
++			    || (del_ppe_mld && MAC_ADDR_EQUAL(a4_ppe_macs[a4_ppe_idx], ppe_mld_mac))
++#endif /* DOT11_EHT_BE */
++			   )
++				continue;
++			entry_del_hw_ppe_entry(pAd, a4_ppe_macs[a4_ppe_idx]);
++		}
++#endif /* CONFIG_AP_SUPPORT && ROUTING_TAB_SUPPORT && A4_CONN */
+ 		HcReleaseUcastWcid(pAd, pEntry->wdev, wcid);
+ 	}
++#if defined(CONFIG_AP_SUPPORT) && defined(ROUTING_TAB_SUPPORT) && defined(A4_CONN)
++	if (a4_ppe_macs)
++		os_free_mem(a4_ppe_macs);
++#endif /* CONFIG_AP_SUPPORT && ROUTING_TAB_SUPPORT && A4_CONN */
+ 
+ 	MTWF_DBG(pAd, DBG_CAT_MLME, CATMLME_WTBL, DBG_LVL_NOTICE,
+ 		"Del Sta:"MACSTR", Wcid %d del=%d\n", MAC2STR(pAddr), wcid, bDeleteEntry);

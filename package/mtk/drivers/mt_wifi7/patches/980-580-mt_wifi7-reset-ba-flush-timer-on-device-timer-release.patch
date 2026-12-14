@@ -1,0 +1,127 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi7: reset and guard BA flush timer across interface reload
+
+When all wireless interfaces close during a reload,
+physical_device_all_timer_list_release() invalidates and detaches all
+timers on the physical device, including ba_ctl->FlushTimer, while leaving
+ba_ctl->SetFlushTimer unchanged. Subsequent reloads skip RTMPInitTimer()
+in ba_alloc_rec_entry() because SetFlushTimer is not -1, causing
+RTMPSetTimer() failures and leaving SetFlushTimer stuck at 1.
+
+Reset ba_ctl->SetFlushTimer to -1 inside
+physical_device_all_timer_list_release() under TimerSemLock, gate
+ba_reorder_timeout_Exec() with atomic_cmpxchg(&ba_ctl->SetFlushTimer, 1, 0)
+so a late callback cannot overwrite -1, and centralize all four timer-arm
+call sites through ba_start_flush_timer().
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+
+--- a/mt_wifi/common/ba_action.c
++++ b/mt_wifi/common/ba_action.c
+@@ -1395,6 +1395,35 @@
+ }
+ #endif
+ 
++static void ba_start_flush_timer(struct ba_control *ba_ctl)
++{
++	RALINK_TIMER_STRUCT *pTimer;
++	RTMP_ADAPTER *pAd;
++
++	if (!ba_ctl)
++		return;
++
++	pTimer = &ba_ctl->FlushTimer;
++	if (!pTimer->Valid || !pTimer->timer_lock)
++		return;
++
++	pAd = (RTMP_ADAPTER *)pTimer->pAd;
++	if (pAd &&
++	    RTMP_TEST_FLAG(pAd,
++		fRTMP_ADAPTER_HALT_IN_PROGRESS | fRTMP_ADAPTER_NIC_NOT_EXIST))
++		return;
++
++	if (atomic_cmpxchg(&ba_ctl->SetFlushTimer, 0, 1) != 0)
++		return;
++
++	RTMPSetTimer(pTimer, REORDERING_PACKET_TIMEOUT_IN_MS);
++
++	if (!pTimer->Valid ||
++	    (pAd && RTMP_TEST_FLAG(pAd,
++		fRTMP_ADAPTER_HALT_IN_PROGRESS | fRTMP_ADAPTER_NIC_NOT_EXIST)))
++		atomic_cmpxchg(&ba_ctl->SetFlushTimer, 1, 0);
++}
++
+ #ifdef CONFIG_BA_REORDER_ARRAY_SUPPORT
+ void ba_flush_reordering_timeout_mpdus(PRTMP_ADAPTER pAd, struct BA_REC_ENTRY *pBAEntry)
+ {
+@@ -1457,10 +1486,8 @@
+ 	}
+ 	NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
+ 
+-	if (pBAEntry->stored_mpdu_num > 0 && atomic_read(&ba_ctl->SetFlushTimer) == 0) {
+-		RTMPSetTimer(&ba_ctl->FlushTimer, REORDERING_PACKET_TIMEOUT_IN_MS);
+-		atomic_set(&ba_ctl->SetFlushTimer, 1);
+-	}
++	if (pBAEntry->stored_mpdu_num > 0)
++		ba_start_flush_timer(ba_ctl);
+ }
+ 
+ #else
+@@ -1513,10 +1540,8 @@
+ 	}
+ 	NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
+ 
+-	if (pBAEntry->list.qlen > 0 && atomic_read(&ba_ctl->SetFlushTimer) == 0) {
+-		RTMPSetTimer(&ba_ctl->FlushTimer, REORDERING_PACKET_TIMEOUT_IN_MS);
+-		atomic_set(&ba_ctl->SetFlushTimer, 1);
+-	}
++	if (pBAEntry->list.qlen > 0)
++		ba_start_flush_timer(ba_ctl);
+ }
+ #endif
+ 
+@@ -1532,7 +1557,8 @@
+ 	RTMP_ADAPTER *pAd;
+ 	INT i;
+ 
+-	atomic_set(&ba_ctl->SetFlushTimer, 0);
++	if (atomic_cmpxchg(&ba_ctl->SetFlushTimer, 1, 0) != 1)
++		return;
+ 	for (i = 0; i < MAX_LEN_OF_BA_REC_TABLE; i++) {
+ 		if (ba_ctl->BARecEntry[i].REC_BA_Status >= Recipient_Established) {
+ 			pBAEntry = &ba_ctl->BARecEntry[i];
+@@ -3303,10 +3329,7 @@
+ 			pBAEntry->stored_mpdu_num++;
+ 		}
+ 
+-		if (atomic_read(&ba_ctl->SetFlushTimer) == 0) {
+-			RTMPSetTimer(&ba_ctl->FlushTimer, REORDERING_PACKET_TIMEOUT_IN_MS);
+-			atomic_inc(&ba_ctl->SetFlushTimer);
+-		}
++		ba_start_flush_timer(ba_ctl);
+ 	} else {
+ 		if (msdu_blk)
+ 			ba_mpdu_blk_free(ba_ctl, msdu_blk);
+@@ -3409,10 +3432,8 @@
+ 				"(qlen:%d, BAWinSize:%d)\n",
+ 				pBAEntry->list.qlen, pBAEntry->BAWinSize);
+ 			dump_ba_list(&pBAEntry->list);
+-		} else if (atomic_read(&ba_ctl->SetFlushTimer) == 0) {
+-			RTMPSetTimer(&ba_ctl->FlushTimer, REORDERING_PACKET_TIMEOUT_IN_MS);
+-			atomic_inc(&ba_ctl->SetFlushTimer);
+-		}
++		} else
++			ba_start_flush_timer(ba_ctl);
+ 		NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
+ 	} else {
+ 		if (msdu_blk)
+--- a/mt_wifi/hw_ctrl/physical_device.c
++++ b/mt_wifi/hw_ctrl/physical_device.c
+@@ -1267,6 +1267,7 @@
+ 	}
+ 	/* reset TimerList */
+ 	initList(pRscList);
++	atomic_set(&PD_GET_BA_CTRL_PTR(ph_dev)->SetFlushTimer, -1);
+ 	RTMP_SPIN_UNLOCK_IRQRESTORE(&ph_dev->TimerSemLock, &flags);
+ }
+ 
