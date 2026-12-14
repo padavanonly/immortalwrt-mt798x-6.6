@@ -16,6 +16,14 @@ MTK_WIFI7_MT7990_BE19000_PKGS := \
 	kmod-mtk_pci kmod-mtk_wed kmod-connac_if kmod-mt7990 kmod-mt7991 \
 	mtwifi-cfg luci-app-mtwifi-cfg
 
+MTK_USB3_STORAGE_PKGS ?= \
+	kmod-fs-ext4 kmod-fs-exfat kmod-fs-vfat ntfs3-mount f2fs-tools \
+	kmod-usb-storage-uas kmod-usb-storage-extras
+
+MTK_5G_MODEM_PKGS ?= \
+	luci-app-modem luci-i18n-modem-zh-cn kmod-qmi_wwan_q kmod-qmi_wwan_f \
+	kmod-pcie_mhi quectel-CM-5G sms-tool
+
 define Device/adtran_smartrg
   DEVICE_VENDOR := Adtran
   DEVICE_DTS_DIR := ../dts
@@ -52,7 +60,10 @@ define Device/bananapi_bpi-r4
   DEVICE_DTS := mt7988a-bananapi-bpi-r4
   DEVICE_DTS_CONFIG := config-mt7988a-bananapi-bpi-r4
   $(call Device/bananapi_bpi-r4-common)
-  DEVICE_PACKAGES += luci-app-online-hosts luci-app-ntp-redirect \
+  DEVICE_PACKAGES += $(MTK_5G_MODEM_PKGS) mtk-qos luci-app-mtk-qos luci-app-turboacc-mtk \
+	luci-i18n-mtk-qos-zh-cn luci-i18n-turboacc-mtk-zh-cn luci-i18n-mtwifi-cfg-zh-cn \
+	luci-i18n-sfp-info-zh-cn \
+	luci-app-online-hosts luci-app-ntp-redirect \
 	luci-i18n-online-hosts-zh-cn luci-i18n-ntp-redirect-zh-cn
 endef
 TARGET_DEVICES += bananapi_bpi-r4
@@ -64,8 +75,8 @@ define Device/bananapi_bpi-r4-common
   DEVICE_DTS_OVERLAY:= mt7988a-bananapi-bpi-r4-emmc mt7988a-bananapi-bpi-r4-rtc mt7988a-bananapi-bpi-r4-sd mt7988a-bananapi-bpi-r4-wifi-mt7996a
   DEVICE_DTC_FLAGS := --pad 4096
   DEVICE_PACKAGES := kmod-hwmon-pwmfan kmod-i2c-mux-pca954x kmod-eeprom-at24 \
-		     kmod-rtc-pcf8563 kmod-sfp kmod-usb3 e2fsprogs f2fsck mkf2fs mt7988-wo-firmware \
-		     cpufreq luci-app-cpufreq luci-app-fancontrol luci-app-sfp-info $(MTK_WIFI7_MT7990_BE19000_PKGS)
+		     kmod-rtc-pcf8563 kmod-sfp kmod-usb3 kmod-phy-aquantia e2fsprogs f2fsck mkf2fs mt7988-wo-firmware \
+		     cpufreq luci-app-cpufreq luci-app-fancontrol luci-app-sfp-info $(MTK_USB3_STORAGE_PKGS) $(MTK_WIFI7_MT7990_BE19000_PKGS)
   IMAGES := sysupgrade.itb
   KERNEL_LOADADDR := 0x46000000
   KERNEL_INITRAMFS_SUFFIX := -recovery.itb
@@ -120,7 +131,7 @@ define Device/bananapi_bpi-r4-pro-common
   DEVICE_DTS_OVERLAY:= mt7988a-bananapi-bpi-r4-emmc mt7988a-bananapi-bpi-r4-rtc mt7988a-bananapi-bpi-r4-sd mt7988a-bananapi-bpi-r4-wifi-mt7996a
   DEVICE_DTC_FLAGS := --pad 4096
   DEVICE_PACKAGES := kmod-hwmon-pwmfan kmod-hwmon-ina2xx kmod-gpio-pca953x kmod-i2c-mux-pca954x kmod-eeprom-at24 \
-		     kmod-phy-aeonsemi-as21xxx $(MTK_WIFI7_MT7990_BE19000_PKGS) \
+		     kmod-phy-aeonsemi-as21xxx $(MTK_WIFI7_MT7990_BE19000_PKGS) $(MTK_USB3_STORAGE_PKGS) \
 		     kmod-rtc-pcf8563 kmod-sfp kmod-usb3 e2fsprogs f2fsck mkf2fs mt7988-wo-firmware luci-app-fancontrol luci-app-sfp-info
   IMAGES := sysupgrade.itb
   KERNEL_LOADADDR := 0x46000000
@@ -239,7 +250,7 @@ define Device/smartrg_sdg-8733
 $(call Device/adtran_smartrg)
   DEVICE_MODEL := SDG-8733
   DEVICE_DTS := mt7988a-smartrg-SDG-8733
-  DEVICE_PACKAGES += $(MTK_WIFI7_MT7990_BE19000_PKGS) kmod-phy-aquantia kmod-usb3 mt7988-wo-firmware
+  DEVICE_PACKAGES += $(MTK_WIFI7_MT7990_BE19000_PKGS) $(MTK_USB3_STORAGE_PKGS) kmod-phy-aquantia kmod-usb3 mt7988-wo-firmware
 endef
 TARGET_DEVICES += smartrg_sdg-8733
 
@@ -255,7 +266,7 @@ define Device/smartrg_sdg-8734
 $(call Device/adtran_smartrg)
   DEVICE_MODEL := SDG-8734
   DEVICE_DTS := mt7988a-smartrg-SDG-8734
-  DEVICE_PACKAGES += $(MTK_WIFI7_MT7990_BE19000_PKGS) kmod-phy-aquantia kmod-sfp kmod-usb3 mt7988-wo-firmware
+  DEVICE_PACKAGES += $(MTK_WIFI7_MT7990_BE19000_PKGS) $(MTK_USB3_STORAGE_PKGS) kmod-phy-aquantia kmod-sfp kmod-usb3 mt7988-wo-firmware
 endef
 TARGET_DEVICES += smartrg_sdg-8734
 
@@ -292,10 +303,13 @@ define Device/tplink_tl-7dr7299-v1
   DEVICE_DTS_DIR := ../dts
   DEVICE_PACKAGES := \
 	mt7988-wo-firmware kmod-phy-rtl8261d kmod-switch-rtl837x swconfig kmod-sfp kmod-usb3 automount \
+	$(MTK_USB3_STORAGE_PKGS) \
 	mtk-qos luci-app-mtk-qos luci-app-turboacc-mtk cpufreq luci-app-cpufreq $(MTK_WIFI7_MT7992_BE7200_PKGS) \
 	kmod-gpio-button-hotplug kmod-leds-gpio luci-light luci-app-sfp-info
   DEVICE_PACKAGES += luci-app-online-hosts luci-app-ntp-redirect \
-	luci-i18n-online-hosts-zh-cn luci-i18n-ntp-redirect-zh-cn
+	luci-i18n-online-hosts-zh-cn luci-i18n-ntp-redirect-zh-cn \
+	luci-i18n-mtk-qos-zh-cn luci-i18n-turboacc-mtk-zh-cn luci-i18n-mtwifi-cfg-zh-cn \
+	luci-i18n-sfp-info-zh-cn
   KERNEL_LOADADDR := 0x48000000
   UBINIZE_OPTS := -E 5
   BLOCKSIZE := 128k
@@ -321,10 +335,13 @@ define Device/tplink_tl-7dr7299-v1-dsa
   DEVICE_DTS_DIR := ../dts
   DEVICE_PACKAGES := \
 	mt7988-wo-firmware kmod-phy-rtl8261d-backport kmod-rtl8372n-dsa kmod-sfp kmod-usb3 automount \
+	$(MTK_USB3_STORAGE_PKGS) \
 	mtk-qos luci-app-mtk-qos luci-app-turboacc-mtk cpufreq luci-app-cpufreq $(MTK_WIFI7_MT7992_BE7200_PKGS) \
 	kmod-gpio-button-hotplug kmod-leds-gpio luci-light luci-app-sfp-info
   DEVICE_PACKAGES += luci-app-online-hosts luci-app-ntp-redirect \
-	luci-i18n-online-hosts-zh-cn luci-i18n-ntp-redirect-zh-cn
+	luci-i18n-online-hosts-zh-cn luci-i18n-ntp-redirect-zh-cn \
+	luci-i18n-mtk-qos-zh-cn luci-i18n-turboacc-mtk-zh-cn luci-i18n-mtwifi-cfg-zh-cn \
+	luci-i18n-sfp-info-zh-cn
   KERNEL_LOADADDR := 0x48000000
   UBINIZE_OPTS := -E 5
   BLOCKSIZE := 128k

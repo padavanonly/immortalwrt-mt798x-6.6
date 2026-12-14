@@ -30,6 +30,14 @@ define Build/mt7988-bl31-uboot
 	cat $(STAGING_DIR_IMAGE)/mt7988_$1-u-boot.fip >> $@
 endef
 
+MTK_USB3_STORAGE_PKGS := \
+	kmod-fs-ext4 kmod-fs-exfat kmod-fs-vfat ntfs3-mount f2fs-tools \
+	kmod-usb-storage-uas kmod-usb-storage-extras
+
+MTK_5G_MODEM_PKGS := \
+	luci-app-modem luci-i18n-modem-zh-cn kmod-qmi_wwan_q kmod-qmi_wwan_f \
+	kmod-pcie_mhi quectel-CM-5G sms-tool
+
 define Build/mt798x-gpt
 	cp $@ $@.tmp 2>/dev/null || true
 	ptgen -g -o $@.tmp -a 1 -l 1024 \
@@ -1201,7 +1209,8 @@ define Device/huasifei_wh3000-emmc
   DEVICE_DTS_DIR := ../dts
   DEVICE_PACKAGES := kmod-mt7915e kmod-mt7981-firmware mt7981-wo-firmware \
 	kmod-usb-net-cdc-mbim kmod-usb-net-qmi-wwan kmod-usb-serial-option \
-	kmod-usb3 automount f2fsck mkf2fs uqmi
+	kmod-usb3 automount f2fsck mkf2fs uqmi \
+	$(MTK_USB3_STORAGE_PKGS) $(MTK_5G_MODEM_PKGS)
   KERNEL := kernel-bin | lzma | fit lzma $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb
   KERNEL_INITRAMFS := kernel-bin | lzma | \
 	fit lzma $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb with-initrd | pad-to 64k
@@ -1238,7 +1247,8 @@ define Device/huasifei_wh3000-pro
   DEVICE_MODEL := WH3000 Pro
   DEVICE_DTS := mt7981b-huasifei-wh3000-pro
   DEVICE_DTS_DIR := ../dts
-  DEVICE_PACKAGES := kmod-mt7915e kmod-mt7981-firmware mt7981-wo-firmware kmod-hwmon-pwmfan kmod-usb3 f2fsck mkf2fs luci-app-fancontrol
+  DEVICE_PACKAGES := kmod-mt7915e kmod-mt7981-firmware mt7981-wo-firmware kmod-hwmon-pwmfan kmod-usb3 f2fsck mkf2fs luci-app-fancontrol \
+	$(MTK_USB3_STORAGE_PKGS) $(MTK_5G_MODEM_PKGS)
   KERNEL := kernel-bin | lzma | fit lzma $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb
   KERNEL_INITRAMFS := kernel-bin | lzma | \
 	fit lzma $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb with-initrd | pad-to 64k
@@ -3331,7 +3341,7 @@ define Device/huasifei_wh3000
   DEVICE_DTS := mt7981b-huasifei-wh3000
   DEVICE_DTS_DIR := ../dts
   DEVICE_PACKAGES := kmod-mt7915e kmod-mt7981-firmware mt7981-wo-firmware \
-	kmod-usb3 f2fsck mkf2fs
+	kmod-usb3 f2fsck mkf2fs $(MTK_USB3_STORAGE_PKGS) $(MTK_5G_MODEM_PKGS)
   SUPPORTED_DEVICES += huasifei,wh3000-emmc
   KERNEL := kernel-bin | lzma | fit lzma $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb
   KERNEL_INITRAMFS := kernel-bin | lzma | \

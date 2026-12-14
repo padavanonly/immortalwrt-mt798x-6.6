@@ -117,6 +117,14 @@ MTK_WIFI6_MT7986_AX4200_PKGS := \
 	kmod-conninfra-mt7986 kmod-warp-mt7986 kmod-mt_wifi-mt7986-ax4200 \
 	wifi-dats-mt7986-ax4200 mtwifi-cfg luci-app-mtwifi-cfg
 
+MTK_USB3_STORAGE_PKGS := \
+	kmod-fs-ext4 kmod-fs-exfat kmod-fs-vfat ntfs3-mount f2fs-tools \
+	kmod-usb-storage-uas kmod-usb-storage-extras
+
+MTK_5G_MODEM_PKGS := \
+	luci-app-modem luci-i18n-modem-zh-cn kmod-qmi_wwan_q kmod-qmi_wwan_f \
+	kmod-pcie_mhi quectel-CM-5G sms-tool
+
 define Device/abt_asr3000
   DEVICE_VENDOR := ABT
   DEVICE_MODEL := ASR3000
@@ -1158,7 +1166,8 @@ define Device/huasifei_wh3000-pro
   DEVICE_MODEL := WH3000 Pro
   DEVICE_DTS := mt7981b-huasifei-wh3000-pro
   DEVICE_DTS_DIR := ../dts
-  DEVICE_PACKAGES := kmod-hwmon-pwmfan kmod-usb3 f2fsck mkf2fs luci-app-fancontrol
+  DEVICE_PACKAGES := kmod-hwmon-pwmfan kmod-usb3 f2fsck mkf2fs luci-app-fancontrol \
+	$(MTK_USB3_STORAGE_PKGS) $(MTK_5G_MODEM_PKGS)
   KERNEL := kernel-bin | lzma | fit lzma $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb
   KERNEL_INITRAMFS := kernel-bin | lzma | \
 	fit lzma $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb with-initrd | pad-to 64k
@@ -1207,7 +1216,8 @@ define Device/huasifei_wh3000-emmc
   DEVICE_DTS_DIR := ../dts
   DEVICE_PACKAGES := \
 	kmod-usb-net-cdc-mbim kmod-usb-net-qmi-wwan kmod-usb-serial-option \
-	kmod-usb3 automount f2fsck mkf2fs uqmi
+	kmod-usb3 automount f2fsck mkf2fs uqmi \
+	$(MTK_USB3_STORAGE_PKGS) $(MTK_5G_MODEM_PKGS)
   KERNEL := kernel-bin | lzma | fit lzma $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb
   KERNEL_INITRAMFS := kernel-bin | lzma | \
 	fit lzma $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb with-initrd | pad-to 64k

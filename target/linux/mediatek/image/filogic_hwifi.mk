@@ -108,6 +108,14 @@ MTK_WIFI7_MT7992_BE5040_PKGS := \
 	kmod-mtk_pci kmod-mtk_wed kmod-connac_if kmod-mt7992 kmod-mt799a \
 	mtwifi-cfg luci-app-mtwifi-cfg
 
+MTK_USB3_STORAGE_PKGS := \
+	kmod-fs-ext4 kmod-fs-exfat kmod-fs-vfat ntfs3-mount f2fs-tools \
+	kmod-usb-storage-uas kmod-usb-storage-extras
+
+MTK_5G_MODEM_PKGS := \
+	luci-app-modem luci-i18n-modem-zh-cn kmod-qmi_wwan_q kmod-qmi_wwan_f \
+	kmod-pcie_mhi quectel-CM-5G sms-tool
+
 define Device/bananapi_bpi-r4-lite
   DEVICE_VENDOR := Bananapi
   DEVICE_MODEL := BPi-R4 Lite
@@ -126,7 +134,8 @@ define Device/bananapi_bpi-r4-lite
   DEVICE_PACKAGES := \
   mt798x-2p5g-phy-firmware-internal kmod-gpio-pca953x kmod-sfp blkid \
   kmod-i2c-mux-pca954x kmod-eeprom-at24 kmod-rtc-pcf8563 \
-  kmod-usb3 kmod-hwmon-pwmfan luci-app-fancontrol luci-app-sfp-info
+  kmod-usb3 kmod-hwmon-pwmfan luci-app-fancontrol luci-app-sfp-info \
+  $(MTK_USB3_STORAGE_PKGS)
   KERNEL_LOADADDR := 0x40000000
   KERNEL := kernel-bin | gzip
   KERNEL_INITRAMFS := kernel-bin | lzma | \
@@ -150,9 +159,11 @@ define Device/hiveton-h5000m
 	mt798x-2p5g-phy-firmware-internal $(MTK_WIFI7_MT7992_BE5040_PKGS) mtk-qos luci-app-mtk-qos luci-app-turboacc-mtk cpufreq luci-app-cpufreq \
 	kmod-gpio-button-hotplug kmod-leds-gpio kmod-hwmon-pwmfan luci-light luci-app-fancontrol \
 	e2fsprogs f2fsck mkf2fs blkid \
-	kmod-usb3 luci-app-modem sms-tool quectel-CM-5G kmod-usb-acm kmod-usb-net kmod-usb-net-cdc-ether kmod-usb-net-cdc-mbim kmod-usb-net-cdc-ncm kmod-usb-net-huawei-cdc-ncm kmod-usb-net-qmi-wwan kmod-qmi_wwan_q kmod-qmi_wwan_f kmod-usb-net-rndis kmod-usb-serial kmod-usb-serial-option kmod-usb-serial-qualcomm kmod-usb-serial-wwan kmod-usb-wdm
+	kmod-usb3 kmod-usb-acm kmod-usb-net kmod-usb-net-cdc-ether kmod-usb-net-cdc-mbim kmod-usb-net-cdc-ncm kmod-usb-net-huawei-cdc-ncm kmod-usb-net-qmi-wwan kmod-usb-net-rndis kmod-usb-serial kmod-usb-serial-option kmod-usb-serial-qualcomm kmod-usb-serial-wwan kmod-usb-wdm \
+	$(MTK_USB3_STORAGE_PKGS) $(MTK_5G_MODEM_PKGS)
   DEVICE_PACKAGES += luci-app-online-hosts luci-app-ntp-redirect \
-	luci-i18n-online-hosts-zh-cn luci-i18n-ntp-redirect-zh-cn
+	luci-i18n-online-hosts-zh-cn luci-i18n-ntp-redirect-zh-cn \
+	luci-i18n-mtk-qos-zh-cn luci-i18n-turboacc-mtk-zh-cn luci-i18n-mtwifi-cfg-zh-cn
   SUPPORTED_DEVICES += hiveton,h5000m
   IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
 endef
