@@ -56,7 +56,7 @@ ifneq ($(origin PKG_NAME),file)
 endif
 P4REV:=
 PKG_VERSION:=TEST
-PKG_RELEASE:=37
+PKG_RELEASE:=41
 PKG_SOURCE_URL:=
 PKG_BUILD_DIR:=$(KERNEL_BUILD_DIR)/$(PKG_NAME)$(if $(BUILD_VARIANT),-$(BUILD_VARIANT)/$(PKG_NAME))
 ifneq ($(origin PKG_BUILD_DIR),file)
@@ -342,7 +342,7 @@ PKG_KCONFIG:= \
 	MLD_GROUP_RESTORE \
 	UNIFIED_COUNTRY_CONFIG_SUPPORT
 
-PKG_CONFIG_DEPENDS:=$(patsubst %,CONFIG_MTK_WIFI7_%,$(sort $(PKG_KCONFIG)))
+PKG_CONFIG_DEPENDS:=$(patsubst %,CONFIG_MTK_WIFI7_%,$(sort $(PKG_KCONFIG))) CONFIG_MTK_HWIFI_TESTMODE_FW
 
 PKG_BUILD_PARALLEL:=1
 
@@ -472,8 +472,6 @@ MT_WIFI7_KCONFIG_FLAGS := \
 	CONFIG_TXBF_SUPPORT=y \
 	CONFIG_IGMP_SNOOP_SUPPORT=y \
 	CONFIG_RTMP_FLASH_SUPPORT=y \
-	CONFIG_ATE_SUPPORT=y \
-	CONFIG_WLAN_SERVICE=y \
 	CONFIG_UAPSD=y \
 	CONFIG_RTMP_PCI_SUPPORT=y \
 	CONFIG_WDS_SUPPORT=y \
@@ -573,8 +571,6 @@ MT_WIFI7_KCONFIG_FLAGS := \
 	CONFIG_TXBF_SUPPORT=y \
 	CONFIG_IGMP_SNOOP_SUPPORT=y \
 	CONFIG_RTMP_FLASH_SUPPORT=y \
-	CONFIG_ATE_SUPPORT=y \
-	CONFIG_WLAN_SERVICE=y \
 	CONFIG_UAPSD=y \
 	CONFIG_RTMP_PCI_SUPPORT=y \
 	CONFIG_WDS_SUPPORT=y \
@@ -675,8 +671,6 @@ MT_WIFI7_KCONFIG_FLAGS := \
 	CONFIG_TXBF_SUPPORT=y \
 	CONFIG_IGMP_SNOOP_SUPPORT=y \
 	CONFIG_RTMP_FLASH_SUPPORT=y \
-	CONFIG_ATE_SUPPORT=y \
-	CONFIG_WLAN_SERVICE=y \
 	CONFIG_UAPSD=y \
 	CONFIG_RTMP_PCI_SUPPORT=y \
 	CONFIG_WDS_SUPPORT=y \
@@ -753,6 +747,11 @@ else
 MT_WIFI7_KCONFIG_FLAGS := $(foreach c, $(PKG_KCONFIG),$(if $(CONFIG_MTK_WIFI7_$c),CONFIG_$(c)=$(CONFIG_MTK_WIFI7_$(c))))
 endif
 
+ifeq ($(CONFIG_MTK_HWIFI_TESTMODE_FW),y)
+MT_WIFI7_KCONFIG_FLAGS := $(filter-out CONFIG_ATE_SUPPORT=% CONFIG_WLAN_SERVICE=%,$(MT_WIFI7_KCONFIG_FLAGS)) \
+	CONFIG_ATE_SUPPORT=y CONFIG_WLAN_SERVICE=y
+endif
+
 NOSTDINC_FLAGS :=
 ifeq ($(filter custom,$(or $(BUILD_VARIANT),custom)),custom)
 ifeq ($(CONFIG_MTK_WIFI7_CFG80211_SUPPORT),y)
@@ -804,12 +803,14 @@ endef
 define mt_wifi7_install_base_scripts
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) ./files/wifi_e2p.init $(1)/etc/init.d/wifi_e2p
-	$(INSTALL_BIN) ./files/wifi_testmode.init $(1)/etc/init.d/wifi_testmode
 	$(INSTALL_BIN) ./files/wifi_fw_path.init $(1)/etc/init.d/wifi_fw_path
+ifneq ($(filter CONFIG_ATE_SUPPORT=y,$(MT_WIFI7_KCONFIG_FLAGS)),)
+	$(INSTALL_BIN) ./files/wifi_testmode.init $(1)/etc/init.d/wifi_testmode
 	$(INSTALL_BIN) ./files/wifi_msp.init $(1)/etc/init.d/wifi_msp
 	$(INSTALL_DIR) $(1)/sbin
 	$(INSTALL_BIN) ./files/wifi-testmode.sh $(1)/sbin/testmode.sh
 	$(INSTALL_BIN) ./files/wifi-launch_testmode.sh $(1)/sbin/launch_testmode.sh
+endif
 endef
 
 define mt_wifi7_install_mt7992
