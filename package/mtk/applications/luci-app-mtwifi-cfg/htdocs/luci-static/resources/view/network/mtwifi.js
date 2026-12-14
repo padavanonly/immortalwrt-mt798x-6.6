@@ -11,6 +11,12 @@
 'require firewall';
 'require tools.widgets as widgets';
 
+var callWirelessDown = rpc.declare({
+	object: 'network.wireless',
+	method: 'down',
+	params: [ 'device' ]
+});
+
 var callWirelessUp = rpc.declare({
 	object: 'network.wireless',
 	method: 'up',
@@ -20,6 +26,18 @@ var callWirelessUp = rpc.declare({
 var callLuciDHCPLeases = rpc.declare({
 	object: 'luci-rpc',
 	method: 'getDHCPLeases',
+	expect: { '': {} }
+});
+
+var callClientNeighbors = rpc.declare({
+	object: 'luci.client-neighbors',
+	method: 'get',
+	expect: { '': {} }
+});
+
+var callMloCapabilities = rpc.declare({
+	object: 'mtwifi.mlo',
+	method: 'capabilities',
 	expect: { '': {} }
 });
 
@@ -78,32 +96,176 @@ function addAssociatedIPv6Candidates(entry, addresses) {
 	});
 }
 
-function preferredAssociatedIPv6(candidates) {
-	var displayable = [], linkLocal = [];
-
-	(candidates || []).forEach(function(candidate) {
-		if (candidate.scope == 0)
-			displayable.push(candidate.address);
-		else if (candidate.scope == 1)
-			linkLocal.push(candidate.address);
-	});
-
-	return displayable.length ? displayable : linkLocal;
+function isCompleteAssociatedNeighborSnapshot(snapshot) {
+	return snapshot != null && typeof(snapshot) == 'object' &&
+		snapshot.status == 'ok' && snapshot.ok === true && snapshot.stale === false &&
+		snapshot.partial === false && snapshot.truncated === false &&
+		snapshot.scope_changed === false && snapshot.skipped_records === 0 &&
+		Number.isInteger(snapshot.age_ms) && snapshot.age_ms >= 0 && snapshot.age_ms < 15000 &&
+		Array.isArray(snapshot.interfaces) && snapshot.interfaces.length > 0 &&
+		snapshot.interfaces.every(function(ifname) { return typeof(ifname) == 'string' && ifname.length > 0; }) &&
+		Array.isArray(snapshot.neighbors);
 }
 
-function renderAssociatedHost(name, ipv4, ipv6s) {
-	var addresses = (ipv4 ? [ String(ipv4) ] : []).concat(ipv6s || []),
-	    addressText = addresses.join(', ');
+function indexAssociatedLogicalNetworks(logicalNetworks) {
+	var byName = Object.create(null);
 
-	if (!name)
-		return E('span', { 'class': 'assoclist-host-addresses', 'style': 'display:block;overflow-wrap:anywhere' },
-			document.createTextNode(addressText || '?'));
+	(logicalNetworks || []).forEach(function(logicalNetwork) {
+		if (!logicalNetwork || typeof(logicalNetwork.getName) != 'function')
+			return;
 
-	var children = [ E('span', { 'class': 'assoclist-host-name', 'style': 'display:block;overflow-wrap:anywhere' }, document.createTextNode(name)) ];
+		var name = logicalNetwork.getName(),
+		    device = typeof(logicalNetwork.getL3Device) == 'function' ? logicalNetwork.getL3Device() : null;
 
-	if (addressText)
+		if (!device && typeof(logicalNetwork.getL2Device) == 'function')
+			device = logicalNetwork.getL2Device();
+
+		var ifname = device ? network.getIfnameOf(device) : null;
+		if (typeof(name) == 'string' && typeof(ifname) == 'string' && ifname.length) {
+			byName[name] = byName[name] || [];
+			if (byName[name].indexOf(ifname) < 0)
+				byName[name].push(ifname);
+		}
+	});
+
+	return byName;
+}
+
+function indexAssociatedIPv6Neighbors(snapshot) {
+	if (!isCompleteAssociatedNeighborSnapshot(snapshot))
+		return null;
+
+	var snapshotIfnames = Object.create(null),
+	    byMAC = Object.create(null);
+
+	snapshot.interfaces.forEach(function(ifname) { snapshotIfnames[ifname] = true; });
+	snapshot.neighbors.forEach(function(entry) {
+		if (!entry || entry.valid !== true || entry.family !== 6 ||
+		    (entry.state != 'reachable' && entry.state != 'stale' && entry.state != 'delay' && entry.state != 'probe') ||
+		    typeof(entry.ifname) != 'string' || !snapshotIfnames[entry.ifname] ||
+		    typeof(entry.mac) != 'string' || !/^(?:[0-9A-F]{2}:){5}[0-9A-F]{2}$/i.test(entry.mac))
+			return;
+
+		var normalized = normalizeAssociatedIPv6(entry.address);
+		if (!normalized)
+			return;
+
+		var mac = entry.mac.toUpperCase();
+		byMAC[mac] = byMAC[mac] || [];
+		byMAC[mac].push({ ifname: entry.ifname, address: normalized });
+	});
+
+	return byMAC;
+}
+
+function getConfirmedAssociatedIPv6(neighborIndex, bss, logicalNetworksByName) {
+	if (!neighborIndex || !bss || !bss.network)
+		return [];
+
+	var mac = String(bss.mac || '').toUpperCase(),
+	    networkNames = [],
+	    deviceIfnames = Object.create(null),
+	    result = { ipv6: [], ipv6Seen: Object.create(null) };
+
+	if (!/^(?:[0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(mac))
+		return [];
+
+	if (bss.vlan != null) {
+		var vlanNetwork = typeof(bss.vlan.getNetwork) == 'function' ? bss.vlan.getNetwork() : null,
+		    vlanIfname = typeof(bss.vlan.getIfname) == 'function' ? bss.vlan.getIfname() : null;
+		if (typeof(vlanNetwork) == 'string' && vlanNetwork.length)
+			networkNames.push(vlanNetwork);
+		if (typeof(vlanIfname) == 'string' && vlanIfname.length)
+			deviceIfnames[vlanIfname] = true;
+	}
+	else {
+		if (typeof(bss.network.getNetworkNames) == 'function')
+			networkNames = L.toArray(bss.network.getNetworkNames());
+		var wifiIfname = typeof(bss.network.getIfname) == 'function' ? bss.network.getIfname() : null;
+		if (typeof(wifiIfname) == 'string' && wifiIfname.length)
+			deviceIfnames[wifiIfname] = true;
+	}
+
+	for (var i = 0; i < networkNames.length; i++) {
+		var ifnames = logicalNetworksByName[networkNames[i]] || [];
+		for (var j = 0; j < ifnames.length; j++)
+			deviceIfnames[ifnames[j]] = true;
+	}
+
+	(neighborIndex[mac] || []).forEach(function(entry) {
+		if (deviceIfnames[entry.ifname])
+			addAssociatedIPv6Candidates(result, [ entry.address.address ]);
+	});
+
+	return result.ipv6;
+}
+
+function preferredAssociatedIPv6(candidates, hasIPv4) {
+	var globalAddrs = [], ulaAddrs = [], linkLocal = [], seen = Object.create(null);
+
+	(candidates || []).forEach(function(candidate) {
+		if (!candidate || seen[candidate.key])
+			return;
+
+		seen[candidate.key] = true;
+		if (candidate.scope == 0) {
+			if (candidate.address.toLowerCase().indexOf('fc') === 0 || candidate.address.toLowerCase().indexOf('fd') === 0)
+				ulaAddrs.push(candidate.address);
+			else
+				globalAddrs.push(candidate.address);
+		}
+		else if (candidate.scope == 1) {
+			linkLocal.push(candidate.address);
+		}
+	});
+
+	var routable = globalAddrs.concat(ulaAddrs);
+	if (routable.length)
+		return routable;
+
+	return hasIPv4 ? [] : linkLocal;
+}
+
+function associatedIPv6Display(neighborIndex, bss, logicalNetworksByName, cachedCandidates, hasIPv4) {
+	var merged = getConfirmedAssociatedIPv6(neighborIndex, bss, logicalNetworksByName).slice(),
+	    seen = Object.create(null);
+
+	merged.forEach(function(candidate) { seen[candidate.key] = true; });
+	(cachedCandidates || []).forEach(function(candidate) {
+		if (!candidate || seen[candidate.key])
+			return;
+
+		seen[candidate.key] = true;
+		merged.push(candidate);
+	});
+
+	return preferredAssociatedIPv6(merged, hasIPv4);
+}
+
+function renderAssociatedHost(name, ipv4, ipv6List) {
+	var children = [],
+	    addrs = Array.isArray(ipv6List) ? ipv6List : [];
+
+	if (name)
+		children.push(E('span', { 'class': 'assoclist-host-name', 'style': 'display:block;overflow-wrap:anywhere' }, document.createTextNode(name)));
+
+	if (ipv4)
 		children.push(E('span', { 'class': 'assoclist-host-addresses', 'style': 'display:block;overflow-wrap:anywhere' },
-			document.createTextNode('(' + addressText + ')')));
+			document.createTextNode(String(ipv4))));
+
+	if (addrs.length) {
+		var label = addrs[0];
+		if (addrs.length > 1)
+			label += ' (+' + (addrs.length - 1) + ')';
+		children.push(E('span', {
+			'class': 'assoclist-host-addresses',
+			'style': 'display:block;overflow-wrap:anywhere',
+			'title': addrs.length > 1 ? addrs.join('\n') : null
+		}, document.createTextNode(label)));
+	}
+
+	if (!children.length)
+		children.push(E('span', { 'class': 'assoclist-host-addresses', 'style': 'display:block;overflow-wrap:anywhere' }, document.createTextNode('?')));
 
 	return E('span', {}, children);
 }
@@ -140,6 +302,250 @@ function getMtwifiApLimitError(deviceSections, ifaceSections) {
 
 	return null;
 }
+
+/* MLO-GROUP-HELPERS-BEGIN */
+// The Vendor l1 profile identifies a radio by chip, card index and link index.
+// A band label is only for display and can be shared by separate radios.
+function parseMloRadioIdentity(deviceName) {
+	var match = String(deviceName || '').match(/^(.+)_([0-9]+)_([0-9]+)$/);
+	if (!match)
+		return null;
+
+	return {
+		id: String(deviceName),
+		index: match[1],
+		mainidx: match[2],
+		subidx: match[3],
+		chip: match[1] + '_' + match[2]
+	};
+}
+
+function mloBandLabel(band) {
+	return ({ '2g': _('2.4 GHz'), '5g': _('5 GHz'), '6g': _('6 GHz') })[band] || band || _('Unknown band');
+}
+
+function isMloGroupTopologySupported(model, radios, maxLinks) {
+	if (!Array.isArray(radios) || radios.length < 2 || radios.length > (maxLinks || 2))
+		return false;
+
+	var bands = radios.map(function(radio) { return radio.band; });
+	if (bands.some(function(band) { return !band; }) || bands.some(function(band, index) { return bands.indexOf(band) != index; }))
+		return false;
+
+	var has = function(band) { return bands.indexOf(band) >= 0; };
+	if (model == 'MT7992')
+		return bands.length == 2 && has('2g') && has('5g');
+
+	if (model == 'MT7990')
+		return bands.length >= 2 && bands.length <= 3 && bands.every(function(band) {
+			return band == '2g' || band == '5g' || band == '6g';
+		});
+
+	return false;
+}
+
+/* MLO-FIELD-GUARD-HELPERS-BEGIN */
+function normalizeMloList(value) {
+	if (Array.isArray(value))
+		return value.map(function(item) { return String(item).trim(); }).filter(Boolean);
+	if (value == null)
+		return [];
+	return String(value).trim().split(/\s+/).filter(Boolean);
+}
+
+function sameMloList(a, b) {
+	return JSON.stringify(normalizeMloList(a)) == JSON.stringify(normalizeMloList(b));
+}
+
+function normalizeMloEncryption(value) {
+	return String(value || '').replace(/\+.+$/, '');
+}
+
+function normalizeMloCipher(value) {
+	var text = String(value || '');
+	if (!text.match(/\+/))
+		return text === '' ? 'auto' : text;
+	text = text.replace(/^[^+]+\+/, '');
+	if (text == 'aes')
+		return 'ccmp';
+	if (text == 'tkip+aes' || text == 'aes+tkip' || text == 'ccmp+tkip')
+		return 'tkip+ccmp';
+	return text;
+}
+
+function mloEncryptionLabel(value) {
+	var enc = normalizeMloEncryption(value);
+	return ({
+		'sae': _('WPA3-SAE'),
+		'sae-mixed': _('WPA2-PSK/WPA3-SAE Mixed Mode'),
+		'owe': _('OWE')
+	})[enc] || value || _('Unknown');
+}
+
+function getEffectiveUciSections(uciApi, config, type) {
+	return (uciApi.sections(config, type) || []).map(function(sec) {
+		var sid = sec['.name'], out = {};
+		Object.keys(sec).forEach(function(key) {
+			if (key.charAt(0) == '.') {
+				out[key] = sec[key];
+			}
+			else {
+				var value = uciApi.get(config, sid, key);
+				if (value != null)
+					out[key] = value;
+			}
+		});
+		return out;
+	});
+}
+
+function mloManagedValueMatches(field, proposed, current) {
+	if (field == 'encryption')
+		return normalizeMloEncryption(proposed) == normalizeMloEncryption(current);
+	if (field == 'cipher')
+		return normalizeMloCipher(proposed) == normalizeMloCipher(current);
+	if (field == 'network')
+		return sameMloList(proposed, current);
+	if (field == 'hidden' || field == 'isolate' || field == 'mlo' || field == 'mlo_emlsr' || field == 'mlo_t2lm')
+		return (proposed == '1' || proposed === true) == (current == '1' || current === true);
+	return String(proposed == null ? '' : proposed) == String(current == null ? '' : current);
+}
+/* MLO-FIELD-GUARD-HELPERS-END */
+
+function addMloManagedFieldGuard(option, field, mloGroupName) {
+	var originalValidate = option.validate;
+	var originalWrite = option.write;
+	var originalRemove = option.remove;
+
+	if (mloGroupName) {
+		option.readonly = true;
+		option.write = function() {};
+		option.remove = function() {};
+		var grpSec = uci.get('wireless', mloGroupName) || {},
+		    grpLabel = grpSec.label ? '%s (%s)'.format(grpSec.label, mloGroupName) : mloGroupName,
+		    managedHint = _('Managed by MLO group "%s" (read-only here; edit in the Explicit MLO groups section).').format(grpLabel);
+		if (!option.description)
+			option.description = managedHint;
+		else if (typeof(option.description) == 'string' && option.description.indexOf(managedHint) < 0)
+			option.description = option.description + ' ' + managedHint;
+	}
+
+	option.validate = function(sectionId, value) {
+		var groupName = uci.get('wireless', sectionId, 'mlo_group');
+		if (groupName && this.readonly === true)
+			return true;
+
+		if (groupName) {
+			var effective = value;
+			if ((field == 'hidden' || field == 'isolate' || field == 'mlo' || field == 'mlo_emlsr' || field == 'mlo_t2lm') &&
+			    typeof(this.formvalue) == 'function') {
+				var fv = this.formvalue(sectionId);
+				if (fv != null)
+					effective = fv;
+			}
+			var cur = uci.get('wireless', sectionId, field == 'cipher' ? 'encryption' : field);
+			if (!mloManagedValueMatches(field, effective, cur))
+				return _('This AP belongs to MLO group "%s". Edit shared settings in the Explicit MLO groups section.').format(groupName);
+		}
+
+		return typeof(originalValidate) == 'function'
+			? originalValidate.apply(this, arguments) : true;
+	};
+
+	if (!mloGroupName && typeof(originalWrite) == 'function')
+		option.write = originalWrite;
+	if (!mloGroupName && typeof(originalRemove) == 'function')
+		option.remove = originalRemove;
+}
+
+// The AP driver uses a global group table. Legacy APs can still own group 1.
+function getReservedMloGroupIds(groups, ifaces, importingSections) {
+	var used = Object.create(null), importing = Object.create(null);
+
+	(importingSections || []).forEach(function(section) { importing[section] = true; });
+	(groups || []).forEach(function(group) {
+		var id = parseInt(group.mlo_group_id, 10);
+		if (Number.isInteger(id) && id >= 1 && id <= 16)
+			used[id] = true;
+	});
+
+	var pendingLegacy = (ifaces || []).some(function(iface) {
+		return iface.mode == 'ap' && iface.mlo == '1' && !iface.mlo_group && !importing[iface['.name']];
+	});
+	if (pendingLegacy)
+		used[1] = true;
+
+	return used;
+}
+
+function allocateMloGroupId(groups, ifaces, importingSections) {
+	var used = getReservedMloGroupIds(groups, ifaces, importingSections);
+	for (var id = 1; id <= 16; id++)
+		if (!used[id])
+			return String(id);
+	return null;
+}
+
+function mloCapabilitiesEnabled(capabilities) {
+	return capabilities != null && capabilities.enabled === true &&
+		Number.isInteger(+capabilities.group_limit) && +capabilities.group_limit >= 1 &&
+		Number.isInteger(+capabilities.max_links) && +capabilities.max_links >= 2;
+}
+
+function getImportableLegacyMloGroups(radios, ifaces, capabilities) {
+	if (!mloCapabilitiesEnabled(capabilities))
+		return [];
+
+	var maxLinks = +capabilities.max_links,
+	    byChip = Object.create(null),
+	    presets = [];
+
+	(radios || []).forEach(function(radio) {
+		if (!radio || !radio.chip)
+			return;
+		byChip[radio.chip] = byChip[radio.chip] || Object.create(null);
+		byChip[radio.chip][radio.name] = radio;
+	});
+
+	Object.keys(byChip).sort().forEach(function(chip) {
+		var chipRadioMap = byChip[chip],
+		    activeLegacy = (ifaces || []).filter(function(iface) {
+			return iface && iface.mode == 'ap' && iface.mlo == '1' &&
+				!iface.mlo_group && iface.disabled != '1' &&
+				chipRadioMap[iface.device];
+		    }),
+		    membersByRadio = Object.create(null),
+		    selectedRadios = [];
+
+		if (activeLegacy.length < 2)
+			return;
+
+		for (var i = 0; i < activeLegacy.length; i++) {
+			var iface = activeLegacy[i];
+			if (membersByRadio[iface.device])
+				return;
+			membersByRadio[iface.device] = iface['.name'];
+			selectedRadios.push(chipRadioMap[iface.device]);
+		}
+
+		var model = selectedRadios[0].model || (selectedRadios[0].identity && selectedRadios[0].identity.index) || '';
+		if (!isMloGroupTopologySupported(model, selectedRadios, maxLinks))
+			return;
+
+		var source = activeLegacy[0];
+		presets.push({
+			chip: chip,
+			model: model,
+			ssid: source.ssid || '',
+			source: source,
+			membersByRadio: membersByRadio,
+			radioNames: selectedRadios.map(function(radio) { return radio.name; })
+		});
+	});
+
+	return presets;
+}
+/* MLO-GROUP-HELPERS-END */
 
 function count_changes(section_id) {
 	var changes = ui.changes.changes, n = 0;
@@ -269,14 +675,29 @@ function render_radio_status(radioDev, wifiNets) {
 }
 
 function render_network_status(radioNet) {
-	var mode = radioNet.getActiveMode(),
+	var sid = radioNet.getName(),
+	    mode = radioNet.getActiveMode(),
 	    bssid = radioNet.getActiveBSSID(),
 	    channel = radioNet.getChannel(),
 	    disabled = (radioNet.get('disabled') == '1' || uci.get('wireless', radioNet.getWifiDeviceName(), 'disabled') == '1'),
 	    is_assoc = (bssid && bssid != '00:00:00:00:00:00' && channel && mode != 'Unknown' && !disabled),
 	    is_mesh = (radioNet.getMode() == 'mesh'),
-	    changecount = count_changes(radioNet.getName()),
+	    changecount = count_changes(sid),
+	    mloGroup = uci.get('wireless', sid, 'mlo_group'),
+	    legacyMlo = uci.get('wireless', sid, 'mlo'),
+	    mloStatus = null,
 	    status_text = null;
+
+	if (mloGroup) {
+		var mloGroupLabel = uci.get('wireless', mloGroup, 'label'),
+		    mloGroupId = uci.get('wireless', mloGroup, 'mlo_group_id');
+		mloStatus = mloGroupLabel
+			? '%s (#%s)'.format(mloGroupLabel, mloGroupId || '?')
+			: _('Group #%s').format(mloGroupId || '?');
+	}
+	else if (legacyMlo == '1' && radioNet.getMode() == 'ap') {
+		mloStatus = _('Legacy');
+	}
 
 	if (changecount)
 		status_text = E('a', {
@@ -289,6 +710,7 @@ function render_network_status(radioNet) {
 	return L.itemlist(E('div'), [
 		is_mesh ? _('Mesh ID') : _('SSID'), (is_mesh ? radioNet.getMeshID() : radioNet.getSSID()) || '?',
 		_('Mode'),       mode,
+		_('MLO'),        mloStatus,
 		_('BSSID'),      (!changecount && is_assoc) ? bssid : null,
 		_('Encryption'), (!changecount && is_assoc) ? radioNet.getActiveEncryption() || _('None') : null,
 		null,            status_text
@@ -376,9 +798,12 @@ function format_wifirate(rate) {
 }
 
 function radio_restart(id, ev) {
-	var row = document.querySelector('.cbi-section-table-row[data-sid="%s"]'.format(id)),
-	    dsc = row.querySelector('[data-name="_stat"] > div'),
-	    btn = row.querySelector('.cbi-section-actions button');
+	var row = document.querySelector('#cbi-wireless-wifi-device .cbi-section-table-row[data-sid="%s"]'.format(id)),
+	    dsc = row ? row.querySelector('[data-name="_stat"]') : null,
+	    btn = row ? row.querySelector('.cbi-section-actions button') : null;
+
+	if (!row || !dsc || !btn)
+		return;
 
 	btn.blur();
 	btn.classList.add('spinning');
@@ -394,12 +819,12 @@ function network_updown(id, map, ev) {
 	               (uci.get('wireless', radio, 'disabled') == '1');
 
 	if (disabled) {
-		let targetDevs = uci.sections('wireless', 'wifi-device').map(function(dev) {
+		let targetDevs = getEffectiveUciSections(uci, 'wireless', 'wifi-device').map(function(dev) {
 			return (dev['.name'] === radio)
 				? Object.assign({}, dev, { disabled: undefined })
 				: dev;
 		});
-		let targetIfaces = uci.sections('wireless', 'wifi-iface').map(function(sec) {
+		let targetIfaces = getEffectiveUciSections(uci, 'wireless', 'wifi-iface').map(function(sec) {
 			return (sec['.name'] === id)
 				? Object.assign({}, sec, { disabled: undefined })
 				: sec;
@@ -417,7 +842,7 @@ function network_updown(id, map, ev) {
 		uci.set('wireless', id, 'disabled', '1');
 
 		var all_networks_disabled = true,
-		    wifi_ifaces = uci.sections('wireless', 'wifi-iface');
+		    wifi_ifaces = getEffectiveUciSections(uci, 'wireless', 'wifi-iface');
 
 		for (var i = 0; i < wifi_ifaces.length; i++) {
 			if (wifi_ifaces[i].device == radio && wifi_ifaces[i].disabled != '1') {
@@ -849,7 +1274,9 @@ var CBIWifiCountryValue = form.Value.extend({
 
 return view.extend({
 	poll_status: function(map, data) {
-		var rows = map.querySelectorAll('.cbi-section-table-row[data-sid]');
+		var neighborIndex = indexAssociatedIPv6Neighbors(data[5]),
+		    logicalNetworksByName = indexAssociatedLogicalNetworks(data[6]);
+		var rows = map.querySelectorAll('#cbi-wireless-wifi-device .cbi-section-table-row[data-sid]');
 
 		for (var i = 0; i < rows.length; i++) {
 			var section_id = rows[i].getAttribute('data-sid'),
@@ -880,6 +1307,8 @@ return view.extend({
 		var table = document.querySelector('#wifi_assoclist_table'),
 		    hosts = data[0],
 		    leasesData = data[4] || {},
+		    neighborSnapshot = data[5],
+		    logicalNetworks = data[6] || [],
 		    hostMap = {},
 		    trows = [];
 
@@ -923,14 +1352,14 @@ return view.extend({
 			    entry = hostMap[macKey] || { ipv6: [] },
 			    name = (hosts ? hosts.getHostnameByMACAddr(bss.mac) : null) || entry.name || null,
 			    ipv4 = (hosts ? hosts.getIPAddrByMACAddr(bss.mac) : null) || entry.ipv4 || null,
-			    ipv6s = preferredAssociatedIPv6(entry.ipv6);
+			    ipv6 = associatedIPv6Display(neighborIndex, bss, logicalNetworksByName, entry.ipv6, Boolean(ipv4));
 
 			if (name == '*')
 				name = null;
 
 			var hint = '-';
 			if (bss.network.getMode() == 'ap')
-				hint = renderAssociatedHost(name, ipv4, ipv6s);
+				hint = renderAssociatedHost(name, ipv4, ipv6);
 
 			var timestr = '-';
 			if (bss.connected_time > 0)
@@ -999,8 +1428,12 @@ return view.extend({
 	load: function() {
 		return Promise.all([
 			uci.changes(),
-			uci.load('wireless')
-		]);
+			uci.load('wireless'),
+			L.resolveDefault(callMloCapabilities(), null)
+		]).then(L.bind(function(results) {
+			this.mloCapabilities = results[2];
+			return results.slice(0, 2);
+		}, this));
 	},
 
 	checkAnonymousSections: function() {
@@ -1070,11 +1503,681 @@ return view.extend({
 	},
 
 	renderOverview: function() {
-		var m, s, o;
+		var m, s, mloSection, o, self = this;
 
 		m = new form.Map('wireless');
 		m.chain('network');
 		m.chain('firewall');
+
+		function getMloEffectiveMap(type) {
+			var list = getEffectiveUciSections(uci, 'wireless', type),
+			    byName = Object.create(null);
+			list.forEach(function(item) { byName[item['.name']] = item; });
+			return byName;
+		}
+
+		function getMloInventory() {
+			var ifaceSections = getEffectiveUciSections(uci, 'wireless', 'wifi-iface'),
+			    devices = getEffectiveUciSections(uci, 'wireless', 'wifi-device'),
+			    radios = [], byName = Object.create(null),
+			    advertisedRadios = self.mloCapabilities && Array.isArray(self.mloCapabilities.radios)
+				? self.mloCapabilities.radios : null;
+
+			for (var i = 0; i < devices.length; i++) {
+				var dev = devices[i], identity = parseMloRadioIdentity(dev['.name']);
+				if (dev.type != 'mtwifi' || !identity ||
+					(advertisedRadios && advertisedRadios.indexOf(dev['.name']) < 0))
+					continue;
+
+				var band = dev.band || (identity.subidx == '1' ? '2g' : identity.subidx == '3' ? '6g' : '5g'),
+				    radio = {
+					name: dev['.name'], identity: identity, model: identity.index,
+					chip: identity.chip, band: band, channel: dev.channel || '',
+					phy: dev.phy || '', device: dev, aps: []
+				    };
+
+				byName[radio.name] = radio;
+				radios.push(radio);
+			}
+
+			for (var j = 0; j < ifaceSections.length; j++) {
+				var iface = ifaceSections[j];
+				if (byName[iface.device] && iface.mode == 'ap')
+					byName[iface.device].aps.push(iface);
+			}
+
+			radios.sort(function(a, b) {
+				return L.naturalCompare(a.chip, b.chip) ||
+					L.naturalCompare(a.band, b.band) || L.naturalCompare(a.name, b.name);
+			});
+
+			return { radios: radios, byName: byName };
+		}
+
+		function mloRadioTitle(radio) {
+			if (!radio)
+				return _('Unknown radio');
+
+			var title = '%s — %s'.format(mloBandLabel(radio.band), radio.name);
+			if (radio.channel)
+				title += ' · %s %s'.format(_('channel'), radio.channel);
+			if (radio.phy)
+				title += ' · %s'.format(radio.phy);
+			return title;
+		}
+
+		function mloIfaceTitle(iface, radio) {
+			var title = '%s — %s'.format(iface['.name'], iface.ssid || _('unnamed network'));
+			if (iface.encryption)
+				title += ' (%s)'.format(iface.encryption);
+			if (iface.mlo == '1' && !iface.mlo_group)
+				title = _('Legacy MLO AP: %s').format(title);
+			return title;
+		}
+
+		function getMloLegacyPeers(iface, inventory) {
+			var radio = inventory.byName[iface.device];
+			if (!radio)
+				return [];
+
+			return getEffectiveUciSections(uci, 'wireless', 'wifi-iface').filter(function(peer) {
+				return peer['.name'] != iface['.name'] && peer.mode == 'ap' && peer.mlo == '1' &&
+					!peer.mlo_group && inventory.byName[peer.device] &&
+					inventory.byName[peer.device].chip == radio.chip &&
+					peer.ssid == iface.ssid &&
+					normalizeMloEncryption(peer.encryption) == normalizeMloEncryption(iface.encryption) &&
+					peer.key == iface.key;
+			}).map(function(peer) { return mloRadioTitle(inventory.byName[peer.device]); });
+		}
+
+		function getMloGroupRefs(groupName) {
+			return getEffectiveUciSections(uci, 'wireless', 'wifi-iface').filter(function(iface) {
+				return iface.mlo_group == groupName;
+			});
+		}
+
+		function showMloMessage(title, message) {
+			return ui.showModal(title, [
+				E('p', message),
+				E('div', { 'class': 'right' }, E('button', {
+					'type': 'button',
+					'class': 'btn',
+					'click': ui.hideModal
+				}, _('Close')))
+			], 'cbi-modal');
+		}
+
+		function stageMloChange(change, silent) {
+			// Parse the existing wireless form before editing group members.
+			// Map.save() persists the draft to the UCI session. The normal
+			// Save & Apply action remains responsible for reloading wireless.
+			return origSave.call(m, function() {
+				change();
+				let error = validateStagedApCounts() || validateStagedMloGroups();
+				if (error)
+					throw new Error(error);
+			}, silent).catch(function(err) {
+				if (typeof(uci) != 'undefined' && typeof(uci.unload) == 'function' && typeof(uci.load) == 'function') {
+					uci.unload('wireless');
+					return Promise.resolve(uci.load('wireless')).then(
+						function() { return Promise.reject(err); },
+						function() { return Promise.reject(err); });
+				}
+				return Promise.reject(err);
+			}).then(function() {
+				ui.hideModal();
+				return Promise.resolve(refreshMloPanel()).then(function() {
+					return ui.changes.init();
+				});
+			});
+		}
+
+		function refreshMloPanel() {
+			if (!mloSection || typeof(mloSection.render) != 'function' || typeof(document) == 'undefined')
+				return Promise.resolve();
+
+			var container = document.getElementById('cbi-wireless-mlo_group');
+			if (!container || !container.parentNode)
+				return Promise.resolve();
+
+			return Promise.resolve(mloSection.render()).then(function(sectionNode) {
+				if (container.parentNode && sectionNode)
+					container.parentNode.replaceChild(sectionNode, container);
+			});
+		}
+
+		function mloGroupCanUseChip(radios, capabilities) {
+			if (radios.length < 2)
+				return false;
+			var model = radios[0].model,
+			    bands = radios.map(function(radio) { return radio.band; }).filter(function(band, index, list) {
+				return list.indexOf(band) == index;
+			});
+			if (model == 'MT7992')
+				return bands.length >= 2 && bands.indexOf('2g') >= 0 && bands.indexOf('5g') >= 0;
+			if (model == 'MT7990')
+				return bands.length >= 2 && bands.every(function(band) {
+					return band == '2g' || band == '5g' || band == '6g';
+				});
+			return false;
+		}
+
+		function dissolveMloGroup(groupName) {
+			var members = getMloGroupRefs(groupName),
+			    radioNames = Object.create(null);
+			members.forEach(function(iface) { radioNames[iface.device] = true; });
+			return ui.showModal(_('Dissolve MLO group'), [
+				E('p', _('Dissolving this group keeps its AP interfaces and shared settings, and removes their group membership.')),
+				E('div', { 'class': 'right' }, [
+					E('button', { 'type': 'button', 'class': 'btn', 'click': ui.hideModal }, _('Cancel')),
+					' ',
+					E('button', {
+						'type': 'button',
+						'class': 'btn cbi-button-negative',
+						'click': ui.createHandlerFn(self, function() {
+							return stageMloChange(function() {
+								members.forEach(function(iface) {
+									uci.unset('wireless', iface['.name'], 'mlo_group');
+									uci.unset('wireless', iface['.name'], 'mlo');
+									uci.unset('wireless', iface['.name'], 'mlo_emlsr');
+									uci.unset('wireless', iface['.name'], 'mlo_t2lm');
+								});
+								uci.remove('wireless', groupName);
+								// Keep profile ownership for cleanup of the last group.
+								Object.keys(radioNames).forEach(function(radioName) {
+									uci.set('wireless', radioName, 'mlo_managed', '1');
+								});
+							});
+						})
+					}, _('Dissolve group'))
+				])
+			], 'cbi-modal');
+		}
+
+		function openMloGroupEditor(groupName, preset) {
+			var capabilities = self.mloCapabilities;
+			if (!mloCapabilitiesEnabled(capabilities))
+				return showMloMessage(_('MLO groups unavailable'), _('The read-only backend capability check did not advertise explicit MLO groups.'));
+
+			var inventory = getMloInventory(),
+			    groups = getEffectiveUciSections(uci, 'wireless', 'mlo_group'),
+			    allIfaces = getEffectiveUciSections(uci, 'wireless', 'wifi-iface'),
+			    effectiveIfaceMap = getMloEffectiveMap('wifi-iface'),
+			    group = groupName ? groups.filter(function(item) { return item['.name'] == groupName; })[0] : null;
+			if (groupName && !group)
+				return showMloMessage(_('MLO group unavailable'), _('The selected group no longer exists. Reload wireless settings and try again.'));
+			if (!group && groups.length >= +capabilities.group_limit)
+				return showMloMessage(_('MLO group limit reached'), _('The backend currently allows up to %d explicit MLO group(s).').format(+capabilities.group_limit));
+
+			var existingMembers = group ? getMloGroupRefs(groupName) : [],
+			    fixedChip = existingMembers.length && inventory.byName[existingMembers[0].device] ? inventory.byName[existingMembers[0].device].chip : null,
+			    chipRadios = Object.create(null);
+			inventory.radios.forEach(function(radio) {
+				chipRadios[radio.chip] = chipRadios[radio.chip] || [];
+				chipRadios[radio.chip].push(radio);
+			});
+
+			var availableChips = Object.keys(chipRadios).filter(function(chip) {
+				return mloGroupCanUseChip(chipRadios[chip], capabilities);
+			});
+			if (fixedChip && availableChips.indexOf(fixedChip) < 0)
+				availableChips.push(fixedChip);
+			availableChips.sort(L.naturalCompare);
+			if (!fixedChip && !availableChips.length)
+				return showMloMessage(_('No supported MLO topology'), _('This device does not expose a currently verified MT7992 2.4+5 GHz or MT7990 same-chip topology.'));
+
+			var source = group ? existingMembers[0] : (preset ? preset.source : null),
+			    hiddenSourceList = group ? existingMembers : (preset && preset.membersByRadio
+				? Object.keys(preset.membersByRadio).map(function(rName) {
+					return effectiveIfaceMap[preset.membersByRadio[rName]];
+				}).filter(Boolean)
+				: (source ? [ source ] : [])),
+			    initialHidden = hiddenSourceList.some(function(item) { return item && item.hidden == '1'; }),
+			    initialChip = fixedChip || (preset && preset.chip) || availableChips[0] || '',
+			    initialEnc = normalizeMloEncryption(source && source.encryption ? source.encryption : 'sae'),
+			    chipsToRender = fixedChip ? [ fixedChip ] : availableChips,
+			    multiChipSelect = !fixedChip && availableChips.length > 1;
+			if (initialEnc != 'sae' && initialEnc != 'sae-mixed' && initialEnc != 'owe')
+				initialEnc = 'sae';
+
+			var editorData = {
+				group: {
+					chip: initialChip,
+					label: group ? (group.label || '') : '',
+					ssid: source ? (source.ssid || '') : '',
+					hidden: initialHidden ? '1' : '0',
+					encryption: initialEnc,
+					wpa_group_rekey: source && source.wpa_group_rekey != null ? String(source.wpa_group_rekey) : '',
+					key: (source && initialEnc != 'owe') ? (source.key || '') : '',
+					network: source ? normalizeMloList(source.network) : [ 'lan' ],
+					isolate: (source && source.isolate == '1') ? '1' : '0',
+					mlo_emlsr: (source && source.mlo_emlsr == '1') ? '1' : '0',
+					mlo_t2lm: (source && source.mlo_t2lm == '1') ? '1' : '0'
+				}
+			};
+
+			chipsToRender.forEach(function(chip) {
+				(chipRadios[chip] || []).forEach(function(radio) {
+					var ownMember = existingMembers.filter(function(iface) { return iface.device == radio.name; })[0];
+					if (ownMember)
+						editorData.group['radio_' + radio.name] = ownMember['.name'];
+					else if (preset && preset.membersByRadio && preset.membersByRadio[radio.name])
+						editorData.group['radio_' + radio.name] = preset.membersByRadio[radio.name];
+					else
+						editorData.group['radio_' + radio.name] = '';
+				});
+			});
+
+			var m2 = new form.JSONMap(editorData, null),
+			    s2 = m2.section(form.NamedSection, 'group', 'group'),
+			    radioOpts = Object.create(null),
+			    errorBox = E('div', { 'class': 'cbi-section-error', 'style': 'display:none' });
+
+			s2.anonymous = true;
+			s2.addremove = false;
+			s2.hidetitle = true;
+			s2.tab('general', _('General Setup'));
+			s2.tab('encryption', _('Wireless Security'));
+			s2.tab('advanced', _('Advanced Settings'));
+
+			function clearError() {
+				dom.content(errorBox, '');
+				errorBox.style.display = 'none';
+			}
+
+			function showError(message) {
+				if (!message) {
+					clearError();
+					return;
+				}
+				dom.content(errorBox, E('ul', E('li', message)));
+				errorBox.style.display = '';
+			}
+
+			function getSortedChipRadios(chip) {
+				return (chip ? (chipRadios[chip] || []).slice() : []).sort(function(a, b) {
+					return L.naturalCompare(a.band, b.band) || L.naturalCompare(a.name, b.name);
+				});
+			}
+
+			function applySharedFromIface(ifaceName) {
+				var picked = getMloEffectiveMap('wifi-iface')[ifaceName];
+				if (!picked)
+					return;
+
+				Object.keys(radioOpts).forEach(function(radioName) {
+					var rOpt = radioOpts[radioName];
+					if (rOpt && rOpt.isActive('group'))
+						editorData.group['radio_' + radioName] = rOpt.formvalue('group') || '';
+				});
+				if (multiChipSelect) {
+					var chipOptCur = s2.getOption('chip');
+					if (chipOptCur)
+						editorData.group.chip = chipOptCur.formvalue('group') || editorData.group.chip;
+				}
+				var labelOptCur = s2.getOption('label');
+				if (labelOptCur)
+					editorData.group.label = labelOptCur.formvalue('group') || '';
+
+				var enc = normalizeMloEncryption(picked.encryption || 'sae');
+				if (enc != 'sae' && enc != 'sae-mixed' && enc != 'owe')
+					enc = 'sae';
+
+				editorData.group.ssid = picked.ssid || '';
+				editorData.group.hidden = picked.hidden == '1' ? '1' : '0';
+				editorData.group.encryption = enc;
+				editorData.group.wpa_group_rekey = picked.wpa_group_rekey != null ? String(picked.wpa_group_rekey) : '';
+				editorData.group.key = enc == 'owe' ? '' : (picked.key || '');
+				editorData.group.network = normalizeMloList(picked.network);
+				editorData.group.isolate = picked.isolate == '1' ? '1' : '0';
+				editorData.group.mlo_emlsr = picked.mlo_emlsr == '1' ? '1' : '0';
+				editorData.group.mlo_t2lm = picked.mlo_t2lm == '1' ? '1' : '0';
+
+				return m2.reset().then(function() {
+					clearError();
+				});
+			}
+
+			if (multiChipSelect) {
+				o = s2.taboption('general', form.ListValue, 'chip', _('Physical chip'),
+					_('All member radios must belong to the same physical chip.'));
+				o.rmempty = false;
+				availableChips.forEach(function(chip) {
+					o.value(chip, '%s (%s)'.format(chip, chipRadios[chip][0].model));
+				});
+			}
+			else {
+				o = s2.taboption('general', form.DummyValue, 'chip', _('Physical chip'),
+					_('All member radios must belong to the same physical chip.'));
+				o.cfgvalue = function() {
+					var model = chipRadios[initialChip] && chipRadios[initialChip][0] ? chipRadios[initialChip][0].model : '';
+					return model ? '%s (%s)'.format(initialChip, model) : initialChip;
+				};
+				o.write = function() {};
+				o.remove = function() {};
+			}
+
+			chipsToRender.forEach(function(chip) {
+				getSortedChipRadios(chip).forEach(function(radio) {
+					var rOpt = s2.taboption('general', form.ListValue, 'radio_' + radio.name, mloRadioTitle(radio));
+					rOpt.optional = true;
+					rOpt.rmempty = true;
+					rOpt.value('', _('Not part of this group'));
+					rOpt.value('__new__', _('Create a new AP on this radio'));
+					for (var j = 0; j < radio.aps.length; j++) {
+						var iface = radio.aps[j];
+						if (iface.mlo_group && iface.mlo_group != groupName)
+							continue;
+						var peers = iface.mlo == '1' && !iface.mlo_group ? getMloLegacyPeers(iface, inventory) : [],
+						    choiceLabel = mloIfaceTitle(iface, radio);
+						if (peers.length)
+							choiceLabel += _(' · exact peers: %s').format(peers.join(', '));
+						rOpt.value(iface['.name'], choiceLabel);
+					}
+					if (multiChipSelect)
+						rOpt.depends('chip', chip);
+					rOpt.onchange = function(ev, section_id, value) {
+						if (!group && !preset && value && value != '__new__') {
+							var ssidOpt = s2.getOption('ssid'),
+							    currentSsid = ssidOpt ? ssidOpt.formvalue('group') : '';
+							if (!currentSsid)
+								return applySharedFromIface(value);
+						}
+					};
+					radioOpts[radio.name] = rOpt;
+				});
+			});
+
+			o = s2.taboption('general', form.Button, '_copy_shared', _('Shared settings'),
+				_('Select one AP per radio, or create a new AP on that radio.'));
+			o.inputtitle = _('Copy shared settings from selected AP');
+			o.inputstyle = 'neutral';
+			o.write = function() {};
+			o.remove = function() {};
+			o.onclick = function() {
+				var chipOptCur = multiChipSelect ? s2.getOption('chip') : null,
+				    activeChip = chipOptCur ? (chipOptCur.formvalue('group') || initialChip) : initialChip,
+				    radios = getSortedChipRadios(activeChip),
+				    pickedSection = null;
+				for (var i = 0; i < radios.length; i++) {
+					var rOpt = radioOpts[radios[i].name],
+					    val = rOpt ? rOpt.formvalue('group') : '';
+					if (val && val != '__new__') {
+						pickedSection = val;
+						break;
+					}
+				}
+				if (!pickedSection) {
+					showError(_('Select an existing AP member first to copy its shared settings.'));
+					return;
+				}
+				return applySharedFromIface(pickedSection);
+			};
+
+			o = s2.taboption('general', form.Value, 'label', _('Group label (optional)'));
+			o.optional = true;
+			o.rmempty = true;
+
+			o = s2.taboption('general', form.Value, 'ssid', _('Shared SSID'));
+			o.rmempty = false;
+			o.datatype = 'maxlength(32)';
+			o.validate = function(section_id, value) {
+				if (!value || value.length < 1 || unescape(encodeURIComponent(value)).length > 32)
+					return _('Enter an SSID between 1 and 32 bytes.');
+				return true;
+			};
+
+			o = s2.taboption('general', form.Flag, 'hidden', _('Hide <abbr title="Extended Service Set Identifier">ESSID</abbr>'),
+				_('Where the ESSID is hidden, clients may fail to roam and airtime efficiency may be significantly reduced. Applied uniformly to all member APs in this MLO group.'));
+			o.default = o.disabled;
+			o.rmempty = false;
+
+			o = s2.taboption('general', widgets.NetworkSelect, 'network', _('Shared network(s)'),
+				_('Select one or more logical networks.'));
+			o.multiple = true;
+			o.novirtual = true;
+			o.nocreate = true;
+			o.noaliases = true;
+			o.rmempty = false;
+			o.optional = false;
+			o.default = 'lan';
+
+			o = s2.taboption('encryption', form.ListValue, 'encryption', _('Shared encryption'));
+			o.rmempty = false;
+			o.value('sae', _('WPA3-SAE'));
+			o.value('sae-mixed', _('WPA2-PSK/WPA3-SAE Mixed Mode'));
+			o.value('owe', _('OWE'));
+
+			o = s2.taboption('encryption', form.Value, 'key', _('Shared key'),
+				_('Required for WPA3-SAE and WPA2/WPA3 mixed mode; not used by OWE.'));
+			o.password = true;
+			o.rmempty = false;
+			o.datatype = 'wpakey';
+			o.depends('encryption', 'sae');
+			o.depends('encryption', 'sae-mixed');
+			o.validate = function(section_id, value) {
+				if (!(/^(?:[ -~]{8,63}|[0-9a-fA-F]{64})$/.test(value || '')))
+					return _('Use an 8–63 character passphrase or a 64 digit hexadecimal key.');
+				return true;
+			};
+
+			o = s2.taboption('encryption', form.ListValue, 'wpa_group_rekey', _('Shared GTK rekey interval'),
+				_('All member APs use the same interval. Auto lets the driver disable GTK rekeying for MLO.'));
+			o.optional = true;
+			o.rmempty = true;
+			o.value('', _('Auto (disabled for MLO)'));
+			o.value('0', _('Disable'));
+			o.value('1800', '1800');
+			o.value('3600', '3600');
+			o.value('86400', '86400');
+			if (editorData.group.wpa_group_rekey &&
+				[ '0', '1800', '3600', '86400' ].indexOf(editorData.group.wpa_group_rekey) < 0)
+				o.value(editorData.group.wpa_group_rekey, editorData.group.wpa_group_rekey);
+
+			o = s2.taboption('advanced', form.Flag, 'isolate', _('Isolate Clients'),
+				_('Prevents client-to-client communication. Applied uniformly to all member APs in this MLO group.'));
+			o.default = o.disabled;
+			o.rmempty = false;
+
+			o = s2.taboption('advanced', form.Flag, 'mlo_emlsr', _('MLO EMLSR'),
+				_('Enable Enhanced Multi-Link Single-Radio mode (with EML OMN). Disabled by default for best STR MLO compatibility with iPhone and mobile clients.'));
+			o.default = o.disabled;
+			o.rmempty = false;
+
+			o = s2.taboption('advanced', form.Flag, 'mlo_t2lm', _('MLO TID-to-Link Mapping (T2LM)'),
+				_('Allow clients to negotiate dynamic TID-to-Link Mapping. Disabled by default to prevent clients from locking traffic onto 2.4 GHz.'));
+			o.default = o.disabled;
+			o.rmempty = false;
+
+			function saveMloGroup(ev) {
+				if (ev && ev.currentTarget)
+					ev.currentTarget.blur();
+				clearError();
+
+				return m2.parse().then(function() {
+					var values = m2.data.get('json', 'group') || editorData.group,
+					    chip = fixedChip || (availableChips.length == 1 ? availableChips[0] : (values.chip || '')),
+					    activeRadios = getSortedChipRadios(chip),
+					    selected = [];
+
+					activeRadios.forEach(function(radio) {
+						var val = values['radio_' + radio.name];
+						if (val)
+							selected.push({ radio: radio, section: val });
+					});
+
+					var selectedRadios = selected.map(function(item) { return item.radio; }),
+					    selectedSections = selected.filter(function(item) { return item.section != '__new__'; }).map(function(item) { return item.section; }),
+					    model = chipRadios[chip] && chipRadios[chip][0] ? chipRadios[chip][0].model : '',
+					    selectedMap = Object.create(null),
+					    activeLegacyOnChip = allIfaces.filter(function(iface) {
+							return iface.mode == 'ap' && iface.mlo == '1' && !iface.mlo_group && iface.disabled != '1' &&
+								inventory.byName[iface.device] && inventory.byName[iface.device].chip == chip;
+						}),
+					    activeCountAdds = Object.create(null),
+					    networkValues = normalizeMloList(values.network),
+					    encryption = normalizeMloEncryption(values.encryption || 'sae'),
+					    ssid = values.ssid || '',
+					    key = values.key || '',
+					    rekey = values.wpa_group_rekey != null ? String(values.wpa_group_rekey) : '',
+					    label = values.label != null ? String(values.label).trim() : '',
+					    hiddenVal = values.hidden == '1' ? '1' : '0',
+					    isolateVal = values.isolate == '1' ? '1' : '0',
+					    emlsrVal = values.mlo_emlsr == '1' ? '1' : '0',
+					    t2lmVal = values.mlo_t2lm == '1' ? '1' : '0',
+					    problem = null;
+
+					for (var i = 0; i < selected.length; i++) {
+						selectedMap[selected[i].section] = true;
+						if (selected[i].section == '__new__')
+							activeCountAdds[selected[i].radio.name] = (activeCountAdds[selected[i].radio.name] || 0) + 1;
+					}
+
+					if (!chip)
+						problem = _('Select a physical chip.');
+					else if (selected.length < 2)
+						problem = _('Select at least two radios for one MLO group.');
+					else if (selectedRadios.some(function(radio) { return !radio || radio.chip != chip; }))
+						problem = _('All member radios must belong to the same physical chip.');
+					else if (selectedRadios.some(function(radio) {
+						return radio.device.disabled == '1' || !/^EHT/.test(radio.device.htmode || '');
+					}))
+						problem = _('Enable EHT on all selected MLO radios.');
+					else if (!isMloGroupTopologySupported(model, selectedRadios, +capabilities.max_links))
+						problem = _('This same-chip radio combination is not advertised for this hardware. Same-band links require explicit backend SKU support.');
+					else if (activeLegacyOnChip.some(function(iface) { return !selectedMap[iface['.name']]; }))
+						problem = _('Import the active legacy MLO APs on this chip before creating or editing another group. Select each active legacy AP on its radio.');
+					else if (ssid.length < 1 || unescape(encodeURIComponent(ssid)).length > 32)
+						problem = _('Enter an SSID between 1 and 32 bytes.');
+					else if (networkValues.length < 1)
+						problem = _('Select at least one network.');
+					else if (encryption != 'sae' && encryption != 'sae-mixed' && encryption != 'owe')
+						problem = _('MLO groups support WPA3-SAE, WPA2/WPA3 mixed mode, or OWE.');
+					else if (selectedRadios.some(function(radio) { return radio.band == '6g'; }) && encryption != 'sae' && encryption != 'owe')
+						problem = _('6 GHz MLO links support WPA3-SAE or OWE.');
+					else if ((encryption == 'sae' || encryption == 'sae-mixed') && !(/^(?:[ -~]{8,63}|[0-9a-fA-F]{64})$/.test(key)))
+						problem = _('Use an 8–63 character passphrase or a 64 digit hexadecimal key.');
+
+					if (!problem) {
+						for (var j = 0; j < selected.length; j++) {
+							var item = selected[j], iface = item.section == '__new__' ? null : effectiveIfaceMap[item.section];
+							if (iface && (iface.mode != 'ap' || iface.disabled == '1')) {
+								problem = _('Only enabled AP interfaces can join an MLO group.');
+								break;
+							}
+							if (iface && iface.mlo_group && iface.mlo_group != groupName) {
+								problem = _('An AP interface can belong to only one MLO group.');
+								break;
+							}
+						}
+					}
+
+					if (!problem) {
+						for (var j = 0; j < selectedRadios.length; j++) {
+							var radio = selectedRadios[j], active = radio.aps.filter(function(iface) { return iface.disabled != '1'; }).length;
+							if (active + (activeCountAdds[radio.name] || 0) > max_runtime_ap) {
+								problem = _('Too many enabled AP interfaces on %s (%d > %d).').format(radio.name, active + (activeCountAdds[radio.name] || 0), max_runtime_ap);
+								break;
+							}
+						}
+					}
+
+					var importing = selectedSections.filter(function(section) {
+						var eff = effectiveIfaceMap[section];
+						return eff && eff.mlo == '1' && !eff.mlo_group;
+					});
+					var groupId = group ? String(group.mlo_group_id || '') : allocateMloGroupId(groups, allIfaces, importing);
+					if (!problem && (!groupId || !/^(?:[1-9]|1[0-6])$/.test(groupId)))
+						problem = _('No global MLO group ID remains (valid IDs are 1–16).');
+					if (!problem && Number(groupId) > +capabilities.group_limit)
+						problem = _('MLO group ID %s exceeds the backend-advertised maximum ID %d. Import legacy group ID 1 first or use another supported group ID.').format(groupId, +capabilities.group_limit);
+
+					if (problem)
+						return Promise.reject(new Error(problem));
+
+					return stageMloChange(function() {
+						var targetGroupName = groupName;
+						if (!targetGroupName) {
+							targetGroupName = 'mlo_group_' + groupId;
+							var suffix = 1;
+							while (uci.get('wireless', targetGroupName))
+								targetGroupName = 'mlo_group_' + groupId + '_' + (++suffix);
+							uci.add('wireless', 'mlo_group', targetGroupName);
+						}
+
+						var oldMembers = getMloGroupRefs(targetGroupName), managedRadios = Object.create(null);
+						oldMembers.forEach(function(iface) { managedRadios[iface.device] = true; });
+						uci.set('wireless', targetGroupName, 'mlo_group_id', groupId);
+						if (label)
+							uci.set('wireless', targetGroupName, 'label', label);
+						else
+							uci.unset('wireless', targetGroupName, 'label');
+
+						oldMembers.forEach(function(iface) {
+							if (!selectedMap[iface['.name']]) {
+								uci.unset('wireless', iface['.name'], 'mlo_group');
+								uci.unset('wireless', iface['.name'], 'mlo');
+								uci.unset('wireless', iface['.name'], 'mlo_emlsr');
+								uci.unset('wireless', iface['.name'], 'mlo_t2lm');
+							}
+						});
+
+						selected.forEach(function(item) {
+							var ifaceName = item.section;
+							if (ifaceName == '__new__') {
+								ifaceName = next_free_sid(uci.sections('wireless', 'wifi-iface').length);
+								uci.add('wireless', 'wifi-iface', ifaceName);
+								uci.set('wireless', ifaceName, 'device', item.radio.name);
+								uci.set('wireless', ifaceName, 'mode', 'ap');
+							}
+							managedRadios[item.radio.name] = true;
+							uci.set('wireless', ifaceName, 'mode', 'ap');
+							uci.set('wireless', ifaceName, 'mlo_group', targetGroupName);
+							uci.unset('wireless', ifaceName, 'mlo');
+							uci.set('wireless', ifaceName, 'mlo_emlsr', emlsrVal);
+							uci.set('wireless', ifaceName, 'mlo_t2lm', t2lmVal);
+							uci.set('wireless', ifaceName, 'ssid', ssid);
+							uci.set('wireless', ifaceName, 'encryption', encryption);
+							if (rekey)
+								uci.set('wireless', ifaceName, 'wpa_group_rekey', rekey);
+							else
+								uci.unset('wireless', ifaceName, 'wpa_group_rekey');
+							if (encryption == 'owe')
+								uci.unset('wireless', ifaceName, 'key');
+							else
+								uci.set('wireless', ifaceName, 'key', key);
+							uci.set('wireless', ifaceName, 'network', networkValues);
+							uci.set('wireless', ifaceName, 'hidden', hiddenVal);
+							uci.set('wireless', ifaceName, 'isolate', isolateVal);
+						});
+
+						Object.keys(managedRadios).forEach(function(radioName) {
+							uci.set('wireless', radioName, 'mlo_managed', '1');
+						});
+					}, true);
+				}).catch(function(err) {
+					showError(err && err.message ? err.message : String(err));
+					return false;
+				});
+			}
+
+			return m2.render().then(function(formNode) {
+				var buttonBar = E('div', { 'class': 'right' }, [
+					E('button', { 'type': 'button', 'class': 'btn', 'click': ui.hideModal }, _('Cancel')),
+					' ',
+					E('button', {
+						'type': 'button',
+						'class': 'btn cbi-button-action important',
+						'click': ui.createHandlerFn(self, saveMloGroup)
+					}, _('Save group'))
+				]);
+				return ui.showModal(group ? _('Edit MLO group') : _('Create MLO group'), [
+					errorBox,
+					formNode,
+					buttonBar
+				], 'cbi-modal');
+			});
+		}
 
 		s = m.section(form.GridSection, 'wifi-device', _('Wireless Overview'));
 		s.anonymous = true;
@@ -1323,6 +2426,8 @@ return view.extend({
 				o = s.option(form.SectionValue, '_device', form.NamedSection, radioNet.getName(), 'wifi-iface', _('Interface Configuration'));
 				o.modalonly = true;
 
+				var mloGroupName = (hwtype == 'mtwifi') ? uci.get('wireless', radioNet.getName(), 'mlo_group') : null;
+
 				ss = o.subsection;
 				ss.tab('general', _('General Setup'));
 				ss.tab('encryption', _('Wireless Security'));
@@ -1341,6 +2446,8 @@ return view.extend({
 					o.value('sta', _('Client'));
 					o.value('adhoc', _('Ad-Hoc'));
 				}
+				if (hwtype == 'mtwifi')
+					addMloManagedFieldGuard(o, 'mode', mloGroupName);
 
 				o = ss.taboption('general', form.Value, 'mesh_id', _('Mesh Id'));
 				o.depends('mode', 'mesh');
@@ -1368,6 +2475,8 @@ return view.extend({
 				o.depends('mode', 'ap-wds');
 				o.depends('mode', 'sta-wds');
 				o.depends('mode', 'wds');
+				if (hwtype == 'mtwifi')
+					addMloManagedFieldGuard(o, 'ssid', mloGroupName);
 
 				o = ss.taboption('general', form.Value, 'bssid', _('<abbr title="Basic Service Set Identifier">BSSID</abbr>'));
 				if (hwtype == 'mtwifi')
@@ -1421,6 +2530,11 @@ return view.extend({
 						return Promise.all(tasks);
 					}, this));
 				};
+				if (hwtype == 'mtwifi') {
+					if (mloGroupName)
+						o.nocreate = true;
+					addMloManagedFieldGuard(o, 'network', mloGroupName);
+				}
 
 				if (hwtype == 'mac80211') {
 					var mode = ss.children[0],
@@ -1491,8 +2605,23 @@ return view.extend({
 						return mode;
 					};
 
-					o = ss.taboption('general', form.Flag, 'hidden', _('Hide <abbr title="Extended Service Set Identifier">ESSID</abbr>'), _('Where the ESSID is hidden, clients may fail to roam and airtime efficiency may be significantly reduced.'));
-					o.depends('mode', 'ap');
+					if (mloGroupName) {
+						o = ss.taboption('general', form.DummyValue, '_hidden_mlo', _('Hide <abbr title="Extended Service Set Identifier">ESSID</abbr>'),
+							_('Where the ESSID is hidden, clients may fail to roam and airtime efficiency may be significantly reduced.'));
+						o.depends('mode', 'ap');
+						o.cfgvalue = function(section_id) {
+							var grpName = uci.get('wireless', section_id, 'mlo_group') || mloGroupName,
+							    grpSec = uci.get('wireless', grpName) || {},
+							    grpLabel = grpSec.label ? '%s (%s)'.format(grpSec.label, grpName) : grpName,
+							    hiddenText = uci.get('wireless', section_id, 'hidden') == '1' ? _('Enabled') : _('Disabled');
+							return _('%s — Managed by MLO group "%s" (edit in the Explicit MLO groups section).').format(hiddenText, grpLabel);
+						};
+						o.write = function() {};
+						o.remove = function() {};
+					} else {
+						o = ss.taboption('general', form.Flag, 'hidden', _('Hide <abbr title="Extended Service Set Identifier">ESSID</abbr>'), _('Where the ESSID is hidden, clients may fail to roam and airtime efficiency may be significantly reduced.'));
+						o.depends('mode', 'ap');
+					}
 					o.depends('mode', 'ap-wds');
 
 					o = ss.taboption('general', form.Flag, 'wmm', _('WMM Mode'), _('Where Wi-Fi Multimedia (WMM) Mode QoS is disabled, clients may be limited to 802.11a/802.11g rates.'));
@@ -1572,31 +2701,65 @@ return view.extend({
 						}, this));
 					};
 
-					o = ss.taboption('general', form.Flag, 'hidden', _('Hide <abbr title="Extended Service Set Identifier">ESSID</abbr>'), _('Where the ESSID is hidden, clients may fail to roam and airtime efficiency may be significantly reduced.'));
-					o.depends('mode', 'ap');
+					if (mloGroupName) {
+						o = ss.taboption('general', form.DummyValue, '_hidden_mlo', _('Hide <abbr title="Extended Service Set Identifier">ESSID</abbr>'),
+							_('Where the ESSID is hidden, clients may fail to roam and airtime efficiency may be significantly reduced.'));
+						o.depends('mode', 'ap');
+						o.cfgvalue = function(section_id) {
+							var grpName = uci.get('wireless', section_id, 'mlo_group') || mloGroupName,
+							    grpSec = uci.get('wireless', grpName) || {},
+							    grpLabel = grpSec.label ? '%s (%s)'.format(grpSec.label, grpName) : grpName,
+							    hiddenText = uci.get('wireless', section_id, 'hidden') == '1' ? _('Enabled') : _('Disabled');
+							return _('%s — Managed by MLO group "%s" (edit in the Explicit MLO groups section).').format(hiddenText, grpLabel);
+						};
+						o.write = function() {};
+						o.remove = function() {};
+					} else {
+						o = ss.taboption('general', form.Flag, 'hidden', _('Hide <abbr title="Extended Service Set Identifier">ESSID</abbr>'), _('Where the ESSID is hidden, clients may fail to roam and airtime efficiency may be significantly reduced.'));
+						o.depends('mode', 'ap');
+					}
 
-					o = ss.taboption('general', form.Flag, 'mlo', _('Enable MLO'),
-						_('Requires 802.11be (EHT) mode and matching SSID, passphrase, and WPA3-SAE / WPA2-WPA3 Mixed / OWE security across all MLO bands.'));
-					o.depends('mode', 'ap');
-					o.default = o.disabled;
-
-					o = ss.taboption('general', form.Flag, 'mlo_emlsr', _('MLO EMLSR'),
-						_('Enable Enhanced Multi-Link Single-Radio mode (with EML OMN). Disabled by default for best STR MLO compatibility with iPhone and mobile clients.'));
-					o.depends({'mode': 'ap', 'mlo': '1'});
-					o.default = o.disabled;
-
-					o = ss.taboption('general', form.Flag, 'mlo_t2lm', _('MLO TID-to-Link Mapping (T2LM)'),
-						_('Allow clients to negotiate dynamic TID-to-Link Mapping. Disabled by default to prevent clients from locking traffic onto 2.4 GHz.'));
-					o.depends({'mode': 'ap', 'mlo': '1'});
-					o.default = o.disabled;
+					if (hwtype == 'mtwifi' && (mloCapabilitiesEnabled(self.mloCapabilities) || mloGroupName || uci.get('wireless', radioNet.getName(), 'mlo') == '1')) {
+						o = ss.taboption('general', form.DummyValue, '_mlo_status', _('MLO Status'));
+						o.depends('mode', 'ap');
+						o.cfgvalue = function(section_id) {
+							var grpName = uci.get('wireless', section_id, 'mlo_group');
+							if (grpName) {
+								var grpSec = uci.get('wireless', grpName) || {},
+								    grpLabel = grpSec.label ? '%s (%s)'.format(grpSec.label, grpName) : grpName,
+								    grpId = grpSec.mlo_group_id ? ' #' + grpSec.mlo_group_id : '',
+								    emlsrText = uci.get('wireless', section_id, 'mlo_emlsr') == '1' ? _('Enabled') : _('Disabled'),
+								    t2lmText = uci.get('wireless', section_id, 'mlo_t2lm') == '1' ? _('Enabled') : _('Disabled');
+								return _('%s%s · EMLSR: %s · T2LM: %s — Edit shared settings in the Explicit MLO groups section.').format(grpLabel, grpId, emlsrText, t2lmText);
+							}
+							if (uci.get('wireless', section_id, 'mlo') == '1')
+								return _('Legacy MLO enabled (import or manage in the Explicit MLO groups section below).');
+							return _('Not in an MLO group (configure MLO in the Explicit MLO groups section below).');
+						};
+					}
 
 					o = ss.taboption('general', form.Flag, 'wmm', _('WMM Mode'),
 						_('Wi-Fi Multimedia QoS prioritization. Enabled by default and required for 802.11n/ax/be high-throughput and MLO operation.'));
 					o.depends('mode', 'ap');
 					o.default = o.enabled;
 
-					o = ss.taboption('advanced', form.Flag, 'isolate', _('Isolate Clients'), _('Prevents client-to-client communication'));
-					o.depends('mode', 'ap');
+					if (mloGroupName) {
+						o = ss.taboption('advanced', form.DummyValue, '_isolate_mlo', _('Isolate Clients'),
+							_('Prevents client-to-client communication'));
+						o.depends('mode', 'ap');
+						o.cfgvalue = function(section_id) {
+							var grpName = uci.get('wireless', section_id, 'mlo_group') || mloGroupName,
+							    grpSec = uci.get('wireless', grpName) || {},
+							    grpLabel = grpSec.label ? '%s (%s)'.format(grpSec.label, grpName) : grpName,
+							    isoText = uci.get('wireless', section_id, 'isolate') == '1' ? _('Enabled') : _('Disabled');
+							return _('%s — Managed by MLO group "%s" (edit in the Explicit MLO groups section).').format(isoText, grpLabel);
+						};
+						o.write = function() {};
+						o.remove = function() {};
+					} else {
+						o = ss.taboption('advanced', form.Flag, 'isolate', _('Isolate Clients'), _('Prevents client-to-client communication'));
+						o.depends('mode', 'ap');
+					}
 
 					var macaddr = uci.get('wireless', radioNet.getName(), 'macaddr');
 					o = ss.taboption('advanced', form.Value, 'macaddr', _('MAC address'), _('Override default MAC address - the range of usable addresses might be limited by the driver'));
@@ -1799,6 +2962,8 @@ return view.extend({
 						v = 'tkip+ccmp';
 					return v;
 				};
+				if (hwtype == 'mtwifi')
+					addMloManagedFieldGuard(o, 'cipher', mloGroupName);
 
 
 				var crypto_modes = [];
@@ -1953,6 +3118,7 @@ return view.extend({
 						return true;
 					};
 				}
+				addMloManagedFieldGuard(encr, 'encryption', mloGroupName);
 
 				if (!(hwtype == 'mtwifi' && band == '6g'))
 					crypto_modes.push(['none',       _('No Encryption'),   0]);
@@ -2039,6 +3205,7 @@ return view.extend({
 					uci.unset('wireless', section_id, 'key3');
 					uci.unset('wireless', section_id, 'key4');
 				};
+				addMloManagedFieldGuard(o, 'key', mloGroupName);
 
 				if (hwtype == 'mtwifi') {
 					o = ss.taboption('encryption', form.Value, 'wpa_group_rekey', _('Group Key Rekey Interval'), _('Seconds (10-86400; 0 to disable; default 3600, disabled automatically for MLO)'));
@@ -2051,6 +3218,7 @@ return view.extend({
 					o.value('86400', '86400');
 					o.datatype    = 'or(0, range(10, 86400))';
 					add_dependency_permutations(o, { mode: ['ap'], encryption: ['psk', 'psk2', 'psk-mixed', 'sae', 'sae-mixed'] });
+					addMloManagedFieldGuard(o, 'wpa_group_rekey', mloGroupName);
 				}
 
 
@@ -2393,6 +3561,10 @@ return view.extend({
 			var ifmode = radioNet.getMode();
 			var hwtype = uci.get('wireless', radioName, 'type');
 
+			var mloGroup = uci.get('wireless', section_id, 'mlo_group');
+			if (mloGroup)
+				return showMloMessage(_('AP is managed by an MLO group'), _('Edit or dissolve MLO group "%s" before removing this AP. Group removal keeps its member APs.').format(mloGroup));
+
 			if (hwtype == 'mtwifi' && ifmode == 'ap')
 			{
 				var wifi_sections = uci.sections('wireless', 'wifi-iface');
@@ -2414,7 +3586,9 @@ return view.extend({
 					]);
 			}
 
-			document.querySelector('.cbi-section-table-row[data-sid="%s"]'.format(section_id)).style.opacity = 0.5;
+			var apRow = document.querySelector('#cbi-wireless-wifi-device .cbi-section-table-row[data-sid="%s"]'.format(section_id));
+			if (apRow)
+				apRow.style.opacity = 0.5;
 			return form.TypedSection.prototype.handleRemove.apply(this, [section_id, ev]);
 		};
 
@@ -2837,22 +4011,267 @@ return view.extend({
 				return render_network_status(inst);
 		};
 
+		mloSection = m.section(form.TableSection, 'mlo_group', _('Explicit MLO groups'));
+		mloSection.anonymous = true;
+		mloSection.addremove = true;
+		mloSection.nodescriptions = true;
+		mloSection.actionstitle = _('Actions');
+
+		function buildMloSectionDescription() {
+			var capabilities = self.mloCapabilities,
+			    supported = mloCapabilitiesEnabled(capabilities),
+			    groups = getEffectiveUciSections(uci, 'wireless', 'mlo_group'),
+			    ifaces = getEffectiveUciSections(uci, 'wireless', 'wifi-iface'),
+			    inventory = getMloInventory(),
+			    summary;
+
+			if (!supported)
+				summary = _('Explicit MLO group support is not advertised by the running driver. Group editing is unavailable; existing wireless settings are left untouched.');
+			else if (groups.length >= +capabilities.group_limit)
+				summary = _('Group up to %d same-chip EHT links per MLD. The backend limit of %d group(s) has been reached.').format(+capabilities.max_links, +capabilities.group_limit);
+			else
+				summary = _('Group up to %d same-chip EHT links per MLD (maximum %d group(s)).').format(+capabilities.max_links, +capabilities.group_limit);
+
+			var legacy = ifaces.filter(function(iface) {
+				return iface.mode == 'ap' && iface.mlo == '1' && !iface.mlo_group;
+			});
+			if (!legacy.length)
+				return summary;
+
+			return E([], [
+				E('p', summary),
+				E('div', [
+					E('strong', _('Legacy MLO APs')),
+					E('ul', { 'style': 'margin: 0.25rem 0 0 1.25rem;' }, legacy.map(function(iface) {
+						var radio = inventory.byName[iface.device], peers = getMloLegacyPeers(iface, inventory);
+						return E('li', '%s · %s%s'.format(
+							mloRadioTitle(radio), iface.ssid || _('unnamed network'),
+							peers.length ? _('; exact legacy peers: %s').format(peers.join(', ')) : _('; no exact legacy peer match')));
+					}))
+				])
+			]);
+		}
+
+		var baseRenderMloContents = mloSection.renderContents;
+		mloSection.renderContents = function(cfgsections, nodes) {
+			this.description = buildMloSectionDescription();
+			return baseRenderMloContents.apply(this, arguments);
+		};
+
+		o = mloSection.option(form.DummyValue, '_group', _('Group'));
+		o.cfgvalue = function(section_id) {
+			return uci.get('wireless', section_id, 'label') || section_id;
+		};
+		o.write = function() {};
+		o.remove = function() {};
+
+		o = mloSection.option(form.DummyValue, 'mlo_group_id', _('MLD ID'));
+		o.cfgvalue = function(section_id) {
+			return uci.get('wireless', section_id, 'mlo_group_id') || _('Invalid group ID');
+		};
+		o.write = function() {};
+		o.remove = function() {};
+
+		o = mloSection.option(form.DummyValue, '_summary', _('SSID / Encryption'));
+		o.cfgvalue = function(section_id) {
+			var members = getMloGroupRefs(section_id),
+			    first = members[0];
+			if (!first)
+				return '-';
+			var parts = [ first.ssid || _('unnamed network') ],
+			    enc = first.encryption ? mloEncryptionLabel(first.encryption) : '';
+			if (enc)
+				parts.push(enc);
+			if (members.some(function(iface) { return iface.hidden == '1'; }))
+				parts.push(_('hidden'));
+			return parts.join(' · ');
+		};
+		o.write = function() {};
+		o.remove = function() {};
+
+		o = mloSection.option(form.DummyValue, '_members', _('Member AP radios'));
+		o.cfgvalue = function(section_id) {
+			var inventory = getMloInventory(),
+			    members = getMloGroupRefs(section_id),
+			    titles = members.map(function(iface) {
+					return '%s · %s'.format(mloRadioTitle(inventory.byName[iface.device]), iface['.name']);
+				});
+			return titles.length ? titles.join(', ') : _('No AP members');
+		};
+		o.write = function() {};
+		o.remove = function() {};
+
+		mloSection.renderSectionPlaceholder = function() {
+			return E('em', _('No explicit MLO groups configured.'));
+		};
+
+		mloSection.renderRowActions = function(section_id) {
+			var tdEl = E('td', {
+				'class': 'td cbi-section-table-cell nowrap cbi-section-actions'
+			}, E('div'));
+
+			if (!mloCapabilitiesEnabled(self.mloCapabilities)) {
+				dom.append(tdEl.lastElementChild, E('em', _('Read only')));
+				return tdEl;
+			}
+
+			dom.append(tdEl.lastElementChild, [
+				E('button', {
+					'type': 'button',
+					'title': _('Edit'),
+					'class': 'btn cbi-button cbi-button-edit',
+					'click': ui.createHandlerFn(self, function() {
+						return openMloGroupEditor(section_id);
+					}),
+					'disabled': isReadonlyView || null
+				}, [ _('Edit') ]),
+				E('button', {
+					'type': 'button',
+					'title': _('Dissolve'),
+					'class': 'btn cbi-button cbi-button-negative',
+					'click': ui.createHandlerFn(self, function() {
+						return dissolveMloGroup(section_id);
+					}),
+					'disabled': isReadonlyView || null
+				}, [ _('Dissolve') ])
+			]);
+
+			return tdEl;
+		};
+
+		mloSection.renderSectionAdd = function(extra_class) {
+			var capabilities = self.mloCapabilities,
+			    supported = mloCapabilitiesEnabled(capabilities),
+			    groups = getEffectiveUciSections(uci, 'wireless', 'mlo_group'),
+			    canCreate = supported && groups.length < +capabilities.group_limit && groups.length < 16;
+
+			if (!canCreate)
+				return E([]);
+
+			var createEl = E('div', { 'class': 'cbi-section-create' }),
+			    inventory = getMloInventory(),
+			    ifaces = getEffectiveUciSections(uci, 'wireless', 'wifi-iface'),
+			    importPresets = getImportableLegacyMloGroups(inventory.radios, ifaces, capabilities);
+
+			if (extra_class != null)
+				createEl.classList.add(extra_class);
+
+			createEl.appendChild(E('button', {
+				'type': 'button',
+				'class': 'btn cbi-button cbi-button-add',
+				'click': ui.createHandlerFn(self, function() {
+					return openMloGroupEditor(null);
+				}),
+				'disabled': isReadonlyView || null
+			}, [ _('Add MLO group') ]));
+
+			importPresets.forEach(function(preset) {
+				var btnLabel = importPresets.length > 1
+					? _('Import legacy MLO APs (%s)').format(preset.ssid || preset.chip)
+					: _('Import legacy MLO APs');
+				dom.append(createEl, [ ' ', E('button', {
+					'type': 'button',
+					'class': 'btn cbi-button cbi-button-action',
+					'click': ui.createHandlerFn(self, function(p) {
+						return openMloGroupEditor(null, p);
+					}, preset),
+					'disabled': isReadonlyView || null
+				}, [ btnLabel ]) ]);
+			});
+
+			return createEl;
+		};
+
 		let origSave = m.save;
 		function validateStagedApCounts() {
 			return getMtwifiApLimitError(
-				uci.sections('wireless', 'wifi-device'),
-				uci.sections('wireless', 'wifi-iface'));
+				getEffectiveUciSections(uci, 'wireless', 'wifi-device'),
+				getEffectiveUciSections(uci, 'wireless', 'wifi-iface'));
+		}
+		function validateStagedMloGroups() {
+			var groups = getEffectiveUciSections(uci, 'wireless', 'mlo_group'),
+			    ifaces = getEffectiveUciSections(uci, 'wireless', 'wifi-iface'),
+			    devices = getEffectiveUciSections(uci, 'wireless', 'wifi-device'),
+			    groupNames = Object.create(null), idNames = Object.create(null), maxLinks = 3;
+
+			if (mloCapabilitiesEnabled(self.mloCapabilities)) {
+				maxLinks = +self.mloCapabilities.max_links;
+				if (groups.length > +self.mloCapabilities.group_limit)
+					return _('The backend currently allows up to %d explicit MLO group(s).').format(+self.mloCapabilities.group_limit);
+			}
+
+			for (var i = 0; i < groups.length; i++) {
+				var group = groups[i], id = String(group.mlo_group_id || ''),
+				    numericId = parseInt(id, 10);
+				if (!/^(?:[1-9]|1[0-6])$/.test(id))
+					return _('MLO group "%s" needs a group ID from 1 to 16.').format(group['.name']);
+				if (mloCapabilitiesEnabled(self.mloCapabilities) && numericId > +self.mloCapabilities.group_limit)
+					return _('MLO group ID %s is unavailable with the running driver.').format(id);
+				if (idNames[id])
+					return _('MLO group ID %s is used by both "%s" and "%s".').format(id, idNames[id], group['.name']);
+				idNames[id] = group['.name'];
+				groupNames[group['.name']] = true;
+			}
+
+			for (var j = 0; j < ifaces.length; j++) {
+				var ref = ifaces[j].mlo_group;
+				if (ref && !groupNames[ref])
+					return _('AP "%s" references a missing MLO group "%s".').format(ifaces[j]['.name'], ref);
+			}
+
+			for (var i = 0; i < groups.length; i++) {
+				var group = groups[i], members = ifaces.filter(function(iface) { return iface.mlo_group == group['.name']; });
+				if (members.length < 2)
+					return _('MLO group "%s" must have at least two AP members.').format(group['.name']);
+
+				var seenDevices = Object.create(null), firstIdentity = null,
+				    memberRadios = [], shared = members[0],
+				    memberFields = [ 'ssid', 'encryption', 'key', 'wpa_group_rekey' ];
+				for (var j = 0; j < members.length; j++) {
+					var iface = members[j], identity = parseMloRadioIdentity(iface.device),
+					    dev = devices.filter(function(item) { return item['.name'] == iface.device; })[0],
+					    band = dev ? dev.band : (identity && (identity.subidx == '1' ? '2g' : identity.subidx == '3' ? '6g' : '5g'));
+					if (iface.mode != 'ap' || iface.mlo == '1')
+						return _('MLO group "%s" members must be AP interfaces without the legacy MLO flag.').format(group['.name']);
+					if (!identity || !dev || dev.type != 'mtwifi')
+						return _('MLO group "%s" has a member with an invalid MediaTek radio.').format(group['.name']);
+					if (iface.disabled == '1' || dev.disabled == '1' || !/^EHT/.test(dev.htmode || ''))
+						return _('MLO group "%s" needs enabled APs on enabled EHT radios.').format(group['.name']);
+					if (seenDevices[iface.device])
+						return _('MLO group "%s" has more than one AP on radio %s.').format(group['.name'], iface.device);
+					seenDevices[iface.device] = true;
+					if (firstIdentity && identity.chip != firstIdentity.chip)
+						return _('MLO group "%s" members must belong to the same physical chip.').format(group['.name']);
+					firstIdentity = firstIdentity || identity;
+					memberRadios.push({ name: iface.device, band: band });
+					for (var k = 0; k < memberFields.length; k++) {
+						var field = memberFields[k];
+						if (!mloManagedValueMatches(field, iface[field], shared[field]))
+							return _('MLO group "%s" has different %s values. Edit shared settings in the Explicit MLO groups section.').format(group['.name'], field);
+					}
+					if (!sameMloList(iface.network, shared.network))
+						return _('MLO group "%s" has different network assignments. Edit shared settings in the Explicit MLO groups section.').format(group['.name']);
+					if (!mloManagedValueMatches('isolate', iface.isolate, shared.isolate) ||
+						!mloManagedValueMatches('mlo_emlsr', iface.mlo_emlsr, shared.mlo_emlsr) ||
+						!mloManagedValueMatches('mlo_t2lm', iface.mlo_t2lm, shared.mlo_t2lm))
+						return _('MLO group "%s" has inconsistent client isolation or EMLSR/T2LM settings. Edit them in the Explicit MLO groups section.').format(group['.name']);
+				}
+				if (!isMloGroupTopologySupported(firstIdentity.index, memberRadios, maxLinks))
+					return _('MLO group "%s" uses a radio combination not advertised for this hardware.').format(group['.name']);
+			}
+
+			return null;
 		}
 		m.save = function(cb, silent) {
 			return origSave.call(this, function() {
-				let err = validateStagedApCounts();
+				let err = validateStagedApCounts() || validateStagedMloGroups();
 				if (err) {
 					notifyDismissible(null, E('p', err), 'error');
 					return Promise.reject(new Error(err));
 				}
 
 				return Promise.resolve(typeof(cb) === 'function' ? cb.apply(null, arguments) : null).then(function(res) {
-					let postErr = validateStagedApCounts();
+					let postErr = validateStagedApCounts() || validateStagedMloGroups();
 					if (postErr) {
 						notifyDismissible(null, E('p', postErr), 'error');
 						return Promise.reject(new Error(postErr));
@@ -2866,18 +4285,27 @@ return view.extend({
 			poll.add(L.bind(function() {
 				var section_ids = m.children[0].cfgsections(),
 				    leaseTask = L.resolveDefault(callLuciDHCPLeases(), {}),
+				    neighborTask = L.resolveDefault(callClientNeighbors(), null),
+				    networksTask = L.resolveDefault(network.getNetworks(), []),
 				    tasks = [ network.getHostHints(), network.getWifiDevices() ];
 
 				for (var i = 0; i < section_ids.length; i++) {
-					var row = nodes.querySelector('.cbi-section-table-row[data-sid="%s"]'.format(section_ids[i])),
-					    dsc = row.querySelector('[data-name="_stat"] > div'),
-					    btns = row.querySelectorAll('.cbi-section-actions button');
+					var row = nodes.querySelector('#cbi-wireless-wifi-device .cbi-section-table-row[data-sid="%s"]'.format(section_ids[i])),
+					    dsc = row ? row.querySelector('[data-name="_stat"]') : null,
+					    btns = row ? row.querySelectorAll('.cbi-section-actions button') : null;
+
+					if (!row || !dsc || !btns || !btns.length)
+						continue;
 
 					if (dsc.getAttribute('restart') == '') {
 						dsc.setAttribute('restart', '1');
-						tasks.push(callWirelessUp(section_ids[i]).catch(function(e) {
-							notifyDismissible(null, E('p', e.message));
-						}));
+						tasks.push(
+							callWirelessDown(section_ids[i])
+								.then(function() { return callWirelessUp(section_ids[i]); })
+								.catch(function(e) {
+									notifyDismissible(null, E('p', e.message));
+								})
+						);
 					}
 					else if (dsc.getAttribute('restart') == '1') {
 						dsc.removeAttribute('restart');
@@ -2908,10 +4336,12 @@ return view.extend({
 						for (var i = 0; i < hosts_radios_wifis[2].length; i++)
 							tasks.push(hosts_radios_wifis[2][i].getAssocList());
 
-						return Promise.all([ Promise.all(tasks), leaseTask ]).then(function(results) {
+						return Promise.all([ Promise.all(tasks), leaseTask, neighborTask, networksTask ]).then(function(results) {
 							var data = results[0];
 							hosts_radios_wifis[3] = [];
 							hosts_radios_wifis[4] = results[1] || {};
+							hosts_radios_wifis[5] = results[2];
+							hosts_radios_wifis[6] = results[3] || [];
 
 							for (var i = 0; i < data.length; i++) {
 								var wifiNetwork = hosts_radios_wifis[2][i],
@@ -2940,7 +4370,14 @@ return view.extend({
 
 			cbi_update_table(table, [], E('em', { 'class': 'spinning' }, _('Collecting data...')))
 
-			return E([ nodes, E('h3', _('Associated Stations')), table ]);
+			// Form re-rendering replaces the map's children after every save.
+			return E([
+				nodes,
+				E('div', { 'class': 'cbi-section' }, [
+					E('h3', _('Associated Stations')),
+					table
+				])
+			]);
 		}, this, m));
 	},
 
