@@ -291,12 +291,12 @@ mtwifi_utils.load_profile = function(path) {
 	return cfgs;
 };
 
-mtwifi_utils.save_profile = function(cfgs, path) {
+mtwifi_utils.save_profile = function(cfgs, path, stage) {
 	if (!cfgs || !path)
 		return false;
 
 	let datconf_bin = getenv("MTWIFI_DATCONF_BIN");
-	if (datconf_bin && fs.stat(datconf_bin)) {
+	if (!stage && datconf_bin && fs.stat(datconf_bin)) {
 		let qbin = "'" + replace("" + datconf_bin, "'", "'\\''") + "'";
 		let qpath = "'" + replace("" + path, "'", "'\\''") + "'";
 		let fp = fs.popen(qbin + " -f " + qpath + " batch", "w");
@@ -393,7 +393,7 @@ mtwifi_utils.save_profile = function(cfgs, path) {
 
 	let pid = fs.readlink("/proc/self");
 	let tmp = sprintf("%s.tmp.%s.%d.%d", path, pid || "0", time(), ++__save_tmp_seq);
-	let out = fs.open(tmp, "w");
+	let out = fs.open(tmp, stage ? "wx" : "w", stage ? 0600 : 0666);
 	if (!out)
 		return false;
 
@@ -428,7 +428,8 @@ mtwifi_utils.save_profile = function(cfgs, path) {
 		return false;
 	}
 
-	mtwifi_utils.exec(["sync"]);
+	if (!stage)
+		mtwifi_utils.exec(["sync"]);
 	return true;
 };
 

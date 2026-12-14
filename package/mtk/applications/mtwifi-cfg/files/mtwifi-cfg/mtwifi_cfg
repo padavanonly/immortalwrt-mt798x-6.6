@@ -35,6 +35,7 @@ if (__env_dir) {
 let l1parser = require("l1dat_parser");
 let utils = require("mtwifi_utils");
 let defs = require("mtwifi_defs");
+let mlo = require("mtwifi_mlo");
 
 let l1dat = l1parser.load_l1_profile(l1parser.L1_DAT_PATH);
 
@@ -155,10 +156,16 @@ function ifup(ifname) {
 }
 
 function ifdown(ifname) {
-	if (ifname && length(ifname) > 0) {
-		utils.exec(["ip", "link", "set", "dev", "" + ifname, "down"]);
-		utils.syslog("info", "mtwifi-cfg: ip link set dev down " + ifname);
+	if (!ifname || length(ifname) == 0)
+		return true;
+
+	let ret = utils.exec(["ip", "link", "set", "dev", "" + ifname, "down"]);
+	if (ret != 0) {
+		utils.syslog("err", "mtwifi-cfg: ip link set dev down failed for " + ifname + " (status " + ret + ")");
+		return false;
 	}
+	utils.syslog("info", "mtwifi-cfg: ip link set dev down " + ifname);
+	return true;
 }
 
 function cfg2dat(cfg) {
@@ -349,9 +356,7 @@ function collect_chip_mlo_state(devname, dev, cfg, eff_be) {
 
 	if (is_wifi7_dev(dev) && eff_be && cfg && cfg.interfaces) {
 		let cur_list = [];
-		let vif_num = vif_count(cfg)[0];
-		for (let idx = 0; idx <= vif_num - 1; idx++) {
-			let v = cfg.interfaces[sprintf("%d", idx)];
+		for (let _, v in cfg.interfaces) {
 			if (!v || !v.config || v.config.mode != "ap" || lua_truthy(v.config.disabled))
 				continue;
 			if (!lua_truthy(v.config.mlo))
@@ -528,10 +533,7 @@ function mtwifi_cfg_foreach_vif(cfg, mode, func) {
 	if (cfg == null || func == null)
 		return;
 
-	let counts = vif_count(cfg);
-	let vif_num = counts[0];
-	for (let idx = 0; idx <= vif_num - 1; idx++) {
-		let v = cfg.interfaces[sprintf("%d", idx)];
+	for (let _, v in cfg.interfaces) {
 		if (v && !lua_truthy(v.config.disabled) && v.config.mode && v.config.mode == mode) {
 			func(v);
 		}
@@ -559,7 +561,7 @@ function mtwifi_up(devname, cfg, restore_vifs, is_dbdc) {
 
 	let up_ok = true;
 	if (is_dbdc) {
-		let dbdc_main_dev = dev.INDEX + "_1_1";
+		let dbdc_main_dev = dev.INDEX + "_" + dev.mainidx + "_1";
 		let dbdc_main_ifname = l1dat.devname_ridx[dbdc_main_dev] ? l1dat.devname_ridx[dbdc_main_dev].main_ifname : null;
 		let main_vif_will_up = false;
 
@@ -695,7 +697,18 @@ function mtwifi_cfg_iwpriv_hook(cfg) {
 	mtwifi_cfg_foreach_vif(cfg, "sta", apcli_hook);
 }
 
-function set_chip_cfg(cfg, dats) {
+function render_load(path, transaction) {
+	return transaction?.files[path] ?? load_profile(path);
+}
+
+function render_save(dats, path, transaction) {
+	if (!transaction)
+		return save_profile(dats, path);
+	transaction.files[path] = dats;
+	return true;
+}
+
+function set_chip_cfg(cfg, dats, transaction) {
 	if (!lua_truthy(cfg.config.dbdc_main))
 		return true;
 
@@ -711,10 +724,10 @@ function set_chip_cfg(cfg, dats) {
 
 	let cur_dev = l1dat.devname_ridx[cfg.device];
 	if (cur_dev && cur_dev.init_path && utils.exists(cur_dev.init_path)) {
-		let init_dats = load_profile(cur_dev.init_path);
+		let init_dats = render_load(cur_dev.init_path, transaction);
 		if (init_dats) {
 			set_dev_dat(init_dats, "WHNAT", dats.WHNAT);
-			if (!save_profile(init_dats, cur_dev.init_path)) {
+			if (!render_save(init_dats, cur_dev.init_path, transaction)) {
 				utils.syslog("err", "mtwifi-cfg: init profile " + cur_dev.init_path + " save failed");
 				return false;
 			}
@@ -726,13 +739,13 @@ function set_chip_cfg(cfg, dats) {
 		if (k != cfg.device &&
 		    v.INDEX == l1dat.devname_ridx[cfg.device].INDEX &&
 		    v.mainidx == l1dat.devname_ridx[cfg.device].mainidx) {
-			let dev_dats = load_profile(v.profile_path);
+			let dev_dats = render_load(v.profile_path, transaction);
 			if (dev_dats) {
 				for (let _, j in defs.chip_cfgs) {
 					let dat_key = j[0];
 					set_dev_dat(dev_dats, dat_key, dats[dat_key]);
 				}
-				if (!save_profile(dev_dats, v.profile_path)) {
+				if (!render_save(dev_dats, v.profile_path, transaction)) {
 					utils.syslog("err", "mtwifi-cfg: peer profile " + v.profile_path + " save failed");
 					return false;
 				}
@@ -742,13 +755,20 @@ function set_chip_cfg(cfg, dats) {
 	return true;
 }
 
-function mtwifi_cfg_setup(argv) {
-	let cfg = json(argv);
-	if (!cfg)
-		return false;
+function reset_mlo_profile(dats) {
+	let zeros = "0;0;0;0";
+	dats.MldGroup = zeros;
+	dats.EHT_ApEmlsr_mr = zeros;
+	dats.EHT_ApEmlsr_mr_OMN = zeros;
+	dats.EHT_ApEmlsr_mr_trans_to = zeros;
+	dats.EHT_ApT2lmNegoSupport = zeros;
+	for (let k in keys(dats)) {
+		if (match(k, /^MldAddr[0-9]+$/))
+			dats[k] = "";
+	}
+}
 
-	utils.log2file("input = " + sprintf("%J", cfg));
-
+function setup_radio(cfg, transaction) {
 	if (!l1dat || !l1dat.devname_ridx)
 		return false;
 
@@ -762,11 +782,18 @@ function mtwifi_cfg_setup(argv) {
 	let bssid_num = counts[1];
 	let apcli_num = counts[2];
 
-	if (vif_num == 0) {
+	if (vif_num == 0 && !transaction) {
 		utils.syslog("err", "mtwifi-cfg: not valid vif found!");
 		return false;
 	}
 	if (bssid_num == 0 && apcli_num == 0) {
+		if (transaction) {
+			let dats = render_load(dev.profile_path, transaction);
+			if (!dats)
+				return false;
+			reset_mlo_profile(dats);
+			return render_save(dats, dev.profile_path, transaction);
+		}
 		mtwifi_down(devname);
 		return true;
 	}
@@ -781,7 +808,7 @@ function mtwifi_cfg_setup(argv) {
 
 	let profile = dev.profile_path;
 
-	let dats = load_profile(profile);
+	let dats = render_load(profile, transaction);
 	if (!dats) {
 		utils.syslog("err", "mtwifi-cfg: profile " + profile + "open failed");
 		return false;
@@ -937,7 +964,7 @@ function mtwifi_cfg_setup(argv) {
 	}
 
 	// setup chip cfgs
-	if (!set_chip_cfg(cfg, dats))
+	if (!set_chip_cfg(cfg, dats, transaction))
 		return false;
 
 	// setup other dev cfgs
@@ -1050,11 +1077,12 @@ function mtwifi_cfg_setup(argv) {
 	}
 
 	// setup vif cfgs
-	let chip_mlo = wifi7 ? collect_chip_mlo_state(devname, dev, cfg, eff_be) : null;
+	let chip_mlo = wifi7 && !transaction ? collect_chip_mlo_state(devname, dev, cfg, eff_be) : null;
 	let apidx = 1;
 	let mlo_assigned = false;
-	for (let idx = 0; idx <= vif_num - 1; idx++) {
-		let v = cfg.interfaces[sprintf("%d", idx)];
+	if (transaction)
+		reset_mlo_profile(dats);
+	for (let _, v in cfg.interfaces) {
 		if (v && v.config.mode == "ap") {
 			if (lua_truthy(v.config.disabled))
 				continue;
@@ -1066,19 +1094,23 @@ function mtwifi_cfg_setup(argv) {
 			}
 			let authmode = enc_pair[0];
 
+			let explicit = (wifi7 && transaction) ? transaction.plan.by_radio[devname]?.[apidx] : null;
 			set_idx_dat(dats, apidx, "SSID", v.config.ssid);
 			set_idx_dat(dats, apidx, "WPAPSK", lua_or(v.config.key, ""));
 			set_dat(dats, apidx, "NoForwarding", v.config.isolate);
-			set_dat(dats, apidx, "HideSSID", v.config.hidden);
+			set_dat(dats, apidx, "HideSSID", explicit ? (explicit.hidden ? 1 : 0) : v.config.hidden);
 			let vif_mlo = false;
 			if (wifi7) {
-				let cur_tuple = (!mlo_assigned && lua_truthy(v.config.mlo) && eff_be)
+				let cur_tuple = (!transaction && !mlo_assigned && lua_truthy(v.config.mlo) && eff_be)
 					? make_mlo_tuple(v.config.ssid, v.config.encryption, cfg.config.band, v.config.key)
 					: null;
-				if (cur_tuple && find_matching_peer_radio(chip_mlo, devname, cur_tuple) != null) {
-					set_dat(dats, apidx, "MldGroup", "1");
+				if (explicit || (cur_tuple && find_matching_peer_radio(chip_mlo, devname, cur_tuple) != null)) {
+					set_dat(dats, apidx, "MldGroup", explicit ? explicit.id : "1");
 					vif_mlo = true;
-					mlo_assigned = true;
+					if (explicit)
+						dats["MldAddr" + explicit.id] = explicit.mac;
+					else
+						mlo_assigned = true;
 					// MacAddress remains per-link; MldAddr1 is shared across radios.
 					let emlsr_en = bool_opt(v.config.mlo_emlsr, false) ? 1 : 0;
 					let t2lm_en = bool_opt(v.config.mlo_t2lm, false) ? 1 : 0;
@@ -1087,7 +1119,7 @@ function mtwifi_cfg_setup(argv) {
 					set_dat(dats, apidx, "EHT_ApEmlsr_mr_trans_to", 0);
 					set_dat(dats, apidx, "EHT_ApT2lmNegoSupport", t2lm_en);
 				} else {
-					if (lua_truthy(v.config.mlo) && !mlo_assigned) {
+					if (!transaction && lua_truthy(v.config.mlo) && !mlo_assigned) {
 						let reason = (!eff_be || (authmode != "OWE" && authmode != "WPA3PSK" && authmode != "WPA2PSKWPA3PSK"))
 							? "requires EHT/BE mode and sae, sae-mixed, or owe"
 							: describe_peer_mlo_mismatch(chip_mlo, devname, cur_tuple);
@@ -1217,6 +1249,25 @@ function mtwifi_cfg_setup(argv) {
 		}
 	}
 
+	if (transaction) {
+		let changes = diff_cfg(dats_orig, dats);
+		for (let key in defs.reinstall_cfgs) {
+			if (changes[key] == null)
+				continue;
+			if (key == "BssidNum" && dats_orig.BssidNum != null && int(dats_orig.BssidNum) >= bssid_num)
+				continue;
+			if (key == "WHNAT" && dats_orig.WHNAT == null &&
+			    init_whnat_orig != null && to_lua_str(init_whnat_orig) == to_lua_str(dats.WHNAT))
+				continue;
+			if (key == "WdsEnable" && !has_nonzero_token(dats_orig.WdsEnable) &&
+			    !has_nonzero_token(dats.WdsEnable))
+				continue;
+			utils.syslog("err", "mtwifi-cfg: " + key + " change requires a separate radio restart or reboot before applying MLO");
+			return false;
+		}
+		return render_save(dats, profile, transaction);
+	}
+
 	let peer_mlo_cleared = false;
 	if (wifi7) {
 		if (mlo_assigned) {
@@ -1231,7 +1282,7 @@ function mtwifi_cfg_setup(argv) {
 
 	let reinstall_wifidrv = false;
 	let cfg_diff = diff_cfg(dats_orig, dats);
-	utils.log2file("diff = " + sprintf("%J", cfg_diff));
+	utils.log2file("changed profile fields = " + join(", ", keys(cfg_diff)));
 
 	if (!save_profile(dats, profile)) {
 		utils.syslog("err", "mtwifi-cfg: profile " + profile + " save failed");
@@ -1324,11 +1375,312 @@ function mtwifi_cfg_setup(argv) {
 	return true;
 }
 
-function mtwifi_cfg_down(devname) {
+function explicit_mlo_requested(wireless, chip) {
+	if (!wireless)
+		return false;
+	for (let name, section in wireless) {
+		if (section[".type"] == "wifi-device" && bool_opt(section.mlo_managed, false) &&
+		    mlo.chip_id(l1dat.devname_ridx[name]) == chip)
+			return true;
+		if (section[".type"] == "wifi-iface" && section.mlo_group &&
+		    mlo.chip_id(l1dat.devname_ridx[section.device]) == chip)
+			return true;
+	}
+	return false;
+}
+
+function mlo_topology_ok(radios, configs) {
+	let band_count = {};
+	for (let radio in radios) {
+		if (!mlo.usable_radio(l1dat.devname_ridx, radio))
+			return false;
+		let band = configs[radio].config.band;
+		if (band != "2g" && band != "5g" && band != "6g")
+			return false;
+		if (band_count[band])
+			return false;
+		band_count[band] = true;
+	}
+	return true;
+}
+
+function default_group_mac(radio, id) {
+	let dev = l1dat.devname_ridx[radio];
+	let main = l1dat.devname_ridx[dev.INDEX + "_" + dev.mainidx + "_1"];
+	let dats = main ? load_profile(main.profile_path) : null;
+	if (!dats || !utils.is_valid_mac(dats.MacAddress_Default))
+		return "";
+	let octets = split(derive_mld_mac(dats.MacAddress_Default), ":");
+	octets[5] = sprintf("%02x", int("0x" + octets[5], 0) ^ (id - 1));
+	return join(":", octets);
+}
+
+function write_private(path, contents) {
+	let fd = fs.open(path, "wx", 0600);
+	if (!fd)
+		return false;
+	let wrote = fd.write(contents) == length(contents) && fd.flush();
+	let closed = fd.close();
+	if (wrote && closed)
+		return true;
+	fs.unlink(path);
+	return false;
+}
+
+function cleanup_profile_files(staged) {
+	for (let _, p in staged) {
+		fs.unlink(p.candidate);
+		fs.unlink(p.backup);
+	}
+}
+
+function stage_mlo_profiles(files) {
+	let staged = [];
+	let pid = fs.readlink("/proc/self");
+	for (let path, dats in files) {
+		let parsed = load_profile(path);
+		if (!parsed) {
+			cleanup_profile_files(staged);
+			return null;
+		}
+		if (length(keys(diff_cfg(parsed, dats))) == 0)
+			continue;
+		let original = fs.readfile(path);
+		let p = { path, backup: path + ".mlo-prev." + pid,
+			  candidate: path + ".mlo-new." + pid };
+		if (original == null || !write_private(p.backup, original)) {
+			cleanup_profile_files(staged);
+			return null;
+		}
+		if (!write_private(p.candidate, original)) {
+			fs.unlink(p.backup);
+			cleanup_profile_files(staged);
+			return null;
+		}
+		push(staged, p);
+		if (!utils.save_profile(dats, p.candidate, true)) {
+			cleanup_profile_files(staged);
+			return null;
+		}
+	}
+	return staged;
+}
+
+function restore_mlo_profiles(staged) {
+	let ok = true;
+	for (let p in staged) {
+		if (!p.published)
+			continue;
+		if (!fs.rename(p.backup, p.path)) {
+			utils.syslog("err", "mtwifi-cfg: restore failed for " + p.path + ", previous profile at " + p.backup);
+			ok = false;
+		}
+	}
+	return ok;
+}
+
+function mlo_running_vifs(radios) {
+	let running = [];
+	for (let ifname in utils.list_netdevs()) {
+		if (vif_status(ifname) != "up")
+			continue;
+		for (let radio in radios) {
+			let dev = l1dat.devname_ridx[radio];
+			if (vif_in_dev(ifname, dev)) {
+				push(running, { device: radio, ifname, apcli: vif_is_apcli(ifname, dev) });
+				break;
+			}
+		}
+	}
+	return running;
+}
+
+function stop_mlo_vifs(vifs) {
+	let ok = true;
+	for (let vif in vifs) {
+		if (!ifdown(vif.ifname))
+			ok = false;
+	}
+	return ok;
+}
+
+function restore_mlo_vifs(vifs) {
+	for (let vif in vifs) {
+		if (ifup(vif.ifname) && vif.apcli)
+			__apcli_auto_connect(vif.ifname);
+	}
+}
+
+function mlo_state_path(chip) {
+	return match(chip ?? "", /^MT799[02]:[0-9]+$/)
+		? "/var/run/mtwifi-mlo." + replace(chip, ":", "-") : null;
+}
+
+function parse_generation(generation) {
+	return type(generation) == "string" && match(generation, /^[0-9]+-[0-9]+:[0-9]+$/)
+		? split(generation, ":") : null;
+}
+
+function mlo_generation_is_stale(path, generation) {
+	let wanted = parse_generation(generation);
+	let applied = path ? parse_generation(trim(fs.readfile(path) ?? "")) : null;
+	return wanted && applied && wanted[0] == applied[0] && int(wanted[1]) < int(applied[1]);
+}
+
+function store_mlo_generation(path, generation) {
+	let candidate = path + "." + fs.readlink("/proc/self");
+	if (!write_private(candidate, generation + "\n"))
+		return false;
+	if (fs.rename(candidate, path))
+		return true;
+	fs.unlink(candidate);
+	return false;
+}
+
+function publish_mlo_setup(transaction, configs, radios, current, state_path, generation) {
+	let staged = stage_mlo_profiles(transaction.files);
+	if (staged == null)
+		return false;
+
+	// netifd still registers and connects the current radio's VIFs.
+	if (length(staged) == 0) {
+		if (!mtwifi_up(current.device, current, null, true))
+			return false;
+		mtwifi_cfg_iwpriv_hook(current);
+		return true;
+	}
+
+	let before = mlo_running_vifs(radios);
+	if (!stop_mlo_vifs(before)) {
+		restore_mlo_vifs(before);
+		cleanup_profile_files(staged);
+		return false;
+	}
+
+	let ok = true;
+	for (let p in staged) {
+		if (!ok)
+			break;
+		ok = fs.rename(p.candidate, p.path) === true;
+		p.published = ok;
+	}
+	if (ok) {
+		for (let radio, cfg in configs) {
+			if (!mtwifi_up(radio, cfg, null, true)) {
+				ok = false;
+				break;
+			}
+		}
+	}
+
+	if (ok)
+		ok = store_mlo_generation(state_path, generation);
+	if (ok) {
+		for (let _, cfg in configs)
+			mtwifi_cfg_iwpriv_hook(cfg);
+	} else {
+		stop_mlo_vifs(mlo_running_vifs(radios));
+		if (restore_mlo_profiles(staged))
+			restore_mlo_vifs(before);
+		else
+			return false;
+	}
+	cleanup_profile_files(staged);
+	return ok;
+}
+
+function setup_mlo_chip(cfg, wireless, chip) {
+	if (!utils.exists("/sys/module/mtk_hwifi") ||
+	    !match(chip, /^MT799[02]:/))
+		return false;
+	let snapshot = cfg.mtwifi_snapshot;
+	let generation = snapshot ? snapshot.instance + ":" + snapshot.generation : "";
+	if (!snapshot || snapshot.version != 1 || !snapshot.complete ||
+	    !parse_generation(generation)) {
+		utils.syslog("err", "mtwifi-cfg: effective MLO radio snapshot is unavailable");
+		return false;
+	}
+	let state_path = mlo_state_path(chip);
+	if (!state_path || mlo_generation_is_stale(state_path, generation))
+		return false;
+
+	let configs = { [cfg.device]: cfg };
+	for (let peer in snapshot.members) {
+		if (peer.device == cfg.device)
+			continue;
+		if (mlo.chip_id(l1dat.devname_ridx[peer.device]) != chip || peer.mtwifi_prepare_failed ||
+		    type(peer.interfaces) != "object")
+			return false;
+		configs[peer.device] = peer;
+	}
+
+	let limit = int(fs.readfile("/sys/module/mt_wifi/parameters/mlo_group_limit") ?? "1");
+	let plan = mlo.plan(wireless, configs, l1dat.devname_ridx, chip, {
+		slots: defs.max_runtime_ap,
+		limit: min(16, max(limit, 1)),
+		tuple: make_mlo_tuple,
+		topology_ok: mlo_topology_ok,
+		default_mac: default_group_mac
+	});
+	if (plan.error) {
+		utils.syslog("err", sprintf("mtwifi-cfg: MLO group %s: %s", plan.group, plan.error));
+		return false;
+	}
+	for (let warning in (plan.warnings ?? []))
+		utils.syslog("warning", "mtwifi-cfg: " + warning);
+
+	let transaction = { files: {}, plan };
+	let order = sort(keys(configs), function(a, b) {
+		return int(bool_opt(configs[b].config.dbdc_main, false)) -
+		       int(bool_opt(configs[a].config.dbdc_main, false));
+	});
+	for (let radio in order) {
+		if (!setup_radio(configs[radio], transaction))
+			return false;
+	}
+	let radios = [];
+	for (let radio, dev in l1dat.devname_ridx) {
+		if (mlo.chip_id(dev) != chip || !mlo.usable_radio(l1dat.devname_ridx, radio))
+			continue;
+		push(radios, radio);
+		if (configs[radio])
+			continue;
+		let dats = render_load(dev.profile_path, transaction);
+		if (dats && has_nonzero_token(dats.MldGroup)) {
+			reset_mlo_profile(dats);
+			render_save(dats, dev.profile_path, transaction);
+		}
+	}
+	return publish_mlo_setup(transaction, configs, radios, cfg, state_path, generation);
+}
+
+function mtwifi_cfg_setup(argv) {
+	let cfg = json(argv);
+	if (!cfg || !l1dat || !l1dat.devname_ridx)
+		return false;
+	let dev = l1dat.devname_ridx[cfg.device];
+	if (!dev || type(cfg.config) != "object")
+		return false;
+	cfg.interfaces ??= {};
+	let wireless = is_wifi7_dev(dev) ? load_wireless_uci() : null;
+	let chip = mlo.chip_id(dev);
+	if (!wireless && cfg.mtwifi_snapshot) {
+		utils.syslog("err", "mtwifi-cfg: wireless config unavailable for MLO setup");
+		return false;
+	}
+	if (!explicit_mlo_requested(wireless, chip))
+		return setup_radio(cfg, null);
+	return setup_mlo_chip(cfg, wireless, chip);
+}
+
+function mtwifi_cfg_down(devname, generation) {
 	if (!l1dat || !l1dat.devname_ridx)
 		return;
 	if (devname) {
-		mtwifi_down(devname);
+		let state_path = mlo_state_path(mlo.chip_id(l1dat.devname_ridx[devname]));
+		if (!mlo.usable_radio(l1dat.devname_ridx, devname) ||
+		    !mlo_generation_is_stale(state_path, generation))
+			mtwifi_down(devname);
 	} else {
 		for (let k, _ in l1dat.devname_ridx) {
 			mtwifi_down(k);
@@ -1346,7 +1698,7 @@ function mtwifi_cfg_reload(devname) {
 
 let action = {
 	"down": function(devname) {
-		mtwifi_cfg_down(devname);
+		mtwifi_cfg_down(devname, ARGV[2]);
 	},
 
 	"reload": function(devname) {
