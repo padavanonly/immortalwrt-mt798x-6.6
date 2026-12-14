@@ -1,0 +1,506 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi7: harden controlled port, defrag, reassoc, and LWTBL DIS_RHTR
+
+Enforce AP/GO PortSecured and plaintext-on-encrypted-cipher drops in
+rx_data_frm_announce() and rx_802_3_data_frm_announce(), reject
+mixed encrypted/unencrypted fragments in de_fragment_data_pkt(), tear
+down stale BA/PPE state only after reassociation validation succeeds,
+and gate hardware RX header translation (LWTBL.DIS_RHTR) via
+UNI_CMD_STAREC_HDR_TRANS on ConnectionState != STATE_PORT_SECURE while
+closing AP PortSecured bypasses and MLO H=0 link-MAC leaks.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/mt_wifi/ap/ap_sec.c	2026-12-15 05:48:03.028461341 +0800
++++ b/mt_wifi/ap/ap_sec.c	2026-12-15 05:57:39.577208985 +0800
+@@ -1262,6 +1262,9 @@
+ 				pEntry->SecConfig.Handshake.WpaState = AS_PTKINITDONE;
+ 				/* 1x+WEP will update port secured in key install stage, todo: change the below code to WifiSysUpdatePortSecur?  */
+ 				if (tr_entry && IS_CIPHER_NONE(pEntry->SecConfig.PairwiseCipher)) {
++					if (pEntry->wdev && pEntry->wdev->wdev_type == WDEV_TYPE_AP &&
++					    IS_ENTRY_CLIENT(pEntry))
++						WifiSysUpdatePortSecur(pAdapter, pEntry, NULL);
+ 					pAdapter->ApCfg.MBSSID[pEntry->func_tb_idx].wdev.PortSecured = WPA_802_1X_PORT_SECURED;
+ 					tr_entry->PortSecured = WPA_802_1X_PORT_SECURED;
+ #ifdef IAPP_SUPPORT
+--- a/mt_wifi/chip/mcu/cmm_fw_uni_cmd.c	2026-12-15 05:48:03.078355798 +0800
++++ b/mt_wifi/chip/mcu/cmm_fw_uni_cmd.c	2026-12-15 05:57:39.529208746 +0800
+@@ -3867,88 +3867,89 @@
+ 	VOID *pHandle)
+ {
+ 	MAC_TABLE_ENTRY *pEntry = pStaRecCfg->pEntry;
+-	PSTA_ADMIN_CONFIG pStaCfg;
++	struct UNI_CMD_STAREC_HDR_TRANS_T *hdr_trans =
++		(struct UNI_CMD_STAREC_HDR_TRANS_T *)pHandle;
++	BOOLEAN is_4addr = FALSE;
+ 
+-	if ((pEntry == NULL) || (pEntry->wdev == NULL))
++	if ((pEntry == NULL) || (pEntry->wdev == NULL) || (hdr_trans == NULL))
+ 		return NDIS_STATUS_FAILURE;
+ 
++	os_zero_mem(hdr_trans, sizeof(struct UNI_CMD_STAREC_HDR_TRANS_T));
++	hdr_trans->u2Tag = cpu2le16(UNI_CMD_STAREC_HDR_TRANS);
++	hdr_trans->u2Length = cpu2le16(sizeof(struct UNI_CMD_STAREC_HDR_TRANS_T));
++
++	if (pEntry->wdev->wdev_type == WDEV_TYPE_WDS) {
++		hdr_trans->ucFromDs = 1;
++		hdr_trans->ucToDs = 1;
++		hdr_trans->ucDisRxHdrTran = 0;
++		MTWF_DBG(NULL, DBG_CAT_FW, CATFW_STAREC, DBG_LVL_INFO,
++			"=> UNI_CMD_STAREC_HDR_TRANS (WDS STA_REC_HDR_TRANS_FEATURE)\n");
++		return NDIS_STATUS_SUCCESS;
++	}
++
+ 	if (pEntry->wdev->wdev_type == WDEV_TYPE_AP) {
+-#ifdef MWDS
+-		if ((pEntry->bSupportMWDS && pEntry->wdev->bSupportMWDS)
+-#ifdef CONFIG_MAP_SUPPORT
+-			|| IS_MAP_ENABLE(pAd)
+-#endif /* CONFIG_MAP_SUPPORT */
+-#if defined(MBSS_AS_WDS_AP_SUPPORT) || defined(APCLI_AS_WDS_STA_SUPPORT)
+-			|| (pEntry->bEnable4Addr)
++#ifdef A4_CONN
++		if (IS_ENTRY_A4(pEntry))
++			is_4addr = TRUE;
+ #endif
+-
+-		) {
+-			struct UNI_CMD_STAREC_HDR_TRANS_T *hdr_trans =
+-				(struct UNI_CMD_STAREC_HDR_TRANS_T *) pHandle;
+-			hdr_trans->u2Tag = UNI_CMD_STAREC_HDR_TRANS;
+-			hdr_trans->u2Length = sizeof(struct UNI_CMD_STAREC_HDR_TRANS_T);
+-			hdr_trans->ucFromDs = 1;
+-			hdr_trans->ucToDs = 1;
+-#if defined(MBSS_AS_WDS_AP_SUPPORT) || defined(APCLI_AS_WDS_STA_SUPPORT)
+-			if ((!pEntry->wdev->wds_enable)
+ #ifdef MWDS
+-				&& (!pEntry->bSupportMWDS)
++		if (pEntry->bSupportMWDS && pEntry->wdev->bSupportMWDS)
++			is_4addr = TRUE;
+ #endif
+ #ifdef CONFIG_MAP_SUPPORT
+-				&& (!IS_MAP_ENABLE(pAd))
+-#endif
+-			) {
+-				if (IS_ENTRY_CLIENT(pEntry))
+-					hdr_trans->ucToDs = 0;
+-			}
+-#endif
+-			hdr_trans->ucDisRxHdrTran = 0;
+-			MTWF_DBG(NULL, DBG_CAT_FW, CATFW_STAREC, DBG_LVL_INFO,
+-				"=> UNI_CMD_STAREC_HDR_TRANS (STA_REC_HDR_TRANS_FEATURE)\n");
+-			return NDIS_STATUS_SUCCESS;
+-		}
++		if (IS_MAP_ENABLE(pAd) &&
++		    (pEntry->wdev->MAPCfg.DevOwnRole & BIT(MAP_ROLE_BACKHAUL_BSS)) &&
++		    (pEntry->DevPeerRole & BIT(MAP_ROLE_BACKHAUL_STA)))
++			is_4addr = TRUE;
+ #endif
++#if defined(MBSS_AS_WDS_AP_SUPPORT) || defined(APCLI_AS_WDS_STA_SUPPORT)
++		if (pEntry->bEnable4Addr &&
++		    (pEntry->wdev->wds_enable
++#ifdef MBSS_AS_WDS_AP_SUPPORT
++		     || MAC_ADDR_EQUAL(pAd->ApCfg.wds_mac, pEntry->Addr)
++#endif
++		    ))
++			is_4addr = TRUE;
++#endif
++		hdr_trans->ucFromDs = 1;
++		hdr_trans->ucToDs = is_4addr ? 1 : 0;
++		hdr_trans->ucDisRxHdrTran =
++			(IS_ENTRY_CLIENT(pEntry) &&
++			 pStaRecCfg->ConnectionState != STATE_PORT_SECURE) ? 1 : 0;
++		MTWF_DBG(NULL, DBG_CAT_FW, CATFW_STAREC, DBG_LVL_INFO,
++			"=> UNI_CMD_STAREC_HDR_TRANS (STA_REC_HDR_TRANS_FEATURE)\n");
++		return NDIS_STATUS_SUCCESS;
+ 	}
+ 
+ #ifdef CONFIG_STA_SUPPORT
+ 	if (pEntry->wdev->wdev_type == WDEV_TYPE_STA) {
+-		pStaCfg = GetStaCfgByWdev(pAd, pEntry->wdev);
++		PSTA_ADMIN_CONFIG pStaCfg = GetStaCfgByWdev(pAd, pEntry->wdev);
++
+ 		if (pStaCfg == NULL)
+ 			return NDIS_STATUS_FAILURE;
+-#ifdef MWDS
+-		if ((pStaCfg->MlmeAux.bSupportMWDS && pEntry->wdev->bSupportMWDS)
+-#ifdef CONFIG_MAP_SUPPORT
+-			|| IS_MAP_ENABLE(pAd)
+-#endif /* CONFIG_MAP_SUPPORT */
+-#if defined(MBSS_AS_WDS_AP_SUPPORT) || defined(APCLI_AS_WDS_STA_SUPPORT)
+-			|| (pEntry->bEnable4Addr)
++#ifdef A4_CONN
++		if (IS_ENTRY_A4(pEntry))
++			is_4addr = TRUE;
+ #endif
+-		) {
+-			struct UNI_CMD_STAREC_HDR_TRANS_T *hdr_trans =
+-				(struct UNI_CMD_STAREC_HDR_TRANS_T *) pHandle;
+-			hdr_trans->u2Tag = UNI_CMD_STAREC_HDR_TRANS;
+-			hdr_trans->u2Length = sizeof(struct UNI_CMD_STAREC_HDR_TRANS_T);
+-			hdr_trans->ucFromDs = 1;
+-			hdr_trans->ucToDs = 1;
+-#if defined(MBSS_AS_WDS_AP_SUPPORT) || defined(APCLI_AS_WDS_STA_SUPPORT)
+-			if ((!pEntry->wdev->wds_enable)
+ #ifdef MWDS
+-				&& (!pStaCfg->MlmeAux.bSupportMWDS)
++		if (pStaCfg->MlmeAux.bSupportMWDS && pEntry->wdev->bSupportMWDS)
++			is_4addr = TRUE;
+ #endif
+ #ifdef CONFIG_MAP_SUPPORT
+-				&& (!IS_MAP_ENABLE(pAd))
++		if (IS_MAP_ENABLE(pAd) &&
++		    (pEntry->DevPeerRole & BIT(MAP_ROLE_BACKHAUL_BSS)))
++			is_4addr = TRUE;
+ #endif
+-			) {
+-				if (IS_ENTRY_PEER_AP(pEntry))
+-					hdr_trans->ucFromDs = 0;
+-			}
+-#endif
+-			hdr_trans->ucDisRxHdrTran = 0;
+-			MTWF_DBG(NULL, DBG_CAT_FW, CATFW_STAREC, DBG_LVL_INFO,
+-				"=> UNI_CMD_STAREC_HDR_TRANS (STA_REC_HDR_TRANS_FEATURE)\n");
+-			return NDIS_STATUS_SUCCESS;
+-		}
++#if defined(MBSS_AS_WDS_AP_SUPPORT) || defined(APCLI_AS_WDS_STA_SUPPORT)
++		if (pEntry->bEnable4Addr && pEntry->wdev->wds_enable)
++			is_4addr = TRUE;
+ #endif
++		hdr_trans->ucFromDs = is_4addr ? 1 : 0;
++		hdr_trans->ucToDs = 1;
++		hdr_trans->ucDisRxHdrTran = 0;
++		MTWF_DBG(NULL, DBG_CAT_FW, CATFW_STAREC, DBG_LVL_INFO,
++			"=> UNI_CMD_STAREC_HDR_TRANS (STA_REC_HDR_TRANS_FEATURE)\n");
++		return NDIS_STATUS_SUCCESS;
+ 	}
+ #endif
+ 	return NDIS_STATUS_FAILURE;
+--- a/mt_wifi/common/ba_action.c	2026-12-15 05:48:03.075005525 +0800
++++ b/mt_wifi/common/ba_action.c	2026-12-15 05:57:39.661209402 +0800
+@@ -3244,6 +3244,22 @@
+ 		}
+ 
+ #endif /* CONFIG_AP_SUPPORT */
++#ifdef DOT11_EHT_BE
++		if (!RX_BLK_TEST_FLAG(pRxBlk, fRX_WDS)) {
++			MAC_TABLE_ENTRY *mlo_peer = IS_WCID_VALID(pAd, pRxBlk->wcid) ?
++				entry_get(pAd, pRxBlk->wcid) : MacTableLookup(pAd, pRxBlk->Addr2);
++
++			if (mlo_peer && IS_ENTRY_CLIENT(mlo_peer) && mlo_peer->mlo.mlo_en &&
++			    !MAC_ADDR_EQUAL(mlo_peer->mlo.mld_addr, ZERO_MAC_ADDR)) {
++				COPY_MAC_ADDR(Header802_3 + MAC_ADDR_LEN, mlo_peer->mlo.mld_addr);
++				if (wdev &&
++				    !MAC_ADDR_EQUAL(wdev->bss_info_argument.mld_info.mld_addr, ZERO_MAC_ADDR) &&
++				    (MAC_ADDR_EQUAL(Header802_3, wdev->bssid) ||
++				     MAC_ADDR_EQUAL(Header802_3, wdev->if_addr)))
++					COPY_MAC_ADDR(Header802_3, wdev->bss_info_argument.mld_info.mld_addr);
++			}
++		}
++#endif /* DOT11_EHT_BE */
+ 		{
+ 			data_p = OS_PKT_HEAD_BUF_EXTEND(pRxPkt, LENGTH_802_3 + VLAN_Size);
+ 			RT_VLAN_8023_HEADER_COPY(pAd, VLAN_VID, VLAN_Priority,
+--- a/mt_wifi/common/cmm_data.c	2026-12-15 05:48:03.044857115 +0800
++++ b/mt_wifi/common/cmm_data.c	2026-12-15 05:57:39.445208328 +0800
+@@ -3259,6 +3259,30 @@
+ 	}
+ #endif /* CONFIG_AP_SUPPORT */
+ 
++#ifdef DOT11_EHT_BE
++	if (!RX_BLK_TEST_FLAG(pRxBlk, fRX_HDR_TRANS) &&
++	    !RX_BLK_TEST_FLAG(pRxBlk, fRX_WDS) &&
++#ifdef RT_CFG80211_SUPPORT
++	    !RX_BLK_TEST_FLAG(pRxBlk, fRX_EAP) &&
++#endif
++	    GET_OS_PKT_LEN(pRxPacket) >= LENGTH_802_3) {
++		MAC_TABLE_ENTRY *mlo_peer = IS_WCID_VALID(pAd, pRxBlk->wcid) ?
++			entry_get(pAd, pRxBlk->wcid) : MacTableLookup(pAd, pRxBlk->Addr2);
++
++		if (mlo_peer && IS_ENTRY_CLIENT(mlo_peer) && mlo_peer->mlo.mlo_en &&
++		    !MAC_ADDR_EQUAL(mlo_peer->mlo.mld_addr, ZERO_MAC_ADDR)) {
++			PUCHAR pkt_hdr = GET_OS_PKT_DATAPTR(pRxPacket);
++
++			COPY_MAC_ADDR(pkt_hdr + MAC_ADDR_LEN, mlo_peer->mlo.mld_addr);
++			if (wdev &&
++			    !MAC_ADDR_EQUAL(wdev->bss_info_argument.mld_info.mld_addr, ZERO_MAC_ADDR) &&
++			    (MAC_ADDR_EQUAL(pkt_hdr, wdev->bssid) ||
++			     MAC_ADDR_EQUAL(pkt_hdr, wdev->if_addr)))
++				COPY_MAC_ADDR(pkt_hdr, wdev->bss_info_argument.mld_info.mld_addr);
++		}
++	}
++#endif /* DOT11_EHT_BE */
++
+ #if defined(DOT11_EHT_BE) && defined(RT_CFG80211_SUPPORT)
+ 	if (RX_BLK_TEST_FLAG(pRxBlk, fRX_EAP)) {
+ 		MAC_TABLE_ENTRY *peer_entry = NULL, *setup_entry = NULL;
+@@ -3496,6 +3520,9 @@
+ 				pAd->FragFrame.sec_on = TRUE;
+ 				pAd->FragFrame.sec_mode = pRxBlk->sec_mode;
+ 				pAd->FragFrame.LastPN = pRxBlk->CCMP_PN;
++			} else {
++				pAd->FragFrame.sec_on = FALSE;
++				pAd->FragFrame.sec_mode = pRxBlk->sec_mode;
+ 			}
+ 
+ 			ASSERT(pAd->FragFrame.LastFrag == 0);
+@@ -3518,12 +3545,23 @@
+ 			RESET_FRAGFRAME(pAd->FragFrame);
+ 			goto done;
+ 		}
+-		if ((pAd->FragFrame.sec_on) &&
+-		    ((pAd->FragFrame.sec_mode != pRxBlk->sec_mode) ||
+-		     (!SEQ_STEPONE(pRxBlk->CCMP_PN, pAd->FragFrame.LastPN, MAXPN)))) {
++		if (pAd->FragFrame.sec_on) {
++			if ((pAd->FragFrame.sec_mode != pRxBlk->sec_mode) ||
++			    (!SEQ_STEPONE(pRxBlk->CCMP_PN, pAd->FragFrame.LastPN, MAXPN)) ||
++			    (!RX_BLK_TEST_FLAG(pRxBlk, fRX_HDR_TRANS) && !FC->Wep)) {
++				MTWF_DBG(pAd, DBG_CAT_RX, CATRX_FRAG_RX, DBG_LVL_ERROR,
++					"Fragment PN(=%llu) incorrect, %llu(Last PN)\n",
++					pRxBlk->CCMP_PN, pAd->FragFrame.LastPN);
++				tr_cnt->rx_invalid_frag_drop++;
++				RESET_FRAGFRAME(pAd->FragFrame);
++				goto done;
++			}
++		} else if ((pRxBlk->sec_mode != pAd->FragFrame.sec_mode) ||
++			   (!RX_BLK_TEST_FLAG(pRxBlk, fRX_HDR_TRANS) &&
++			    ((pAd->FragFrame.sec_mode == WTBL_CIPHER_NONE) ? FC->Wep : !FC->Wep))) {
+ 			MTWF_DBG(pAd, DBG_CAT_RX, CATRX_FRAG_RX, DBG_LVL_ERROR,
+-				"Fragment PN(=%llu) incorrect, %llu(Last PN)\n",
+-				pRxBlk->CCMP_PN, pAd->FragFrame.LastPN);
++				"Mixed encrypted/unencrypted fragments (%u -> %u, Wep=%u)\n",
++				pAd->FragFrame.sec_mode, pRxBlk->sec_mode, FC->Wep);
+ 			tr_cnt->rx_invalid_frag_drop++;
+ 			RESET_FRAGFRAME(pAd->FragFrame);
+ 			goto done;
+@@ -3829,7 +3867,12 @@
+ 			if (ap_idx < MAX_BEACON_NUM) {
+ 				/* TODO: shiang-usw, why we check this here?? */
+ 				if ((wdev->wdev_type == WDEV_TYPE_AP || wdev->wdev_type == WDEV_TYPE_GO) &&
+-					(NdisEqualMemory(pRxBlk->Addr3, pAd->ApCfg.MBSSID[ap_idx].wdev.bssid, MAC_ADDR_LEN) == FALSE))
++					(NdisEqualMemory(pRxBlk->Addr3, pAd->ApCfg.MBSSID[ap_idx].wdev.bssid, MAC_ADDR_LEN) == FALSE)
++#ifdef DOT11_EHT_BE
++					&& (MAC_ADDR_EQUAL(wdev->bss_info_argument.mld_info.mld_addr, ZERO_MAC_ADDR) ||
++					    NdisEqualMemory(pRxBlk->Addr3, wdev->bss_info_argument.mld_info.mld_addr, MAC_ADDR_LEN) == FALSE)
++#endif
++				   )
+ 					to_daemon = TRUE;
+ 				else
+ 					to_mlme = TRUE;
+@@ -5532,7 +5575,7 @@
+ 	if (pEntry) {
+ 		mbss = MBSS_GET(pEntry->pMbss);
+ 		if (!RTMPCheckWPAframe(pAd, pEntry, pData, data_len, wdev_idx, eth_frame)) {
+-			if (RX_BLK_TEST_FLAG(pRxBlk, fRX_CM) && FC && (FC->Type == FC_TYPE_DATA) && (pRxBlk->DataSize) && (FC->Wep)) {
++			if (RX_BLK_TEST_FLAG(pRxBlk, fRX_CM) && FC && (FC->Type == FC_TYPE_DATA) && (pRxBlk->DataSize)) {
+ 				MTWF_DBG(pAd, DBG_CAT_RX, CATRX_RXINFO, DBG_LVL_INFO,
+ 					"CM, wcid=%d\n",
+ 					pRxBlk->wcid);
+@@ -5574,25 +5617,43 @@
+ #endif /* CONFIG_STA_SUPPORT */
+ 
+ #ifdef CONFIG_AP_SUPPORT
+-
+-			/* drop all non-EAP DATA frame before peer's Port-Access-Control is secured */
+ 			if ((pEntry->wdev->wdev_type == WDEV_TYPE_AP || pEntry->wdev->wdev_type == WDEV_TYPE_GO) &&
+-					IS_ENTRY_CLIENT(pEntry) && (pEntry->PrivacyFilter == Ndis802_11PrivFilter8021xWEP)) {
+-				/*
+-				   If	1) no any EAP frame is received within 5 sec and
+-				   2) an encrypted non-EAP frame from peer associated STA is received,
+-				   AP would send de-authentication to this STA.
+-				 */
+-				if (FC != NULL && FC->Wep &&
+-						pEntry->StaConnectTime > 5 && pEntry->SecConfig.Handshake.WpaState < AS_AUTHENTICATION2) {
+-					MTWF_DBG(pAd, DBG_CAT_RX, CATRX_RXINFO, DBG_LVL_WARN,
+-						"==> De-Auth this STA("MACSTR")\n",
+-						MAC2STR(pEntry->Addr));
+-					MlmeDeAuthAction(pAd, pEntry, REASON_NO_LONGER_VALID, FALSE);
++					IS_ENTRY_CLIENT(pEntry)) {
++				STA_TR_ENTRY *tr_entry = tr_entry_get(pAd, pEntry->tr_tb_idx);
++
++				/* drop all non-EAP DATA frame before peer's Port-Access-Control is secured */
++				if ((pEntry->PrivacyFilter == Ndis802_11PrivFilter8021xWEP) ||
++				    !tr_entry ||
++				    (READ_ONCE(tr_entry->PortSecured) != WPA_802_1X_PORT_SECURED)) {
++					/*
++					   If	1) no any EAP frame is received within 5 sec and
++					   2) an encrypted non-EAP frame from peer associated STA is received,
++					   AP would send de-authentication to this STA.
++					 */
++					if (pEntry->PrivacyFilter == Ndis802_11PrivFilter8021xWEP &&
++					    FC != NULL && FC->Wep &&
++					    pEntry->StaConnectTime > 5 &&
++					    pEntry->SecConfig.Handshake.WpaState < AS_AUTHENTICATION2) {
++						MTWF_DBG(pAd, DBG_CAT_RX, CATRX_RXINFO, DBG_LVL_WARN,
++							"==> De-Auth this STA("MACSTR")\n",
++							MAC2STR(pEntry->Addr));
++						MlmeDeAuthAction(pAd, pEntry, REASON_NO_LONGER_VALID, FALSE);
++					}
++
++					RELEASE_NDIS_PACKET(pAd, pRxBlk->pRxPacket, NDIS_STATUS_FAILURE);
++					return;
+ 				}
+ 
+-				RELEASE_NDIS_PACKET(pAd, pRxBlk->pRxPacket, NDIS_STATUS_FAILURE);
+-				return;
++				if (pEntry->SecConfig.PairwiseCipher != 0 &&
++				    !IS_CIPHER_NONE(pEntry->SecConfig.PairwiseCipher) &&
++#ifdef SW_CONNECT_SUPPORT
++				    !IS_SW_STA(tr_entry) &&
++#endif
++				    !RX_BLK_TEST_FLAG(pRxBlk, fRX_HDR_TRANS) &&
++				    FC && !FC->Wep) {
++					RELEASE_NDIS_PACKET(pAd, pRxBlk->pRxPacket, NDIS_STATUS_FAILURE);
++					return;
++				}
+ 			}
+ 
+ #endif /* CONFIG_AP_SUPPORT */
+@@ -6020,6 +6081,20 @@
+ 		RELEASE_NDIS_PACKET(pAd, pRxBlk->pRxPacket, NDIS_STATUS_FAILURE);
+ 		return;
+ 	}
++#ifdef CONFIG_AP_SUPPORT
++	if (pEntry && pEntry->wdev &&
++	    (pEntry->wdev->wdev_type == WDEV_TYPE_AP || pEntry->wdev->wdev_type == WDEV_TYPE_GO) &&
++	    IS_ENTRY_CLIENT(pEntry)) {
++		STA_TR_ENTRY *tr_entry = tr_entry_get(pAd, pEntry->tr_tb_idx);
++
++		if ((pEntry->PrivacyFilter == Ndis802_11PrivFilter8021xWEP) ||
++		    !tr_entry ||
++		    (READ_ONCE(tr_entry->PortSecured) != WPA_802_1X_PORT_SECURED)) {
++			RELEASE_NDIS_PACKET(pAd, pRxBlk->pRxPacket, NDIS_STATUS_FAILURE);
++			return;
++		}
++	}
++#endif /* CONFIG_AP_SUPPORT */
+ #if defined(CONFIG_HOTSPOT) || defined(CONFIG_PROXY_ARP)
+ 
+ 	if (IS_ENTRY_CLIENT(pEntry)
+--- a/mt_wifi/common/fsm/ap_mgmt_assoc.c	2026-12-15 05:48:03.067619816 +0800
++++ b/mt_wifi/common/fsm/ap_mgmt_assoc.c	2026-12-15 05:57:39.493208568 +0800
+@@ -1960,6 +1960,7 @@
+ #endif /* DOT11_EHT_BE */
+ 	PUINT8 assoc_resp_frame = NULL;
+ 	UINT16 assoc_resp_frame_len = 0;
++	BOOLEAN was_assoc_before = FALSE;
+ #ifdef MAP_R6
+ 	ULONG TNow;
+ #endif /* MAP_R6 */
+@@ -2782,6 +2783,7 @@
+ 		SST orig_sst = pEntry->Sst;
+ #endif
+ 	/* 2. qualify this STA's auth_asoc status in the MAC table, decide StatusCode */
++	was_assoc_before = (pEntry && pEntry->Sst == SST_ASSOC) ? TRUE : FALSE;
+ 	StatusCode = APBuildAssociation(pAd, pEntry, ie_list, MaxSupportedRate, &Aid, isReassoc);
+ 
+ #ifdef WAPP_SUPPORT
+@@ -3796,6 +3798,26 @@
+ 		&& (!pEntry->mlo.mlo_en || setup_link_success)
+ #endif /* DOT11_EHT_BE */
+ 	) {
++		if (was_assoc_before && IS_ENTRY_CLIENT(pEntry)
++#ifdef DOT11R_FT_SUPPORT
++		    && !IS_FT_STA(pEntry)
++#endif
++		    && (IS_AKM_WPA_CAPABILITY_Entry(pEntry)
++#ifdef DOT1X_SUPPORT
++			|| IS_IEEE8021X(&pEntry->SecConfig)
++#endif
++		       )) {
++			ba_session_tear_down_all(pAd, pEntry->wcid, FALSE);
++			if (!MAC_ADDR_EQUAL(pEntry->Addr, ZERO_MAC_ADDR))
++				entry_del_hw_ppe_entry(pAd, pEntry->Addr);
++#ifdef DOT11_EHT_BE
++			if (pEntry->mlo.mlo_en &&
++			    !MAC_ADDR_EQUAL(pEntry->mlo.mld_addr, ZERO_MAC_ADDR) &&
++			    !MAC_ADDR_EQUAL(pEntry->mlo.mld_addr, pEntry->Addr))
++				entry_del_hw_ppe_entry(pAd, pEntry->mlo.mld_addr);
++#endif /* DOT11_EHT_BE */
++		}
++
+ 		/* legacy link or mlo setup link */
+ 		if (wdev_do_conn_act(wdev, pEntry) != TRUE) {
+ 			MTWF_DBG(pAd, DBG_CAT_MLME, CATMLME_ASSOC, DBG_LVL_ERROR,
+--- a/mt_wifi/common/security/pmf/pmf.c	2026-12-15 05:48:03.041186844 +0800
++++ b/mt_wifi/common/security/pmf/pmf.c	2026-12-15 05:57:39.629209243 +0800
+@@ -240,8 +240,12 @@
+ 				STA_TR_ENTRY *tr_entry = NULL;
+ 
+ 				pEntry->SecConfig.wait_csa_sa_query = FALSE;
++				if (pEntry->wdev && pEntry->wdev->wdev_type == WDEV_TYPE_AP &&
++				    IS_ENTRY_CLIENT(pEntry))
++					WifiSysUpdatePortSecur(pAd, pEntry, NULL);
+ 				tr_entry = tr_entry_get(pAd, pEntry->tr_tb_idx);
+-				tr_entry->PortSecured = WPA_802_1X_PORT_SECURED;
++				if (tr_entry)
++					tr_entry->PortSecured = WPA_802_1X_PORT_SECURED;
+ 			}
+ 		}
+ 
+--- a/mt_wifi/common/wifi_sys_info.c	2026-12-15 05:48:02.913059673 +0800
++++ b/mt_wifi/common/wifi_sys_info.c	2026-12-15 05:57:39.553208865 +0800
+@@ -785,8 +785,13 @@
+ 
+ #ifdef CONFIG_AP_SUPPORT
+ 
+-	if (conn_type == CONNECTION_INFRA_STA)
++	if (conn_type == CONNECTION_INFRA_STA) {
+ 		starec_ap_feature_decision(wdev, entry, &features);
++#ifdef WIFI_UNIFIED_COMMAND
++		if (wdev && wdev->wdev_type == WDEV_TYPE_AP && entry)
++			features |= STA_REC_HDR_TRANS_FEATURE;
++#endif /* WIFI_UNIFIED_COMMAND */
++	}
+ 
+ #endif /*CONFIG_AP_SUPPORT*/
+ 
+@@ -853,8 +858,13 @@
+ 
+ #ifdef CONFIG_AP_SUPPORT
+ 
+-	if (conn_type == CONNECTION_INFRA_STA)
++	if (conn_type == CONNECTION_INFRA_STA) {
+ 		starec_ap_feature_decision(wdev, entry, &features);
++#ifdef WIFI_UNIFIED_COMMAND
++		if (wdev && wdev->wdev_type == WDEV_TYPE_AP && entry)
++			features |= STA_REC_HDR_TRANS_FEATURE;
++#endif /* WIFI_UNIFIED_COMMAND */
++	}
+ 
+ #endif /*CONFIG_AP_SUPPORT*/
+ 
+@@ -1742,6 +1752,10 @@
+ 		sta_ctrl->ConnectionState = STATE_PORT_SECURE;
+ 		sta_ctrl->ConnectionType = pEntry->ConnectionType;
+ 		sta_ctrl->EnableFeature = STA_REC_BASIC_STA_RECORD_FEATURE;
++#ifdef WIFI_UNIFIED_COMMAND
++		if (wdev && wdev->wdev_type == WDEV_TYPE_AP && IS_ENTRY_CLIENT(pEntry))
++			sta_ctrl->EnableFeature |= STA_REC_HDR_TRANS_FEATURE;
++#endif /* WIFI_UNIFIED_COMMAND */
+ 		sta_ctrl->WlanIdx = pEntry->wcid;
+ 		sta_ctrl->IsNewSTARec = FALSE;
+ 		sta_ctrl->priv = tr_entry;
+--- a/mt_wifi/feature/oce/oce_fils.c	2026-12-15 05:48:02.892583676 +0800
++++ b/mt_wifi/feature/oce/oce_fils.c	2026-12-15 05:57:51.693269285 +0800
+@@ -883,6 +883,9 @@
+ 			pSecConfig->Handshake.WpaState = AS_PTKINITDONE;
+ 			pSecConfig->Handshake.GTKState = REKEY_ESTABLISHED;
+ 			pEntry->PrivacyFilter = Ndis802_11PrivFilterAcceptAll;
++			if (pEntry->wdev && pEntry->wdev->wdev_type == WDEV_TYPE_AP &&
++			    IS_ENTRY_CLIENT(pEntry))
++				WifiSysUpdatePortSecur(pAd, pEntry, NULL);
+ 			tr_entry->PortSecured = WPA_802_1X_PORT_SECURED;
+ 
+ 		} else {
+--- a/wlan_hwifi/chips/bmac_connac.c	2026-11-25 18:50:27.790080377 +0800
++++ b/wlan_hwifi/chips/bmac_connac.c	2026-12-15 05:57:39.689209541 +0800
+@@ -1656,7 +1656,7 @@
+ 	} else
+ 		rx_blk->sniffermode = 0;
+ 
+-	if (rx_info->hw_rro) {
++	if (rx_info->hw_rro && RX_BLK_TEST_FLAG(rx_blk, fRX_HDR_TRANS)) {
+ 		rx_blk->pData =
+ 		(u8 *)(skb->data) + (rx_info->eth_hdr_ofst << 1);
+ 		rx_blk->DataSize = rx_info->len - (rx_info->eth_hdr_ofst << 1);

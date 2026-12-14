@@ -1,0 +1,418 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi7: fix fixed-buffer all-STA UniEvent validation and RXD bounds
+
+UniEventUnsolicitMainHandler() subtracts sizeof(EVENT_RXD) from
+event_rxd->fw_rxd_0.field.length without verifying rxd_len >= sizeof(EVENT_RXD)
+or rxd_len <= pkt_len, risking unsigned length underflow or skb over-read.
+Meanwhile UniEventAllStaUnsolicitHandler() and its six parsers previously
+needed bounds hardening against truncated events and firmware ABI stride
+mismatches, where misaligned bytes read as u2WlanIdx could pass directly to
+entry_get() and fault past MacTab->Content[].
+
+Because MediaTek firmware pads UNI_EVENT_ALL_STA_* payloads into fixed
+1440-byte buffers regardless of StaNum, a heuristic checking unused tail
+bytes falsely rejects compatible firmware (including BE5040-20250423).
+
+Replace the heuristic upper-bound check in uni_event_all_sta_validate_layout()
+with a lower-bound payload check plus a two-pass atomic pre-scan validating
+every entry's WCID (1 <= wcid < WTBL_MAX_NUM(pAd)) before mutating any STA
+counter, retain per-loop IS_WCID_VALID() guards and mld_sta_idx/if_dev bounds,
+add EVENT_RXD bounds checks in UniEventUnsolicitMainHandler(), and add NULL
+guards around GetStaCfgByWdev() in the all-STA parsers.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/mt_wifi/chip/mcu/cmm_fw_uni_event.c	2026-12-14 19:12:54.754968695 +0800
++++ b/mt_wifi/chip/mcu/cmm_fw_uni_event.c	2026-12-14 19:13:45.784539758 +0800
+@@ -7317,6 +7317,44 @@
+ 	}
+ }
+ 
++static BOOLEAN uni_event_all_sta_validate_layout(
++	struct _RTMP_ADAPTER *pAd,
++	UINT16 tag,
++	const UINT8 *data,
++	UINT16 sta_num,
++	UINT32 payload_len,
++	size_t elem_size)
++{
++	UINT32 expected, idx;
++
++	if (!pAd || !data || sta_num == 0 || elem_size < sizeof(UINT16))
++		return FALSE;
++
++	expected = (UINT32)sta_num * (UINT32)elem_size;
++	if (payload_len < expected) {
++		pr_warn_ratelimited(
++			"mt_wifi7: truncated all-sta uni-event: tag=%u sta_num=%u payload_len=%u expected=%u\n",
++			tag, sta_num, payload_len, expected);
++		return FALSE;
++	}
++
++	for (idx = 0; idx < sta_num; idx++) {
++		UINT16 raw_wcid;
++		UINT16 wcid;
++
++		NdisMoveMemory(&raw_wcid, data + (idx * elem_size), sizeof(raw_wcid));
++		wcid = le2cpu16(raw_wcid);
++		if (wcid == 0 || !IS_WCID_VALID(pAd, wcid)) {
++			pr_warn_ratelimited(
++				"mt_wifi7: invalid all-sta uni-event wcid: tag=%u idx=%u/%u wcid=%u max_wcid=%u payload_len=%u\n",
++				tag, idx, sta_num, wcid, (UINT32)WTBL_MAX_NUM(pAd), payload_len);
++			return FALSE;
++		}
++	}
++
++	return TRUE;
++}
++
+ static VOID uni_event_parse_all_sta_tx_rate(
+ 	struct _RTMP_ADAPTER *pAd,
+ 	UINT8 *Data,
+@@ -7334,10 +7372,18 @@
+ 	union _EHTTRANSMIT_SETTING EHTLastTxRate;
+ 	union _EHTTRANSMIT_SETTING EHTLastRxRate;
+ 
++	if (!uni_event_all_sta_validate_layout(pAd, UNI_EVENT_ALL_STA_TX_RATE,
++			Data, StaNum, Length, sizeof(struct UNI_EVENT_ONE_STA_TX_RATE_T)))
++		return;
++
+ 	prEventResult = (struct UNI_EVENT_ALL_STA_TX_RATE_T *)Data;
+ 
+ 	for (Idx = 0; Idx < StaNum; Idx++) {
+-		pEntry = entry_get(pAd, prEventResult->arTxRateResult[Idx].u2WlanIdx);
++		UINT16 wcid = le2cpu16(prEventResult->arTxRateResult[Idx].u2WlanIdx);
++
++		if (!IS_WCID_VALID(pAd, wcid))
++			continue;
++		pEntry = entry_get(pAd, wcid);
+ 		if (pEntry && pEntry->wdev &&  IS_ENTRY_CLIENT(pEntry) && pEntry->Sst == SST_ASSOC) {
+ 			/*For TX rate*/
+ 			LastTxRate.word = LastRxRate.word = 0;
+@@ -7464,11 +7510,18 @@
+ 	PMAC_TABLE_ENTRY pEntry = NULL;
+ 	UINT32 Idx;
+ 
++	if (!uni_event_all_sta_validate_layout(pAd, UNI_EVENT_ALL_STA_TX_STAT,
++			Data, StaNum, Length, sizeof(struct UNI_EVENT_ONE_STA_TX_STAT_T)))
++		return;
++
+ 	for (Idx = 0; Idx < StaNum; Idx++) {
+ 		struct UNI_EVENT_ONE_STA_TX_STAT_T *prTxStatResult = (struct UNI_EVENT_ONE_STA_TX_STAT_T *)&prEventResult->arTxStatResult[Idx];
++		UINT16 wcid = le2cpu16(prTxStatResult->u2WlanIdx);
+ 
+-		prTxStatResult->u2WlanIdx = le2cpu16(prTxStatResult->u2WlanIdx);
+-		pEntry = entry_get(pAd, prTxStatResult->u2WlanIdx);
++		prTxStatResult->u2WlanIdx = wcid;
++		if (!IS_WCID_VALID(pAd, wcid))
++			continue;
++		pEntry = entry_get(pAd, wcid);
+ 
+ 		if (pEntry && pEntry->wdev && pEntry->Sst == SST_ASSOC &&
+ 		(IS_ENTRY_CLIENT(pEntry) || IS_ENTRY_PEER_AP(pEntry) || IS_ENTRY_REPEATER(pEntry)))
+@@ -7497,7 +7550,8 @@
+ 			if (IS_ENTRY_PEER_AP(pEntry) || IS_ENTRY_REPEATER(pEntry)) {
+ 				struct _STA_ADMIN_CONFIG *apcli = GetStaCfgByWdev(pAd, pEntry->wdev);
+ 
+-				apcli->StaStatistic.TxErrorCount += le2cpu32(prTxStatResult->u4TotalTxFailCount);
++				if (apcli)
++					apcli->StaStatistic.TxErrorCount += le2cpu32(prTxStatResult->u4TotalTxFailCount);
+ 			}
+ #endif /*APCLI_SUPPORT*/
+ 
+@@ -7524,10 +7578,18 @@
+ 	UINT32 tx_bytes_adm[MAX_ACCESS_CAT_NUM] = {0};
+ 	UINT32 rx_bytes_adm[MAX_ACCESS_CAT_NUM] = {0};
+ 
++	if (!uni_event_all_sta_validate_layout(pAd, UNI_EVENT_ALL_STA_TXRX_ADM_STAT,
++			Data, StaNum, Length, sizeof(struct UNI_EVENT_ONE_STA_TXRX_ADM_STAT_T)))
++		return;
++
+ 	prEventResult = (struct UNI_EVENT_ALL_STA_TXRX_ADM_STAT_T *)Data;
+ 
+ 	for (Idx = 0; Idx < StaNum; Idx++) {
+-		pEntry = entry_get(pAd, prEventResult->arTxRxAdmStatResult[Idx].u2WlanIdx);
++		UINT16 wcid = le2cpu16(prEventResult->arTxRxAdmStatResult[Idx].u2WlanIdx);
++
++		if (!IS_WCID_VALID(pAd, wcid))
++			continue;
++		pEntry = entry_get(pAd, wcid);
+ 
+ 		if (pEntry && pEntry->wdev && (IS_ENTRY_CLIENT(pEntry) ||
+ 			IS_ENTRY_PEER_AP(pEntry) || IS_ENTRY_REPEATER(pEntry)) && pEntry->Sst == SST_ASSOC) {
+@@ -7594,7 +7656,8 @@
+ 				MTWF_DBG(pAd, DBG_CAT_FW, CATFW_DBGINFO, DBG_LVL_INFO,
+ 				"mbss ssid=%s bssid="MACSTR" name=%s func_tb_idx=%d\n",
+ 				mbss->Ssid,
+-				MAC2STR(mbss->wdev.bssid), mbss->wdev.if_dev->name,
++				MAC2STR(mbss->wdev.bssid),
++				mbss->wdev.if_dev ? mbss->wdev.if_dev->name : "none",
+ 				pEntry->func_tb_idx);
+ 			} else
+ 				MTWF_DBG(pAd, DBG_CAT_FW, CATFW_DBGINFO, DBG_LVL_INFO,
+@@ -7604,8 +7667,10 @@
+ 			if (IS_ENTRY_PEER_AP(pEntry) || IS_ENTRY_REPEATER(pEntry)) {
+ 				struct _STA_ADMIN_CONFIG *apcli = GetStaCfgByWdev(pAd, pEntry->wdev);
+ 
+-				apcli->StaStatistic.TransmittedByteCount += tx_bytes;
+-				apcli->StaStatistic.ReceivedByteCount += rx_bytes;
++				if (apcli) {
++					apcli->StaStatistic.TransmittedByteCount += tx_bytes;
++					apcli->StaStatistic.ReceivedByteCount += rx_bytes;
++				}
+ 			}
+ #endif /*APCLI_SUPPORT*/
+ 
+@@ -7633,10 +7698,18 @@
+ 	PMAC_TABLE_ENTRY pEntry = NULL;
+ 	UINT32 Idx, k;
+ 
++	if (!uni_event_all_sta_validate_layout(pAd, UNI_EVENT_ALL_STA_TXRX_AIR_TIME,
++			Data, StaNum, Length, sizeof(struct UNI_EVENT_ONE_STA_TXRX_AIR_TIME_T)))
++		return;
++
+ 	prEventResult = (struct UNI_EVENT_ALL_STA_TXRX_AIR_TIME_T *)Data;
+ 
+ 	for (Idx = 0; Idx < StaNum; Idx++) {
+-		pEntry = entry_get(pAd, prEventResult->arTxRxAirTimeResult[Idx].u2WlanIdx);
++		UINT16 wcid = le2cpu16(prEventResult->arTxRxAirTimeResult[Idx].u2WlanIdx);
++
++		if (!IS_WCID_VALID(pAd, wcid))
++			continue;
++		pEntry = entry_get(pAd, wcid);
+ 		if (pEntry && pEntry->wdev &&  IS_ENTRY_CLIENT(pEntry) && pEntry->Sst == SST_ASSOC) {
+ 			for (k = 0; k < 4; k++) {
+ 				if (pEntry->TxRxTime[k][0] - pEntry->wrapArTxRxTime[k][0] > prEventResult->arTxRxAirTimeResult[Idx].au4WtblRxTime[k]/1000) {
+@@ -7671,6 +7744,7 @@
+ 	struct UNI_EVENT_ALL_STA_TRX_MSDU_COUNT_T *prEventResult;
+ 	PMAC_TABLE_ENTRY pEntry = NULL;
+ 	UINT32 Idx;
++	UINT32 bitmap_words;
+ 
+ #ifdef TR181_SUPPORT
+ 	struct _RTMP_ADAPTER *pMacEntrypAd = NULL;
+@@ -7680,17 +7754,26 @@
+ 	unsigned long *mldsta_added  = NULL;
+ #endif
+ 
+-	os_alloc_mem(pAd, (UCHAR **)&mldsta_added, (WTBL_MAX_NUM(pAd)/32+1) * sizeof(unsigned long));
++	if (!uni_event_all_sta_validate_layout(pAd, UNI_EVENT_ALL_STA_TRX_MSDU_COUNT,
++			Data, StaNum, Length, sizeof(struct UNI_EVENT_ONE_STA_TRX_MSDU_COUNT_T)))
++		return;
++
++	bitmap_words = WTBL_MAX_NUM(pAd) / 32 + 1;
++	os_alloc_mem(pAd, (UCHAR **)&mldsta_added, bitmap_words * sizeof(unsigned long));
+ 
+ 	if (!mldsta_added)
+ 		return;
+ 
+-	os_zero_mem(mldsta_added, (WTBL_MAX_NUM(pAd)/32+1) * sizeof(unsigned long));
++	os_zero_mem(mldsta_added, bitmap_words * sizeof(unsigned long));
+ 
+ 	prEventResult = (struct UNI_EVENT_ALL_STA_TRX_MSDU_COUNT_T *)Data;
+ 
+ 	for (Idx = 0; Idx < StaNum; Idx++) {
+-		pEntry = entry_get(pAd, prEventResult->arTRxMsduCountResult[Idx].u2WlanIdx);
++		UINT16 wcid = le2cpu16(prEventResult->arTRxMsduCountResult[Idx].u2WlanIdx);
++
++		if (!IS_WCID_VALID(pAd, wcid))
++			continue;
++		pEntry = entry_get(pAd, wcid);
+ 
+ 		if (pEntry && pEntry->wdev && (IS_ENTRY_CLIENT(pEntry) || IS_ENTRY_PEER_AP(pEntry)
+ 			|| IS_ENTRY_REPEATER(pEntry)) && pEntry->Sst == SST_ASSOC) {
+@@ -7728,6 +7811,9 @@
+ 				}
+ 				mt_rcu_read_unlock();
+ 
++				if (mld_sta_idx >= bitmap_words * BITS_PER_LONG)
++					continue;
++
+ 				if (!test_bit(mld_sta_idx, (unsigned long *)mldsta_added)) {
+ #ifdef CONFIG_AP_SUPPORT
+ 					/* bss counter */
+@@ -7765,8 +7851,10 @@
+ 					if (IS_ENTRY_PEER_AP(pEntry) || IS_ENTRY_REPEATER(pEntry)) {
+ 						struct _STA_ADMIN_CONFIG *apcli = GetStaCfgByWdev(pAd, pEntry->wdev);
+ 
+-						apcli->StaStatistic.RxCount += le2cpu32(prTRxMsduCountResult->u4RxMsduCnt);
+-						apcli->StaStatistic.TxCount += le2cpu32(prTRxMsduCountResult->u4TxMsduCnt);
++						if (apcli) {
++							apcli->StaStatistic.RxCount += le2cpu32(prTRxMsduCountResult->u4RxMsduCnt);
++							apcli->StaStatistic.TxCount += le2cpu32(prTRxMsduCountResult->u4TxMsduCnt);
++						}
+ 					}
+ #endif /*APCLI_SUPPORT*/
+ 					__set_bit(mld_sta_idx, (unsigned long *)mldsta_added);
+@@ -7808,8 +7896,10 @@
+ 				if (IS_ENTRY_PEER_AP(pEntry) || IS_ENTRY_REPEATER(pEntry)) {
+ 					struct _STA_ADMIN_CONFIG *apcli = GetStaCfgByWdev(pAd, pEntry->wdev);
+ 
+-					apcli->StaStatistic.RxCount += le2cpu32(prTRxMsduCountResult->u4RxMsduCnt);
+-					apcli->StaStatistic.TxCount += le2cpu32(prTRxMsduCountResult->u4TxMsduCnt);
++					if (apcli) {
++						apcli->StaStatistic.RxCount += le2cpu32(prTRxMsduCountResult->u4RxMsduCnt);
++						apcli->StaStatistic.TxCount += le2cpu32(prTRxMsduCountResult->u4TxMsduCnt);
++					}
+ 				}
+ #endif /*APCLI_SUPPORT*/
+ 			}
+@@ -7845,8 +7935,10 @@
+ 				if ((IS_ENTRY_PEER_AP(pEntry) || IS_ENTRY_REPEATER(pEntry)) && pEntry->wdev) {
+ 					struct _STA_ADMIN_CONFIG *apcli = GetStaCfgByWdev(pAd, pEntry->wdev);
+ 
+-					apcli->StaStatistic.RxCount += le2cpu32(prTRxMsduCountResult->u4RxMsduCnt);
+-					apcli->StaStatistic.TxCount += le2cpu32(prTRxMsduCountResult->u4TxMsduCnt);
++					if (apcli) {
++						apcli->StaStatistic.RxCount += le2cpu32(prTRxMsduCountResult->u4RxMsduCnt);
++						apcli->StaStatistic.TxCount += le2cpu32(prTRxMsduCountResult->u4TxMsduCnt);
++					}
+ 				}
+ #endif /*APCLI_SUPPORT*/
+ #endif /*DOT11_EHT_BE*/
+@@ -7871,10 +7963,18 @@
+ 	PMAC_TABLE_ENTRY pEntry = NULL;
+ 	UINT32 Idx;
+ 
++	if (!uni_event_all_sta_validate_layout(pAd, UNI_EVENT_ALL_STA_DATA_TX_RETRY_COUNT,
++			Data, StaNum, Length, sizeof(struct UNI_EVENT_ONE_STA_DATA_TX_RETRY_COUNT_T)))
++		return;
++
+ 	prEventResult = (struct UNI_EVENT_ALL_STA_DATA_TX_RETRY_COUNT_T *)Data;
+ 
+ 	for (Idx = 0; Idx < StaNum; Idx++) {
+-		pEntry = entry_get(pAd, prEventResult->arDataTxRetryCountResult[Idx].u2WlanIdx);
++		UINT16 wcid = le2cpu16(prEventResult->arDataTxRetryCountResult[Idx].u2WlanIdx);
++
++		if (!IS_WCID_VALID(pAd, wcid))
++			continue;
++		pEntry = entry_get(pAd, wcid);
+ 
+ 		if (pEntry && pEntry->wdev && (IS_ENTRY_CLIENT(pEntry) || IS_ENTRY_PEER_AP(pEntry)) && pEntry->Sst == SST_ASSOC) {
+ 			struct UNI_EVENT_ONE_STA_DATA_TX_RETRY_COUNT_T *prDataTxRetryCountResult =
+@@ -7910,51 +8010,75 @@
+ 	UINT32 Length,
+ 	EVENT_RXD *event_rxd)
+ {
+-	struct UNI_EVENT_ALL_STA_INFO_T *event = (struct UNI_EVENT_ALL_STA_INFO_T *)pData;
+-	struct UNI_EVENT_ALL_STA_INFO_COMMON_T *tlv = (struct UNI_EVENT_ALL_STA_INFO_COMMON_T *)&(event->au1TlvBuffer[0]);
+-	struct _RTMP_ADAPTER *pAd = physical_device_get_first_mac_adapter(physical_dev);
+-	UINT32 tags_len;
++	struct UNI_EVENT_ALL_STA_INFO_T *event;
++	struct UNI_EVENT_ALL_STA_INFO_COMMON_T *tlv;
++	struct _RTMP_ADAPTER *pAd;
++	UINT32 tags_len, payload_len;
+ 	UINT32 fixed_len = sizeof(*event);
++	UINT16 tag, tlv_len, sta_num;
++
++	if (!physical_dev || !pData)
++		return;
++
++	pAd = physical_device_get_first_mac_adapter(physical_dev);
++	if (!pAd || !pAd->MacTab || !pAd->MacTab->Content)
++		return;
+ 
+-	if (Length < fixed_len) {
++	if (Length < fixed_len + sizeof(*tlv)) {
+ 		MTWF_DBG(NULL, DBG_CAT_FW, CATFW_DBGINFO, DBG_LVL_WARN,
+-			"invalid length = %d\n",
++			"invalid length = %u\n",
+ 			Length);
+ 		return;
+ 	}
+ 
++	event = (struct UNI_EVENT_ALL_STA_INFO_T *)pData;
++	tlv = (struct UNI_EVENT_ALL_STA_INFO_COMMON_T *)&(event->au1TlvBuffer[0]);
+ 	tags_len = Length - fixed_len;
++	tag = le2cpu16(tlv->u2Tag);
++	tlv_len = le2cpu16(tlv->u2Length);
++	sta_num = le2cpu16(tlv->u2StaNum);
++
++	if (tlv_len == 0) {
++		payload_len = tags_len - sizeof(*tlv);
++	} else if (tlv_len < sizeof(*tlv) || tlv_len > tags_len) {
++		pr_warn_ratelimited(
++			"mt_wifi7: invalid all-sta uni-event tlv len: tag=%u tlv_len=%u tags_len=%u\n",
++			tag, tlv_len, tags_len);
++		return;
++	} else {
++		payload_len = tlv_len - sizeof(*tlv);
++	}
+ 
+-	switch (tlv->u2Tag) {
++	switch (tag) {
+ 	case UNI_EVENT_ALL_STA_TX_RATE:
+-		uni_event_parse_all_sta_tx_rate(pAd, &(tlv->au1AllStaContent[0]), le2cpu16(tlv->u2StaNum), (tags_len - sizeof(*tlv)));
++		uni_event_parse_all_sta_tx_rate(pAd, &(tlv->au1AllStaContent[0]), sta_num, payload_len);
+ 		break;
+ 
+ 	case UNI_EVENT_ALL_STA_TX_STAT:
+-		uni_event_parse_all_sta_tx_stat(pAd, &(tlv->au1AllStaContent[0]), le2cpu16(tlv->u2StaNum), (tags_len - sizeof(*tlv)));
++		uni_event_parse_all_sta_tx_stat(pAd, &(tlv->au1AllStaContent[0]), sta_num, payload_len);
+ 		break;
+ 
+ 	case UNI_EVENT_ALL_STA_TXRX_ADM_STAT:
+-		uni_event_parse_all_sta_txrx_adm_stat(pAd, &(tlv->au1AllStaContent[0]), le2cpu16(tlv->u2StaNum), (tags_len - sizeof(*tlv)));
++		uni_event_parse_all_sta_txrx_adm_stat(pAd, &(tlv->au1AllStaContent[0]), sta_num, payload_len);
+ 		break;
+ 
+ 	case UNI_EVENT_ALL_STA_TXRX_AIR_TIME:
+-		uni_event_parse_all_sta_txrx_air_time(pAd, &(tlv->au1AllStaContent[0]), le2cpu16(tlv->u2StaNum), (tags_len - sizeof(*tlv)));
++		uni_event_parse_all_sta_txrx_air_time(pAd, &(tlv->au1AllStaContent[0]), sta_num, payload_len);
+ 		break;
+ 
+ 	case UNI_EVENT_ALL_STA_TRX_MSDU_COUNT:
+-		uni_event_parse_all_sta_trx_msdu_count(pAd, &(tlv->au1AllStaContent[0]), le2cpu16(tlv->u2StaNum), (tags_len - sizeof(*tlv)));
++		uni_event_parse_all_sta_trx_msdu_count(pAd, &(tlv->au1AllStaContent[0]), sta_num, payload_len);
+ 		break;
+ 
+ #if defined(TXRX_STAT_SUPPORT) || defined(TR181_SUPPORT)
+ 	case UNI_EVENT_ALL_STA_DATA_TX_RETRY_COUNT:
+-		uni_event_parse_all_sta_data_tx_retry_count(pAd, &(tlv->au1AllStaContent[0]), le2cpu16(tlv->u2StaNum), (tags_len - sizeof(*tlv)));
++		uni_event_parse_all_sta_data_tx_retry_count(pAd, &(tlv->au1AllStaContent[0]), sta_num, payload_len);
+ 		break;
+ #endif /* TXRX_STAT_SUPPORT */
+ 
+ 	default:
+ 		MTWF_DBG(NULL, DBG_CAT_FW, CATFW_DBGINFO, DBG_LVL_DEBUG,
+-			"Tag = %u\n", tlv->u2Tag);
++			"Tag = %u\n", tag);
+ 		break;
+ 	}
+ }
+@@ -8025,9 +8149,32 @@
+ 
+ VOID UniEventUnsolicitMainHandler(VOID *physical_dev, PNDIS_PACKET net_pkt)
+ {
+-	EVENT_RXD *event_rxd = (EVENT_RXD *)GET_OS_PKT_DATAPTR(net_pkt);
+-	UINT8 eid = GET_EVENT_FW_RXD_EID(event_rxd);
+-	ULONG len = GET_EVENT_HDR_ADD_PAYLOAD_TOTAL_LEN(event_rxd);
++	EVENT_RXD *event_rxd;
++	UINT8 eid;
++	INT32 raw_pkt_len;
++	UINT32 pkt_len, rxd_len;
++	ULONG len;
++
++	if (!net_pkt)
++		return;
++
++	raw_pkt_len = GET_OS_PKT_LEN(net_pkt);
++	if (raw_pkt_len < (INT32)sizeof(EVENT_RXD))
++		return;
++
++	pkt_len = (UINT32)raw_pkt_len;
++	event_rxd = (EVENT_RXD *)GET_OS_PKT_DATAPTR(net_pkt);
++	rxd_len = GET_EVENT_FW_RXD_LENGTH(event_rxd);
++	eid = GET_EVENT_FW_RXD_EID(event_rxd);
++
++	if (rxd_len < sizeof(EVENT_RXD) || rxd_len > pkt_len) {
++		pr_warn_ratelimited(
++			"mt_wifi7: invalid uni-event rxd len: eid=0x%x rxd_len=%u pkt_len=%u\n",
++			eid, rxd_len, pkt_len);
++		return;
++	}
++
++	len = rxd_len - sizeof(EVENT_RXD);
+ 
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATFW_DBGINFO, DBG_LVL_INFO,
+ 				 "seq_num=%d, eid=0x%x, len=%lu\n",
