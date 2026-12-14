@@ -84,6 +84,7 @@ int main(int argc,char *argv[])
     if(argc!=3)
     {
         printf("Usage: shellsync <process num> <wait_timeout>\n");
+        return 1;
     }
     else
     {

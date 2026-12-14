@@ -9,7 +9,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=readline
 PKG_VERSION:=8.2
-PKG_RELEASE:=2
+PKG_RELEASE:=3
 
 PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz
 PKG_SOURCE_URL:=@GNU/readline
@@ -45,7 +45,7 @@ define Package/libreadline/description
 	history expansion on previous commands.
 endef
 
-HOST_CONFIGURE_ARGS += --disable-shared --with-pic
+HOST_CONFIGURE_ARGS += --disable-shared --with-pic --disable-install-examples
 CONFIGURE_ARGS += --with-curses --disable-install-examples
 
 HOST_CONFIGURE_VARS += \

@@ -2,7 +2,9 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=shellsync
 PKG_VERSION:=0.2
-PKG_RELEASE:=2
+PKG_RELEASE:=3
+
+PKG_ASLR_PIE_REGULAR:=1
 
 include $(INCLUDE_DIR)/package.mk
 
@@ -22,7 +24,8 @@ A tool to sync different shell scripts.Based on syncppp patch by morfast.
 endef
 
 define Build/Compile
-	$(TARGET_CROSS)gcc -pthread -o $(PKG_BUILD_DIR)/shellsync $(PKG_BUILD_DIR)/shellsync.c
+	$(TARGET_CC) $(TARGET_CFLAGS) $(TARGET_CPPFLAGS) $(TARGET_LDFLAGS) -pthread \
+		-o $(PKG_BUILD_DIR)/shellsync $(PKG_BUILD_DIR)/shellsync.c
 endef
 
 define Package/shellsync/install
