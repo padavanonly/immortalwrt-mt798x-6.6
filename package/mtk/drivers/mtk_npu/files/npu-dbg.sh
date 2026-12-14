@@ -1,8 +1,8 @@
-#!/bin/bash
+#!/bin/sh
 
 #1: base
 #2: number of regs for every 0x100 register map
-function dump_reg() {
+dump_reg() {
 	for i in $(seq 0 $2)
 	do
 		reg=$(printf '%x\n' $(($1 + 0x100 * ${i})))

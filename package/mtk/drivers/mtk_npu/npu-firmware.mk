@@ -12,9 +12,10 @@ define Package/npu-rebb-fw
   TITLE:=MediaTek Network Processor Unit ReBB Firmware
   SECTION:=firmware
   CATEGORY:=Firmware
-  DEFAULT:=y if MTK_NPU_REBB_SUPPORT
+  DEFAULT:=y if MTK_NPU_REBB_SUPPORT && !TARGET_mediatek_filogic_hwifi_a73
   DEPENDS:=@MTK_NPU_REBB_SUPPORT
   CONFLICTS:=npu-rebb-mod-fw
+  PROVIDES:=npu-rebb-firmware
 endef
 
 define Package/npu-rebb-fw/description
@@ -37,10 +38,10 @@ define Package/npu-rebb-mod-fw
   TITLE:=MediaTek NPU ReBB Firmware (MT7988 Code-Cave Mod)
   SECTION:=firmware
   CATEGORY:=Firmware
-  DEFAULT:=n
+  DEFAULT:=y if MTK_NPU_REBB_SUPPORT && TARGET_mediatek_filogic_hwifi_a73
   DEPENDS:=@MTK_NPU_REBB_SUPPORT @TARGET_mediatek_filogic_hwifi_a73
   CONFLICTS:=npu-rebb-fw
-  PROVIDES:=npu-rebb-fw
+  PROVIDES:=npu-rebb-firmware
 endef
 
 define Package/npu-rebb-mod-fw/description

@@ -26,7 +26,8 @@ LUCI_DEPENDS:=+ucode +ucode-mod-fs +ucode-mod-uci +ucode-mod-ubus \
 		+pciutils \
 		+quectel-CM-5G \
 		+sms-tool \
-		+bc +jq
+		+bc +jq \
+		@!PACKAGE_qmodem
 DEPENDS+=+ucode +ucode-mod-fs +ucode-mod-uci +ucode-mod-ubus
 
 define Package/luci-app-modem/conffiles

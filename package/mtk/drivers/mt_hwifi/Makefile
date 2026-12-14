@@ -63,7 +63,7 @@ ifneq ($(origin WIFI_DRIVER_NAME),file)
 endif
 P4REV:=
 PKG_VERSION:=TEST
-PKG_RELEASE:=22
+PKG_RELEASE:=23
 PKG_SOURCE_URL:=
 PKG_BUILD_DIR:=$(KERNEL_BUILD_DIR)/$(WIFI_DRIVER_NAME)
 PKG_EXTMOD_SUBDIRS:=wlan_hwifi
@@ -412,6 +412,7 @@ define KernelPackage/mt7992/config
 
 	config MTK_HWIFI_MT7992_RRO_MODE
 		int "HWIFI MT7992 RRO Mode"
+		default 5 if PACKAGE_kmod-mt_wifi7-mt7992-be5040
 		default 4
 		depends on PACKAGE_kmod-mt_hwifi
 

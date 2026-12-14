@@ -104,10 +104,9 @@ define KernelPackage/npu-autoload
   KCONFIG:=
   DEPENDS:= \
 	kmod-npu \
-	+kmod-pce-autoload
-ifeq ($(CONFIG_MTK_NPU_REBB_SUPPORT),y)
-  DEPENDS+= +npu-rebb-fw
-endif
+	+kmod-pce-autoload \
+	+(MTK_NPU_REBB_SUPPORT&&TARGET_mediatek_filogic_hwifi_a73):npu-rebb-mod-fw \
+	+(MTK_NPU_REBB_SUPPORT&&!TARGET_mediatek_filogic_hwifi_a73):npu-rebb-fw
 endef
 
 define KernelPackage/npu-autoload/description
