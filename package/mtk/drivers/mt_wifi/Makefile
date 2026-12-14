@@ -8,17 +8,33 @@ include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=mt_wifi
 
-MT7981_FW_DIR := mt7981-fw-20240613
-MT7986_FW_DIR := mt7986-asus-ax6000
+MT7981_FW_DIR := mt7981-fw-20261117
+MT7986_FW_DIR := mt7986-fw-20260515
 
 PKG_BUILD_DEPENDS:=warp conninfra
 PKG_VERSION:=7.6.6.1
-PKG_RELEASE:=7
+PKG_RELEASE:=8
 PKG_SOURCE:=mt798x-7.6.6.1-src.tar.xz
 PKG_SOURCE_URL:=
 PKG_HASH:=15f277f23751a7801dd729576d3aeb3cc63e84f2cd736a6be5dbc42d745e9892
 
 PKG_BUILD_PARALLEL:=1
+PKG_FILE_DEPENDS += \
+	$(wildcard $(CURDIR)/files/$(MT7981_FW_DIR)/*) \
+	$(wildcard $(CURDIR)/files/$(MT7986_FW_DIR)/*)
+
+MTK_FW_SHA256.files/mt7981-fw-20261117/WIFI_RAM_CODE_MT7981.bin := 4066ca3118a0b550dbd7d36aa9bd33725a1a2fc4dfb569ae806cc90ee8a1e2e3
+MTK_FW_SHA256.files/mt7981-fw-20261117/7981_WACPU_RAM_CODE_release.bin := 0284e9639ddf861392562b0c68bc9830f0dd819a677728966148afaf6bb7e766
+MTK_FW_SHA256.files/mt7981-fw-20261117/mt7981_patch_e1_hdr.bin := 44d78cb3c8a5b51a7f2647b249eb109e773e1b7c4aa580ecfc54a6c1beeb1d65
+MTK_FW_SHA256.files/mt7986-fw-20260515/WIFI_RAM_CODE_MT7986.bin := 86baa5bcb05436c23ac443dd937cbb6d8cc9920eab6fd86bc4421038f526a03a
+MTK_FW_SHA256.files/mt7986-fw-20260515/WIFI_RAM_CODE_MT7986_MT7975.bin := 8af5695d6486ac1a0c69bd3951453c6ad267225e8a2574ef00c61961b7200afa
+MTK_FW_SHA256.files/mt7986-fw-20260515/7986_WACPU_RAM_CODE_release.bin := e76e96e9959ee501fc499ebfd558a52557a2798e6f554e62d101a093fc609625
+MTK_FW_SHA256.files/mt7986-fw-20260515/mt7986_patch_e1_hdr.bin := d8ebdd936384c0528687281b7d3d4c842aa35267bb3b2bbb2b8ffda286c5ab37
+MTK_FW_SHA256.files/mt7986-fw-20260515/mt7986_patch_e1_hdr_mt7975.bin := 4e4dbd0c1ab3474962d3dd1afb39c9cf500ea92d741a225f5cf502580c65f6ec
+
+define mt_wifi_install_fw
+test -f "$(1)" || { echo "missing firmware blob: $(1)" >&2; exit 1; }; $(if $(strip $(MTK_FW_SHA256.$(3))),{ $(MKHASH) sha256 "$(1)" | grep -Fxq "$(strip $(MTK_FW_SHA256.$(3)))"; } || { echo "firmware SHA-256 mismatch for $(1)" >&2; exit 1; };,) $(INSTALL_BIN) "$(1)" "$(2)";
+endef
 PKG_BUILD_DIR:=$(KERNEL_BUILD_DIR)/$(PKG_NAME)$(if $(BUILD_VARIANT),-$(BUILD_VARIANT))
 PKG_KCONFIG:= \
 	AP_SUPPORT \
@@ -626,11 +642,7 @@ if [ "$$(CONFIG_MTK_WIFI_FW_BIN_LOAD)" = "y" ]; then \
 	$(INSTALL_DIR) $(1)/lib/firmware/; \
 	if [ "$$(CONFIG_MTK_CHIP_MT7986)" = "y" ] ; then \
 		if [ "$$(CONFIG_MTK_MT7986_NEW_FW)" = "y" ]; then \
-			$(INSTALL_BIN) ./files/$$(MT7986_FW_DIR)/WIFI_RAM_CODE_MT7986.bin \
-			./files/$$(MT7986_FW_DIR)/WIFI_RAM_CODE_MT7986_MT7975.bin \
-			./files/$$(MT7986_FW_DIR)/mt7986_patch_e1_hdr.bin \
-			./files/$$(MT7986_FW_DIR)/mt7986_patch_e1_hdr_mt7975.bin \
-			./files/$$(MT7986_FW_DIR)/7986_WACPU_RAM_CODE_release.bin $(1)/lib/firmware/; \
+			$(foreach _f,WIFI_RAM_CODE_MT7986.bin WIFI_RAM_CODE_MT7986_MT7975.bin mt7986_patch_e1_hdr.bin mt7986_patch_e1_hdr_mt7975.bin 7986_WACPU_RAM_CODE_release.bin,$(call mt_wifi_install_fw,./files/$(MT7986_FW_DIR)/$(_f),$(1)/lib/firmware/$(_f),files/$(MT7986_FW_DIR)/$(_f))) \
 		else \
 			$(INSTALL_BIN) $(PKG_BUILD_DIR)/bin/mt7986/rebb/WIFI_RAM_CODE_MT7986.bin \
 			$(PKG_BUILD_DIR)/bin/mt7986/rebb/WIFI_RAM_CODE_MT7986_MT7975.bin \
@@ -638,16 +650,14 @@ if [ "$$(CONFIG_MTK_WIFI_FW_BIN_LOAD)" = "y" ]; then \
 			$(PKG_BUILD_DIR)/bin/mt7986/rebb/mt7986_patch_e1_hdr_mt7975.bin \
 			$(PKG_BUILD_DIR)/bin/mt7986/rebb/7986_WACPU_RAM_CODE_release.bin $(1)/lib/firmware/; \
 		fi ; \
-		if [ "$$(CONFIG_MTK_MT7986_NEW_FW)" = "y" ]; then \
 		if [ "$$(CONFIG_MTK_WIFI_SKU_TYPE)" = "AX4200" ] ; then \
-			$(INSTALL_BIN) ./files/$$(MT7986_FW_DIR)/MT7986_ePAeLNA_EEPROM_ONEADIE_DBDC.bin \
-			$(1)/lib/firmware/; \
-		fi; \
-		else \
-		if [ "$$(CONFIG_MTK_WIFI_SKU_TYPE)" = "AX6000" -o "$$(CONFIG_MTK_WIFI_SKU_TYPE)" = "AX8400" ] ; then \
+			if [ "$$(CONFIG_MTK_MT7986_NEW_FW)" = "y" ]; then \
+				$(INSTALL_BIN) ./files/$$(MT7986_FW_DIR)/MT7986_ePAeLNA_EEPROM_ONEADIE_DBDC.bin \
+				$(1)/lib/firmware/; \
+			fi; \
+		elif [ "$$(CONFIG_MTK_WIFI_SKU_TYPE)" = "AX6000" -o "$$(CONFIG_MTK_WIFI_SKU_TYPE)" = "AX8400" ] ; then \
 			$(INSTALL_BIN) ./files/mt7986-default-eeprom/MT7986_iPAiLNA_EEPROM_AX6000.bin ./files/mt7986-default-eeprom/MT7986_ePAeLNA_EEPROM_AX6000.bin \
 			$(1)/lib/firmware/; \
-		fi; \
 		fi; \
 	fi; \
 	if [ "$$(CONFIG_MTK_CHIP_MT7916)" = "y" ] ; then \
@@ -658,10 +668,7 @@ if [ "$$(CONFIG_MTK_WIFI_FW_BIN_LOAD)" = "y" ]; then \
 		./files/mt7981-default-eeprom/e2p \
 		./files/mt7981-default-eeprom/MT7981_ePAeLNA_EEPROM.bin $(1)/lib/firmware/; \
 		if [ "$$(CONFIG_MTK_MT7981_NEW_FW)" = "y" ]; then \
-			$(INSTALL_BIN) ./files/$$(MT7981_FW_DIR)/WIFI_RAM_CODE_MT7981.bin \
-			./files/$$(MT7981_FW_DIR)/7981_WACPU_RAM_CODE_release.bin \
-			./files/$$(MT7981_FW_DIR)/mt7981_patch_e1_hdr.bin \
-			$(1)/lib/firmware/; \
+			$(foreach _f,WIFI_RAM_CODE_MT7981.bin 7981_WACPU_RAM_CODE_release.bin mt7981_patch_e1_hdr.bin,$(call mt_wifi_install_fw,./files/$(MT7981_FW_DIR)/$(_f),$(1)/lib/firmware/$(_f),files/$(MT7981_FW_DIR)/$(_f))) \
 		else \
 			$(INSTALL_BIN) $(PKG_BUILD_DIR)/bin/mt7981/rebb/WIFI_RAM_CODE_MT7981.bin \
 			$(PKG_BUILD_DIR)/bin/mt7981/rebb/7981_WACPU_RAM_CODE_release.bin \
@@ -678,20 +685,13 @@ define KernelPackage/mt_wifi-mt7981/install
 	$(INSTALL_BIN) ./files/mt7981-default-eeprom/MT7981_iPAiLNA_EEPROM.bin \
 		./files/mt7981-default-eeprom/e2p \
 		./files/mt7981-default-eeprom/MT7981_ePAeLNA_EEPROM.bin $(1)/lib/firmware/
-	$(INSTALL_BIN) ./files/$(MT7981_FW_DIR)/WIFI_RAM_CODE_MT7981.bin \
-		./files/$(MT7981_FW_DIR)/7981_WACPU_RAM_CODE_release.bin \
-		./files/$(MT7981_FW_DIR)/mt7981_patch_e1_hdr.bin \
-		$(1)/lib/firmware/
+	$(foreach _f,WIFI_RAM_CODE_MT7981.bin 7981_WACPU_RAM_CODE_release.bin mt7981_patch_e1_hdr.bin,$(call mt_wifi_install_fw,./files/$(MT7981_FW_DIR)/$(_f),$(1)/lib/firmware/$(_f),files/$(MT7981_FW_DIR)/$(_f)))
 endef
 
 define KernelPackage/mt_wifi-mt7986/install
 	rm -rf $(1)/lib/firmware/
 	$(INSTALL_DIR) $(1)/lib/firmware/
-	$(INSTALL_BIN) ./files/$(MT7986_FW_DIR)/WIFI_RAM_CODE_MT7986.bin \
-		./files/$(MT7986_FW_DIR)/WIFI_RAM_CODE_MT7986_MT7975.bin \
-		./files/$(MT7986_FW_DIR)/mt7986_patch_e1_hdr.bin \
-		./files/$(MT7986_FW_DIR)/mt7986_patch_e1_hdr_mt7975.bin \
-		./files/$(MT7986_FW_DIR)/7986_WACPU_RAM_CODE_release.bin $(1)/lib/firmware/
+	$(foreach _f,WIFI_RAM_CODE_MT7986.bin WIFI_RAM_CODE_MT7986_MT7975.bin mt7986_patch_e1_hdr.bin mt7986_patch_e1_hdr_mt7975.bin 7986_WACPU_RAM_CODE_release.bin,$(call mt_wifi_install_fw,./files/$(MT7986_FW_DIR)/$(_f),$(1)/lib/firmware/$(_f),files/$(MT7986_FW_DIR)/$(_f)))
 endef
 
 define KernelPackage/mt_wifi-mt7986-ax4200/install
