@@ -1,0 +1,76 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk_hnat: fix NETSYS_V2 build under -Werror
+
+drivers/net/ethernet/mediatek/mtk_hnat/Makefile compiles with -Werror.
+When CONFIG_MEDIATEK_NETSYS_V3 is unset (such as filogic_mtwifi using
+CONFIG_MEDIATEK_NETSYS_V2=y), patches 99993-724, 99993-727, and 99993-740
+leave unguarded accesses to V3-only tops_entry members as well as variables
+and a static helper stub that are only referenced inside NETSYS_V3 guards.
+
+Guard hnat_flush_bound_tnl_entries() body, hnat_npu_antiflood_next_try,
+and NETSYS_V3-only locals in hnat_npu_ack_prio_set() and
+hnat_register_nf_hooks() with CONFIG_MEDIATEK_NETSYS_V3, and mark the
+!NETSYS_V3 hnat_npu_ack_tracker_alloc() stub static inline.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -75,6 +75,7 @@
+ 
+ static void hnat_flush_bound_tnl_entries(void)
+ {
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
+ 	struct foe_entry *entry;
+ 	u32 ppe_id, i;
+ 	bool flushed = false;
+@@ -106,6 +107,7 @@
+ 		wmb();
+ 		hnat_cache_ebl(1);
+ 	}
++#endif
+ }
+ 
+ static int hnat_ipv6_tnl_offload_set(const char *val,
+@@ -3313,7 +3315,9 @@
+ static atomic64_t hnat_npu_antiflood_dropped = ATOMIC64_INIT(0);
+ static DEFINE_MUTEX(hnat_npu_antiflood_lock);
+ static bool hnat_npu_antiflood_synced;
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
+ static unsigned long hnat_npu_antiflood_next_try;
++#endif
+ 
+ extern int mtk_npu_mod_sync_flag(u32 flag_bit, u32 param_val, bool enable);
+ 
+@@ -5383,7 +5387,7 @@
+ static DECLARE_DELAYED_WORK(hnat_npu_ack_purge_retry_work,
+ 			    hnat_npu_ack_purge_retry_fn);
+ #else
+-static int hnat_npu_ack_tracker_alloc(struct mtk_hnat *h)
++static inline int hnat_npu_ack_tracker_alloc(struct mtk_hnat *h)
+ {
+ 	return -EOPNOTSUPP;
+ }
+@@ -5398,7 +5402,10 @@
+ {
+ 	struct mtk_eth_hnat_tx tx = { 0 };
+ 	struct mtk_hnat *h = NULL;
+-	bool active, next, more = false, unavailable = false;
++	bool active, next;
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++	bool more = false, unavailable = false;
++#endif
+ 	int ret;
+ 
+ 	ret = kstrtobool(val, &next);
+@@ -9237,8 +9244,10 @@
+ 
+ int hnat_register_nf_hooks(void)
+ {
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
+ 	struct mtk_eth_hnat_tx tx = { 0 };
+ 	struct mtk_hnat *h;
++#endif
+ 	bool enable;
+ 	int err;
+ 
