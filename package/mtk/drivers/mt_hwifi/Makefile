@@ -63,7 +63,7 @@ ifneq ($(origin WIFI_DRIVER_NAME),file)
 endif
 P4REV:=
 PKG_VERSION:=TEST
-PKG_RELEASE:=19
+PKG_RELEASE:=22
 PKG_SOURCE_URL:=
 PKG_BUILD_DIR:=$(KERNEL_BUILD_DIR)/$(WIFI_DRIVER_NAME)
 PKG_EXTMOD_SUBDIRS:=wlan_hwifi
@@ -104,6 +104,9 @@ MTK_DEFAULT_EEPROM := $(CURDIR)/files/eeprom-default/bin/MT7991_MT7976_EEPROM_BE
 MTK_DEFAULT_EEPROM_SHA256 := a500477cbe4a9dc6f3b4d672d58871859af0219d215670a8c7bbdcbf7072287b
 PKG_FILE_DEPENDS += $(MTK_DEFAULT_EEPROM)
 $(foreach _fwcfg,$(CONFIG_MTK_HWIFI_FW_PATH_BE3600) $(CONFIG_MTK_HWIFI_FW_PATH_BE5040) $(CONFIG_MTK_HWIFI_FW_PATH_BE7200) $(CONFIG_MTK_HWIFI_FW_PATH_BE14000) $(CONFIG_MTK_HWIFI_FW_PATH_BE19000),$(if $(call qstrip,$(_fwcfg)),$(eval PKG_FILE_DEPENDS += $(wildcard $(CURDIR)/files/$(call qstrip,$(_fwcfg))/*))))
+ifneq ($(call qstrip,$(CONFIG_MTK_HWIFI_FW_PATH_BE14000)),)
+PKG_FILE_DEPENDS += $(wildcard $(CURDIR)/files/$(patsubst BE14000-%,BE19000-%,$(call qstrip,$(CONFIG_MTK_HWIFI_FW_PATH_BE14000)))/WIFI_MT7990_PHY_RAM_CODE_1_1.bin)
+endif
 
 # Pinned SHA-256 digests for closed-source firmware blobs
 MTK_FW_SHA256.bin/mt7990/rebb/2adie_triband/WIFI_MT7990_PATCH_MCU_1_1_hdr.bin := 7e6b13707cd07ccbf4decae0162b7a5b363863a5dc94267972da0d81ea7a047a
@@ -171,6 +174,9 @@ MTK_FW_SHA256.files/BE14000-20260311/WIFI_MT7990_PATCH_MCU_1_1_hdr.bin := 142204
 MTK_FW_SHA256.files/BE14000-20260311/WIFI_MT7990_WACPU_RAM_CODE_1_1.bin := b54558552ee4d70794c6772e90cfdcce9d77c9feaaf5ab83e215151c8595e07d
 MTK_FW_SHA256.files/BE14000-20260311/WIFI_RAM_CODE_MT7990_1_1.bin := b41bcbdd69306885c0d94783e0fe25956137489970ef958198d6eec5ef274d72
 MTK_FW_SHA256.files/BE14000-20260311/WIFI_RAM_CODE_MT7990_1_1_TESTMODE.bin := b229353cf258df94bb33e184474190553774559c7981941a5a32ac57ef482120
+MTK_FW_SHA256.files/BE14000-20261209/WIFI_MT7990_PATCH_MCU_1_1_hdr.bin := 12ca9046b6afa250c6c765be1ac4c1a4e161e892a64d01b85712bea7016a51ed
+MTK_FW_SHA256.files/BE14000-20261209/WIFI_MT7990_WACPU_RAM_CODE_1_1.bin := 68917ec811d4636ea3ebefff2655545b6cc60cd8b87a25397088bcc2a2611b8c
+MTK_FW_SHA256.files/BE14000-20261209/WIFI_RAM_CODE_MT7990_1_1.bin := 59ce3f1e94b30310f02a4718ff7a0c9be9ea63192b06262af281a3223abe8f3a
 MTK_FW_SHA256.files/BE19000-20251226/WIFI_MT7990_PATCH_MCU_1_1_hdr.bin := fc8c6b1a40495e3b1c9f52a6bc8e343672fb1412c8bc7886ee4ef57c84c870a0
 MTK_FW_SHA256.files/BE19000-20251226/WIFI_MT7990_PHY_RAM_CODE_1_1.bin := c4222701bfd1fc8078c15a3abaf9ee8a154cf32ed96d9ae51c6d35addc0c89f6
 MTK_FW_SHA256.files/BE19000-20251226/WIFI_MT7990_WACPU_RAM_CODE_1_1.bin := 0aa6257534d4d5ce6c3290eeb6483f7d31b3cfa967b11ef4362d5de7c4909b5c
@@ -181,6 +187,10 @@ MTK_FW_SHA256.files/BE19000-20260311/WIFI_MT7990_PHY_RAM_CODE_1_1.bin := c2d9e04
 MTK_FW_SHA256.files/BE19000-20260311/WIFI_MT7990_WACPU_RAM_CODE_1_1.bin := 9df39dc262aec716594d2a46a3b6d6da58afbb85a015c2f94bf467db7a764d12
 MTK_FW_SHA256.files/BE19000-20260311/WIFI_RAM_CODE_MT7990_1_1.bin := ba5b800e560a7940f1c51db0f99ab4dc249389f6e1a9e4e863f62ff28cc5ff50
 MTK_FW_SHA256.files/BE19000-20260311/WIFI_RAM_CODE_MT7990_1_1_TESTMODE.bin := 21e5f84ee2d410505851727d041e4932846d174ff130fd0ffd4f8894e6a7efa0
+MTK_FW_SHA256.files/BE19000-20261209/WIFI_MT7990_PATCH_MCU_1_1_hdr.bin := 12ca9046b6afa250c6c765be1ac4c1a4e161e892a64d01b85712bea7016a51ed
+MTK_FW_SHA256.files/BE19000-20261209/WIFI_MT7990_PHY_RAM_CODE_1_1.bin := bd12f941e61130ff657f5b74cce8e0ce47484f501fd7547d1a18b14bbf0230e6
+MTK_FW_SHA256.files/BE19000-20261209/WIFI_MT7990_WACPU_RAM_CODE_1_1.bin := 488a44c82e580085ad4e7858d19b43b5a66dc24003352c3a00eab6ad0ee5db21
+MTK_FW_SHA256.files/BE19000-20261209/WIFI_RAM_CODE_MT7990_1_1.bin := a259a7110f7ec7cf94b4159349b755db9b4676da96faa439142089dcb4373784
 MTK_FW_SHA256.files/BE3600-20251226/WIFI_MT7993_PATCH_MCU_1_1_hdr.bin := afa99e14b06fe08c74a1c17335d83b1df1c9bf4aef0d3d6789a5e0f0994b29f3
 MTK_FW_SHA256.files/BE3600-20251226/WIFI_RAM_CODE_MT7993_1_1.bin := f0b4c58a8ce32db78a2a320874d328d0667b6ecd2b294f63ac090bfa6bb72957
 MTK_FW_SHA256.files/BE3600-20251226/WIFI_RAM_CODE_MT7993_1_1_TESTMODE.bin := 058fad9c20c4dfd62d363fa47a3771324d398afe61bc16dadffc25282ab59360
@@ -203,11 +213,19 @@ MTK_FW_SHA256.files/BE5040-20260310/WIFI_MT7992_PHY_RAM_CODE_1_1.bin := 43f2db91
 MTK_FW_SHA256.files/BE5040-20260310/WIFI_MT7992_WACPU_RAM_CODE_1_1.bin := 667a345e351d1a3c3d0d34989794aa8c615e478dc6b785a1fe5f9aee1f587c20
 MTK_FW_SHA256.files/BE5040-20260310/WIFI_RAM_CODE_MT7992_1_1.bin := 74dc06194134a79e30d8ebd1d1fbe0a62f1deabda9efa592a4a0d32743811381
 MTK_FW_SHA256.files/BE5040-20260310/WIFI_RAM_CODE_MT7992_1_1_TESTMODE.bin := 6d941d8e40275bf45ea325013c12d4160f7572c5c2db27b6117d2997c941809b
+MTK_FW_SHA256.files/BE5040-20261209/WIFI_MT7992_PATCH_MCU_1_1_hdr.bin := 40e6f96d56ae8335acf5c61a1ac5b12a13c5473916cac244e17b3278dc491a97
+MTK_FW_SHA256.files/BE5040-20261209/WIFI_MT7992_PHY_RAM_CODE_1_1.bin := 0c45ee6f5325c3dbef250fc3706c55876486b4167e4c2c5afe231b125c70a676
+MTK_FW_SHA256.files/BE5040-20261209/WIFI_MT7992_WACPU_RAM_CODE_1_1.bin := 484522517631a7153c532351fdd7dd5177dd3cd6fc390de2f60ce8b662327428
+MTK_FW_SHA256.files/BE5040-20261209/WIFI_RAM_CODE_MT7992_1_1.bin := d021c325587d90ed4054ff8b6ac1ce6664c482690d58ed9f3abf3bdac3a244b5
 MTK_FW_SHA256.files/BE7200-20260310/WIFI_MT7992_PATCH_MCU_1_1_hdr.bin := 836ab41cb5c7266fc60e16c5312c9726a1bf3ab8e1cbd50fb8a8d340236b0e29
 MTK_FW_SHA256.files/BE7200-20260310/WIFI_MT7992_PHY_RAM_CODE_1_1.bin := 1a90a88c0da90dc8e4259472b91cb0e1cb37ba131652da0530c8af6fe7b1e540
 MTK_FW_SHA256.files/BE7200-20260310/WIFI_MT7992_WACPU_RAM_CODE_1_1.bin := 5c982d6c7f7346096d165374ce70c21beb2fc1a7d97d7ae1b837dfbe887c3f78
 MTK_FW_SHA256.files/BE7200-20260310/WIFI_RAM_CODE_MT7992_1_1.bin := 8df1e82b58a64df7c693af01849a1a961f9f8a34cd3273512b771c00b8f9293f
 MTK_FW_SHA256.files/BE7200-20260310/WIFI_RAM_CODE_MT7992_1_1_TESTMODE.bin := 78948516384dd4367236220e8f99a09bc0525321c589db794175895ba79e762d
+MTK_FW_SHA256.files/BE7200-20261209/WIFI_MT7992_PATCH_MCU_1_1_hdr.bin := e5f020fad39c273f3b5b6edaf1686493cf69ffffe28442245c3f9e4892e5936d
+MTK_FW_SHA256.files/BE7200-20261209/WIFI_MT7992_PHY_RAM_CODE_1_1.bin := 10bc186b3d6c3a18410c8fb555a408c9cb189f989274683a8244c662e4f430ce
+MTK_FW_SHA256.files/BE7200-20261209/WIFI_MT7992_WACPU_RAM_CODE_1_1.bin := 251ec759afb974a33d00f27237d232b7dc056533d9d7a328eb9c2073abc153cd
+MTK_FW_SHA256.files/BE7200-20261209/WIFI_RAM_CODE_MT7992_1_1.bin := 898ab29b465ccc4190a18c072f52929b8b5db45a53584bdec28a31886f13a046
 
 # $(1)=src_path, $(2)=dst_path, $(3)=digest_key (verified when registered)
 define mt_hwifi_install_fw
@@ -218,7 +236,8 @@ define mt_hwifi_install_fw
 endef
 
 define mt_hwifi_install_fw_dir
-	$(foreach _fw,$(filter-out $(if $(filter y,$(CONFIG_MTK_HWIFI_TESTMODE_FW)),,%_TESTMODE.bin),$(sort $(notdir $(wildcard $(CURDIR)/files/$(1)/*)))),$(call mt_hwifi_install_fw,./files/$(1)/$(_fw),$(2)/$(_fw),files/$(1)/$(_fw)))
+	$(if $(filter y,$(CONFIG_MTK_HWIFI_TESTMODE_FW)),test -n "$(wildcard $(CURDIR)/files/$(1)/*_TESTMODE.bin)" || { echo "ERROR: $(1) does not provide *_TESTMODE.bin; select 20260310/20260311 firmware for TESTMODE" >&2; exit 1; };)
+	$(foreach _fw,$(filter-out $(if $(filter y,$(CONFIG_MTK_HWIFI_TESTMODE_FW)),,%_TESTMODE.bin),$(foreach _cand,$(sort $(notdir $(wildcard $(CURDIR)/files/$(1)/*))),$(if $(findstring EEPROM,$(_cand)),,$(_cand)))),$(call mt_hwifi_install_fw,./files/$(1)/$(_fw),$(2)/$(_fw),files/$(1)/$(_fw)))
 endef
 
 include $(INCLUDE_DIR)/package.mk
@@ -536,6 +555,18 @@ HWIFI_MT7992_IDX_LOG := $(or $(filter "idx_log",$(CONFIG_MTK_WIFI7_FW_LOG_TYPE))
 
 HWIFI_MT7990_ENABLE := $(or $(CONFIG_PACKAGE_kmod-mt7990),$(filter y,$(CONFIG_MTK_HWIFI_MT7990)))
 HWIFI_MT7990_2ADIE_TRIBAND := $(or $(filter y,$(CONFIG_MTK_WIFI7_2ADIE_TRIBAND)),$(CONFIG_PACKAGE_kmod-mt_wifi7-mt7990-be19000))
+ifneq ($(call qstrip,$(CONFIG_MTK_HWIFI_FW_PATH_BE19000)),)
+ifneq ($(HWIFI_MT7990_2ADIE_TRIBAND),)
+  $(error mt_hwifi rejects custom BE19000 firmware on 2-ADIE triband MT7990 targets; select BE14000 firmware instead)
+endif
+endif
+ifneq ($(call qstrip,$(CONFIG_MTK_HWIFI_FW_PATH_BE14000)),)
+ifneq ($(HWIFI_MT7990_ENABLE),)
+ifeq ($(HWIFI_MT7990_2ADIE_TRIBAND),)
+  $(error mt_hwifi rejects custom BE14000 firmware on 3-ADIE MT7990 targets; select BE19000 firmware instead)
+endif
+endif
+endif
 
 MTK_HWIFI_C_FLAGS:=$(foreach c, $(PKG_KCONFIG),$(if $(CONFIG_MTK_WIFI7_$c),CONFIG_$(c)=$(CONFIG_MTK_WIFI7_$(c))))
 ifeq ($(CONFIG_MTK_WIFI7_SUPPORT_OPENWRT),)
@@ -728,6 +759,12 @@ endef
 
 define KernelPackage/mt7990/install
 	$(INSTALL_DIR) $(1)/lib/firmware
+ifneq ($(call qstrip,$(CONFIG_MTK_HWIFI_FW_PATH_BE19000)),)
+	$(call mt_hwifi_install_fw_dir,$(call qstrip,$(CONFIG_MTK_HWIFI_FW_PATH_BE19000)),$(1)/lib/firmware)
+else ifneq ($(call qstrip,$(CONFIG_MTK_HWIFI_FW_PATH_BE14000)),)
+	$(call mt_hwifi_install_fw_dir,$(call qstrip,$(CONFIG_MTK_HWIFI_FW_PATH_BE14000)),$(1)/lib/firmware)
+	$(call mt_hwifi_install_fw,$(CURDIR)/files/$(patsubst BE14000-%,BE19000-%,$(call qstrip,$(CONFIG_MTK_HWIFI_FW_PATH_BE14000)))/WIFI_MT7990_PHY_RAM_CODE_1_1.bin,$(1)/lib/firmware/WIFI_MT7990_PHY_RAM_CODE_1_1.bin,files/$(patsubst BE14000-%,BE19000-%,$(call qstrip,$(CONFIG_MTK_HWIFI_FW_PATH_BE14000)))/WIFI_MT7990_PHY_RAM_CODE_1_1.bin)
+else
 ifeq ($(CONFIG_MTK_WIFI7_CCN34_SPLIT_MAC_SUPPORT),y)
 	$(call mt_hwifi_install_fw,$(PKG_BUILD_DIR)/bin/mt7990/rebb/ccn34/WIFI_MT7990_WACPU_RAM_CODE_1_1.bin,$(1)/lib/firmware/WIFI_MT7990_WACPU_RAM_CODE_1_1.bin,bin/mt7990/rebb/ccn34/WIFI_MT7990_WACPU_RAM_CODE_1_1.bin)
 	$(call mt_hwifi_install_fw,$(PKG_BUILD_DIR)/bin/mt7990/rebb/ccn34/WIFI_RAM_CODE_MT7990_1_1.bin,$(1)/lib/firmware/WIFI_RAM_CODE_MT7990_1_1.bin,bin/mt7990/rebb/ccn34/WIFI_RAM_CODE_MT7990_1_1.bin)
@@ -779,10 +816,6 @@ endif
 	$(call mt_hwifi_install_fw,$(PKG_BUILD_DIR)/bin/mt7990/rebb/WIFI_MT7990_PHY_RAM_CODE_1_1.bin,$(1)/lib/firmware/WIFI_MT7990_PHY_RAM_CODE_1_1.bin,bin/mt7990/rebb/WIFI_MT7990_PHY_RAM_CODE_1_1.bin)
 endif
 endif
-ifneq ($(call qstrip,$(CONFIG_MTK_HWIFI_FW_PATH_BE19000)),)
-	$(call mt_hwifi_install_fw_dir,$(call qstrip,$(CONFIG_MTK_HWIFI_FW_PATH_BE19000)),$(1)/lib/firmware)
-else ifneq ($(call qstrip,$(CONFIG_MTK_HWIFI_FW_PATH_BE14000)),)
-	$(call mt_hwifi_install_fw_dir,$(call qstrip,$(CONFIG_MTK_HWIFI_FW_PATH_BE14000)),$(1)/lib/firmware)
 endif
 endef
 
@@ -803,12 +836,12 @@ ifneq ($(HWIFI_MT7992_IDX_LOG),)
 else
 	$(call mt_hwifi_install_fw,$(PKG_BUILD_DIR)/bin/mt7992/rebb/WIFI_RAM_CODE_MT7992_2_1.bin,$(1)/lib/firmware/WIFI_RAM_CODE_MT7992_1_1.bin,bin/mt7992/rebb/WIFI_RAM_CODE_MT7992_2_1.bin)
 endif
-endif
 ifeq ($(CONFIG_MTK_WIFI7_FW_CASAN_SUPPORT),y)
 	$(call mt_hwifi_install_fw,$(PKG_BUILD_DIR)/bin/mt7992/rebb/WIFI_RAM_CODE_MT7992_2_1_casan.bin,$(1)/lib/firmware/WIFI_RAM_CODE_MT7992_1_1.bin,bin/mt7992/rebb/WIFI_RAM_CODE_MT7992_2_1_casan.bin)
 	$(call mt_hwifi_install_fw,$(PKG_BUILD_DIR)/bin/mt7992/rebb/WIFI_MT7992_WACPU_RAM_CODE_2_1_casan.bin,$(1)/lib/firmware/WIFI_MT7992_WACPU_RAM_CODE_1_1.bin,bin/mt7992/rebb/WIFI_MT7992_WACPU_RAM_CODE_2_1_casan.bin)
 	$(call mt_hwifi_install_fw,$(PKG_BUILD_DIR)/bin/mt7992/rebb/WIFI_MT7992_PHY_RAM_CODE_2_1_casan.bin,$(1)/lib/firmware/WIFI_MT7992_PHY_RAM_CODE_1_1.bin,bin/mt7992/rebb/WIFI_MT7992_PHY_RAM_CODE_2_1_casan.bin)
 	$(call mt_hwifi_install_fw,$(PKG_BUILD_DIR)/bin/mt7992/rebb/WIFI_MT7992_PATCH_MCU_2_1_hdr_casan.bin,$(1)/lib/firmware/WIFI_MT7992_PATCH_MCU_1_1_hdr.bin,bin/mt7992/rebb/WIFI_MT7992_PATCH_MCU_2_1_hdr_casan.bin)
+endif
 endif
 
 else ifeq ($(HWIFI_MT7992_SKU),BE6500)
@@ -872,12 +905,12 @@ ifneq ($(HWIFI_MT7992_IDX_LOG),)
 else
 	$(call mt_hwifi_install_fw,$(PKG_BUILD_DIR)/bin/mt7992/rebb/WIFI_RAM_CODE_MT7992_1_1.bin,$(1)/lib/firmware/WIFI_RAM_CODE_MT7992_1_1.bin,bin/mt7992/rebb/WIFI_RAM_CODE_MT7992_1_1.bin)
 endif
-endif
 ifeq ($(CONFIG_MTK_WIFI7_FW_CASAN_SUPPORT),y)
 	$(call mt_hwifi_install_fw,$(PKG_BUILD_DIR)/bin/mt7992/rebb/WIFI_RAM_CODE_MT7992_1_1_casan.bin,$(1)/lib/firmware/WIFI_RAM_CODE_MT7992_1_1.bin,bin/mt7992/rebb/WIFI_RAM_CODE_MT7992_1_1_casan.bin)
 	$(call mt_hwifi_install_fw,$(PKG_BUILD_DIR)/bin/mt7992/rebb/WIFI_MT7992_WACPU_RAM_CODE_1_1_casan.bin,$(1)/lib/firmware/WIFI_MT7992_WACPU_RAM_CODE_1_1.bin,bin/mt7992/rebb/WIFI_MT7992_WACPU_RAM_CODE_1_1_casan.bin)
 	$(call mt_hwifi_install_fw,$(PKG_BUILD_DIR)/bin/mt7992/rebb/WIFI_MT7992_PHY_RAM_CODE_1_1_casan.bin,$(1)/lib/firmware/WIFI_MT7992_PHY_RAM_CODE_1_1.bin,bin/mt7992/rebb/WIFI_MT7992_PHY_RAM_CODE_1_1_casan.bin)
 	$(call mt_hwifi_install_fw,$(PKG_BUILD_DIR)/bin/mt7992/rebb/WIFI_MT7992_PATCH_MCU_1_1_hdr_casan.bin,$(1)/lib/firmware/WIFI_MT7992_PATCH_MCU_1_1_hdr.bin,bin/mt7992/rebb/WIFI_MT7992_PATCH_MCU_1_1_hdr_casan.bin)
+endif
 endif
 endif
 endef
