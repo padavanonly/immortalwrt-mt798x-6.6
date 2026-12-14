@@ -1,0 +1,70 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi: gate ADDBA and IGMP/MLD snooping on PortSecured
+
+Reject peer ADDBA requests and AP RX IGMP/MLD snooping state updates
+until tr_entry->PortSecured reaches WPA_802_1X_PORT_SECURED regardless
+of PMF negotiation status.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/mt_wifi/embedded/ap/ap_data.c
++++ b/mt_wifi/embedded/ap/ap_data.c
+@@ -4522,7 +4522,9 @@
+ 		pEntry->LastRxRate = (ULONG)(pRxBlk->rx_rate.word);
+ 
+ #ifdef IGMP_SNOOP_SUPPORT
+-	if ((IS_ENTRY_CLIENT(pEntry) || IS_ENTRY_WDS(pEntry))
++	if (((IS_ENTRY_CLIENT(pEntry) && IS_WCID_VALID(pAd, pEntry->wcid) &&
++	      (READ_ONCE(tr_ctl->tr_entry[pEntry->wcid].PortSecured) == WPA_802_1X_PORT_SECURED)) ||
++	     IS_ENTRY_WDS(pEntry))
+ 		&& (wdev->IgmpSnoopEnable)
+ 		&& IS_MULTICAST_MAC_ADDR(pRxBlk->Addr3)
+ 		&& pRxBlk->pData && pRxBlk->DataSize >= LENGTH_802_3) {
+@@ -4952,7 +4954,9 @@
+ #endif /* MAC_REPEATER_SUPPORT */
+ #ifdef IGMP_SNOOP_SUPPORT
+ 
+-		if ((IS_ENTRY_CLIENT(pEntry) || IS_ENTRY_WDS(pEntry))
++		if (((IS_ENTRY_CLIENT(pEntry) && IS_WCID_VALID(pAd, pEntry->wcid) &&
++		      (READ_ONCE(tr_ctl->tr_entry[pEntry->wcid].PortSecured) == WPA_802_1X_PORT_SECURED)) ||
++		     IS_ENTRY_WDS(pEntry))
+ 			&& (wdev->IgmpSnoopEnable)
+ 			&& IS_MULTICAST_MAC_ADDR(pRxBlk->Addr3)
+ 			&& pRxBlk->pData) {
+--- a/mt_wifi/embedded/common/ba_action.c
++++ b/mt_wifi/embedded/common/ba_action.c
+@@ -1586,9 +1586,9 @@
+ 	MAC_TABLE_ENTRY *pMacEntry;
+ 	MLME_QUEUE_ELEM *addba_resp_elem;
+ 	UINT8 ba_decline = 0;
+-#ifdef DOT11W_PMF_SUPPORT
+-	STA_TR_ENTRY *tr_entry;
++	STA_TR_ENTRY *tr_entry = NULL;
+ 	struct tx_rx_ctl *tr_ctl = &pAd->tr_ctl;
++#ifdef DOT11W_PMF_SUPPORT
+ 	PFRAME_802_11 pFrame = NULL;
+ #endif /* DOT11W_PMF_SUPPORT */
+ 	struct ppdu_caps *ppdu = NULL;
+@@ -1616,16 +1616,16 @@
+ 				return;
+ 			}
+ 
+-#ifdef DOT11W_PMF_SUPPORT
+ 			tr_entry = &tr_ctl->tr_entry[Elem->Wcid];
+-
+-			if ((pMacEntry->SecConfig.PmfCfg.UsePMFConnect == TRUE) &&
+-				(tr_entry->PortSecured != WPA_802_1X_PORT_SECURED)) {
+-				MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_BA, DBG_LVL_ERROR,
+-					"%s: PMF Connection IGNORE THIS PKT DUE TO NOT IN PORTSECURED\n", __func__);
++			if (READ_ONCE(tr_entry->PortSecured) != WPA_802_1X_PORT_SECURED) {
++				MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_BA, DBG_LVL_WARN,
++					"%s: IGNORE ADDBA REQ DUE TO NOT IN PORTSECURED (wcid=%u)\n",
++					__func__, Elem->Wcid);
+ 				return;
+ 			}
+ 
++#ifdef DOT11W_PMF_SUPPORT
++
+ 			pFrame = (PFRAME_802_11)Elem->Msg;
+ 
+ 			if ((pMacEntry->SecConfig.PmfCfg.UsePMFConnect == TRUE) &&

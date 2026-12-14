@@ -1,0 +1,414 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi: close RRM, WEXT, FT_KDP, SAE and assoc gaps
+
+Harden RRM_PeerNeighborReqSanity NULL/MBSS/SSID checks, all 9 GAS/WNM WEXT
+event helpers against u16 overflow and NULL os_alloc_mem dereference,
+FT_KDP_EventInform MBSS/netdev guards, SAE anti-clogging and pre-M4 cleanup,
+and IE_SUPP_CHANNELS truncation handling in mt_wifi 7.6.6.1.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+
+--- a/mt_wifi/embedded/ap/ap_ftkd.c
++++ b/mt_wifi/embedded/ap/ap_ftkd.c
+@@ -297,6 +297,12 @@
+ 		return;
+ 	}
+ 
++	if (!VALID_MBSS(pAd, ApIdx) || (ApIdx >= pAd->ApCfg.BssidNum)) {
++		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_ERROR,
++				 "ap_ftkd> Invalid ApIdx (%u)!\n", ApIdx);
++		return;
++	}
++
+ #ifndef FT_KDP_FUNC_SOCK_COMM
+ 	if (CHECK_PID_LEGALITY(pObj->IappPid)) {
+ 		/* valid, can do next step */
+@@ -521,6 +527,12 @@
+ 		END_OBJ *pEndEth;
+ #endif /* FT_OS_VXWORKS */
+ 		/* allocate a rx packet */
++#ifndef FT_OS_VXWORKS
++		if (get_netdev_from_bssid(pAd, ApIdx) == NULL) {
++			MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_WARN,
++					"ap_ftkd> NULL if_dev (MBSS%u)!\n", ApIdx);
++		} else {
++#endif /* FT_OS_VXWORKS */
+ 		pPktComm = RtmpOSNetPktAlloc(pAd, sizeof(RT_SIGNAL_STRUC)+LENGTH_802_3);
+ 
+ 		if (pPktComm != NULL) {
+@@ -544,10 +556,16 @@
+ 					Support IEEE802.11r DS, must have bridge network interface.
+ 				*/
+ 				SET_OS_PKT_NETDEV(pPktComm, pEndEth->devObject.pDevice);
+-			} else
++			} else if (get_netdev_from_bssid(pAd, ApIdx) != NULL)
+ #endif /* FT_OS_VXWORKS */
+ 				SET_OS_PKT_NETDEV(pPktComm, get_netdev_from_bssid(pAd, ApIdx));
+-
++#ifdef FT_OS_VXWORKS
++			else {
++				RELEASE_NDIS_PACKET(pAd, pPktComm, NDIS_STATUS_FAILURE);
++				pPktComm = NULL;
++			}
++			if (pPktComm != NULL) {
++#endif /* FT_OS_VXWORKS */
+ 			OS_PKT_RESERVE(RTPKT_TO_OSPKT(pPktComm), 2); /* 16 byte align the IP header */
+ 			NdisMoveMemory(OS_PKT_TAIL_BUF_EXTEND(RTPKT_TO_OSPKT(pPktComm), LENGTH_802_3),
+ 						   pHdr8023, LENGTH_802_3);
+@@ -559,10 +577,16 @@
+ 					  ApIdx, FrameLen);
+ 			/* pass this packet to upper layer */
+ 			announce_802_3_packet(pAd, pPktComm, OPMODE_AP);
++#ifdef FT_OS_VXWORKS
++			}
++#endif /* FT_OS_VXWORKS */
+ 		} else {
+ 			MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_INFO,
+ 					 "ap_ftkd> Allocate signal to ft kdp daemon fail!\n");
+ 		}
++#ifndef FT_OS_VXWORKS
++		}
++#endif /* FT_OS_VXWORKS */
+ 	}
+ #endif
+ #ifdef FT_KDP_FUNC_SOCK_COMM
+--- a/mt_wifi/embedded/common/gas.c
++++ b/mt_wifi/embedded/common/gas.c
+@@ -104,11 +104,20 @@
+ 		UINT16 location_buf_len, UINT16 info_id)
+ {
+ 	struct location_IE *query_data;
+-	u16 buflen = 0;
++	UINT32 buflen = 0;
+ 	char *buf;
+ 
++	if (!net_dev || (!location_buf && location_buf_len > 0) ||
++	    location_buf_len > MAX_MGMT_PKT_LEN)
++		return;
++
+ 	buflen = sizeof(*query_data) + location_buf_len;
+ 	os_alloc_mem(NULL, (UCHAR **)&buf, buflen);
++	if (buf == NULL) {
++		MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_WNM, DBG_LVL_ERROR,
++			"Fail to allocate memory!\n");
++		return;
++	}
+ 	NdisZeroMemory(buf, buflen);
+ 	query_data = (struct location_IE *)buf;
+ 	/* query_data->ifindex = RtmpOsGetNetIfIndex(net_dev); */
+@@ -135,11 +144,21 @@
+ 							  const char *anqp_req, UINT16 anqp_req_len)
+ {
+ 	struct anqp_req_data *req_data;
+-	UINT16 buflen = 0;
++	UINT32 buflen = 0;
+ 	char *buf;
+ 
++	if (!net_dev || !peer_mac_addr ||
++	    (!anqp_req && anqp_req_len > 0) ||
++	    anqp_req_len > MAX_MGMT_PKT_LEN)
++		return;
++
+ 	buflen = sizeof(*req_data) + anqp_req_len;
+ 	os_alloc_mem(NULL, (UCHAR **)&buf, buflen);
++	if (buf == NULL) {
++		MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_WNM, DBG_LVL_ERROR,
++			"Fail to allocate memory!\n");
++		return;
++	}
+ 	NdisZeroMemory(buf, buflen);
+ 	req_data = (struct anqp_req_data *)buf;
+ 	req_data->ifindex = RtmpOsGetNetIfIndex(net_dev);
+--- a/mt_wifi/embedded/common/rrm_sanity.c
++++ b/mt_wifi/embedded/common/rrm_sanity.c
+@@ -50,7 +50,9 @@
+ 	PRRM_CONFIG pRrmCfg;
+ 	UINT8 PeerMeasurementType;
+ 
+-	if ((Fr == NULL) || (pDialogToken == NULL) || (MsgLen < (sizeof(HEADER_802_11) + 3)))
++	if ((Fr == NULL) || (pDialogToken == NULL) ||
++	    (pSsid == NULL) || (pSsidLen == NULL) ||
++	    (MsgLen < (sizeof(HEADER_802_11) + 3)))
+ 		return result;
+ 
+ 	MsgLen -= sizeof(HEADER_802_11);
+@@ -60,7 +62,8 @@
+ 	MsgLen -= 2;
+ 
+ 	pEntry = MacTableLookup(pAd, Fr->Hdr.Addr2);
+-	if ((pEntry == NULL) || (pEntry->func_tb_idx >= MAX_MBSSID_NUM(pAd)))
++	if ((pEntry == NULL) || !VALID_MBSS(pAd, pEntry->func_tb_idx) ||
++	    (pEntry->func_tb_idx >= MAX_MBSSID_NUM(pAd)))
+ 		return result;
+ 
+ 	pRrmCfg = &pAd->ApCfg.MBSSID[pEntry->func_tb_idx].wdev.RrmCfg;
+@@ -76,6 +79,8 @@
+ 	       (((UCHAR *)eid_ptr + 2 + eid_ptr->Len) <= ((PUCHAR)pFramePtr + MsgLen))) {
+ 		switch (eid_ptr->Eid) {
+ 		case RRM_NEIGHBOR_REQ_SSID_SUB_ID:
++			if (eid_ptr->Len > MAX_LEN_OF_SSID)
++				return FALSE;
+ 			*pSsid = (PCHAR)eid_ptr->Octet;
+ 			*pSsidLen = eid_ptr->Len;
+ 			break;
+--- a/mt_wifi/embedded/common/wnm.c
++++ b/mt_wifi/embedded/common/wnm.c
+@@ -46,11 +46,21 @@
+ {
+ 	struct btm_query_data *query_data = NULL;
+ 	struct wnm_event *event_data = NULL;
+-	UINT16 buflen = 0;
++	UINT32 buflen = 0;
+ 	char *buf;
+ 
++	if (!net_dev || !peer_mac_addr ||
++	    (!btm_query && btm_query_len > 0) ||
++	    btm_query_len > MAX_MGMT_PKT_LEN)
++		return;
++
+ 	buflen = sizeof(struct wnm_event) + sizeof(struct btm_query_data) + btm_query_len;
+ 	os_alloc_mem(NULL, (UCHAR **)&buf, buflen);
++	if (buf == NULL) {
++		MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_WNM, DBG_LVL_ERROR,
++			"Fail to allocate memory!\n");
++		return;
++	}
+ 	NdisZeroMemory(buf, buflen);
+ 
+ 	event_data = (struct wnm_event *)buf;
+@@ -78,10 +88,21 @@
+ 							   const char *btm_query, UINT16 btm_query_len)
+ {
+ 	struct btm_query_data *query_data;
+-	UINT16 buflen = 0;
++	UINT32 buflen = 0;
+ 	char *buf;
++
++	if (!net_dev || !peer_mac_addr ||
++	    (!btm_query && btm_query_len > 0) ||
++	    btm_query_len > MAX_MGMT_PKT_LEN)
++		return;
++
+ 	buflen = sizeof(*query_data) + btm_query_len;
+ 	os_alloc_mem(NULL, (UCHAR **)&buf, buflen);
++	if (buf == NULL) {
++		MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_WNM, DBG_LVL_ERROR,
++			"Fail to allocate memory!\n");
++		return;
++	}
+ 	NdisZeroMemory(buf, buflen);
+ 	query_data = (struct btm_query_data *)buf;
+ 	query_data->ifindex = RtmpOsGetNetIfIndex(net_dev);
+@@ -122,11 +143,21 @@
+ 							  const char *wnm_req, UINT16 wnm_req_len)
+ {
+ 	struct wnm_notify_req_data *req_data;
+-	UINT16 buflen = 0;
++	UINT32 buflen = 0;
+ 	char *buf;
+ 
++	if (!net_dev || !peer_mac_addr ||
++	    (!wnm_req && wnm_req_len > 0) ||
++	    wnm_req_len > MAX_MGMT_PKT_LEN)
++		return;
++
+ 	buflen = sizeof(*req_data) + wnm_req_len;
+ 	os_alloc_mem(NULL, (UCHAR **)&buf, buflen);
++	if (buf == NULL) {
++		MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_WNM, DBG_LVL_ERROR,
++			"Fail to allocate memory!\n");
++		return;
++	}
+ 	NdisZeroMemory(buf, buflen);
+ 	req_data = (struct wnm_notify_req_data *)buf;
+ 	req_data->ifindex = RtmpOsGetNetIfIndex(net_dev);
+@@ -146,12 +177,21 @@
+ 
+ 	struct btm_rsp_data *rsp_data = NULL;
+ 	struct wnm_event *event_data = NULL;
+-	UINT16 buflen = 0;
++	UINT32 buflen = 0;
+ 	char *buf;
+ 
++	if (!net_dev || !peer_mac_addr ||
++	    (!btm_rsp && btm_rsp_len > 0) ||
++	    btm_rsp_len > MAX_MGMT_PKT_LEN)
++		return;
+ 
+ 	buflen = sizeof(struct wnm_event) + sizeof(*rsp_data) + btm_rsp_len;
+ 	os_alloc_mem(NULL, (UCHAR **)&buf, buflen);
++	if (buf == NULL) {
++		MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_WNM, DBG_LVL_ERROR,
++			"Fail to allocate memory!\n");
++		return;
++	}
+ 	NdisZeroMemory(buf, buflen);
+ 
+ 	event_data = (struct wnm_event *)buf;
+@@ -176,10 +216,21 @@
+ 							 const char *btm_rsp, UINT16 btm_rsp_len)
+ {
+ 	struct btm_rsp_data *rsp_data;
+-	UINT16 buflen = 0;
++	UINT32 buflen = 0;
+ 	char *buf;
++
++	if (!net_dev || !peer_mac_addr ||
++	    (!btm_rsp && btm_rsp_len > 0) ||
++	    btm_rsp_len > MAX_MGMT_PKT_LEN)
++		return;
++
+ 	buflen = sizeof(*rsp_data) + btm_rsp_len;
+ 	os_alloc_mem(NULL, (UCHAR **)&buf, buflen);
++	if (buf == NULL) {
++		MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_WNM, DBG_LVL_ERROR,
++			"Fail to allocate memory!\n");
++		return;
++	}
+ 	NdisZeroMemory(buf, buflen);
+ 	rsp_data = (struct btm_rsp_data *)buf;
+ 	rsp_data->ifindex = RtmpOsGetNetIfIndex(net_dev);
+@@ -219,10 +270,21 @@
+ 		const char *btm_req, UINT16 btm_req_len)
+ {
+ 	struct btm_req_data *req_data;
+-	UINT16 buflen = 0;
++	UINT32 buflen = 0;
+ 	char *buf;
++
++	if (!net_dev || !peer_mac_addr ||
++	    (!btm_req && btm_req_len > 0) ||
++	    btm_req_len > MAX_MGMT_PKT_LEN)
++		return;
++
+ 	buflen = sizeof(*req_data) + btm_req_len;
+ 	os_alloc_mem(NULL, (UCHAR **)&buf, buflen);
++	if (buf == NULL) {
++		MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_WNM, DBG_LVL_ERROR,
++			"Fail to allocate memory!\n");
++		return;
++	}
+ 	NdisZeroMemory(buf, buflen);
+ 	req_data = (struct btm_req_data *)buf;
+ 	req_data->ifindex = RtmpOsGetNetIfIndex(net_dev);
+@@ -254,9 +316,13 @@
+ 							   unsigned char IsDAD)
+ {
+ 	struct proxy_arp_entry *arp_entry;
+-	UINT16 varlen = 0, buflen = 0;
++	UINT32 varlen = 0, buflen = 0;
+ 	char *buf;
+ 
++	if (!net_dev || !source_mac_addr || !target_mac_addr ||
++	    ((ip_type == IPV4 || ip_type == IPV6) && (!source_ip_addr || !target_ip_addr)))
++		return;
++
+ 	if (ip_type == IPV4)
+ 		varlen += 8;
+ 	else if (ip_type == IPV6)
+@@ -266,6 +332,11 @@
+ 	varlen++;
+ 	buflen = sizeof(*arp_entry) + varlen;
+ 	os_alloc_mem(NULL, (UCHAR **)&buf, buflen);
++	if (buf == NULL) {
++		MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_WNM, DBG_LVL_ERROR,
++			"Fail to allocate memory!\n");
++		return;
++	}
+ 	NdisZeroMemory(buf, buflen);
+ 	arp_entry = (struct proxy_arp_entry *)buf;
+ 	arp_entry->ifindex = RtmpOsGetNetIfIndex(net_dev);
+--- a/mt_wifi/embedded/fsm/ap_mgmt_assoc.c
++++ b/mt_wifi/embedded/fsm/ap_mgmt_assoc.c
+@@ -1489,7 +1489,7 @@
+ #endif /* DOT11_VHT_AC */
+ 
+ 		case IE_SUPP_CHANNELS:
+-			if (eid_ptr->Len > MAX_LEN_OF_SUPPORTED_CHL || (eid_ptr->Len % 2)) {
++			if (eid_ptr->Len % 2) {
+ 				MTWF_DBG(pAd, DBG_CAT_AP, DBG_SUBCAT_ALL, DBG_LVL_INFO, "wrong IE_SUPP_CHANNELS, eid->Len = %d\n",
+ 						 eid_ptr->Len);
+ 			} else if (eid_ptr->Len + ie_lists->SupportedChlLen <= MAX_LEN_OF_SUPPORTED_CHL) {
+--- a/mt_wifi/embedded/mgmt/mgmt_entrytb.c
++++ b/mt_wifi/embedded/mgmt/mgmt_entrytb.c
+@@ -1714,6 +1714,11 @@
+ 	UCHAR idx;
+ 	struct qos_param_rec *prec = NULL;
+ #endif
++#if defined(CONFIG_AP_SUPPORT) && defined(DOT11_SAE_SUPPORT) && !defined(RT_CFG80211_SUPPORT)
++	UCHAR sae_own_mac[MAC_ADDR_LEN] = {0};
++	UCHAR sae_peer_mac[MAC_ADDR_LEN] = {0};
++	BOOLEAN del_sae = FALSE;
++#endif /* CONFIG_AP_SUPPORT && DOT11_SAE_SUPPORT && !RT_CFG80211_SUPPORT */
+ 	if (!pAd)
+ 		return FALSE;
+ 
+@@ -1808,6 +1813,19 @@
+ 		pEntry->winsize_limit = 0xF;
+ 
+ 		if (MAC_ADDR_EQUAL(pEntry->Addr, pAddr)) {
++#if defined(CONFIG_AP_SUPPORT) && defined(DOT11_SAE_SUPPORT) && !defined(RT_CFG80211_SUPPORT)
++			if (IS_ENTRY_CLIENT(pEntry) &&
++			    pEntry->wdev &&
++			    pEntry->wdev->wdev_type == WDEV_TYPE_AP &&
++			    IS_AKM_SAE(pEntry->wdev->SecConfig.AKMMap) &&
++			    (!tr_entry || tr_entry->PortSecured != WPA_802_1X_PORT_SECURED) &&
++			    !MAC_ADDR_EQUAL(pEntry->wdev->bssid, ZERO_MAC_ADDR) &&
++			    !MAC_ADDR_EQUAL(pEntry->Addr, ZERO_MAC_ADDR)) {
++				COPY_MAC_ADDR(sae_own_mac, pEntry->wdev->bssid);
++				COPY_MAC_ADDR(sae_peer_mac, pEntry->Addr);
++				del_sae = TRUE;
++			}
++#endif /* CONFIG_AP_SUPPORT && DOT11_SAE_SUPPORT && !RT_CFG80211_SUPPORT */
+ 
+ 
+ #if defined(CONFIG_AP_SUPPORT) && (defined(CONFIG_DOT11V_WNM) || defined(CONFIG_PROXY_ARP))
+@@ -2126,6 +2144,10 @@
+ #endif /* R1KH_HARD_RETRY */
+ 	}
+ 	NdisReleaseSpinLock(&pAd->MacTabLock);
++#if defined(CONFIG_AP_SUPPORT) && defined(DOT11_SAE_SUPPORT) && !defined(RT_CFG80211_SUPPORT)
++	if (bDeleteEntry && del_sae)
++		sae_delete_accepted_instance(&pAd->SaeCfg, sae_own_mac, sae_peer_mac);
++#endif /* CONFIG_AP_SUPPORT && DOT11_SAE_SUPPORT && !RT_CFG80211_SUPPORT */
+ 	/*Reset operating mode when no Sta.*/
+ 	if (pAd->MacTab.Size == 0) {
+ #ifdef DOT11_N_SUPPORT
+--- a/mt_wifi/embedded/security/sae.c
++++ b/mt_wifi/embedded/security/sae.c
+@@ -1236,7 +1236,12 @@
+ 			pSaeIns = NULL;
+ 			break;
+ 		} else if (res == SAE_SILENTLY_DISCARDED) {
+-			sae_set_retransmit_timer(pSaeIns);
++			if (pSaeIns->state == SAE_NOTHING) {
++				delete_sae_instance(pSaeIns);
++				pSaeIns = NULL;
++			} else {
++				sae_set_retransmit_timer(pSaeIns);
++			}
+ 			goto unfinished;
+ 		} else if (res != MLME_SUCCESS) {
+ 			if ((pSaeIns->state == SAE_NOTHING) || (pSaeIns->state == SAE_COMMITTED)) {
+@@ -1301,6 +1306,10 @@
+ 
+ 		if (!token && sae_using_anti_clogging(pSaeCfg)) {
+ 			sae_build_token_req(pAd, pSaeIns, data, &data_len);
++			if (pSaeIns->state == SAE_NOTHING) {
++				delete_sae_instance(pSaeIns);
++				pSaeIns = NULL;
++			}
+ 			res = MLME_ANTI_CLOGGING_TOKEN_REQ;
+ 			break;
+ 		}
+@@ -1314,6 +1323,10 @@
+ 		res = sae_sm_step(pAd, pSaeIns, auth_seq);
+ 		MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_DEBUG,
+ 				 " SAE_COMMIT_SEQ, res(sae_sm_step) = %d\n", res);
++		if (res != MLME_SUCCESS && pSaeIns->state == SAE_NOTHING) {
++			delete_sae_instance(pSaeIns);
++			pSaeIns = NULL;
++		}
+ 		break;
+ 
+ 	case SAE_CONFIRM_SEQ:
