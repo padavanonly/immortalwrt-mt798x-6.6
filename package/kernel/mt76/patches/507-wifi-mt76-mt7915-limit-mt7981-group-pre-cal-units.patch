@@ -1,0 +1,75 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: send mt7981 only the group units its firmware holds
+
+Because MT7981 group pre-calibration storage matches the 94-unit firmware
+limit (MT_EE_CAL_GROUP_FW_UNITS_7981 = 94) while its flash layout holds
+144 units + 16-byte trailer, sending units 94..143 overwrites 50 KiB past
+the firmware group pre-cal buffer. Send only the 94 units and preserve the
+trailing 16-byte trailer from cal + size - trailer.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff -uNr mt76-506/mt7915/eeprom.h mt76/mt7915/eeprom.h
+--- a/mt7915/eeprom.h	2025-11-06 19:34:56.000000000 +0800
++++ b/mt7915/eeprom.h	2026-12-15 06:15:45.282583766 +0800
+@@ -51,6 +51,8 @@
+ #define MT_EE_CAL_GROUP_SIZE_7976		(94 * MT_EE_CAL_UNIT + 16)
+ #define MT_EE_CAL_GROUP_SIZE_7916_6G		(94 * MT_EE_CAL_UNIT + 16)
+ #define MT_EE_CAL_GROUP_SIZE_7981		(144 * MT_EE_CAL_UNIT + 16)
++/* the mt7981 firmware stores fewer group units than its flash layout holds */
++#define MT_EE_CAL_GROUP_FW_UNITS_7981		94
+ #define MT_EE_CAL_DPD_SIZE_V1			(54 * MT_EE_CAL_UNIT)
+ #define MT_EE_CAL_DPD_SIZE_V2			(300 * MT_EE_CAL_UNIT)
+ 
+diff -uNr mt76-506/mt7915/mcu.c mt76/mt7915/mcu.c
+--- a/mt7915/mcu.c	2026-12-15 06:15:01.686367836 +0800
++++ b/mt7915/mcu.c	2026-12-15 06:15:45.306583885 +0800
+@@ -3037,33 +3037,35 @@
+ 
+ int mt7915_mcu_apply_group_cal(struct mt7915_dev *dev)
+ {
+-	u8 idx = 0, *cal = dev->cal, *eep = dev->mt76.eeprom.data;
+-	u32 total = mt7915_get_cal_group_size(dev);
++	u8 idx, units, *cal = dev->cal, *eep = dev->mt76.eeprom.data;
++	u32 size = mt7915_get_cal_group_size(dev);
+ 	u32 offs = is_mt7915(&dev->mt76) ? MT_EE_DO_PRE_CAL : MT_EE_DO_PRE_CAL_V2;
++	u32 trailer = size % MT_EE_CAL_UNIT;
++	int ret;
+ 
+ 	if (!(eep[offs] & MT_EE_WIFI_CAL_GROUP))
+ 		return 0;
+ 
++	units = size / MT_EE_CAL_UNIT;
++	if (is_mt7981(&dev->mt76))
++		units = MT_EE_CAL_GROUP_FW_UNITS_7981;
++
+ 	/*
+ 	 * Items: Rx DCOC, RSSI DCOC, Tx TSSI DCOC, Tx LPFG
+ 	 * Tx FDIQ, Tx DCIQ, Rx FDIQ, Rx FIIQ, ADCDCOC
+ 	 */
+-	while (total > 0) {
+-		int ret, len;
+-
+-		len = min_t(u32, total, MT_EE_CAL_UNIT);
+-
+-		ret = mt7915_mcu_set_pre_cal(dev, idx, cal, len,
++	for (idx = 0; idx < units; idx++) {
++		ret = mt7915_mcu_set_pre_cal(dev, idx,
++					     cal + idx * MT_EE_CAL_UNIT,
++					     MT_EE_CAL_UNIT,
+ 					     MCU_EXT_CMD(GROUP_PRE_CAL_INFO));
+ 		if (ret)
+ 			return ret;
+-
+-		total -= len;
+-		cal += len;
+-		idx++;
+ 	}
+ 
+-	return 0;
++	/* the trailer follows all units of the flash layout */
++	return mt7915_mcu_set_pre_cal(dev, idx, cal + size - trailer, trailer,
++				      MCU_EXT_CMD(GROUP_PRE_CAL_INFO));
+ }
+ 
+ static int mt7915_find_freq_idx(const u16 *freqs, int n_freqs, u16 cur)

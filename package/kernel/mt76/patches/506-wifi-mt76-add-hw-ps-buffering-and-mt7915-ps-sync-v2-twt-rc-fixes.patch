@@ -1,0 +1,449 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: add HW PS buffering and mt7915 PS sync v2, TWT, and RC fixes
+
+Backport the upstream mt76 hardware power-save buffering infrastructure
+(MT_DRV_HW_PS_BUFFERING, mt76_sta_ps_transition(), AQL-gated single-frame
+PS scheduling, DRR starvation guard, and TX-complete re-arming) along with
+the mt7915 MCU_EXT_EVENT_PS_SYNC v1/v2 handler (handling 8-byte
+MT7986/MT7981 PS_SYNC events, TWT agreement paths 0x08/0x80, deferred RC
+work while in PS, reset PS state clearing, and live SMPS updates in
+STA_REC_HT).
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff -uNr mt76-base/mt76.h mt76/mt76.h
+--- a/mt76.h	2026-12-15 06:07:23.422513758 +0800
++++ b/mt76.h	2026-12-15 06:15:01.590367363 +0800
+@@ -546,6 +546,7 @@
+ #define MT_DRV_HW_MGMT_TXQ		BIT(4)
+ #define MT_DRV_AMSDU_OFFLOAD		BIT(5)
+ #define MT_DRV_IGNORE_TXS_FAILED	BIT(6)
++#define MT_DRV_HW_PS_BUFFERING		BIT(7)
+ 
+ struct mt76_driver_ops {
+ 	u32 drv_flags;
+@@ -1528,6 +1529,8 @@
+ void mt76_wake_tx_queue(struct ieee80211_hw *hw, struct ieee80211_txq *txq);
+ void mt76_stop_tx_queues(struct mt76_phy *phy, struct ieee80211_sta *sta,
+ 			 bool send_bar);
++void mt76_sta_ps_transition(struct mt76_dev *dev, struct mt76_wcid *wcid,
++			    bool ps);
+ void mt76_tx_check_agg_ssn(struct ieee80211_sta *sta, struct sk_buff *skb);
+ void mt76_txq_schedule(struct mt76_phy *phy, enum mt76_txq_id qid);
+ void mt76_txq_schedule_all(struct mt76_phy *phy);
+diff -uNr mt76-base/mt7915/mac.c mt76/mt7915/mac.c
+--- a/mt7915/mac.c	2025-11-06 19:34:56.000000000 +0800
++++ b/mt7915/mac.c	2026-12-15 06:15:01.714367973 +0800
+@@ -1480,6 +1480,24 @@
+ 		ieee80211_restart_hw(ext_phy->hw);
+ }
+ 
++static void
++mt7915_mac_reset_sta_ps(struct mt7915_dev *dev)
++{
++	int i;
++
++	rcu_read_lock();
++	for (i = 0; i < ARRAY_SIZE(dev->mt76.wcid); i++) {
++		struct mt76_wcid *wcid = mt76_wcid_ptr(dev, i);
++
++		if (!wcid_to_sta(wcid) ||
++		    !test_bit(MT_WCID_FLAG_PS, &wcid->flags))
++			continue;
++
++		mt7915_mac_sta_ps_transition(dev, wcid, false);
++	}
++	rcu_read_unlock();
++}
++
+ /* system error recovery */
+ void mt7915_mac_reset_work(struct work_struct *work)
+ {
+@@ -1560,6 +1578,8 @@
+ 	mt76_wr(dev, MT_MCU_INT_EVENT, MT_MCU_INT_EVENT_RESET_DONE);
+ 	mt7915_wait_reset_state(dev, MT_MCU_CMD_NORMAL_STATE);
+ 
++	mt7915_mac_reset_sta_ps(dev);
++
+ 	/* enable DMA Tx/Rx and interrupt */
+ 	mt7915_dma_start(dev, false, false);
+ 
+@@ -1967,12 +1987,18 @@
+ 	u32 changed;
+ 	LIST_HEAD(list);
+ 
++	mutex_lock(&dev->mt76.mutex);
++
+ 	spin_lock_bh(&dev->mt76.sta_poll_lock);
+ 	list_splice_init(&dev->sta_rc_list, &list);
+ 
+ 	while (!list_empty(&list)) {
+ 		msta = list_first_entry(&list, struct mt7915_sta, rc_list);
+ 		list_del_init(&msta->rc_list);
++
++		if (test_bit(MT_WCID_FLAG_PS, &msta->wcid.flags))
++			continue;
++
+ 		changed = msta->changed;
+ 		msta->changed = 0;
+ 		spin_unlock_bh(&dev->mt76.sta_poll_lock);
+@@ -1992,6 +2018,29 @@
+ 	}
+ 
+ 	spin_unlock_bh(&dev->mt76.sta_poll_lock);
++
++	mutex_unlock(&dev->mt76.mutex);
++}
++
++void mt7915_mac_sta_ps_transition(struct mt7915_dev *dev,
++				  struct mt76_wcid *wcid, bool ps)
++{
++	struct mt7915_sta *msta = container_of(wcid, struct mt7915_sta, wcid);
++	bool held;
++
++	mt76_sta_ps_transition(&dev->mt76, wcid, ps);
++	if (ps)
++		return;
++
++	spin_lock_bh(&dev->mt76.sta_poll_lock);
++	held = msta->changed && list_empty(&msta->rc_list);
++	if (held)
++		list_add_tail(&msta->rc_list, &dev->sta_rc_list);
++	spin_unlock_bh(&dev->mt76.sta_poll_lock);
++
++	if (held)
++		ieee80211_queue_work(mt76_phy_hw(&dev->mt76, wcid->phy_idx),
++				     &dev->rc_work);
+ }
+ 
+ void mt7915_mac_work(struct work_struct *work)
+diff -uNr mt76-base/mt7915/main.c mt76/mt7915/main.c
+--- a/mt7915/main.c	2026-12-15 06:07:23.406268777 +0800
++++ b/mt7915/main.c	2026-12-15 06:15:01.738368090 +0800
+@@ -764,6 +764,7 @@
+ 	msta->wcid.idx = idx;
+ 	msta->wcid.phy_idx = ext_phy;
+ 	msta->jiffies = jiffies;
++	clear_bit(MT_WCID_FLAG_PS, &msta->wcid.flags);
+ 
+ 	ewma_avg_signal_init(&msta->avg_ack_signal);
+ 
+diff -uNr mt76-base/mt7915/mcu.c mt76/mt7915/mcu.c
+--- a/mt7915/mcu.c	2025-11-06 19:34:56.000000000 +0800
++++ b/mt7915/mcu.c	2026-12-15 06:15:01.686367836 +0800
+@@ -403,6 +403,48 @@
+ }
+ 
+ static void
++mt7915_mcu_rx_ps_sync(struct mt7915_dev *dev, struct sk_buff *skb)
++{
++	struct mt7915_mcu_ps_notify_v2 *p2 = (void *)skb->data;
++	struct mt7915_mcu_ps_notify *p = (void *)skb->data;
++	struct mt76_wcid *wcid;
++	u16 wcid_idx, path;
++	bool v2, ps;
++
++	if (skb->len < sizeof(*p))
++		return;
++
++	/* the mt7986 and mt7981 firmware send the longer v2 layout */
++	v2 = le16_to_cpu(p->rxd.len) >=
++	     sizeof(*p2) - offsetof(struct mt76_connac2_mcu_rxd_hdr, len);
++	if (v2 && skb->len < sizeof(*p2))
++		return;
++
++	if (v2) {
++		wcid_idx = le16_to_cpu(p2->wtbl_lower) |
++			   (le16_to_cpu(p2->wtbl_higher) << 8);
++		ps = p2->ps_bit;
++		path = le16_to_cpu(p2->path);
++	} else {
++		wcid_idx = p->wtbl_lower | (p->wtbl_higher << 8);
++		ps = p->ps_bit;
++		path = p->path;
++	}
++
++	rcu_read_lock();
++	wcid = mt76_wcid_ptr(dev, wcid_idx);
++	if (wcid && wcid_to_sta(wcid)) {
++		if (path == MT7915_PS_SYNC_TWT || path == MT7915_PS_SYNC_TWT_MANY) {
++			if (ps)
++				mt7915_mac_sta_ps_transition(dev, wcid, false);
++		} else {
++			mt7915_mac_sta_ps_transition(dev, wcid, ps);
++		}
++	}
++	rcu_read_unlock();
++}
++
++static void
+ mt7915_mcu_rx_ext_event(struct mt7915_dev *dev, struct sk_buff *skb)
+ {
+ 	struct mt76_connac2_mcu_rxd *rxd;
+@@ -424,6 +466,9 @@
+ 	case MCU_EXT_EVENT_BCC_NOTIFY:
+ 		mt7915_mcu_rx_bcc_notify(dev, skb);
+ 		break;
++	case MCU_EXT_EVENT_PS_SYNC:
++		mt7915_mcu_rx_ps_sync(dev, skb);
++		break;
+ 	default:
+ 		break;
+ 	}
+@@ -964,19 +1009,40 @@
+ 		HE_MAC(CAP3_RX_CTRL_FRAME_TO_MULTIBSS, elem->mac_cap_info[3]);
+ }
+ 
++static enum mcu_mmps_mode
++mt7915_mcu_get_mmps_mode(enum ieee80211_smps_mode smps)
++{
++	switch (smps) {
++	case IEEE80211_SMPS_OFF:
++		return MCU_MMPS_DISABLE;
++	case IEEE80211_SMPS_STATIC:
++		return MCU_MMPS_STATIC;
++	case IEEE80211_SMPS_DYNAMIC:
++		return MCU_MMPS_DYNAMIC;
++	default:
++		return MCU_MMPS_DISABLE;
++	}
++}
++
+ static void
+ mt7915_mcu_sta_ht_tlv(struct sk_buff *skb, struct ieee80211_sta *sta)
+ {
+ 	struct sta_rec_ht *ht;
+ 	struct tlv *tlv;
++	u16 cap;
+ 
+ 	if (!sta->deflink.ht_cap.ht_supported)
+ 		return;
+ 
++	cap = sta->deflink.ht_cap.cap;
++	u16p_replace_bits(&cap,
++			  mt7915_mcu_get_mmps_mode(sta->deflink.smps_mode),
++			  IEEE80211_HT_CAP_SM_PS);
++
+ 	tlv = mt76_connac_mcu_add_tlv(skb, STA_REC_HT, sizeof(*ht));
+ 
+ 	ht = (struct sta_rec_ht *)tlv;
+-	ht->ht_cap = cpu_to_le16(sta->deflink.ht_cap.cap);
++	ht->ht_cap = cpu_to_le16(cap);
+ }
+ 
+ static void
+@@ -1341,21 +1407,6 @@
+ 	bfee->fb_identity_matrix = (nrow == 1 && tx_ant == 2);
+ }
+ 
+-static enum mcu_mmps_mode
+-mt7915_mcu_get_mmps_mode(enum ieee80211_smps_mode smps)
+-{
+-	switch (smps) {
+-	case IEEE80211_SMPS_OFF:
+-		return MCU_MMPS_DISABLE;
+-	case IEEE80211_SMPS_STATIC:
+-		return MCU_MMPS_STATIC;
+-	case IEEE80211_SMPS_DYNAMIC:
+-		return MCU_MMPS_DYNAMIC;
+-	default:
+-		return MCU_MMPS_DISABLE;
+-	}
+-}
+-
+ int mt7915_mcu_set_fixed_rate_ctrl(struct mt7915_dev *dev,
+ 				   struct ieee80211_vif *vif,
+ 				   struct ieee80211_sta *sta,
+diff -uNr mt76-base/mt7915/mcu.h mt76/mt7915/mcu.h
+--- a/mt7915/mcu.h	2025-11-06 19:34:56.000000000 +0800
++++ b/mt7915/mcu.h	2026-12-15 06:15:01.666367737 +0800
+@@ -54,6 +54,30 @@
+ 	u8 rsv;
+ } __packed;
+ 
++struct mt7915_mcu_ps_notify {
++	struct mt76_connac2_mcu_rxd_hdr rxd;
++
++	u8 wtbl_lower;
++	u8 ps_bit;
++	u8 wtbl_higher;
++	u8 path;
++} __packed;
++
++struct mt7915_mcu_ps_notify_v2 {
++	struct mt76_connac2_mcu_rxd_hdr rxd;
++
++	__le16 wtbl_lower;
++	__le16 wtbl_higher;
++	__le16 path;
++	u8 ps_bit;
++	u8 rsv;
++} __packed;
++
++enum {
++	MT7915_PS_SYNC_TWT_MANY = 0x08,
++	MT7915_PS_SYNC_TWT = 0x80,
++};
++
+ struct mt7915_mcu_rdd_report {
+ 	struct mt76_connac2_mcu_rxd_hdr rxd;
+ 
+diff -uNr mt76-base/mt7915/mmio.c mt76/mt7915/mmio.c
+--- a/mt7915/mmio.c	2025-11-06 19:34:56.000000000 +0800
++++ b/mt7915/mmio.c	2026-12-15 06:15:01.642367620 +0800
+@@ -921,7 +921,7 @@
+ 		/* txwi_size = txd size + txp size */
+ 		.txwi_size = MT_TXD_SIZE + sizeof(struct mt76_connac_fw_txp),
+ 		.drv_flags = MT_DRV_TXWI_NO_FREE | MT_DRV_HW_MGMT_TXQ |
+-			     MT_DRV_AMSDU_OFFLOAD,
++			     MT_DRV_AMSDU_OFFLOAD | MT_DRV_HW_PS_BUFFERING,
+ 		.survey_flags = SURVEY_INFO_TIME_TX |
+ 				SURVEY_INFO_TIME_RX |
+ 				SURVEY_INFO_TIME_BSS_RX,
+diff -uNr mt76-base/mt7915/mt7915.h mt76/mt7915/mt7915.h
+--- a/mt7915/mt7915.h	2025-11-06 19:34:56.000000000 +0800
++++ b/mt7915/mt7915.h	2026-12-15 06:15:01.762368210 +0800
+@@ -595,6 +595,8 @@
+ void mt7915_mac_reset_work(struct work_struct *work);
+ void mt7915_mac_dump_work(struct work_struct *work);
+ void mt7915_mac_sta_rc_work(struct work_struct *work);
++void mt7915_mac_sta_ps_transition(struct mt7915_dev *dev,
++				  struct mt76_wcid *wcid, bool ps);
+ void mt7915_mac_update_stats(struct mt7915_phy *phy);
+ void mt7915_mac_twt_teardown_flow(struct mt7915_dev *dev,
+ 				  struct mt7915_sta *msta,
+diff -uNr mt76-base/tx.c mt76/tx.c
+--- a/tx.c	2026-12-15 06:07:23.415529518 +0800
++++ b/tx.c	2026-12-15 06:15:01.622367521 +0800
+@@ -262,6 +262,21 @@
+ 	wcid = __mt76_wcid_ptr(dev, wcid_idx);
+ 	mt76_tx_check_non_aql(dev, wcid, skb);
+ 
++	if (wcid && (dev->drv->drv_flags & MT_DRV_HW_PS_BUFFERING) &&
++	    test_bit(MT_WCID_FLAG_PS, &wcid->flags)) {
++		struct ieee80211_sta *sta = wcid_to_sta(wcid);
++
++		if (sta) {
++			struct ieee80211_hw *ps_hw = mt76_phy_hw(dev, wcid->phy_idx);
++			int i;
++
++			for (i = 0; i < ARRAY_SIZE(sta->txq); i++)
++				if (sta->txq[i])
++					ieee80211_schedule_txq(ps_hw, sta->txq[i]);
++			mt76_worker_schedule(&dev->tx_worker);
++		}
++	}
++
+ #ifdef CONFIG_NL80211_TESTMODE
+ 	if (mt76_is_testmode_skb(dev, skb, &hw)) {
+ 		struct mt76_phy *phy = hw->priv;
+@@ -479,8 +494,12 @@
+ 	bool stop = false;
+ 	int idx;
+ 
+-	if (test_bit(MT_WCID_FLAG_PS, &wcid->flags))
+-		return 0;
++	if (test_bit(MT_WCID_FLAG_PS, &wcid->flags)) {
++		if (!(dev->drv->drv_flags & MT_DRV_HW_PS_BUFFERING))
++			return 0;
++		if (ieee80211_txq_aql_pending(phy->hw, txq))
++			return 0;
++	}
+ 
+ 	if (atomic_read(&wcid->non_aql_packets) >= MT_MAX_NON_AQL_PKT)
+ 		return 0;
+@@ -500,6 +519,9 @@
+ 	if (idx < 0)
+ 		return idx;
+ 
++	if (test_bit(MT_WCID_FLAG_PS, &wcid->flags))
++		goto out;
++
+ 	do {
+ 		if (test_bit(MT76_RESET, &phy->state) || phy->offchannel)
+ 			break;
+@@ -525,6 +547,7 @@
+ 		n_frames++;
+ 	} while (1);
+ 
++out:
+ 	spin_lock(&q->lock);
+ 	dev->queue_ops->kick(dev, q);
+ 	spin_unlock(&q->lock);
+@@ -551,7 +574,7 @@
+ 
+ 		mtxq = (struct mt76_txq *)txq->drv_priv;
+ 		wcid = __mt76_wcid_ptr(dev, mtxq->wcid);
+-		if (!wcid || test_bit(MT_WCID_FLAG_PS, &wcid->flags))
++		if (!wcid)
+ 			continue;
+ 
+ 		phy = mt76_dev_phy(dev, wcid->phy_idx);
+@@ -564,6 +587,33 @@
+ 			dev->queue_ops->tx_cleanup(dev, q, false);
+ 		}
+ 
++		if (test_bit(MT_WCID_FLAG_PS, &wcid->flags)) {
++			if (!(dev->drv->drv_flags & MT_DRV_HW_PS_BUFFERING))
++				continue;
++
++			if (!mt76_txq_stopped(q))
++				n_frames = mt76_txq_send_burst(phy, q, mtxq, wcid);
++
++			if (unlikely(n_frames < 0))
++				return n_frames;
++
++			/*
++			 * Keep the station in the airtime scheduler only while it
++			 * makes progress or the shared queue is stopped. A PS
++			 * station that cannot be drained consumes no airtime, so
++			 * its DRR deficit never goes negative and returning it here
++			 * would pin it at the head of the device-wide active_txqs
++			 * list, starving all other stations on every band. Leave it
++			 * unscheduled instead and let __mt76_tx_complete_skb()
++			 * re-arm it once a buffered frame completes.
++			 */
++			if (n_frames > 0 || mt76_txq_stopped(q))
++				ieee80211_return_txq(phy->hw, txq, false);
++
++			ret += n_frames;
++			continue;
++		}
++
+ 		if (mtxq->send_bar && mtxq->aggr) {
+ 			struct ieee80211_txq *txq = mtxq_to_txq(mtxq);
+ 			struct ieee80211_sta *sta = txq->sta;
+@@ -765,6 +815,33 @@
+ }
+ EXPORT_SYMBOL_GPL(mt76_stop_tx_queues);
+ 
++void mt76_sta_ps_transition(struct mt76_dev *dev, struct mt76_wcid *wcid,
++			    bool ps)
++{
++	struct ieee80211_sta *sta;
++	struct ieee80211_hw *hw;
++	int i;
++
++	if (ps) {
++		set_bit(MT_WCID_FLAG_PS, &wcid->flags);
++		mt76_worker_schedule(&dev->tx_worker);
++		return;
++	}
++
++	clear_bit(MT_WCID_FLAG_PS, &wcid->flags);
++
++	sta = wcid_to_sta(wcid);
++	if (!sta)
++		return;
++
++	hw = mt76_phy_hw(dev, wcid->phy_idx);
++	for (i = 0; i < ARRAY_SIZE(sta->txq); i++)
++		if (sta->txq[i])
++			ieee80211_schedule_txq(hw, sta->txq[i]);
++	mt76_worker_schedule(&dev->tx_worker);
++}
++EXPORT_SYMBOL_GPL(mt76_sta_ps_transition);
++
+ void mt76_wake_tx_queue(struct ieee80211_hw *hw, struct ieee80211_txq *txq)
+ {
+ 	struct mt76_phy *phy = hw->priv;

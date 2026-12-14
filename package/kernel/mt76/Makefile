@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=mt76
-PKG_RELEASE:=3
+PKG_RELEASE:=4
 
 PKG_LICENSE:=BSD-3-Clause-Clear
 PKG_LICENSE_FILES:=
@@ -520,6 +520,8 @@ ifdef CONFIG_PACKAGE_kmod-mt7925e
   PKG_MAKE_FLAGS += CONFIG_MT7925E=m
 endif
 
+PKG_FILE_DEPENDS += $(wildcard $(CURDIR)/files/firmware/mt798*)
+
 define Build/Compile
 	+$(KERNEL_MAKE) $(PKG_JOBS) \
 		$(PKG_MAKE_FLAGS) \
@@ -626,24 +628,27 @@ define KernelPackage/mt7916-firmware/install
 		$(1)/lib/firmware/mediatek
 endef
 
+MT76_FW_SHA256.mt7981_wm.bin := 4066ca3118a0b550dbd7d36aa9bd33725a1a2fc4dfb569ae806cc90ee8a1e2e3
+MT76_FW_SHA256.mt7981_wa.bin := 0284e9639ddf861392562b0c68bc9830f0dd819a677728966148afaf6bb7e766
+MT76_FW_SHA256.mt7981_rom_patch.bin := 44d78cb3c8a5b51a7f2647b249eb109e773e1b7c4aa580ecfc54a6c1beeb1d65
+MT76_FW_SHA256.mt7986_wm.bin := 86baa5bcb05436c23ac443dd937cbb6d8cc9920eab6fd86bc4421038f526a03a
+MT76_FW_SHA256.mt7986_wm_mt7975.bin := 8af5695d6486ac1a0c69bd3951453c6ad267225e8a2574ef00c61961b7200afa
+MT76_FW_SHA256.mt7986_wa.bin := e76e96e9959ee501fc499ebfd558a52557a2798e6f554e62d101a093fc609625
+MT76_FW_SHA256.mt7986_rom_patch.bin := d8ebdd936384c0528687281b7d3d4c842aa35267bb3b2bbb2b8ffda286c5ab37
+MT76_FW_SHA256.mt7986_rom_patch_mt7975.bin := 4e4dbd0c1ab3474962d3dd1afb39c9cf500ea92d741a225f5cf502580c65f6ec
+
+define mt76_install_fw
+test -f "$(1)" || { echo "missing firmware blob: $(1)" >&2; exit 1; }; $(if $(strip $(MT76_FW_SHA256.$(3))),{ $(MKHASH) sha256 "$(1)" | grep -Fxq "$(strip $(MT76_FW_SHA256.$(3)))"; } || { echo "firmware SHA-256 mismatch for $(1)" >&2; exit 1; };,) $(INSTALL_DATA) "$(1)" "$(2)";
+endef
+
 define KernelPackage/mt7981-firmware/install
 	$(INSTALL_DIR) $(1)/lib/firmware/mediatek
-	cp \
-		$(PKG_BUILD_DIR)/firmware/mt7981_wa.bin \
-		$(PKG_BUILD_DIR)/firmware/mt7981_wm.bin \
-		$(PKG_BUILD_DIR)/firmware/mt7981_rom_patch.bin \
-		$(1)/lib/firmware/mediatek
+	$(foreach _f,mt7981_wa.bin mt7981_wm.bin mt7981_rom_patch.bin,$(call mt76_install_fw,./files/firmware/$(_f),$(1)/lib/firmware/mediatek/$(_f),$(_f)))
 endef
 
 define KernelPackage/mt7986-firmware/install
 	$(INSTALL_DIR) $(1)/lib/firmware/mediatek
-	cp \
-		$(PKG_BUILD_DIR)/firmware/mt7986_wa.bin \
-		$(PKG_BUILD_DIR)/firmware/mt7986_wm_mt7975.bin \
-		$(PKG_BUILD_DIR)/firmware/mt7986_wm.bin \
-		$(PKG_BUILD_DIR)/firmware/mt7986_rom_patch_mt7975.bin \
-		$(PKG_BUILD_DIR)/firmware/mt7986_rom_patch.bin \
-		$(1)/lib/firmware/mediatek
+	$(foreach _f,mt7986_wa.bin mt7986_wm_mt7975.bin mt7986_wm.bin mt7986_rom_patch_mt7975.bin mt7986_rom_patch.bin,$(call mt76_install_fw,./files/firmware/$(_f),$(1)/lib/firmware/mediatek/$(_f),$(_f)))
 endef
 
 define KernelPackage/mt7921-firmware/install

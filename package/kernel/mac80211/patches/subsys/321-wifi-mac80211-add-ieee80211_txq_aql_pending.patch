@@ -1,0 +1,61 @@
+From: Felix Fietkau <nbd@nbd.name>
+Subject: [PATCH] wifi: mac80211: add ieee80211_txq_aql_pending helper
+
+Allow drivers using hardware power-save buffering to check if a txq still
+has pending AQL airtime before scheduling a single frame for a sleeping STA.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/include/net/mac80211.h	2026-12-15 06:07:23.007968300 +0800
++++ b/include/net/mac80211.h	2026-12-15 06:08:03.040294989 +0800
+@@ -6554,6 +6554,18 @@
+ ieee80211_txq_airtime_check(struct ieee80211_hw *hw, struct ieee80211_txq *txq);
+ 
+ /**
++ * ieee80211_txq_aql_pending - check if a txq has pending AQL airtime
++ *
++ * @hw: pointer obtained from ieee80211_alloc_hw()
++ * @txq: pointer obtained from station or virtual interface
++ *
++ * Return: %true if AQL is enabled and there is pending airtime for the txq's
++ * AC or broadcast queue. Otherwise return %false.
++ */
++bool
++ieee80211_txq_aql_pending(struct ieee80211_hw *hw, struct ieee80211_txq *txq);
++
++/**
+  * ieee80211_iter_keys - iterate keys programmed into the device
+  * @hw: pointer obtained from ieee80211_alloc_hw()
+  * @vif: virtual interface to iterate, may be %NULL for all
+--- a/net/mac80211/tx.c	2026-12-15 06:07:22.964231538 +0800
++++ b/net/mac80211/tx.c	2026-12-15 06:08:03.112295348 +0800
+@@ -4187,6 +4187,29 @@
+ }
+ EXPORT_SYMBOL(ieee80211_txq_airtime_check);
+ 
++bool ieee80211_txq_aql_pending(struct ieee80211_hw *hw,
++			       struct ieee80211_txq *txq)
++{
++	struct sta_info *sta;
++	struct ieee80211_local *local = hw_to_local(hw);
++
++	if (!wiphy_ext_feature_isset(local->hw.wiphy, NL80211_EXT_FEATURE_AQL))
++		return false;
++
++	if (static_branch_unlikely(&aql_disable))
++		return false;
++
++	if (!txq->sta)
++		return atomic_read(&local->aql_bc_pending_airtime) > 0;
++
++	if (unlikely(txq->tid == IEEE80211_NUM_TIDS))
++		return false;
++
++	sta = container_of(txq->sta, struct sta_info, sta);
++	return atomic_read(&sta->airtime[txq->ac].aql_tx_pending) > 0;
++}
++EXPORT_SYMBOL(ieee80211_txq_aql_pending);
++
+ static bool
+ ieee80211_txq_schedule_airtime_check(struct ieee80211_local *local, u8 ac)
+ {
