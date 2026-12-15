@@ -464,7 +464,7 @@ endef
 
 define U-Boot/mt7981_netcore_n30-pro
   NAME:=Netcore N30 Pro
-  BUILD_SUBTARGET:=filogic
+  BUILD_SUBTARGET_LIST:=$(FILOGIC_A53)
   BUILD_DEVICES:=netcore_n30-pro
   UBOOT_CONFIG:=mt7981_netcore_n30-pro
   UBOOT_IMAGE:=u-boot.fip
