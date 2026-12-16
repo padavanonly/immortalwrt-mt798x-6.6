@@ -34,30 +34,40 @@ Signed-off-by: Bo-Cun Chen <bc-bocun.chen@mediatek.com>
  
 --- a/drivers/net/ethernet/mediatek/mtk_ppe.c
 +++ b/drivers/net/ethernet/mediatek/mtk_ppe.c
-@@ -718,16 +718,29 @@ __mtk_foe_entry_clear(struct mtk_ppe *pp
+@@ -718,16 +718,31 @@ __mtk_foe_entry_clear(struct mtk_ppe *pp
  
- 	if (entry->hash != 0xffff && set_state) {
- 		struct mtk_foe_entry *hwe = mtk_foe_get_entry(ppe, entry->hash);
-+		int queue;
-+		u32 *ib2;
- 
- 		state = FIELD_GET(MTK_FOE_IB1_STATE, hwe->ib1);
- 
+-	if (entry->hash != 0xffff && set_state) {
+-		struct mtk_foe_entry *hwe = mtk_foe_get_entry(ppe, entry->hash);
++	if (entry->hash != 0xffff) {
 +		if (mtk_is_netsys_v3_or_greater(ppe->eth) && ppe->eth->qos_toggle == 3) {
-+			ib2 = mtk_foe_entry_ib2(ppe->eth, &entry->data);
++			u32 *ib2 = mtk_foe_entry_ib2(ppe->eth, &entry->data);
+ 
+-		state = FIELD_GET(MTK_FOE_IB1_STATE, hwe->ib1);
 +			if (*ib2 & MTK_FOE_IB2_PSE_QOS_V2) {
-+				queue = mtk_foe_entry_get_queue(ppe->eth, &entry->data);
++				int queue = mtk_foe_entry_get_queue(ppe->eth, &entry->data);
+ 
+-		hwe->ib1 &= ~MTK_FOE_IB1_STATE;
+-		hwe->ib1 |= FIELD_PREP(MTK_FOE_IB1_STATE, MTK_FOE_STATE_INVALID);
+-		dma_wmb();
+-		if (state == MTK_FOE_STATE_BIND)
+-			mtk_ppe_cache_clear(ppe);
 +				spin_lock(&ppe->eth->qdma_shaper.lock);
 +				mtk_shaper_update_refcnt(ppe->eth, queue, false);
 +				spin_unlock(&ppe->eth->qdma_shaper.lock);
 +			}
 +		}
 +
- 		hwe->ib1 &= ~MTK_FOE_IB1_STATE;
- 		hwe->ib1 |= FIELD_PREP(MTK_FOE_IB1_STATE, MTK_FOE_STATE_INVALID);
- 		dma_wmb();
- 		if (state == MTK_FOE_STATE_BIND)
- 			mtk_ppe_cache_clear(ppe);
++		if (set_state) {
++			struct mtk_foe_entry *hwe = mtk_foe_get_entry(ppe, entry->hash);
++
++			state = FIELD_GET(MTK_FOE_IB1_STATE, hwe->ib1);
++
++			hwe->ib1 &= ~MTK_FOE_IB1_STATE;
++			hwe->ib1 |= FIELD_PREP(MTK_FOE_IB1_STATE, MTK_FOE_STATE_INVALID);
++			dma_wmb();
++			if (state == MTK_FOE_STATE_BIND)
++				mtk_ppe_cache_clear(ppe);
++		}
 +
 +		entry->hash = 0xffff;
  	}
@@ -65,7 +75,7 @@ Signed-off-by: Bo-Cun Chen <bc-bocun.chen@mediatek.com>
  
  	if (entry->type != MTK_FLOW_TYPE_L2_SUBFLOW)
  		return;
-@@ -848,7 +861,8 @@ __mtk_foe_entry_commit(struct mtk_ppe *p
+@@ -848,7 +863,8 @@ __mtk_foe_entry_commit(struct mtk_ppe *p
  	struct mtk_eth *eth = ppe->eth;
  	u16 timestamp = mtk_eth_timestamp(eth);
  	struct mtk_foe_entry *hwe;
@@ -75,7 +85,7 @@ Signed-off-by: Bo-Cun Chen <bc-bocun.chen@mediatek.com>
  
  	hwe = mtk_foe_get_entry(ppe, hash);
  
-@@ -865,6 +879,21 @@ __mtk_foe_entry_commit(struct mtk_ppe *p
+@@ -865,6 +881,21 @@ __mtk_foe_entry_commit(struct mtk_ppe *p
  					 timestamp);
  	}
  
