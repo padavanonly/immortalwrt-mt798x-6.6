@@ -44,7 +44,7 @@ define KernelPackage/air-an8855-phy
   DEPENDS:=@(TARGET_mediatek_filogic||TARGET_mediatek_filogic_mtwifi||TARGET_mediatek_filogic_hwifi||TARGET_mediatek_filogic_hwifi_a73)
   KCONFIG:=CONFIG_AIR_AN8855_PHY
   FILES:=$(LINUX_DIR)/drivers/net/phy/air_an8855.ko
-  AUTOLOAD:=$(call AutoProbe,air_an8855)
+  AUTOLOAD:=$(call AutoLoad,41,air_an8855,1)
 endef
 
 define KernelPackage/air-an8855-phy/description
@@ -71,10 +71,10 @@ $(eval $(call KernelPackage,an8855-gsw))
 define KernelPackage/mdio-an8855
   SUBMENU:=$(NETWORK_DEVICES_MENU)
   TITLE:=Airoha AN8855 MDIO driver
-  DEPENDS:=@(TARGET_mediatek_filogic||TARGET_mediatek_filogic_mtwifi||TARGET_mediatek_filogic_hwifi||TARGET_mediatek_filogic_hwifi_a73)
+  DEPENDS:=@(TARGET_mediatek_filogic||TARGET_mediatek_filogic_mtwifi||TARGET_mediatek_filogic_hwifi||TARGET_mediatek_filogic_hwifi_a73) +kmod-mfd-airoha-an8855
   KCONFIG:=CONFIG_MDIO_AN8855
   FILES:=$(LINUX_DIR)/drivers/net/mdio/mdio-an8855.ko
-  AUTOLOAD:=$(call AutoProbe,mdio-an8855)
+  AUTOLOAD:=$(call AutoLoad,40,mdio-an8855,1)
 endef
 
 define KernelPackage/mdio-an8855/description
@@ -86,10 +86,10 @@ $(eval $(call KernelPackage,mdio-an8855))
 define KernelPackage/mfd-airoha-an8855
   SUBMENU:=$(OTHER_MENU)
   TITLE:=Airoha AN8855 MFD driver
-  DEPENDS:=@(TARGET_mediatek_filogic||TARGET_mediatek_filogic_mtwifi||TARGET_mediatek_filogic_hwifi||TARGET_mediatek_filogic_hwifi_a73)
+  DEPENDS:=@(TARGET_mediatek_filogic||TARGET_mediatek_filogic_mtwifi||TARGET_mediatek_filogic_hwifi||TARGET_mediatek_filogic_hwifi_a73) +kmod-mfd
   KCONFIG:=CONFIG_MFD_AIROHA_AN8855
   FILES:=$(LINUX_DIR)/drivers/mfd/airoha-an8855.ko
-  AUTOLOAD:=$(call AutoProbe,airoha-an8855)
+  AUTOLOAD:=$(call AutoLoad,39,airoha-an8855,1)
 endef
 
 define KernelPackage/mfd-airoha-an8855/description
@@ -101,10 +101,10 @@ $(eval $(call KernelPackage,mfd-airoha-an8855))
 define KernelPackage/net-dsa-an8855
   SUBMENU:=$(NETWORK_DEVICES_MENU)
   TITLE:=Airoha AN8855 DSA driver
-  DEPENDS:=@(TARGET_mediatek_filogic||TARGET_mediatek_filogic_mtwifi||TARGET_mediatek_filogic_hwifi||TARGET_mediatek_filogic_hwifi_a73)
+  DEPENDS:=@(TARGET_mediatek_filogic||TARGET_mediatek_filogic_mtwifi||TARGET_mediatek_filogic_hwifi||TARGET_mediatek_filogic_hwifi_a73) +kmod-mfd-airoha-an8855 +kmod-mdio-an8855 +kmod-air-an8855-phy +kmod-nvmem-an8855-efuse
   KCONFIG:=CONFIG_NET_DSA_AN8855
-  FILES:=$(LINUX_DIR)/drivers/net/dsa/an8855.ko
-  AUTOLOAD:=$(call AutoProbe,an8855)
+  FILES:=$(LINUX_DIR)/drivers/net/dsa/an8855-dsa.ko
+  AUTOLOAD:=$(call AutoLoad,42,an8855-dsa,1)
 endef
 
 define KernelPackage/net-dsa-an8855/description
@@ -116,10 +116,10 @@ $(eval $(call KernelPackage,net-dsa-an8855))
 define KernelPackage/nvmem-an8855-efuse
   SUBMENU:=$(OTHER_MENU)
   TITLE:=Airoha AN8855 eFuse NVMEM driver
-  DEPENDS:=@(TARGET_mediatek_filogic||TARGET_mediatek_filogic_mtwifi||TARGET_mediatek_filogic_hwifi||TARGET_mediatek_filogic_hwifi_a73)
+  DEPENDS:=@(TARGET_mediatek_filogic||TARGET_mediatek_filogic_mtwifi||TARGET_mediatek_filogic_hwifi||TARGET_mediatek_filogic_hwifi_a73) +kmod-mfd-airoha-an8855
   KCONFIG:=CONFIG_NVMEM_AN8855_EFUSE
-  FILES:=$(LINUX_DIR)/drivers/nvmem/an8855-efuse.ko
-  AUTOLOAD:=$(call AutoProbe,an8855_efuse)
+  FILES:=$(LINUX_DIR)/drivers/nvmem/nvmem-an8855-efuse.ko
+  AUTOLOAD:=$(call AutoLoad,40,nvmem-an8855-efuse,1)
 endef
 
 define KernelPackage/nvmem-an8855-efuse/description

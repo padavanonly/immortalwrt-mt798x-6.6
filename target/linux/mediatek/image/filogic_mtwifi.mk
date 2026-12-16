@@ -2431,7 +2431,7 @@ ifneq ($(CONFIG_TARGET_ROOTFS_INITRAMFS),)
   ARTIFACT/initramfs-factory.ubi := append-image-stage initramfs-kernel.bin | ubinize-kernel
 endif
   IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
-  DEVICE_PACKAGES += $(MTK_WIFI6_MT7981_PKGS)
+  DEVICE_PACKAGES += $(MTK_WIFI6_MT7981_PKGS) kmod-net-dsa-an8855
 endef
 TARGET_DEVICES += xiaomi_mi-router-ax3000t
 
@@ -2449,7 +2449,7 @@ define Device/xiaomi_mi-router-ax3000t-mtkuboot
   IMAGES += factory.bin
   IMAGE/factory.bin := append-ubi | check-size $$$$(IMAGE_SIZE)
   IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
-  DEVICE_PACKAGES += $(MTK_WIFI6_MT7981_PKGS)
+  DEVICE_PACKAGES += $(MTK_WIFI6_MT7981_PKGS) kmod-net-dsa-an8855
 endef
 TARGET_DEVICES += xiaomi_mi-router-ax3000t-mtkuboot
 
@@ -2479,7 +2479,7 @@ ifneq ($(CONFIG_TARGET_ROOTFS_INITRAMFS),)
   ARTIFACTS += initramfs-factory.ubi
   ARTIFACT/initramfs-factory.ubi := append-image-stage initramfs-recovery.itb | ubinize-kernel
 endif
-  DEVICE_PACKAGES += $(MTK_WIFI6_MT7981_PKGS)
+  DEVICE_PACKAGES += $(MTK_WIFI6_MT7981_PKGS) kmod-net-dsa-an8855
 endef
 TARGET_DEVICES += xiaomi_mi-router-ax3000t-ubootmod
 
@@ -2498,7 +2498,7 @@ ifneq ($(CONFIG_TARGET_ROOTFS_INITRAMFS),)
   ARTIFACT/initramfs-factory.ubi := append-image-stage initramfs-kernel.bin | ubinize-kernel
 endif
   IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
-  DEVICE_PACKAGES += $(MTK_WIFI6_MT7981_PKGS)
+  DEVICE_PACKAGES += $(MTK_WIFI6_MT7981_PKGS) kmod-net-dsa-an8855
 endef
 TARGET_DEVICES += xiaomi_mi-router-wr30u-stock
 
@@ -2516,7 +2516,7 @@ ifneq ($(CONFIG_TARGET_ROOTFS_INITRAMFS),)
   ARTIFACT/initramfs-factory.ubi := append-image-stage initramfs-kernel.bin | ubinize-kernel
 endif
   IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
-  DEVICE_PACKAGES += $(MTK_WIFI6_MT7981_PKGS)
+  DEVICE_PACKAGES += $(MTK_WIFI6_MT7981_PKGS) kmod-net-dsa-an8855
 endef
 TARGET_DEVICES += xiaomi_mi-router-wr30u-ubootmod
 
