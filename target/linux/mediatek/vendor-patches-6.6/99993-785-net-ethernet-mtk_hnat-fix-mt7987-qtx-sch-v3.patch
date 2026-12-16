@@ -1,0 +1,111 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk_hnat: use QTX_SCH V3 bitfield layout on MT7987
+
+MT7987 shares the mediatek,mtk-hnat_v5 (MTK_HNAT_V3) compatible with
+MT7988, but its QDMA QTX_SCH shaper register uses the V3 bitfield layout
+matching mtk_eth_soc.h (MAX_RATE_EN=BIT(26), MIN_RATE_MAN[25:19],
+MIN_RATE_EXP[18:16], MAX_RATE_WGHT[15:10], MAX_RATE_MAN[9:3],
+MAX_RATE_EXP[2:0]), whereas MT7988/MT7986/MT7981 retain the V2 layout.
+
+Cache of_machine_is_compatible("mediatek,mt7987") in hnat_probe() and
+use hnat_qtx_sch_cfg() in both hnat_qos_rate_limit_set() and
+hnat_qos_program_shaper() while preserving MT7988 Q14 NPU/EIP197 queue
+routing and V2 encodings on all other SoCs.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+@@ -134,6 +134,12 @@
+ #define QTX_SCH_MAX_RATE_WGHT_OFFSET	(12)
+ #define QTX_SCH_MAX_RATE_MAN_OFFSET	(4)
+ #define QTX_SCH_MAX_RATE_EXP_OFFSET	(0)
++#define QTX_SCH_MAX_RATE_EN_V3		BIT(26)
++#define QTX_SCH_MIN_RATE_MAN_V3_OFFSET	(19)
++#define QTX_SCH_MIN_RATE_EXP_V3_OFFSET	(16)
++#define QTX_SCH_MAX_RATE_WGHT_V3_OFFSET	(10)
++#define QTX_SCH_MAX_RATE_MAN_V3_OFFSET	(3)
++#define QTX_SCH_MAX_RATE_EXP_V3_OFFSET	(0)
+ 
+ /* QDMA Tx scheduler configuration */
+ #define QDMA_PAGE			(QDMA_BASE + 0x1f0)
+@@ -1140,7 +1146,28 @@
+ 	struct mtk_ppe_registry *ppe_owner;
+ 	atomic64_t hash_collision_cnt[MAX_PPE_NUM];
+ 	bool hash_collision_en;
+-};
++	bool qtx_sch_v3;
++};
++
++static inline u32 hnat_qtx_sch_cfg(const struct mtk_hnat *h,
++				   u32 min_man, u32 min_exp,
++				   u32 max_man, u32 max_exp, u32 wght)
++{
++	if (h && h->qtx_sch_v3)
++		return QTX_SCH_MIN_RATE_EN | QTX_SCH_MAX_RATE_EN_V3 |
++		       ((min_man & 0x7f) << QTX_SCH_MIN_RATE_MAN_V3_OFFSET) |
++		       ((min_exp & 0x7) << QTX_SCH_MIN_RATE_EXP_V3_OFFSET) |
++		       ((wght & 0x3f) << QTX_SCH_MAX_RATE_WGHT_V3_OFFSET) |
++		       ((max_man & 0x7f) << QTX_SCH_MAX_RATE_MAN_V3_OFFSET) |
++		       (max_exp & 0x7);
++
++	return QTX_SCH_MIN_RATE_EN | QTX_SCH_MAX_RATE_EN |
++	       ((min_man & 0x7f) << QTX_SCH_MIN_RATE_MAN_OFFSET) |
++	       ((min_exp & 0xf) << QTX_SCH_MIN_RATE_EXP_OFFSET) |
++	       ((max_man & 0x7f) << QTX_SCH_MAX_RATE_MAN_OFFSET) |
++	       ((max_exp & 0xf) << QTX_SCH_MAX_RATE_EXP_OFFSET) |
++	       ((wght & 0xf) << QTX_SCH_MAX_RATE_WGHT_OFFSET);
++}
+ 
+ struct extdev_entry {
+ 	char name[IFNAMSIZ];
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+@@ -25,6 +25,7 @@
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/netdevice.h>
++#include <linux/of.h>
+ #include <linux/of_device.h>
+ #include <linux/platform_device.h>
+ #include <linux/reset.h>
+@@ -2908,6 +2909,7 @@
+ 	}
+ 
+ 	hnat_priv->data = (struct mtk_hnat_data *)match->data;
++	hnat_priv->qtx_sch_v3 = of_machine_is_compatible("mediatek,mt7987");
+ 
+ 	hnat_priv->dev = &pdev->dev;
+ 	np = hnat_priv->dev->of_node;
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -4477,12 +4477,7 @@
+ 	}
+ 
+ setup_rate_limit:
+-	cfg = QTX_SCH_MIN_RATE_EN | QTX_SCH_MAX_RATE_EN;
+-	cfg |= (1 << QTX_SCH_MIN_RATE_MAN_OFFSET) |
+-	       (4 << QTX_SCH_MIN_RATE_EXP_OFFSET) |
+-	       ((max_man & 0x7f) << QTX_SCH_MAX_RATE_MAN_OFFSET) |
+-	       ((max_exp & 0xf) << QTX_SCH_MAX_RATE_EXP_OFFSET) |
+-	       (4 << QTX_SCH_MAX_RATE_WGHT_OFFSET);
++	cfg = hnat_qtx_sch_cfg(hnat_priv, 1, 4, max_man, max_exp, 4);
+ 	page_reg = hnat_priv->fe_base + QDMA_PAGE;
+ 	mtk_qdma_select_page(&page, page_reg, id / NUM_OF_Q_PER_PAGE);
+ 	writel(cfg, hnat_priv->fe_base + QTX_SCH(id % NUM_OF_Q_PER_PAGE));
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
+@@ -3412,12 +3412,7 @@
+ 	u32 cfg = 0;
+ 
+ 	if (enable) {
+-		cfg = QTX_SCH_MIN_RATE_EN | QTX_SCH_MAX_RATE_EN;
+-		cfg |= (1 << QTX_SCH_MIN_RATE_MAN_OFFSET) |
+-		       (4 << QTX_SCH_MIN_RATE_EXP_OFFSET) |
+-		       (25 << QTX_SCH_MAX_RATE_MAN_OFFSET) |
+-		       (5 << QTX_SCH_MAX_RATE_EXP_OFFSET) |
+-		       (4 << QTX_SCH_MAX_RATE_WGHT_OFFSET);
++		cfg = hnat_qtx_sch_cfg(h, 1, 4, 25, 5, 4);
+ 	}
+ 
+ 	mtk_qdma_select_page(&page, page_reg, id / NUM_OF_Q_PER_PAGE);
