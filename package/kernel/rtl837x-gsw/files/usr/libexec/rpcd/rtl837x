@@ -183,21 +183,48 @@ _parse_port_arg() {
 	return 0
 }
 
-find_rtl837x_switch() {
-	local dev
+RTL837X_SW=""
+RTL837X_HELP_INFO=""
+
+resolve_rtl837x_switch() {
+	local dev help_out
+	RTL837X_SW=""
+	RTL837X_HELP_INFO=""
 	for dev in $(swconfig list 2>/dev/null | awk -F'[: -]+' '{print $2}'); do
-		if [ -n "$dev" ] && swconfig dev "$dev" help 2>&1 | grep -qi "RTL837"; then
-			printf '%s\n' "$dev"
+		[ -n "$dev" ] || continue
+		help_out=$(swconfig dev "$dev" help 2>&1)
+		if printf '%s\n' "$help_out" | grep -qi "RTL837"; then
+			RTL837X_SW="$dev"
+			RTL837X_HELP_INFO="$help_out"
 			return 0
 		fi
 	done
 	for dev in switch0 RTL8372n switch1; do
-		if swconfig dev "$dev" help 2>&1 | grep -qi "RTL837"; then
-			printf '%s\n' "$dev"
+		help_out=$(swconfig dev "$dev" help 2>&1)
+		if printf '%s\n' "$help_out" | grep -qi "RTL837"; then
+			RTL837X_SW="$dev"
+			RTL837X_HELP_INFO="$help_out"
 			return 0
 		fi
 	done
 	return 1
+}
+
+find_rtl837x_switch() {
+	if resolve_rtl837x_switch; then
+		printf '%s\n' "$RTL837X_SW"
+		return 0
+	fi
+	return 1
+}
+
+_load_switch_help() {
+	local sw="$1"
+	if [ "$sw" = "$RTL837X_SW" ] && [ -n "$RTL837X_HELP_INFO" ]; then
+		help_info="$RTL837X_HELP_INFO"
+	else
+		help_info=$(swconfig dev "$sw" help 2>&1)
+	fi
 }
 
 _extract_kv_field() {
@@ -341,7 +368,7 @@ do_get_sfp_info() {
 	fi
 
 	if [ -n "$req_port" ]; then
-		help_info=$(swconfig dev "$sw" help 2>&1)
+		_load_switch_help "$sw"
 		num_ports=$(_get_num_ports "$help_info")
 		if [ "$req_port" -lt 0 ] || [ "$req_port" -ge "$num_ports" ]; then
 			_emit_sfp_error "Invalid port"
@@ -363,7 +390,7 @@ do_get_status() {
 	fi
 
 	local help_info chip_name num_ports cpu_port status_all_out tab
-	help_info=$(swconfig dev "$sw" help 2>&1)
+	_load_switch_help "$sw"
 
 	chip_name=$(printf '%s\n' "$help_info" | grep -o 'RTL837[0-9a-zA-Z]*' | head -n 1)
 	[ -z "$chip_name" ] && chip_name="RTL8372"
@@ -708,7 +735,7 @@ do_get_mibs() {
 		return 0
 	fi
 
-	help_info=$(swconfig dev "$sw" help 2>&1)
+	_load_switch_help "$sw"
 	num_ports=$(_get_num_ports "$help_info")
 	cpu_port=$(printf '%s\n' "$help_info" | grep -o 'cpu @ [0-9]*' | head -n 1 | awk '{print $3}')
 	cpu_port=$(_to_uint "$cpu_port" 0)
@@ -771,7 +798,7 @@ do_reset_mibs() {
 	fi
 
 	if [ -n "$req_port" ]; then
-		help_info=$(swconfig dev "$sw" help 2>&1)
+		_load_switch_help "$sw"
 		num_ports=$(_get_num_ports "$help_info")
 		if [ "$req_port" -lt 0 ] || [ "$req_port" -ge "$num_ports" ]; then
 			_emit_ok_error "Invalid port"
@@ -901,7 +928,7 @@ do_cable_diag() {
 		return 0
 	fi
 
-	help_info=$(swconfig dev "$sw" help 2>&1)
+	_load_switch_help "$sw"
 	num_ports=$(_get_num_ports "$help_info")
 	cpu_port=$(printf '%s\n' "$help_info" | grep -o 'cpu @ [0-9]*' | head -n 1 | awk '{print $3}')
 	cpu_port=$(_to_uint "$cpu_port" 0)
@@ -955,7 +982,7 @@ do_get_l2_table() {
 
 	local help_info num_ports cpu_port l2_aging l2_out igmp_out dyn_routers dyn_allow dyn_timers
 	local p=0 pname port_names=""
-	help_info=$(swconfig dev "$sw" help 2>&1)
+	_load_switch_help "$sw"
 	num_ports=$(_get_num_ports "$help_info")
 	cpu_port=$(printf '%s\n' "$help_info" | grep -o 'cpu @ [0-9]*' | head -n 1 | awk '{print $3}')
 	cpu_port=$(_to_uint "$cpu_port" 0)
@@ -1174,7 +1201,8 @@ case "$1" in
 		json_cleanup
 	;;
 	call)
-		SW=$(find_rtl837x_switch)
+		resolve_rtl837x_switch
+		SW="$RTL837X_SW"
 		case "$2" in
 			get_status)
 				do_get_status "$SW"

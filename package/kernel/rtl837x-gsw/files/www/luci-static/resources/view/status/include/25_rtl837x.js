@@ -8,12 +8,6 @@ var callRtl837xStatus = rpc.declare({
 	expect: { '': {} }
 });
 
-var callRtl837xSfp = rpc.declare({
-	object: 'rtl837x',
-	method: 'get_sfp_info',
-	expect: { '': {} }
-});
-
 function formatSpeed(speed, duplex) {
 	if (!speed || speed === '')
 		return '-';
@@ -158,15 +152,13 @@ return baseclass.extend({
 	load: function() {
 		return Promise.all([
 			L.resolveDefault(callRtl837xStatus(), {}),
-			L.resolveDefault(callRtl837xSfp(), {}),
 			L.resolveDefault(rpc.list('luci.sfp-info'), {})
 		]);
 	},
 
 	render: function(data) {
 		var status = data[0] || {};
-		var globalSfp = data[1] || {};
-		var hasSfpInfoApp = Boolean(data[2] && data[2]['luci.sfp-info']);
+		var hasSfpInfoApp = Boolean(data[1] && data[1]['luci.sfp-info']);
 
 		if (!status || status.error || !Array.isArray(status.ports))
 			return null;
@@ -241,7 +233,7 @@ return baseclass.extend({
 
 			var detailNode;
 			if (p.is_sfp) {
-				var sfpChildren = [ buildSfpCell(p.sfp || globalSfp) ];
+				var sfpChildren = [ buildSfpCell(p.sfp) ];
 				if (status.sds1_cfg_mode && status.sds1_cfg_mode !== 'auto') {
 					var badge = (status.sds1_cfg_mode === 'off') ?
 						_('Disabled') :
