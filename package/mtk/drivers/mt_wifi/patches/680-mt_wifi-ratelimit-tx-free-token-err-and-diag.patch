@@ -1,0 +1,73 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi: ratelimit tx_free null-pkt token errors and log ring state
+
+In tx_free_v3_notify_handler() and token_tx_deq(), repeated stale or
+already-freed Host SW tokens trigger unconditional DBG_LVL_ERROR printks
+inside high-priority rx_event tasklet softirq context, saturating the serial
+console and causing an RCU stall kernel panic.
+
+Guard both DBG_LVL_ERROR sites with net_ratelimit() and emit one rate-limited
+token-queue diagnostic summary (loop, token_cnt, token_id, range,
+free_token_cnt, total_back_cnt) per 5s window on the first error.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/mt_wifi/embedded/common/token.c
++++ b/mt_wifi/embedded/common/token.c
+@@ -21,6 +21,8 @@
+ #include "os/rt_drv.h"
+ #include "rt_os_util.h"
+ #include "rt_config.h"
++#include <linux/net.h>
++#include <linux/ratelimit.h>
+ 
+ static INT token_tx_queue_destroy(
+ 	PKT_TOKEN_CB *pktTokenCb,
+@@ -321,9 +323,10 @@
+ 				*type = entry->Type;
+ 
+ 				if (pkt_buf == NULL) {
+-					MTWF_DBG(pAd, DBG_CAT_TOKEN, TOKEN_INFO, DBG_LVL_ERROR,
+-                                                 "%s(): buggy here? token ID(%d) without pkt!\n",
+-                                                 __func__, token);
++					if (net_ratelimit())
++						MTWF_DBG(pAd, DBG_CAT_TOKEN, TOKEN_INFO, DBG_LVL_ERROR,
++							 "%s(): buggy here? token ID(%d) without pkt!\n",
++							 __func__, token);
+ 					RTMP_SEM_UNLOCK(&que->deq_lock);
+ 					if (!is_dump_wa) {
+ #ifdef WIFI_UNIFIED_COMMAND
+--- a/mt_wifi/mac/mt_fmac.c
++++ b/mt_wifi/mac/mt_fmac.c
+@@ -17,6 +17,8 @@
+ 
+ #include "rt_config.h"
+ #include "mac/mac_mt/fmac/mt_fmac.h"
++#include <linux/net.h>
++#include <linux/ratelimit.h>
+ 
+ #ifndef MT7915_MT7916_COEXIST_COMPATIBLE
+ #ifdef MT7986
+@@ -3750,9 +3752,19 @@
+ #endif /* #if defined(VOW_SUPPORT) && defined(VOW_DVT) */
+ 				}
+ 			} else {
+-				MTWF_DBG(pAd, DBG_CAT_TOKEN, TOKEN_INFO, DBG_LVL_ERROR,
+-						 "Get a token_id[%d] = 0x%x but PktPtr is NULL!\n",
+-						  loop, token_id);
++				static DEFINE_RATELIMIT_STATE(txfree_null_diag_rs, 5 * HZ, 1);
++
++				if (net_ratelimit())
++					MTWF_DBG(pAd, DBG_CAT_TOKEN, TOKEN_INFO, DBG_LVL_ERROR,
++						 "Get a token_id[%u] = 0x%x but PktPtr is NULL!\n",
++						 loop, token_id);
++				if (__ratelimit(&txfree_null_diag_rs))
++					MTWF_DBG(pAd, DBG_CAT_TOKEN, TOKEN_INFO, DBG_LVL_ERROR,
++						 "%s: diag loop=%u token_cnt=%u token_id=%u(0x%x) start=%u end=%u free=%d back=%u\n",
++						 __func__, loop, token_cnt, token_id, token_id,
++						 que->pkt_tkid_start, que->pkt_tkid_end,
++						 atomic_read(&que->free_token_cnt),
++						 que->total_back_cnt);
+ 			}
+ 		}
+ 
