@@ -1,0 +1,142 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi: lock post-MBSS-init BssidNum layout and fix DBDC profile file mode
+
+When FlgMbssInit is already TRUE and wifi_cert is 0, mt_wifi does not
+create new MBSS netdevs or extend Pf2MbssIdxMap on subsequent VIRTUAL_INF_INIT
+cycles. If Band 0 or Band 1 BssidNum increases on disk after initial probe
+(e.g., keep-config upgrade from BssidNum=1 to BssidNum=4), any unmapped
+Pf2MbssIdxMap[i] == 0 entries alias MBSSID[0] (ra0) or shift Band 1 slots,
+overwriting ra0 with 5 GHz parameters and an empty SSID ("HT_AP0").
+
+1. Lock multi_profile_merge_bssidnum() to the already-initialized
+   BssidNumPerBand counts once FlgMbssInit is TRUE and wifi_cert == 0.
+2. Guard RTMPChannelCfg() BssidNumPerBand updates and clamp non-DBDC
+   BssidNum in RTMPSetProfileParameters() under the same condition.
+3. Pass caller file mode in RtmpOSFileOpen() and open DBDC_card%d.dat with
+   O_WRONLY | O_CREAT | O_TRUNC, 0644 instead of mode 0000 without O_TRUNC.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/mt_wifi/embedded/common/multi_profile.c
++++ b/mt_wifi/embedded/common/multi_profile.c
+@@ -298,7 +298,7 @@
+ 	if (!fname)
+ 		return retval;
+ 
+-	srcf = os_file_open(fname, O_WRONLY | O_CREAT, 0);
++	srcf = os_file_open(fname, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+ 
+ 	if (srcf.Status) {
+ 		MTWF_DBG(NULL, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "Open file \"%s\" failed!\n", fname);
+@@ -2843,7 +2843,8 @@
+ /*
+ * BssidNum
+ */
+-static INT multi_profile_merge_bssidnum(struct mpf_data *data, CHAR *buf1, CHAR *buf2, CHAR *final)
++static INT multi_profile_merge_bssidnum(
++	struct _RTMP_ADAPTER *ad, struct mpf_data *data, CHAR *buf1, CHAR *buf2, CHAR *final)
+ {
+ 	CHAR tmpbuf[25] = "";
+ 	UCHAR num1 = 0;
+@@ -2856,6 +2857,23 @@
+ 
+ 	if (RTMPGetKeyParameter("BssidNum", tmpbuf, 25, buf2, TRUE))
+ 		num2 = (UCHAR) simple_strtol(tmpbuf, 0, 10);
++
++#if defined(MBSS_SUPPORT) && defined(DBDC_MODE)
++	if (ad && (ad->FlgMbssInit == TRUE) && !ad->CommonCfg.wifi_cert) {
++		UCHAR prev1 = ad->ApCfg.BssidNumPerBand[DBDC_BAND0];
++		UCHAR prev2 = ad->ApCfg.BssidNumPerBand[DBDC_BAND1];
++
++		if (prev1 > 0 && prev2 > 0 && (num1 != prev1 || num2 != prev2)) {
++			MTWF_DBG(ad, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
++				 "BssidNum changed (%u+%u -> %u+%u) after MBSS init (wifi_cert=0); keeping %u+%u until mt_wifi reload\n",
++				 prev1, prev2, num1, num2, prev1, prev2);
++			num1 = prev1;
++			num2 = prev2;
++		}
++	}
++#else
++	(void)ad;
++#endif
+ 
+ 	total = num1 + num2;
+ 	ret = snprintf(tmpbuf, sizeof(tmpbuf), "%d", total);
+@@ -3822,7 +3840,7 @@
+ #ifdef CONFIG_AP_SUPPORT
+ 	IF_DEV_CONFIG_OPMODE_ON_AP(ad) {
+ 		/*merge BssidNum*/
+-		if (multi_profile_merge_bssidnum(data, buf1, buf2, final) != NDIS_STATUS_SUCCESS)
++		if (multi_profile_merge_bssidnum(ad, data, buf1, buf2, final) != NDIS_STATUS_SUCCESS)
+ 			return retval;
+ 
+ #ifdef MBSS_SUPPORT
+--- a/mt_wifi/embedded/common/cmm_profile.c
++++ b/mt_wifi/embedded/common/cmm_profile.c
+@@ -443,25 +443,30 @@
+ 	/* assign per-band bssid num */
+ #ifdef MULTI_PROFILE
+ 	if (is_multi_profile_enable(pAd)) {
+-		pAd->ApCfg.BssidNumPerBand[DBDC_BAND0] = multi_profile_get_pf1_num(pAd);
+-		pAd->ApCfg.BssidNumPerBand[DBDC_BAND1] = multi_profile_get_pf2_num(pAd);
++		if ((pAd->FlgMbssInit == FALSE) || pAd->CommonCfg.wifi_cert) {
++			pAd->ApCfg.BssidNumPerBand[DBDC_BAND0] = multi_profile_get_pf1_num(pAd);
++			pAd->ApCfg.BssidNumPerBand[DBDC_BAND1] = multi_profile_get_pf2_num(pAd);
++		}
+ 	} else
+ #endif /* MULTI_PROFILE */
+ 	{
+-		UINT8 PrevBssNumAll =
+-			pAd->ApCfg.BssidNumPerBand[DBDC_BAND0] + pAd->ApCfg.BssidNumPerBand[DBDC_BAND1];
+-
+-		/* check by wdev's channel */
+-		for (i = PrevBssNumAll; i < pAd->ApCfg.BssidNum; i++) {
+-			wdev = &pAd->ApCfg.MBSSID[PF_TO_BSS_IDX(pAd, i)].wdev;
+-			if (wdev->channel == pAd->ApCfg.MBSSID[0].wdev.channel)
+-				pAd->ApCfg.BssidNumPerBand[DBDC_BAND0]++;
+-			else
+-				pAd->ApCfg.BssidNumPerBand[DBDC_BAND1]++;
++		if ((pAd->FlgMbssInit == FALSE) || pAd->CommonCfg.wifi_cert) {
++			UINT8 PrevBssNumAll =
++				pAd->ApCfg.BssidNumPerBand[DBDC_BAND0] + pAd->ApCfg.BssidNumPerBand[DBDC_BAND1];
++
++			/* check by wdev's channel */
++			for (i = PrevBssNumAll; i < pAd->ApCfg.BssidNum; i++) {
++				wdev = &pAd->ApCfg.MBSSID[PF_TO_BSS_IDX(pAd, i)].wdev;
++				if (wdev->channel == pAd->ApCfg.MBSSID[0].wdev.channel)
++					pAd->ApCfg.BssidNumPerBand[DBDC_BAND0]++;
++				else
++					pAd->ApCfg.BssidNumPerBand[DBDC_BAND1]++;
++			}
+ 		}
+ 	}
+ #else /* DBDC_MODE */
+-	pAd->ApCfg.BssidNumPerBand[DBDC_BAND0] = pAd->ApCfg.BssidNum;
++	if ((pAd->FlgMbssInit == FALSE) || pAd->CommonCfg.wifi_cert)
++		pAd->ApCfg.BssidNumPerBand[DBDC_BAND0] = pAd->ApCfg.BssidNum;
+ #endif /* DBDC_MODE */
+ 
+ #endif/*MBSS_SUPPORT*/
+@@ -5850,6 +5855,11 @@
+ 						if (pAd->ApCfg.Pf2MbssIdxMap[i] == 0)
+ 							pAd->ApCfg.Pf2MbssIdxMap[i] = (PrevBssNumAll++);
+ 					}
++				} else if ((PrevBssNumAll > 0) && (pAd->ApCfg.BssidNum > PrevBssNumAll)) {
++					MTWF_DBG(pAd, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
++						 "BssidNum (%d) exceeds initialized MBSS (%d) with wifi_cert=0; clamping to %d until mt_wifi reload\n",
++						 pAd->ApCfg.BssidNum, PrevBssNumAll, PrevBssNumAll);
++					pAd->ApCfg.BssidNum = PrevBssNumAll;
+ 				}
+ 			}
+ 
+--- a/mt_wifi/os/linux/rt_linux.c
++++ b/mt_wifi/os/linux/rt_linux.c
+@@ -998,7 +998,7 @@
+ 	else if (flag == RTMP_FILE_TRUNC)
+ 		flag = O_TRUNC;
+ 
+-	filePtr = filp_open(pPath, flag, 0);
++	filePtr = filp_open(pPath, flag, mode);
+ 
+ 	if (IS_ERR(filePtr)) {
+ 		MTWF_DBG(NULL, DBG_CAT_INIT, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
