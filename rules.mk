@@ -89,6 +89,7 @@ _SINGLE=export MAKEFLAGS=$(space);
 CFLAGS:=
 ARCH:=$(subst i486,i386,$(subst i586,i386,$(subst i686,i386,$(call qstrip,$(CONFIG_ARCH)))))
 ARCH_PACKAGES:=$(call qstrip,$(CONFIG_TARGET_ARCH_PACKAGES))
+LOCAL_ARCH_PACKAGES:=$(ARCH_PACKAGES)$(if $(CONFIG_TARGET_mediatek_filogic_hwifi_a73),_a73)
 BOARD:=$(call qstrip,$(CONFIG_TARGET_BOARD))
 SUBTARGET:=$(call qstrip,$(CONFIG_TARGET_SUBTARGET))
 TARGET_OPTIMIZATION:=$(call qstrip,$(CONFIG_TARGET_OPTIMIZATION))
@@ -251,7 +252,7 @@ ifndef DUMP
 endif
 
 TARGET_LINKER?=bfd
-TARGET_LDFLAGS+= -fuse-ld=$(TARGET_LINKER)
+TARGET_LDFLAGS+= -fuse-ld=$(TARGET_LINKER) -Wl,-O1
 
 TARGET_PATH_PKG:=$(STAGING_DIR)/host/bin:$(STAGING_DIR_HOSTPKG)/bin:$(TARGET_PATH)
 
@@ -344,7 +345,6 @@ ifneq ($(CONFIG_CCACHE),)
   HOSTCXX:= ccache $(HOSTCXX)
   export CCACHE_BASEDIR:=$(TOPDIR)
   export CCACHE_DIR:=$(if $(call qstrip,$(CONFIG_CCACHE_DIR)),$(call qstrip,$(CONFIG_CCACHE_DIR)),$(TOPDIR)/.ccache)
-  export CCACHE_COMPILERCHECK:=%compiler% -dumpmachine; %compiler% -dumpversion
 endif
 
 TARGET_CONFIGURE_OPTS = \

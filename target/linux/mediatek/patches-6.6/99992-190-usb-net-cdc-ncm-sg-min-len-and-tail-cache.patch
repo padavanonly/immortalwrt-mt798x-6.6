@@ -1,0 +1,160 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] usb: net: cdc_ncm: add SG min-length threshold and 1-slot tail skb cache
+
+On MT5700M-CN (ndp_to_end=N, min_tx_pkt=9216, tx_max=12288), sending
+small frames (e.g. 54-66 B TCP ACKs) and idle-flushed single-packet NTBs
+over SG pays per-URB kmalloc(sg)/dma_map_sg/kfree(sg) overhead for minimal
+copy savings, while nearly every NTB unconditionally allocates and frees
+an unused tail_skb.
+
+- Add module parameter tx_sg_min_len (default 512, 0644; 65535 forces
+  linear TX for online identical-session A/B comparison without rmmod).
+- Bypass SG in cdc_ncm_tx_fixup() before cdc_ncm_sg_can_start() when
+  first->len < tx_sg_min_len or single-packet idle flush applies, tracking
+  bypassed frames in tx_sg_skipped_small (keeping tx_sg_fallback_linear
+  reserved for abnormal SG fallback).
+- Add a 1-slot tx_sg_cached_tail_skb reuse cache protected by ctx->mtx,
+  preserving upfront tailroom OOM preallocation while eliminating
+  alloc_skb/dev_kfree_skb_any churn on ndp_to_end=N NTBs without padding,
+  with cleanup on cdc_ncm_free() and tx_max changes.
+
+Dependency: applies on top of 99992-170 and 99992-180.
+Scope: drivers/net/usb/cdc_ncm.c and include/linux/usb/cdc_ncm.h only.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff -ruN a/drivers/net/usb/cdc_ncm.c b/drivers/net/usb/cdc_ncm.c
+--- a/drivers/net/usb/cdc_ncm.c	2026-12-01 15:46:57.136204141 +0800
++++ b/drivers/net/usb/cdc_ncm.c	2026-12-01 15:48:40.916488242 +0800
+@@ -72,6 +72,11 @@
+ MODULE_PARM_DESC(tx_idle_flush_us,
+ 		 "Idle gap in microseconds to immediately flush a single-datagram NTB (default 1000, 0=off)");
+ 
++static unsigned int __read_mostly tx_sg_min_len = 512;
++module_param(tx_sg_min_len, uint, 0644);
++MODULE_PARM_DESC(tx_sg_min_len,
++		 "Minimum first-datagram byte length to start an SG NTB (default 512, 65535=linear)");
++
+ static void cdc_ncm_txpath_bh(struct tasklet_struct *t);
+ static void cdc_ncm_tx_timeout_start(struct cdc_ncm_ctx *ctx);
+ static enum hrtimer_restart cdc_ncm_tx_timer_cb(struct hrtimer *hr_timer);
+@@ -108,6 +113,7 @@
+ 	CDC_NCM_SIMPLE_STAT(tx_sg_ntbs),
+ 	CDC_NCM_SIMPLE_STAT(tx_sg_segs_total),
+ 	CDC_NCM_SIMPLE_STAT(tx_sg_fallback_linear),
++	CDC_NCM_SIMPLE_STAT(tx_sg_skipped_small),
+ };
+ 
+ #define CDC_NCM_LOW_MEM_MAX_CNT 10
+@@ -203,6 +209,14 @@
+ 	ctx->tx_curr_frame_payload = 0;
+ }
+ 
++static void cdc_ncm_sg_free_tail_cache_locked(struct cdc_ncm_ctx *ctx)
++{
++	if (ctx->tx_sg_cached_tail_skb) {
++		dev_kfree_skb_any(ctx->tx_sg_cached_tail_skb);
++		ctx->tx_sg_cached_tail_skb = NULL;
++	}
++}
++
+ static u32 cdc_ncm_check_rx_max(struct usbnet *dev, u32 new_rx)
+ {
+ 	struct cdc_ncm_ctx *ctx = (struct cdc_ncm_ctx *)dev->data[0];
+@@ -536,6 +550,7 @@
+ 			spin_lock_bh(&ctx->mtx);
+ 			/* reallocate cleanly after tx_max change */
+ 			cdc_ncm_drop_curr_tx_locked(ctx);
++			cdc_ncm_sg_free_tail_cache_locked(ctx);
+ 			ctx->tx_max = val;
+ 			ctx->min_tx_pkt = min_tx_pkt;
+ 			spin_unlock_bh(&ctx->mtx);
+@@ -543,6 +558,7 @@
+ 		} else {
+ 			spin_lock_bh(&ctx->mtx);
+ 			cdc_ncm_drop_curr_tx_locked(ctx);
++			cdc_ncm_sg_free_tail_cache_locked(ctx);
+ 			ctx->tx_max = val;
+ 			ctx->min_tx_pkt = min_tx_pkt;
+ 			spin_unlock_bh(&ctx->mtx);
+@@ -878,6 +894,7 @@
+ 	}
+ 
+ 	cdc_ncm_drop_curr_tx_locked(ctx);
++	cdc_ncm_sg_free_tail_cache_locked(ctx);
+ 	ctx->tx_last_submit_ns = 0;
+ 
+ 	if (ctx->is_ndp16)
+@@ -1692,11 +1709,19 @@
+ 			goto fallback_linear;
+ 		}
+ 
+-		tail_skb = alloc_skb(tail_sz, GFP_ATOMIC);
+-		if (!tail_skb) {
+-			dev_kfree_skb_any(skb_out);
+-			skb_out = NULL;
+-			goto fallback_linear;
++		tail_skb = ctx->tx_sg_cached_tail_skb;
++		if (tail_skb && !tail_skb->len && !tail_skb->data_len &&
++		    !skb_shinfo(tail_skb)->nr_frags &&
++		    skb_tailroom(tail_skb) >= tail_sz) {
++			ctx->tx_sg_cached_tail_skb = NULL;
++		} else {
++			cdc_ncm_sg_free_tail_cache_locked(ctx);
++			tail_skb = alloc_skb(tail_sz, GFP_ATOMIC);
++			if (!tail_skb) {
++				dev_kfree_skb_any(skb_out);
++				skb_out = NULL;
++				goto fallback_linear;
++			}
+ 		}
+ 		ctx->tx_sg_tail_skb = tail_skb;
+ 
+@@ -1977,7 +2002,13 @@
+ 		cdc_ncm_sg_chain_skb(ctx, skb_out, tail_skb,
+ 				     cdc_ncm_skb_sgs(tail_skb));
+ 	} else {
+-		dev_kfree_skb_any(ctx->tx_sg_tail_skb);
++		if (!ctx->tx_sg_cached_tail_skb && ctx->tx_sg_tail_skb &&
++		    !ctx->tx_sg_tail_skb->len &&
++		    !ctx->tx_sg_tail_skb->data_len &&
++		    !skb_shinfo(ctx->tx_sg_tail_skb)->nr_frags)
++			ctx->tx_sg_cached_tail_skb = ctx->tx_sg_tail_skb;
++		else
++			dev_kfree_skb_any(ctx->tx_sg_tail_skb);
+ 		ctx->tx_sg_tail_skb = NULL;
+ 	}
+ 
+@@ -2425,10 +2456,17 @@
+ 			   !cdc_ncm_comm_intf_is_mbim(ctx->control->cur_altsetting)) {
+ 			const struct sk_buff *first =
+ 				ctx->tx_rem_skb ? ctx->tx_rem_skb : skb;
++			unsigned int min_sg_len = READ_ONCE(tx_sg_min_len);
++			bool will_idle_flush = skb && !ctx->tx_rem_skb &&
++				cdc_ncm_should_idle_flush(dev, ctx, true, 1,
++							  netdev_xmit_more());
+ 
+ 			if (!first)
+ 				use_sg = false;
+-			else if (cdc_ncm_sg_can_start(ctx, dev, first,
++			else if (first->len < min_sg_len || will_idle_flush) {
++				ctx->tx_sg_skipped_small++;
++				use_sg = false;
++			} else if (cdc_ncm_sg_can_start(ctx, dev, first,
+ 						      min_tx_pkt))
+ 				use_sg = true;
+ 			else
+diff -ruN a/include/linux/usb/cdc_ncm.h b/include/linux/usb/cdc_ncm.h
+--- a/include/linux/usb/cdc_ncm.h	2026-12-01 15:46:16.272092460 +0800
++++ b/include/linux/usb/cdc_ncm.h	2026-12-01 15:48:09.104401066 +0800
+@@ -161,8 +161,10 @@
+ 	u64 tx_sg_ntbs;
+ 	u64 tx_sg_segs_total;
+ 	u64 tx_sg_fallback_linear;
++	u64 tx_sg_skipped_small;
+ 	struct sk_buff *tx_sg_tail;
+ 	struct sk_buff *tx_sg_tail_skb;
++	struct sk_buff *tx_sg_cached_tail_skb;
+ 	u64 tx_last_submit_ns;
+ 	u16 tx_sg_cnt;
+ 	u16 tx_sg_max;

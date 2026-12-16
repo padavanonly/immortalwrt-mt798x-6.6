@@ -1,0 +1,248 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi: harden controlled port, defrag, reassoc, and v2 PS sync
+
+Remove the FC->Wep gate on fRX_CM drops, enforce AP/GO PortSecured and
+plaintext-on-encrypted-cipher drops in rx_data_frm_announce() and
+rx_802_3_data_frm_announce(), close remaining mixed-cipher fragment
+consistency checks in de_fragment_data_pkt(), tear down stale BA
+sessions only after reassociation validation succeeds, and upgrade
+ExtEventPsSyncHandler() to handle 8-byte MT7986/MT7981 PS_SYNC_V2
+events and ignore TWT agreement start/end (0x08/0x80) paths cleanly.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/mt_wifi/embedded/common/cmm_data.c	2026-12-15 06:05:32.247544033 +0800
++++ b/mt_wifi/embedded/common/cmm_data.c	2026-12-15 06:07:06.092013233 +0800
+@@ -4227,12 +4227,16 @@
+ 			(pRxBlk->SN != pAd->FragFrame.Sequence) ||
+ 			(pRxBlk->FN != (pAd->FragFrame.LastFrag + 1)) ||
+ 			(pAd->FragFrame.sec_on != is_enc) ||
+-			((pAd->FragFrame.sec_on) && ((pAd->FragFrame.sec_mode != pRxBlk->sec_mode) ||
+-			((pRxBlk->CCMP_PN != (pAd->FragFrame.LastPN + 1))
++			(pAd->FragFrame.sec_mode != pRxBlk->sec_mode) ||
++			(!RX_BLK_TEST_FLAG(pRxBlk, fRX_HDR_TRANS) &&
++			 ((pAd->FragFrame.sec_on || pAd->FragFrame.sec_mode != WTBL_CIPHER_NONE) ?
++			  !FC->Wep : FC->Wep)) ||
++			((pAd->FragFrame.sec_on) &&
++			 ((pRxBlk->CCMP_PN != (pAd->FragFrame.LastPN + 1))
+ #ifdef FRAG_ATTACK_SUPPORT
+ 			|| (!pEntry || NdisCmpMemory(pAd->FragFrame.key, frag_key, 4))
+ #endif
+-			)))) {
++			))) {
+ 			/* Fragment is not the same sequence or out of fragment number order*/
+ 			/* Reset Fragment control blk*/
+ 			MTWF_DBG(pAd, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
+@@ -6286,7 +6290,7 @@
+ 	/* non-EAP frame */
+ 	if (pEntry) {
+ 		if (!RTMPCheckWPAframe(pAd, pEntry, pData, data_len, wdev_idx, eth_frame)) {
+-			if (RX_BLK_TEST_FLAG(pRxBlk, fRX_CM) && FC && (FC->Type == FC_TYPE_DATA) && (pRxBlk->DataSize) && (FC->Wep)) {
++			if (RX_BLK_TEST_FLAG(pRxBlk, fRX_CM) && FC && (FC->Type == FC_TYPE_DATA) && (pRxBlk->DataSize)) {
+ 				MTWF_DBG(pAd, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_INFO, "%s: CM, wcid=%d\n",
+ 							__func__, pRxBlk->wcid);
+ 				MTWF_DBG(pAd, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_INFO, "Addr1="MACSTR"\t",
+@@ -6358,24 +6362,43 @@
+ #endif /* CONFIG_STA_SUPPORT */
+ 
+ #ifdef CONFIG_AP_SUPPORT
+-
+-			/* drop all non-EAP DATA frame before peer's Port-Access-Control is secured */
+ 			if ((pEntry->wdev->wdev_type == WDEV_TYPE_AP || pEntry->wdev->wdev_type == WDEV_TYPE_GO) &&
+-					IS_ENTRY_CLIENT(pEntry) && (pEntry->PrivacyFilter == Ndis802_11PrivFilter8021xWEP)) {
+-				/*
+-				   If	1) no any EAP frame is received within 5 sec and
+-				   2) an encrypted non-EAP frame from peer associated STA is received,
+-				   AP would send de-authentication to this STA.
+-				 */
+-				if (FC != NULL && FC->Wep &&
+-						pEntry->StaConnectTime > 5 && pEntry->SecConfig.Handshake.WpaState < AS_AUTHENTICATION2) {
+-					MTWF_DBG(pAd, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_WARN, "==> De-Auth this STA("MACSTR")\n",
+-								MAC2STR(pEntry->Addr));
+-					MlmeDeAuthAction(pAd, pEntry, REASON_NO_LONGER_VALID, FALSE);
++					IS_ENTRY_CLIENT(pEntry)) {
++				STA_TR_ENTRY *tr_entry = IS_TR_WCID_VALID(pAd, pEntry->tr_tb_idx) ?
++					&pAd->tr_ctl.tr_entry[pEntry->tr_tb_idx] : NULL;
++
++				/* drop all non-EAP DATA frame before peer's Port-Access-Control is secured */
++				if ((pEntry->PrivacyFilter == Ndis802_11PrivFilter8021xWEP) ||
++				    !tr_entry ||
++				    (READ_ONCE(tr_entry->PortSecured) != WPA_802_1X_PORT_SECURED)) {
++					/*
++					   If	1) no any EAP frame is received within 5 sec and
++					   2) an encrypted non-EAP frame from peer associated STA is received,
++					   AP would send de-authentication to this STA.
++					 */
++					if (pEntry->PrivacyFilter == Ndis802_11PrivFilter8021xWEP &&
++					    FC != NULL && FC->Wep &&
++					    pEntry->StaConnectTime > 5 &&
++					    pEntry->SecConfig.Handshake.WpaState < AS_AUTHENTICATION2) {
++						MTWF_DBG(pAd, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_WARN, "==> De-Auth this STA("MACSTR")\n",
++									MAC2STR(pEntry->Addr));
++						MlmeDeAuthAction(pAd, pEntry, REASON_NO_LONGER_VALID, FALSE);
++					}
++
++					RELEASE_NDIS_PACKET(pAd, pRxBlk->pRxPacket, NDIS_STATUS_FAILURE);
++					return;
+ 				}
+ 
+-				RELEASE_NDIS_PACKET(pAd, pRxBlk->pRxPacket, NDIS_STATUS_FAILURE);
+-				return;
++				if (pEntry->SecConfig.PairwiseCipher != 0 &&
++				    !IS_CIPHER_NONE(pEntry->SecConfig.PairwiseCipher) &&
++#ifdef SW_CONNECT_SUPPORT
++				    !tr_entry->bSw &&
++#endif
++				    !RX_BLK_TEST_FLAG(pRxBlk, fRX_HDR_TRANS) &&
++				    FC && !FC->Wep) {
++					RELEASE_NDIS_PACKET(pAd, pRxBlk->pRxPacket, NDIS_STATUS_FAILURE);
++					return;
++				}
+ 			}
+ 
+ #endif /* CONFIG_AP_SUPPORT */
+@@ -6770,6 +6793,21 @@
+ 		RELEASE_NDIS_PACKET(pAd, pRxBlk->pRxPacket, NDIS_STATUS_FAILURE);
+ 		return;
+ 	}
++#ifdef CONFIG_AP_SUPPORT
++	if (pEntry && pEntry->wdev &&
++	    (pEntry->wdev->wdev_type == WDEV_TYPE_AP || pEntry->wdev->wdev_type == WDEV_TYPE_GO) &&
++	    IS_ENTRY_CLIENT(pEntry)) {
++		STA_TR_ENTRY *tr_entry = IS_TR_WCID_VALID(pAd, pEntry->tr_tb_idx) ?
++			&pAd->tr_ctl.tr_entry[pEntry->tr_tb_idx] : NULL;
++
++		if ((pEntry->PrivacyFilter == Ndis802_11PrivFilter8021xWEP) ||
++		    !tr_entry ||
++		    (READ_ONCE(tr_entry->PortSecured) != WPA_802_1X_PORT_SECURED)) {
++			RELEASE_NDIS_PACKET(pAd, pRxBlk->pRxPacket, NDIS_STATUS_FAILURE);
++			return;
++		}
++	}
++#endif /* CONFIG_AP_SUPPORT */
+ #if defined(CONFIG_HOTSPOT) || defined(CONFIG_PROXY_ARP)
+ 	if (IS_ENTRY_CLIENT(pEntry) && (pEntry->pMbss) && ((pEntry->pMbss->HotSpotCtrl.HotSpotEnable) || (pEntry->pMbss->WNMCtrl.ProxyARPEnable))) {
+ #ifdef CONFIG_HOTSPOT_R3
+--- a/mt_wifi/embedded/fsm/ap_mgmt_assoc.c	2026-12-15 06:05:32.297939194 +0800
++++ b/mt_wifi/embedded/fsm/ap_mgmt_assoc.c	2026-12-15 06:07:06.148013509 +0800
+@@ -1681,6 +1681,7 @@
+ #endif /* DBG */
+ 	UCHAR SubType;
+ 	BOOLEAN bACLReject = FALSE;
++	BOOLEAN was_assoc_before = FALSE;
+ #if defined(CONFIG_MAP_SUPPORT) && defined(MAP_BL_SUPPORT)
+ 	BOOLEAN bBlReject = FALSE;
+ #endif
+@@ -2227,6 +2228,7 @@
+ #endif /* GN_MIXMODE_SUPPORT */
+ 
+ 	/* 2. qualify this STA's auth_asoc status in the MAC table, decide StatusCode */
++	was_assoc_before = (pEntry && pEntry->Sst == SST_ASSOC) ? TRUE : FALSE;
+ 	StatusCode = APBuildAssociation(pAd, pEntry, ie_list, MaxSupportedRate, &Aid, isReassoc);
+ 
+ 	if ((StatusCode == MLME_SUCCESS) && !bACLReject && !bAssocSkip
+@@ -3174,6 +3176,17 @@
+ 
+ 	/*is status is success ,update STARec*/
+ 	if (StatusCode == MLME_SUCCESS && (pEntry->Sst == SST_ASSOC)) {
++		if (was_assoc_before && IS_ENTRY_CLIENT(pEntry)
++#ifdef DOT11R_FT_SUPPORT
++		    && !IS_FT_STA(pEntry)
++#endif
++		    && (IS_AKM_WPA_CAPABILITY_Entry(pEntry)
++#ifdef DOT1X_SUPPORT
++			|| IS_IEEE8021X(&pEntry->SecConfig)
++#endif
++		       )) {
++			ba_session_tear_down_all(pAd, pEntry->wcid, FALSE);
++		}
+ 		if (wdev_do_conn_act(pEntry->wdev, pEntry) != TRUE) {
+ 			MTWF_DBG(pAd, DBG_CAT_AP, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
+ 					 "connect action fail!!\n");
+--- a/mt_wifi/embedded/mcu/andes_mt.c	2026-12-15 06:04:39.623490781 +0800
++++ b/mt_wifi/embedded/mcu/andes_mt.c	2026-12-15 06:07:06.264014085 +0800
+@@ -1534,18 +1534,49 @@
+ 
+ static VOID ExtEventPsSyncHandler(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length)
+ {
+-	struct _EXT_EVENT_PS_SYNC_T *pExtEventPsSync =
+-		(struct _EXT_EVENT_PS_SYNC_T *)Data;
+ 	struct tx_rx_ctl *tr_ctl = &pAd->tr_ctl;
+ 	struct _STA_TR_ENTRY *tr_entry = NULL;
+-	UINT16 wcid = WCID_GET_H_L_2_SW(pAd, pExtEventPsSync->ucWtblIndexHnVer, pExtEventPsSync->ucWtblIndexL);
++	UINT16 wcid = 0;
++	UINT16 path = 0;
++	UINT8 ps_bit = 0;
++	BOOLEAN target_ps_state;
+ 	struct qm_ctl *qm_ctl = &pAd->qm_ctl;
+ 	struct qm_ops *qm_ops = pAd->qm_ops;
+ 	NDIS_PACKET *pkt = NULL;
+ 
++	if (!Data || Length < sizeof(struct _EXT_EVENT_PS_SYNC_T))
++		return;
++
++	if (Length >= sizeof(struct _EXT_EVENT_PS_SYNC_V2_T)) {
++		struct _EXT_EVENT_PS_SYNC_V2_T *pV2 =
++			(struct _EXT_EVENT_PS_SYNC_V2_T *)Data;
++
++		wcid = WCID_GET_H_L_2_SW(pAd,
++					 (UINT8)le2cpu16(pV2->u2WtblIndexHnVer),
++					 (UINT8)le2cpu16(pV2->u2WtblIndexL));
++		path = le2cpu16(pV2->u2Path);
++		ps_bit = pV2->ucPsBit;
++	} else {
++		struct _EXT_EVENT_PS_SYNC_T *pExtEventPsSync =
++			(struct _EXT_EVENT_PS_SYNC_T *)Data;
++
++		wcid = WCID_GET_H_L_2_SW(pAd, pExtEventPsSync->ucWtblIndexHnVer,
++					 pExtEventPsSync->ucWtblIndexL);
++		path = pExtEventPsSync->aucReserves;
++		ps_bit = pExtEventPsSync->ucPsBit;
++	}
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, DBG_SUBCAT_ALL, DBG_LVL_DEBUG,
+-			 "%s: PsSync Event from FW APPS WIdx=%d PSBit=%d len=%d\n", __func__,
+-			wcid, pExtEventPsSync->ucPsBit, Length);
++			 "%s: PsSync Event from FW APPS WIdx=%d PSBit=%d path=0x%x len=%u\n",
++			 __func__, wcid, ps_bit, path, Length);
++
++	if (path == PS_SYNC_PATH_TWT || path == PS_SYNC_PATH_TWT_MANY) {
++		if (!ps_bit)
++			return;
++		target_ps_state = PWR_ACTIVE;
++	} else {
++		target_ps_state = (ps_bit == 0) ? PWR_ACTIVE : PWR_SAVE;
++	}
+ 
+ 	if (IS_TR_WCID_VALID(pAd, wcid)) {
+ 		tr_entry = &tr_ctl->tr_entry[wcid];
+@@ -1554,7 +1585,7 @@
+ 			return;
+ #endif /* SW_CONNECT_SUPPORT */
+ 		RTMP_SEM_LOCK(&tr_entry->ps_sync_lock);
+-		tr_entry->ps_state = (pExtEventPsSync->ucPsBit == 0) ? FALSE : TRUE;
++		tr_entry->ps_state = target_ps_state;
+ 
+ 		if (tr_entry->ps_state == PWR_ACTIVE) {
+ 			do {
+--- a/mt_wifi/include/mcu/mt_cmd.h	2026-12-15 06:04:39.673396133 +0800
++++ b/mt_wifi/include/mcu/mt_cmd.h	2026-12-15 06:07:06.196013747 +0800
+@@ -4768,6 +4768,18 @@
+ 	UINT8		aucReserves;
+ } EXT_EVENT_PS_SYNC_T, *P_EXT_EVENT_PS_SYNC_T;
+ 
++typedef struct GNU_PACKED _EXT_EVENT_PS_SYNC_V2_T
++{
++	UINT16		u2WtblIndexL;
++	UINT16		u2WtblIndexHnVer;
++	UINT16		u2Path;
++	UINT8		ucPsBit;
++	UINT8		ucReserve;
++} EXT_EVENT_PS_SYNC_V2_T, *P_EXT_EVENT_PS_SYNC_V2_T;
++
++#define PS_SYNC_PATH_TWT_MANY	0x08
++#define PS_SYNC_PATH_TWT	0x80
++
+ enum {
+ 	EEPROM_MODE_EFUSE = 0,
+ 	EEPROM_MODE_BUFFER = 1,

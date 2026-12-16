@@ -1,0 +1,53 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi7: ratelimit RX PN check fail warning log
+
+Under MLO clients transmitting duplicated/out-of-window PN sequences from
+power-save keepalive paths, hardware RRO correctly flags
+fRX_ERR_PN_CHK_FAIL and check_rx_pkt_pn_allowed() rejects every replay
+frame. Printing DBG_LVL_WARN unconditionally for every dropped packet can
+flood the kernel ring buffer and evict earlier association diagnostics.
+
+Rate-limit the warning after the first 5 drops per entry (5 bursts per
+10 s) while reporting the cumulative pEntry->PNChkFailCnt and preserving
+isAllow = FALSE and full counter accounting without changing
+MAC_TABLE_ENTRY layout.
+
+Dependency: applies cleanly on top of mt_wifi7 980-140+.
+Scope: mt_wifi/common/cmm_data.c only.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff -ruN a/mt_wifi/common/cmm_data.c b/mt_wifi/common/cmm_data.c
+--- a/mt_wifi/common/cmm_data.c	2026-12-01 15:49:02.524340043 +0800
++++ b/mt_wifi/common/cmm_data.c	2026-12-01 15:49:23.380604766 +0800
+@@ -25,6 +25,9 @@
+ 
+ 
+ #include "rt_config.h"
++#ifdef LINUX
++#include <linux/ratelimit.h>
++#endif
+ #include "txs.h"
+ #ifdef TXRX_STAT_SUPPORT
+ #include "hdev/hdev_basic.h"
+@@ -743,11 +746,15 @@
+ 		return TRUE;
+ 
+ 	if ((pFmeCtrl->Wep == 1) && RX_BLK_TEST_ERR_FLAG(rx_blk, fRX_ERR_PN_CHK_FAIL)) {
+-		MTWF_DBG(pAd, DBG_CAT_RX, CATRX_SEC_RX, DBG_LVL_WARN,
+-			"Drop PN check fail PKT, wcid=%d UC=%d TID=%u SN=%u PN=%llx\n",
+-			rx_blk->wcid, !(rx_blk->pRxInfo->Mcast || rx_blk->pRxInfo->Bcast),
+-			rx_blk->TID, rx_blk->SN, rx_blk->CCMP_PN);
+-		pEntry->PNChkFailCnt++;
++		static DEFINE_RATELIMIT_STATE(pn_chk_fail_rs, 10 * HZ, 5);
++		ULONG fail_cnt = ++pEntry->PNChkFailCnt;
++
++		if (fail_cnt <= 5 || __ratelimit(&pn_chk_fail_rs)) {
++			MTWF_DBG(pAd, DBG_CAT_RX, CATRX_SEC_RX, DBG_LVL_WARN,
++				"Drop PN check fail PKT, wcid=%d UC=%d TID=%u SN=%u PN=%llx cnt=%lu\n",
++				rx_blk->wcid, !(rx_blk->pRxInfo->Mcast || rx_blk->pRxInfo->Bcast),
++				rx_blk->TID, rx_blk->SN, rx_blk->CCMP_PN, fail_cnt);
++		}
+ 		isAllow = FALSE;
+ 	}
+ 

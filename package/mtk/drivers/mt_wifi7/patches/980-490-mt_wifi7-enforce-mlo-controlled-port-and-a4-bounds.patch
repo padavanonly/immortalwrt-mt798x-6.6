@@ -1,0 +1,178 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi7: enforce MLO port, A4 bounds, and broadcast isolation
+
+Remove the !IS_ENTRY_MLO exemption in ap_rx_pkt_foward() using MLD-aware
+wdev matching and entry->pAd tr_entry lookup paired with WRITE_ONCE(), validate
+4-address EAPOL/ARP offsets across header-translation and 802.11 frames inside
+DataSize bounds, and block intra-BSS broadcast air forwarding when
+IsolateInterStaTraffic is enabled.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+ mt_wifi/ap/ap_data.c                   | 106 +++++++++++++++++++++----
+ mt_wifi/common/bss_mngr/bss_mngr_sec.c |   3 +-
+ 2 files changed, 92 insertions(+), 17 deletions(-)
+
+diff --git a/mt_wifi/ap/ap_data.c b/mt_wifi/ap/ap_data.c
+index 36d9e41..af7d27a 100644
+--- a/mt_wifi/ap/ap_data.c
++++ b/mt_wifi/ap/ap_data.c
+@@ -3782,6 +3782,36 @@ static BOOLEAN ap_rx_a4_side_effects_allowed(
+ 	return tr_entry &&
+ 		(READ_ONCE(tr_entry->PortSecured) == WPA_802_1X_PORT_SECURED);
+ }
++
++#ifdef A4_CONN
++static BOOLEAN ap_rx_a4_is_eapol(
++	IN const struct _RX_BLK *pRxBlk,
++	IN const FRAME_CONTROL *pFmeCtrl)
++{
++	UINT off;
++
++	if (!pRxBlk || !pRxBlk->pData || !pFmeCtrl)
++		return FALSE;
++
++	if (RX_BLK_TEST_FLAG(pRxBlk, fRX_HDR_TRANS)) {
++		if (pRxBlk->DataSize < LENGTH_802_3)
++			return FALSE;
++		return RTMPEqualMemory(EAPOL, pRxBlk->pData + 12, 2);
++	}
++
++	off = LENGTH_802_11_WITH_ADDR4;
++	if (pFmeCtrl->SubType & 0x08)
++		off += LENGTH_WMMQOS_H;
++	if (pFmeCtrl->Order)
++		off += LENGTH_802_11_HTC;
++
++	if (pRxBlk->DataSize < (off + LENGTH_802_1_H))
++		return FALSE;
++
++	return (RTMPEqualMemory(SNAP_802_1H, pRxBlk->pData + off, 6) &&
++		RTMPEqualMemory(EAPOL, pRxBlk->pData + off + 6, 2));
++}
++#endif /* A4_CONN */
+ #endif /* A4_CONN || CLIENT_WDS */
+ 
+ INT ap_rx_pkt_allowed(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, struct _RX_BLK *pRxBlk)
+@@ -3839,11 +3869,17 @@ INT ap_rx_pkt_allowed(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, struct _RX_BLK *
+ 				ap_rx_a4_side_effects_allowed(pAd, pEntry);
+ 		}
+ 
+-		if (pEntry && (IS_ENTRY_A4(pEntry)
++		if (pEntry && (IS_ENTRY_A4(pEntry) ||
++			((0
+ #ifdef MWDS
+-			|| ((pFmeCtrl->SubType & 0x08) && RTMPEqualMemory(EAPOL, pRxBlk->pData+LENGTH_802_11_WITH_ADDR4+LENGTH_WMMQOS_H+6, 2))
++			  || pEntry->bSupportMWDS
++#endif
++#ifdef CONFIG_MAP_SUPPORT
++			  || (IS_MAP_ENABLE(pAd) &&
++			      (pEntry->DevPeerRole & BIT(MAP_ROLE_BACKHAUL_STA)))
+ #endif
+-		) ) {
++			 ) && ap_rx_a4_is_eapol(pRxBlk, pFmeCtrl))
++		)) {
+ 			MAC_TABLE_ENTRY *pMovedEntry = NULL;
+ 			UINT16 ProtoType = 0;
+ 			UINT32 ARPSenderIP = 0;
+@@ -3858,12 +3894,34 @@ INT ap_rx_pkt_allowed(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, struct _RX_BLK *
+ 			if (bA4SideEffectsAllowed)
+ 				pEntry->MWDSInfo.Addr4PktNum++;
+ #endif
+-			if (bA4SideEffectsAllowed) {
+-				UCHAR *Pos = pRxBlk->pData + 12;
+-
+-				ProtoType = OS_NTOHS(*((UINT16 *)Pos));
+-				if (ProtoType == 0x0806) /* ETH_P_ARP */
+-					NdisCopyMemory(&ARPSenderIP, Pos + 16, 4);
++			if (bA4SideEffectsAllowed && pRxBlk->pData) {
++				if (RX_BLK_TEST_FLAG(pRxBlk, fRX_HDR_TRANS)) {
++					if (pRxBlk->DataSize >= LENGTH_802_3) {
++						NdisMoveMemory(&ProtoType,
++							       pRxBlk->pData + 12, 2);
++						ProtoType = OS_NTOHS(ProtoType);
++						if (ProtoType == 0x0806 &&
++						    pRxBlk->DataSize >= 32)
++							NdisCopyMemory(&ARPSenderIP,
++								       pRxBlk->pData + 28, 4);
++					}
++				} else {
++					UINT off = LENGTH_802_11_WITH_ADDR4 +
++						((pFmeCtrl->SubType & 0x08) ? LENGTH_WMMQOS_H : 0) +
++						(pFmeCtrl->Order ? LENGTH_802_11_HTC : 0);
++
++					if (pRxBlk->DataSize >= off + LENGTH_802_1_H) {
++						NdisMoveMemory(&ProtoType,
++							       pRxBlk->pData + off + 6, 2);
++						ProtoType = OS_NTOHS(ProtoType);
++						if (ProtoType == 0x0806 &&
++						    pRxBlk->DataSize >=
++						    (off + LENGTH_802_1_H + 18))
++							NdisCopyMemory(&ARPSenderIP,
++								       pRxBlk->pData + off +
++								       LENGTH_802_1_H + 14, 4);
++					}
++				}
+ 			}
+ 
+ 			/*
+@@ -4197,15 +4255,29 @@ INT ap_rx_pkt_foward(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, PNDIS_PACKET pPac
+ 
+ 		if (VALID_UCAST_ENTRY_WCID(pAd, rx_wcid))
+ 			pRxEntry = entry_get(pAd, rx_wcid);
+-		/* A4 and CLIENT_WDS clients also use the AP controlled port. */
+-		if (pRxEntry && IS_ENTRY_CLIENT(pRxEntry) &&
+-		    pRxEntry->Sst == SST_ASSOC && pRxEntry->wdev == wdev
++		/* A4, CLIENT_WDS, and MLO clients also use the AP controlled port. */
++		if (pRxEntry && IS_ENTRY_CLIENT(pRxEntry)) {
++			BOOLEAN wdev_match = (pRxEntry->wdev == wdev);
++			PRTMP_ADAPTER entry_ad = pRxEntry->pAd ?
++				(PRTMP_ADAPTER)pRxEntry->pAd : pAd;
++
+ #ifdef DOT11_EHT_BE
+-		    && !IS_ENTRY_MLO(pRxEntry)
++			if (!wdev_match && IS_ENTRY_MLO(pRxEntry) && pRxEntry->wdev &&
++			    pRxEntry->wdev->wdev_type == WDEV_TYPE_AP &&
++			    !MAC_ADDR_EQUAL(wdev->bss_info_argument.mld_info.mld_addr,
++					    ZERO_MAC_ADDR) &&
++			    MAC_ADDR_EQUAL(pRxEntry->wdev->bss_info_argument.mld_info.mld_addr,
++					   wdev->bss_info_argument.mld_info.mld_addr))
++				wdev_match = TRUE;
+ #endif /* DOT11_EHT_BE */
+-		   ) {
+-			if (IS_WCID_VALID(pAd, pRxEntry->tr_tb_idx))
+-				rx_tr_entry = tr_entry_get(pAd, pRxEntry->tr_tb_idx);
++			if (!wdev_match || pRxEntry->Sst != SST_ASSOC) {
++				MTWF_DBG(pAd, DBG_CAT_RX, CATRX_RXINFO, DBG_LVL_DEBUG,
++					"Drop data from mismatched/unassociated AP station wcid=%d\n",
++					rx_wcid);
++				return FALSE;
++			}
++			if (IS_WCID_VALID(entry_ad, pRxEntry->tr_tb_idx))
++				rx_tr_entry = tr_entry_get(entry_ad, pRxEntry->tr_tb_idx);
+ 			if (!rx_tr_entry ||
+ 			    READ_ONCE(rx_tr_entry->PortSecured) != WPA_802_1X_PORT_SECURED) {
+ 				if (!ap_rx_controlled_port_auth_pkt(pPacket)) {
+@@ -4256,6 +4328,8 @@ INT ap_rx_pkt_foward(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, PNDIS_PACKET pPac
+ 		if (isLLDP(pHeader802_3)) {
+ 			to_air = FALSE;
+ 		}
++		if (pMbss->IsolateInterStaTraffic == 1)
++			to_air = FALSE;
+ 	} else {
+ 		/* if destinated STA is a associated wireless STA */
+ 		pEntry = MacTableLookupForTx(pAd, pHeader802_3, NULL);
+diff --git a/mt_wifi/common/bss_mngr/bss_mngr_sec.c b/mt_wifi/common/bss_mngr/bss_mngr_sec.c
+index 432bdcc..cad37bb 100644
+--- a/mt_wifi/common/bss_mngr/bss_mngr_sec.c
++++ b/mt_wifi/common/bss_mngr/bss_mngr_sec.c
+@@ -381,7 +381,8 @@ int mlo_update_port_secure(
+ 			continue;
+ 		ad = entry_ptr->pAd;
+ 		tr_entry = tr_entry_get(ad, entry_ptr->wcid);
+-		tr_entry->PortSecured = WPA_802_1X_PORT_SECURED;
++		if (tr_entry)
++			WRITE_ONCE(tr_entry->PortSecured, WPA_802_1X_PORT_SECURED);
+ 	} while (i < MLD_LINK_MAX);
+ 
+ 	return 0;

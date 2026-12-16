@@ -1,0 +1,252 @@
+--- a/ddk-wrapper.c
++++ b/ddk-wrapper.c
+@@ -81,12 +81,14 @@
+ 	if (res != PEC_STATUS_OK)
+ 		return;
+ 	for (i = 0; i < count; i++) {
++		ParticleHandle.p = NULL;
+ 		PEC_SGList_Read(SGListHandle,
+ 						i,
+ 						&ParticleHandle,
+ 						&size,
+ 						&Particle_p);
+-		DMABuf_Particle_Release(ParticleHandle);
++		if (ParticleHandle.p)
++			DMABuf_Particle_Release(ParticleHandle);
+ 	}
+ 
+ 	PEC_SGList_Destroy(SGListHandle);
+@@ -351,6 +353,8 @@
+ 	mtk_crypto_ring4_handler,
+ };
+ 
++#define MTK_EIP197_MAX_SEG_LEN 32768U
++
+ static int mtk_crypto_map_sg_to_ddk(struct scatterlist *sg_head, int nents,
+ 				    unsigned int totlen, unsigned int pass_assoc,
+ 				    DMABuf_Handle_t *out_handle, bool *is_sg_list)
+@@ -358,8 +362,12 @@
+ 	DMABuf_Properties_t DMAProperties = {0, 0, 0, 0};
+ 	DMABuf_Handle_t SGListHandle = {0};
+ 	struct scatterlist *sg;
+-	int pass_id = 0;
++	unsigned int rem_tot = totlen;
++	unsigned int rem_skip = pass_assoc;
++	unsigned int single_len = 0;
++	dma_addr_t single_addr = 0;
+ 	int effective = 0;
++	int idx = 0;
+ 	int rc, i;
+ 
+ 	/* fCached=false avoids double D-cache sync (dma_map_sg already synced) */
+@@ -367,76 +375,74 @@
+ 	DMAProperties.Alignment = MTK_EIP197_INLINE_DMA_ALIGNMENT_BYTE_COUNT;
+ 	DMAProperties.Bank = MTK_EIP197_INLINE_BANK_PACKET;
+ 
+-	if (nents == 1 && !pass_assoc) {
++	if (sg_head && nents > 0) {
++		for_each_sg(sg_head, sg, nents, i) {
++			unsigned int len, emit;
++
++			if (!rem_tot)
++				break;
++			len = min_t(unsigned int, sg_dma_len(sg), rem_tot);
++			rem_tot -= len;
++			if (rem_skip >= len) {
++				rem_skip -= len;
++				continue;
++			}
++			emit = len - rem_skip;
++			single_addr = sg_dma_address(sg) + rem_skip;
++			single_len = emit;
++			rem_skip = 0;
++			effective += DIV_ROUND_UP(emit, MTK_EIP197_MAX_SEG_LEN);
++		}
++	}
++
++	if (effective <= 1) {
+ 		DMABuf_HostAddress_t host;
+-		unsigned int len = sg_head ? min_t(unsigned int, sg_dma_len(sg_head), totlen) : 0;
+-
+-		DMAProperties.Size = MAX(len, 1U);
+-		rc = DMABuf_Particle_Alloc(DMAProperties,
+-					   sg_head ? sg_dma_address(sg_head) : 0,
+-					   &host, out_handle);
++		dma_addr_t addr = effective ? single_addr : (sg_head ? sg_dma_address(sg_head) : 0);
++		unsigned int size = effective ? MAX(single_len, 1U) : 1U;
++
++		DMAProperties.Size = size;
++		rc = DMABuf_Particle_Alloc(DMAProperties, addr, &host, out_handle);
+ 		if (rc != DMABUF_STATUS_OK)
+ 			return -ENOMEM;
+ 		*is_sg_list = false;
+ 		return 0;
+ 	}
+ 
+-	/* Count actual entries after skipping leading assoc if needed */
+-	if (pass_assoc && sg_head) {
+-		unsigned int rem = pass_assoc;
+-		for_each_sg(sg_head, sg, nents, i) {
+-			int l = sg_dma_len(sg);
+-			if (rem >= (unsigned int)l) {
+-				rem -= l;
+-			} else {
+-				effective++;
+-				rem = 0;
+-			}
+-		}
+-	} else {
+-		effective = nents;
+-	}
+-
+-	rc = PEC_SGList_Create(MAX(effective, 1), &SGListHandle);
++	rc = PEC_SGList_Create(effective, &SGListHandle);
+ 	if (rc != PEC_STATUS_OK)
+ 		return -ENOMEM;
+ 
++	rem_tot = totlen;
++	rem_skip = pass_assoc;
+ 	for_each_sg(sg_head, sg, nents, i) {
+-		int len = sg_dma_len(sg);
+-		DMABuf_Handle_t sg_handle;
+-		DMABuf_HostAddress_t host;
+-
+-		if (totlen < (unsigned int)len)
+-			len = totlen;
+-
+-		if (pass_assoc) {
+-			if (pass_assoc >= (unsigned int)len) {
+-				pass_assoc -= len;
+-				totlen -= len;
+-				pass_id++;
+-				continue;
+-			}
+-			DMAProperties.Size = MAX(len - (int)pass_assoc, 1);
+-			rc = DMABuf_Particle_Alloc(DMAProperties,
+-						   sg_dma_address(sg) + pass_assoc,
+-						   &host, &sg_handle);
++		unsigned int len, emit;
++		dma_addr_t addr;
++
++		if (!rem_tot)
++			break;
++		len = min_t(unsigned int, sg_dma_len(sg), rem_tot);
++		rem_tot -= len;
++		if (rem_skip >= len) {
++			rem_skip -= len;
++			continue;
++		}
++		emit = len - rem_skip;
++		addr = sg_dma_address(sg) + rem_skip;
++		rem_skip = 0;
++
++		while (emit > 0) {
++			unsigned int chunk = min_t(unsigned int, emit, MTK_EIP197_MAX_SEG_LEN);
++			DMABuf_Handle_t sg_handle;
++			DMABuf_HostAddress_t host;
++
++			DMAProperties.Size = chunk;
++			rc = DMABuf_Particle_Alloc(DMAProperties, addr, &host, &sg_handle);
+ 			if (rc != DMABUF_STATUS_OK)
+ 				goto err_sg;
+-			PEC_SGList_Write(SGListHandle, i - pass_id, sg_handle,
+-					 len - pass_assoc);
+-			pass_assoc = 0;
+-		} else {
+-			DMAProperties.Size = MAX(len, 1);
+-			rc = DMABuf_Particle_Alloc(DMAProperties, sg_dma_address(sg),
+-						   &host, &sg_handle);
+-			if (rc != DMABUF_STATUS_OK)
+-				goto err_sg;
+-			PEC_SGList_Write(SGListHandle, i - pass_id, sg_handle, len);
+-		}
+-
+-		totlen -= len;
+-		if (!totlen)
+-			break;
++			PEC_SGList_Write(SGListHandle, idx++, sg_handle, chunk);
++			addr += chunk;
++			emit -= chunk;
++		}
+ 	}
+ 
+ 	*out_handle = SGListHandle;
+@@ -749,11 +755,11 @@
+ 	unsigned int TokenHeaderWord;
+ 	TokenBuilder_Params_t TokenParams;
+ 	IOToken_Input_Dscr_t InTokenDscr;
+-	uint32_t InputToken[IOTOKEN_IN_WORD_COUNT];
+ 	void *InTokenDscrExt_p = NULL;
+ 	uint8_t token_iv[16] = {0};
+ 	uint8_t *aad = NULL;
+ 	bool dma_mapped = false;
++	bool inplace_same_len;
+ 
+ #ifdef CRYPTO_IOTOKEN_EXT
+ 	IOToken_Input_Dscr_Ext_t InTokenDscrExt;
+@@ -862,7 +868,8 @@
+ 	if (rc)
+ 		goto error_remove_sg;
+ 
+-	if (src == dst && !pass_assoc) {
++	inplace_same_len = (src == dst && !pass_assoc && totlen_src == totlen_dst);
++	if (inplace_same_len) {
+ 		DstSGListHandle = SrcSGListHandle;
+ 		dst_is_sg = src_is_sg;
+ 	} else {
+@@ -914,7 +921,7 @@
+ 	result->eip.src_is_sg = src_is_sg;
+ 	result->eip.dst_is_sg = dst_is_sg;
+ 	result->async = async;
+-	result->dst = (src == dst && !pass_assoc) ? NULL : DstSGListHandle.p;
++	result->dst = inplace_same_len ? NULL : DstSGListHandle.p;
+ 
+ 	ZEROINIT(*cmd_out);
+ 	cmd_out->Token_Handle = TokenHandle;
+@@ -930,7 +937,8 @@
+ #endif
+ 	InTokenDscr.TknHdrWordInit = TokenHeaderWord;
+ 
+-	if (!crypto_iotoken_create(&InTokenDscr, InTokenDscrExt_p, InputToken, cmd_out)) {
++	if (!crypto_iotoken_create(&InTokenDscr, InTokenDscrExt_p,
++				   result->input_token, cmd_out)) {
+ 		kfree(result);
+ 		rc = -EINVAL;
+ 		goto error_remove_sg;
+@@ -953,7 +961,7 @@
+ 		}
+ 	}
+ 	kfree(aad);
+-	if (DstSGListHandle.p && !(src == dst && !pass_assoc)) {
++	if (DstSGListHandle.p && !inplace_same_len) {
+ 		if (dst_is_sg)
+ 			crypto_free_sglist(DstSGListHandle.p);
+ 		else
+@@ -1106,7 +1114,6 @@
+ 	unsigned int TokenMaxWords = 0, TokenHeaderWord, TokenWords = 0;
+ 	TokenBuilder_Params_t TokenParams;
+ 	IOToken_Input_Dscr_t InTokenDscr;
+-	u32 InputToken[IOTOKEN_IN_WORD_COUNT];
+ 	void *InTokenDscrExt_p = NULL;
+ 	void *TCRData = NULL;
+ 	bool src_is_sg = false, dma_mapped = false;
+@@ -1220,7 +1227,8 @@
+ 	InTokenDscrExt.HW_Services = IOTOKEN_CMD_PKT_LAC;
+ #endif
+ 	InTokenDscr.TknHdrWordInit = TokenHeaderWord;
+-	if (!crypto_iotoken_create(&InTokenDscr, InTokenDscrExt_p, InputToken, cmd_out)) {
++	if (!crypto_iotoken_create(&InTokenDscr, InTokenDscrExt_p,
++				   result->input_token, cmd_out)) {
+ 		kfree(result);
+ 		rc = -EINVAL;
+ 		goto err_src_sg;
+--- a/inc/crypto-eip/lookaside.h
++++ b/inc/crypto-eip/lookaside.h
+@@ -148,6 +148,7 @@
+ 	int size;
+ 	u8 next_iv[16];
+ 	bool has_next_iv;
++	u32 input_token[IOTOKEN_IN_WORD_COUNT];
+ };
+ 
+ enum mtk_crypto_alg_type {

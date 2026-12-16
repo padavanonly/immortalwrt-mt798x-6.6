@@ -1,0 +1,131 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_hwifi: fast-skip WED-owned free tokens and count reserved TX token requests atomically
+
+- In bmac_tx_free_notify_v4() and bmac_tx_free_notify_v7(), compute the
+  lowest software-owned token base across TK_MGMT_CMM and TK_MGMT_BMC
+  before the token loop, always advance the leak-check counter i, and
+  skip calling mtk_hwifi_free_tx() for WED hardware-managed tokens below
+  sw_tk_low (while still freeing BMC tokens in [16384..17407] and
+  non-WED SW tokens).
+- Convert struct mtk_tk_dbg.request_cnt to atomic_t (updating
+  dbg_tk_request_inc() and debugfs.c readers) and increment it in
+  mtk_tk_rsv_request_entry() without cross-lock nesting so debugfs
+  release_cnt never exceeds request_cnt and TX lockless stats stay race-free.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/wlan_hwifi/chips/bmac_connac.c
++++ b/wlan_hwifi/chips/bmac_connac.c
+@@ -169,6 +169,10 @@
+ 	u16 wcid = 0, qid = 0;
+ 	u16 ver = 0, i = 0;
+ 	u32 rx_bytes = 0;
++	u32 cmm_low = dev->hw_ctrl.tk_mgmt[TK_MGMT_CMM].base.low;
++	u32 bmc_low = dev->hw_ctrl.tk_mgmt[TK_MGMT_BMC].max_tx_tk_nums ?
++		dev->hw_ctrl.tk_mgmt[TK_MGMT_BMC].base.low : cmm_low;
++	u32 sw_tk_low = min(cmm_low, bmc_low);
+ 
+ 	msdu_cnt = GET_FIELD(WF_TX_FREE_DONE_EVENT_MSDU_ID_COUNT, le32_to_cpu(free->dw0));
+ 	rx_bytes = GET_FIELD(WF_TX_FREE_DONE_EVENT_RX_BYTE_COUNT, le32_to_cpu(free->dw0));
+@@ -201,7 +205,8 @@
+ 
+ 			if (token != WF_TX_FREE_DONE_EVENT_MSDU_ID0_MASK) {
+ 				i++;
+-				mtk_hwifi_free_tx(dev, token, wcid);
++				if (token >= sw_tk_low)
++					mtk_hwifi_free_tx(dev, token, wcid);
+ 			}
+ 
+ 			token = GET_FIELD(WF_TX_FREE_DONE_EVENT_MSDU_ID1,
+@@ -209,7 +214,8 @@
+ 
+ 			if (token != WF_TX_FREE_DONE_EVENT_MSDU_ID0_MASK) {
+ 				i++;
+-				mtk_hwifi_free_tx(dev, token, wcid);
++				if (token >= sw_tk_low)
++					mtk_hwifi_free_tx(dev, token, wcid);
+ 			}
+ 		} else {
+ 			if (GET_FIELD(WF_TX_FREE_DONE_EVENT_P4, le32_to_cpu(free->token[dw_idx]))) {
+@@ -250,6 +256,10 @@
+ 	u16 wcid = 0, qid = 0, stat = 0;
+ 	u16 i = 0;
+ 	u32 rx_bytes = 0;
++	u32 cmm_low = dev->hw_ctrl.tk_mgmt[TK_MGMT_CMM].base.low;
++	u32 bmc_low = dev->hw_ctrl.tk_mgmt[TK_MGMT_BMC].max_tx_tk_nums ?
++		dev->hw_ctrl.tk_mgmt[TK_MGMT_BMC].base.low : cmm_low;
++	u32 sw_tk_low = min(cmm_low, bmc_low);
+ 
+ 	// DW0
+ 	msdu_cnt = GET_FIELD(WF_TX_FREE_DONE_EVENT_MSDU_ID_COUNT, le32_to_cpu(free->dw0));
+@@ -285,7 +295,8 @@
+ 
+ 			if (token != WF_TX_FREE_DONE_EVENT_MSDU_ID0_MASK) {
+ 				i++;
+-				mtk_hwifi_free_tx(dev, token, wcid);
++				if (token >= sw_tk_low)
++					mtk_hwifi_free_tx(dev, token, wcid);
+ 			}
+ 
+ 			token = GET_FIELD(WF_TX_FREE_DONE_EVENT_MSDU_ID1,
+@@ -293,7 +304,8 @@
+ 
+ 			if (token != WF_TX_FREE_DONE_EVENT_MSDU_ID0_MASK) {
+ 				i++;
+-				mtk_hwifi_free_tx(dev, token, wcid);
++				if (token >= sw_tk_low)
++					mtk_hwifi_free_tx(dev, token, wcid);
+ 			}
+ 		} else {
+ 			if (GET_FIELD(WF_TX_FREE_DONE_EVENT_P4, le32_to_cpu(free->token[dw_idx]))) {
+--- a/wlan_hwifi/debugfs.c
++++ b/wlan_hwifi/debugfs.c
+@@ -45,7 +45,7 @@
+ 	struct mtk_bus_dbg *bus_dbg = &trans->bus_dbg;
+ 
+ 	seq_puts(s, "===================tx token counter==============\n");
+-	seq_printf(s, "request_cnt: %u\n", tk_dbg->request_cnt);
++	seq_printf(s, "request_cnt: %u\n", atomic_read(&tk_dbg->request_cnt));
+ 	seq_printf(s, "release_cnt: %u\n", tk_dbg->release_cnt);
+ 	seq_printf(s, "free_tkid_cnt: %u\n", tk_dbg->free_tkid_cnt);
+ 	seq_printf(s, "request_err_cnt: %u\n", tk_dbg->request_err_cnt);
+@@ -63,7 +63,7 @@
+ 		goto dump_bus;
+ 
+ 	seq_puts(s, "=================bmc token counter============\n");
+-	seq_printf(s, "request_cnt: %u\n", tk_dbg_bmc->request_cnt);
++	seq_printf(s, "request_cnt: %u\n", atomic_read(&tk_dbg_bmc->request_cnt));
+ 	seq_printf(s, "release_cnt: %u\n", tk_dbg_bmc->release_cnt);
+ 	seq_printf(s, "free_tkid_cnt: %u\n", tk_dbg_bmc->free_tkid_cnt);
+ 	seq_printf(s, "request_err_cnt: %u\n", tk_dbg_bmc->request_err_cnt);
+--- a/wlan_hwifi/tk_mgmt.c
++++ b/wlan_hwifi/tk_mgmt.c
+@@ -672,6 +672,8 @@
+ 		list_del(&tk_entry->list);
+ 		skb_queue_head_init(&tk_entry->tx_q);
+ 		atomic_inc(&tk_rsv_res->used);
++		if (likely(tk_entry->tk_mgmt))
++			dbg_tk_request_inc(tk_entry->tk_mgmt);
+ 	}
+ 	spin_unlock_bh(&tk_rsv_res->lock);
+ 	return tk_entry;
+--- a/wlan_hwifi/tk_mgmt.h
++++ b/wlan_hwifi/tk_mgmt.h
+@@ -88,7 +88,7 @@
+ };
+ 
+ struct mtk_tk_dbg {
+-	u32 request_cnt;
++	atomic_t request_cnt;
+ 	u32 release_cnt;
+ 	u32 free_tkid_cnt;
+ 	u32 request_err_cnt;
+@@ -202,7 +202,7 @@
+ static inline void
+ dbg_tk_request_inc(struct mtk_tk_mgmt *tk)
+ {
+-	tk->tk_dbg.request_cnt++;
++	atomic_inc(&tk->tk_dbg.request_cnt);
+ }
+ 
+ static inline void

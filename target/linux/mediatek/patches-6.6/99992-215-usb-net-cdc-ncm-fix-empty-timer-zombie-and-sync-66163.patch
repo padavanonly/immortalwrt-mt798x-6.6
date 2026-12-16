@@ -1,0 +1,266 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] usb: net: fix cdc_ncm empty-timer zombies and sync masked 6.6.163 fixes
+
+- Guard cdc_ncm_txpath_bh() and cdc_ncm_fill_tx_frame() against empty
+  NTB flush invocations, and free empty linear skb_out when n == 0 &&
+  !ctx->tx_rem_skb instead of caching an empty zombie NTB.
+- Fix boolean bitmask check in ndp_to_end_store().
+- Sync masked upstream Linux 6.6.163 fixes overwritten by files-6.6:
+  * cdc_ncm.c: ndp16/ndp32 struct_size_t + ndpoffset bounds check,
+    ctx->filtering_supported / cdc_ncm_update_filter(), spin_lock(&ctx->mtx)
+    in cdc_ncm_tx_fixup(), and 0x8087:0x095a ID.
+  * cdc_mbim.c: spin_lock(&ctx->mtx) in cdc_mbim_tx_fixup() and 0x2dee:0x4d53.
+  * qmi_wwan.c: add 7 missing upstream QMI_QUIRK_SET_DTR device IDs.
+
+---
+--- a/drivers/net/usb/cdc_ncm.c
++++ b/drivers/net/usb/cdc_ncm.c
+@@ -398,7 +398,7 @@
+ 		return -EINVAL;
+ 
+ 	/* no change? */
+-	if (enable == (ctx->drvflags & CDC_NCM_FLAG_NDP_TO_END))
++	if (enable == !!(ctx->drvflags & CDC_NCM_FLAG_NDP_TO_END))
+ 		return len;
+ 
+ 	if (enable) {
+@@ -999,6 +999,10 @@
+ 		}
+ 	}
+ 
++	if (ctx->func_desc)
++		ctx->filtering_supported = !!(ctx->func_desc->bmNetworkCapabilities
++			& USB_CDC_NCM_NCAP_ETH_FILTER);
++
+ 	/* claim data interface, if different from control */
+ 	if (ctx->data != ctx->control) {
+ 		temp = usb_driver_claim_interface(driver, ctx->data, dev);
+@@ -2097,6 +2101,9 @@
+ 	else
+ 		delayed_ndp_size = 0;
+ 
++	if (!skb && !ctx->tx_curr_skb && !ctx->tx_rem_skb)
++		return NULL;
++
+ 	/* if there is a remaining skb, it gets priority */
+ 	if (skb != NULL) {
+ 		swap(skb, ctx->tx_rem_skb);
+@@ -2274,10 +2281,16 @@
+ 	ctx->tx_curr_frame_num = n;
+ 
+ 	if (n == 0) {
+-		/* wait for more frames */
+-		/* push variables */
++		if (ctx->tx_rem_skb) {
++			/* wait for more frames */
++			/* push variables */
++			ctx->tx_curr_skb = skb_out;
++			goto exit_no_skb;
++		}
++
+ 		ctx->tx_curr_skb = skb_out;
+-		goto exit_no_skb;
++		cdc_ncm_drop_curr_tx_locked(ctx);
++		return NULL;
+ 
+ 	} else if ((n < ctx->tx_max_datagrams) && (ready2send == 0) && (ctx->timer_interval > 0)) {
+ 		if (cdc_ncm_should_idle_flush(dev, ctx, fresh_ntb, n, xmit_more)) {
+@@ -2409,6 +2422,10 @@
+ 	struct usbnet *dev = ctx->dev;
+ 
+ 	spin_lock(&ctx->mtx);
++	if (!ctx->tx_curr_skb && !ctx->tx_rem_skb) {
++		spin_unlock(&ctx->mtx);
++		return;
++	}
+ 	if (ctx->tx_timer_pending != 0) {
+ 		ctx->tx_timer_pending--;
+ 		cdc_ncm_tx_timeout_start(ctx);
+@@ -2440,7 +2457,10 @@
+ 	if (ctx == NULL)
+ 		goto error;
+ 
+-	spin_lock_bh(&ctx->mtx);
++	/* BHs or IRQs are always off here. netpoll only disables IRQs, and
++	 * spin_unlock_bh() would then run softirqs with the txq lock held.
++	 */
++	spin_lock(&ctx->mtx);
+ 
+ 	{
+ 		__le32 sign = cpu_to_le32(ctx->is_ndp16 ?
+@@ -2480,7 +2500,7 @@
+ 			skb_out = cdc_ncm_fill_tx_frame(dev, skb, sign);
+ 	}
+ 
+-	spin_unlock_bh(&ctx->mtx);
++	spin_unlock(&ctx->mtx);
+ 	return skb_out;
+ 
+ error:
+@@ -2594,6 +2614,7 @@
+ 	struct usbnet *dev = netdev_priv(skb_in->dev);
+ 	struct usb_cdc_ncm_ndp16 *ndp16;
+ 	int ret = -EINVAL;
++	size_t ndp_len;
+ 
+ 	if ((ndpoffset + sizeof(struct usb_cdc_ncm_ndp16)) > skb_in->len) {
+ 		netif_dbg(dev, rx_err, dev->net, "invalid NDP offset  <%u>\n",
+@@ -2613,8 +2634,8 @@
+ 					sizeof(struct usb_cdc_ncm_dpe16));
+ 	ret--; /* we process NDP entries except for the last one */
+ 
+-	if ((sizeof(struct usb_cdc_ncm_ndp16) +
+-	     ret * (sizeof(struct usb_cdc_ncm_dpe16))) > skb_in->len) {
++	ndp_len = struct_size_t(struct usb_cdc_ncm_ndp16, dpe16, ret);
++	if (ndpoffset + ndp_len > skb_in->len) {
+ 		netif_dbg(dev, rx_err, dev->net, "Invalid nframes = %d\n", ret);
+ 		ret = -EINVAL;
+ 	}
+@@ -2630,6 +2651,7 @@
+ 	struct usbnet *dev = netdev_priv(skb_in->dev);
+ 	struct usb_cdc_ncm_ndp32 *ndp32;
+ 	int ret = -EINVAL;
++	size_t ndp_len;
+ 
+ 	if ((ndpoffset + sizeof(struct usb_cdc_ncm_ndp32)) > skb_in->len) {
+ 		netif_dbg(dev, rx_err, dev->net, "invalid NDP offset  <%u>\n",
+@@ -2649,8 +2671,8 @@
+ 					sizeof(struct usb_cdc_ncm_dpe32));
+ 	ret--; /* we process NDP entries except for the last one */
+ 
+-	if ((sizeof(struct usb_cdc_ncm_ndp32) +
+-	     ret * (sizeof(struct usb_cdc_ncm_dpe32))) > skb_in->len) {
++	ndp_len = struct_size_t(struct usb_cdc_ncm_ndp32, dpe32, ret);
++	if (ndpoffset + ndp_len > skb_in->len) {
+ 		netif_dbg(dev, rx_err, dev->net, "Invalid nframes = %d\n", ret);
+ 		ret = -EINVAL;
+ 	}
+@@ -2863,6 +2885,14 @@
+ 	}
+ }
+ 
++static void cdc_ncm_update_filter(struct usbnet *dev)
++{
++	struct cdc_ncm_ctx *ctx = (struct cdc_ncm_ctx *)dev->data[0];
++
++	if (ctx->filtering_supported)
++		usbnet_cdc_update_filter(dev);
++}
++
+ static const struct driver_info cdc_ncm_info = {
+ 	.description = "CDC NCM (NO ZLP)",
+ 	.flags = FLAG_POINTTOPOINT | FLAG_NO_SETINT | FLAG_MULTI_PACKET
+@@ -2873,7 +2903,7 @@
+ 	.status = cdc_ncm_status,
+ 	.rx_fixup = cdc_ncm_rx_fixup,
+ 	.tx_fixup = cdc_ncm_tx_fixup,
+-	.set_rx_mode = usbnet_cdc_update_filter,
++	.set_rx_mode = cdc_ncm_update_filter,
+ };
+ 
+ /* Same as cdc_ncm_info, but with FLAG_SEND_ZLP  */
+@@ -2887,7 +2917,7 @@
+ 	.status = cdc_ncm_status,
+ 	.rx_fixup = cdc_ncm_rx_fixup,
+ 	.tx_fixup = cdc_ncm_tx_fixup,
+-	.set_rx_mode = usbnet_cdc_update_filter,
++	.set_rx_mode = cdc_ncm_update_filter,
+ };
+ 
+ /* Same as cdc_ncm_info, but with FLAG_WWAN */
+@@ -2901,7 +2931,7 @@
+ 	.status = cdc_ncm_status,
+ 	.rx_fixup = cdc_ncm_rx_fixup,
+ 	.tx_fixup = cdc_ncm_tx_fixup,
+-	.set_rx_mode = usbnet_cdc_update_filter,
++	.set_rx_mode = cdc_ncm_update_filter,
+ };
+ 
+ /* Same as wwan_info, but with FLAG_NOARP  */
+@@ -2915,7 +2945,7 @@
+ 	.status = cdc_ncm_status,
+ 	.rx_fixup = cdc_ncm_rx_fixup,
+ 	.tx_fixup = cdc_ncm_tx_fixup,
+-	.set_rx_mode = usbnet_cdc_update_filter,
++	.set_rx_mode = cdc_ncm_update_filter,
+ };
+ 
+ static const struct usb_device_id cdc_devs[] = {
+@@ -2999,6 +3029,13 @@
+ 
+ 	/* u-blox TOBY-L4 */
+ 	{ USB_DEVICE_AND_INTERFACE_INFO(0x1546, 0x1010,
++		USB_CLASS_COMM,
++		USB_CDC_SUBCLASS_NCM, USB_CDC_PROTO_NONE),
++	  .driver_info = (unsigned long)&wwan_info,
++	},
++
++	/* Intel modem (label from OEM reads Fibocom L850-GL) */
++	{ USB_DEVICE_AND_INTERFACE_INFO(0x8087, 0x095a,
+ 		USB_CLASS_COMM,
+ 		USB_CDC_SUBCLASS_NCM, USB_CDC_PROTO_NONE),
+ 	  .driver_info = (unsigned long)&wwan_info,
+--- a/drivers/net/usb/cdc_mbim.c
++++ b/drivers/net/usb/cdc_mbim.c
+@@ -310,9 +310,10 @@
+ 		}
+ 	}
+ 
+-	spin_lock_bh(&ctx->mtx);
++	/* BHs or IRQs are always off here, see cdc_ncm_tx_fixup() */
++	spin_lock(&ctx->mtx);
+ 	skb_out = cdc_ncm_fill_tx_frame(dev, skb, sign);
+-	spin_unlock_bh(&ctx->mtx);
++	spin_unlock(&ctx->mtx);
+ 	return skb_out;
+ 
+ error:
+@@ -676,6 +677,11 @@
+ 	  .driver_info = (unsigned long)&cdc_mbim_info,
+ 	},
+ 
++	/* MeiG Smart SRM821 ZLP conformance */
++	{ USB_DEVICE_AND_INTERFACE_INFO(0x2dee, 0x4d53, USB_CLASS_COMM, USB_CDC_SUBCLASS_MBIM, USB_CDC_PROTO_NONE),
++	  .driver_info = (unsigned long)&cdc_mbim_info,
++	},
++
+ 	/* Some Huawei devices, ME906s-158 (12d1:15c1) and E3372
+ 	 * (12d1:157d), are known to fail unless the NDP is placed
+ 	 * after the IP packets.  Applying the quirk to all Huawei
+--- a/drivers/net/usb/qmi_wwan.c
++++ b/drivers/net/usb/qmi_wwan.c
+@@ -1340,6 +1340,7 @@
+ 	{QMI_FIXED_INTF(0x1435, 0xd182, 4)},	/* Wistron NeWeb D18 */
+ 	{QMI_FIXED_INTF(0x1435, 0xd182, 5)},	/* Wistron NeWeb D18 */
+ 	{QMI_FIXED_INTF(0x1435, 0xd191, 4)},	/* Wistron NeWeb D19Q1 */
++	{QMI_QUIRK_SET_DTR(0x1508, 0x1001, 4)},	/* Fibocom NL668 series */
+ 	{QMI_FIXED_INTF(0x1690, 0x7588, 4)},    /* ASKEY WWHC050 */
+ 	{QMI_FIXED_INTF(0x16d8, 0x6003, 0)},	/* CMOTech 6003 */
+ 	{QMI_FIXED_INTF(0x16d8, 0x6007, 0)},	/* CMOTech CHE-628S */
+@@ -1458,6 +1459,7 @@
+ 	{QMI_FIXED_INTF(0x1bbb, 0x0203, 2)},	/* Alcatel L800MA */
+ 	{QMI_FIXED_INTF(0x2357, 0x0201, 4)},	/* TP-LINK HSUPA Modem MA180 */
+ 	{QMI_FIXED_INTF(0x2357, 0x9000, 4)},	/* TP-LINK MA260 */
++	{QMI_QUIRK_SET_DTR(0x1bc7, 0x0991, 0)}, /* Telit FE990D50 */
+ 	{QMI_QUIRK_SET_DTR(0x1bc7, 0x1031, 3)}, /* Telit LE910C1-EUX */
+ 	{QMI_QUIRK_SET_DTR(0x1bc7, 0x1034, 2)}, /* Telit LE910C4-WWX */
+ 	{QMI_QUIRK_SET_DTR(0x1bc7, 0x1037, 4)}, /* Telit LE910C4-WWX */
+@@ -1537,13 +1539,18 @@
+ 	{QMI_QUIRK_SET_DTR(0x2c7c, 0x0195, 4)},	/* Quectel EG95 */
+ 	{QMI_FIXED_INTF(0x2c7c, 0x0296, 4)},	/* Quectel BG96 */
+ 	{QMI_QUIRK_SET_DTR(0x2c7c, 0x030e, 4)},	/* Quectel EM05GV2 */
++	{QMI_QUIRK_SET_DTR(0x2cb7, 0x0104, 4)},	/* Fibocom NL678 series */
++	{QMI_QUIRK_SET_DTR(0x2cb7, 0x0112, 0)},	/* Fibocom FG132 */
+ 	{QMI_FIXED_INTF(0x0489, 0xe0b4, 0)},	/* Foxconn T77W968 LTE */
+ 	{QMI_FIXED_INTF(0x0489, 0xe0b5, 0)},	/* Foxconn T77W968 LTE with eSIM support*/
+ 	{QMI_FIXED_INTF(0x2692, 0x9025, 4)},    /* Cellient MPL200 (rebranded Qualcomm 05c6:9025) */
+ 	{QMI_QUIRK_SET_DTR(0x1546, 0x1312, 4)},	/* u-blox LARA-R6 01B */
+ 	{QMI_QUIRK_SET_DTR(0x1546, 0x1342, 4)},	/* u-blox LARA-L6 */
+ 	{QMI_QUIRK_SET_DTR(0x33f8, 0x0104, 4)}, /* Rolling RW101 RMNET */
++	{QMI_QUIRK_SET_DTR(0x33f8, 0x9300, 8)}, /* Rolling RN947R RMNET */
+ 	{QMI_FIXED_INTF(0x2dee, 0x4d22, 5)},    /* MeiG Smart SRM825L */
++	{QMI_QUIRK_SET_DTR(0x2dee, 0x4d63, 0)}, /* MeiG SRM813Q w/ Modem(PPP) */
++	{QMI_QUIRK_SET_DTR(0x2dee, 0x4d64, 0)}, /* MeiG SRM813Q w/ NMEA */
+ 	{QMI_FIXED_INTF(0x2077, 0x2002, 4)},	/* T&W TW04C */
+ 	{QMI_FIXED_INTF(0x2077, 0x2003, 4)},	/* T&W TW12G */
+ 	{QMI_FIXED_INTF(0x2077, 0x2004, 4)},	/* T&W TW510M */

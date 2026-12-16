@@ -1,0 +1,430 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk_hnat: fix mcast table bugs and SER recovery
+
+Fix longstanding bugs in hnat_mcast and wire multicast hardware table SER
+recovery into hnat_warm_init():
+
+1. Fix PPE_MCAST_L_10/H_10 definitions in hnat.h (-0x200 / -0x200 + 0x4)
+   and switch >=0x10 register indexing in set_hnat_mtbl() and
+   __mcast_table_dump() from fe_base to ppe_base[ppe_id] with NULL guards.
+2. In mcast_entry_get(), advance pointer indexing unconditionally so
+   continue on an unused slot cannot stall on slot 0, and require p->valid
+   for VID/MAC hits.
+3. Return -EINVAL on unsupported protocols in get_mac_from_mdb_entry() and
+   fix IPv4 23-bit multicast MAC masking and endian-safe IPv4/IPv6 mapping.
+4. Validate message/attribute lengths in hnat_mcast_nlmsg_handler(), zero-
+   initialize sockaddr_nl with nl_pid = 0 in hnat_mcast_netlink_open(),
+   and handle 16-bit timestamp wraparound safely in
+   hnat_mcast_check_timestamp().
+5. Add ppe_mcast_table mutex serialization, call dev_get_by_index()/dev_put()
+   outside the mutex to respect lock ordering, only populate MAC fields on
+   RTM_NEWMDB, match IS_LAN_GRP(dev) || IS_WAN(dev) (declaring
+   get_index_from_dev() in hnat.h with module-internal linkage so
+   IS_LAN_GRP()/IS_EXT() work from hnat_mcast.c), and guard eif/oif
+   against U8_MAX overflow.
+6. Extract hnat_mcast_mcport_ppse_map_init() using NR_*_PORT constants, add
+   hnat_mcast_ser_handle() to restore PPE PPSE map and replay active mcast
+   entries under pmcast->lock, and call it in hnat_warm_init() right after
+   hnat_hw_init() completes and before mtk_eth_resume_ppe_locked().
+
+Origin: mtk-openwrt-feeds:cf3b4c32f06
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+@@ -1757,6 +1757,9 @@
+ 		hnat_hw_init(ppe_id);
+ 	}
+ 
++	if (hnat_priv->data->mcast && hnat_priv->pmcast)
++		hnat_mcast_ser_handle();
++
+ 	ret = mtk_eth_resume_ppe_locked(&tx, ppe_mask);
+ 	if (ret) {
+ 		register_netevent_notifier(&nf_hnat_netevent_nb);
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+@@ -88,8 +88,8 @@
+ #define PPE_MCAST_H_E 0xE0
+ #define PPE_MCAST_L_F 0x100
+ #define PPE_MCAST_H_F 0x104
+-#define PPE_MCAST_L_10 0xC00
+-#define PPE_MCAST_H_10 0xC04
++#define PPE_MCAST_L_10 (-0x200)
++#define PPE_MCAST_H_10 (-0x200 + 0x4)
+ #define PPE_MTU_DRP 0x108
+ #define PPE_MTU_VLYR_0 0x10C
+ #define PPE_MTU_VLYR_1 0x110
+@@ -1280,6 +1280,7 @@
+ #define NR_TDMA_EIP197_QDMA_TPORT 9
+ #define LAN_DEV_NAME hnat_priv->lan
+ #define LAN2_DEV_NAME hnat_priv->lan2
++int get_index_from_dev(const struct net_device *dev);
+ #define IS_WAN(dev)                                                            \
+ 	((!strncmp((dev)->name, hnat_priv->wan, strlen(hnat_priv->wan))) ||	\
+ 	 IS_DSA_WAN(dev) || IS_BOND(dev))
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
+@@ -2295,7 +2295,7 @@
+ 	u8 i, max;
+ 	void __iomem *reg;
+ 
+-	if (ppe_id >= CFG_PPE_NUM)
++	if (ppe_id >= CFG_PPE_NUM || !h || !h->ppe_base[ppe_id])
+ 		return -EINVAL;
+ 
+ 	if (!h->pmcast)
+@@ -2312,9 +2312,9 @@
+ 			reg = h->ppe_base[ppe_id] + PPE_MCAST_L_0 + i * 8;
+ 			mcast_l.addr = readl(reg);
+ 		} else {
+-			reg = h->fe_base + PPE_MCAST_H_10 + (i - 0x10) * 8;
++			reg = h->ppe_base[ppe_id] + PPE_MCAST_H_10 + (i - 0x10) * 8;
+ 			mcast_h.u.value = readl(reg);
+-			reg = h->fe_base + PPE_MCAST_L_10 + (i - 0x10) * 8;
++			reg = h->ppe_base[ppe_id] + PPE_MCAST_L_10 + (i - 0x10) * 8;
+ 			mcast_l.addr = readl(reg);
+ 		}
+ 		pr_info("%08x %d %c%c%c%c %c%c%c%c (QID=%d, mc_mpre_sel=%d)\n",
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_mcast.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_mcast.c
+@@ -30,19 +30,20 @@
+ 	if (!hnat_priv || !hnat_priv->pmcast)
+ 		return -1;
+ 
+-	p = hnat_priv->pmcast->mtbl;
+-	max = hnat_priv->pmcast->max_entry;
++	max = min_t(u8, hnat_priv->pmcast->max_entry,
++		    ARRAY_SIZE(hnat_priv->pmcast->mtbl));
+ 
+ 	for (i = 0; i < max; i++) {
+-		if ((index == -1) && (!p->valid)) {
+-			index = i; /*get the first unused entry index*/
++		p = &hnat_priv->pmcast->mtbl[i];
++		if (!p->valid) {
++			if (index == -1)
++				index = i; /*get the first unused entry index*/
+ 			continue;
+ 		}
+ 		if ((p->vid == vlan_id) && (p->mac_hi == dst_mac)) {
+ 			index = i;
+ 			break;
+ 		}
+-		p++;
+ 	}
+ 	if (index == -1)
+ 		pr_info("%s:group table is full\n", __func__);
+@@ -50,21 +51,26 @@
+ 	return index;
+ }
+ 
+-static void get_mac_from_mdb_entry(struct br_mdb_entry *entry,
+-				   u32 *mac_hi, u16 *mac_lo)
++static int get_mac_from_mdb_entry(struct br_mdb_entry *entry,
++				  u32 *mac_hi, u16 *mac_lo)
+ {
+ 	switch (ntohs(entry->addr.proto)) {
+ 	case ETH_P_IP:
+ 		*mac_lo = 0x0100;
+-		*mac_hi = swab32((entry->addr.u.ip4 & 0xfffffe00) + 0x5e);
++		*mac_hi = ntohl((entry->addr.u.ip4 & htonl(0x007fffff)) |
++				htonl(0x5e000000));
+ 		break;
+ 	case ETH_P_IPV6:
+ 		*mac_lo = 0x3333;
+-		*mac_hi = swab32(entry->addr.u.ip6.s6_addr32[3]);
++		*mac_hi = ntohl(entry->addr.u.ip6.s6_addr32[3]);
+ 		break;
++	default:
++		return -EINVAL;
+ 	}
+ 	pr_debug("%s:group mac_h=0x%08x, mac_l=0x%04x\n",
+ 		 __func__, *mac_hi, *mac_lo);
++
++	return 0;
+ }
+ 
+ /*set_hnat_mtbl - set ppe multicast register*/
+@@ -77,7 +83,10 @@
+ 	u8 mc_port = group->mc_port;
+ 	void __iomem *reg;
+ 
+-	if (ppe_id >= CFG_PPE_NUM)
++	if (!hnat_priv || !hnat_priv->pmcast || ppe_id >= CFG_PPE_NUM ||
++	    !hnat_priv->ppe_base[ppe_id] ||
++	    index < 0 || index >= hnat_priv->pmcast->max_entry ||
++	    index >= ARRAY_SIZE(hnat_priv->pmcast->mtbl))
+ 		return -EINVAL;
+ 
+ 	mcast_h.u.value = 0;
+@@ -99,9 +108,9 @@
+ 		writel(mcast_l.addr, reg);
+ 	} else {
+ 		index = index - 0x10;
+-		reg = hnat_priv->fe_base + PPE_MCAST_H_10 + ((index) * 8);
++		reg = hnat_priv->ppe_base[ppe_id] + PPE_MCAST_H_10 + ((index) * 8);
+ 		writel(mcast_h.u.value, reg);
+-		reg = hnat_priv->fe_base + PPE_MCAST_L_10 + ((index) * 8);
++		reg = hnat_priv->ppe_base[ppe_id] + PPE_MCAST_L_10 + ((index) * 8);
+ 		writel(mcast_l.addr, reg);
+ 	}
+ 
+@@ -120,37 +129,56 @@
+ static int hnat_mcast_table_update(int type, struct br_mdb_entry *entry)
+ {
+ 	struct net_device *dev;
++	struct ppe_mcast_table *pmcast;
+ 	u32 mac_hi = 0;
+ 	u16 mac_lo = 0;
+ 	int i, index;
+ 	struct ppe_mcast_group *group;
++	bool is_lan_wan;
++
++	if (type != RTM_NEWMDB && type != RTM_DELMDB)
++		return -EINVAL;
++
++	if (get_mac_from_mdb_entry(entry, &mac_hi, &mac_lo))
++		return -EINVAL;
++
++	if (!hnat_priv || !hnat_priv->pmcast)
++		return -EINVAL;
++
++	pmcast = hnat_priv->pmcast;
+ 
+ 	dev = dev_get_by_index(&init_net, entry->ifindex);
+ 	if (!dev)
+ 		return -ENODEV;
+ 
+-	get_mac_from_mdb_entry(entry, &mac_hi, &mac_lo);
++	is_lan_wan = IS_LAN_GRP(dev) || IS_WAN(dev);
++
++	mutex_lock(&pmcast->lock);
+ 	index = mcast_entry_get(entry->vid, mac_hi);
+-	if (index == -1 || !hnat_priv || !hnat_priv->pmcast) {
++	if (index < 0 || index >= pmcast->max_entry ||
++	    index >= ARRAY_SIZE(pmcast->mtbl)) {
++		mutex_unlock(&pmcast->lock);
+ 		dev_put(dev);
+ 		return -1;
+ 	}
+ 
+-	group = &hnat_priv->pmcast->mtbl[index];
+-	group->mac_hi = mac_hi;
+-	group->mac_lo = mac_lo;
++	group = &pmcast->mtbl[index];
+ 	switch (type) {
+ 	case RTM_NEWMDB:
+-		if (IS_LAN(dev) || IS_WAN(dev))
+-			group->eif++;
+-		else
++		group->mac_hi = mac_hi;
++		group->mac_lo = mac_lo;
++		if (is_lan_wan) {
++			if (group->eif < U8_MAX)
++				group->eif++;
++		} else if (group->oif < U8_MAX) {
+ 			group->oif++;
++		}
+ 		group->vid = entry->vid;
+ 		group->valid = true;
+ 		break;
+ 	case RTM_DELMDB:
+ 		if (group->valid) {
+-			if (IS_LAN(dev) || IS_WAN(dev)) {
++			if (is_lan_wan) {
+ 				if (group->eif)
+ 					group->eif--;
+ 			} else if (group->oif) {
+@@ -178,6 +206,7 @@
+ 		for (i = 0; i < CFG_PPE_NUM; i++)
+ 			set_hnat_mtbl(group, i, index);
+ 	}
++	mutex_unlock(&pmcast->lock);
+ 
+ 	dev_put(dev);
+ 	return 0;
+@@ -198,12 +227,13 @@
+ 
+ 	while ((skb = skb_dequeue(&sk->sk_receive_queue))) {
+ 		nlh = nlmsg_hdr(skb);
+-		if (!nlmsg_ok(nlh, skb->len)) {
++		if (!nlmsg_ok(nlh, skb->len) ||
++		    nlh->nlmsg_len < nlmsg_msg_size(sizeof(*bpm))) {
+ 			kfree_skb(skb);
+ 			continue;
+ 		}
+ 		bpm = nlmsg_data(nlh);
+-		nest = nlmsg_find_attr(nlh, sizeof(bpm), MDBA_MDB);
++		nest = nlmsg_find_attr(nlh, sizeof(*bpm), MDBA_MDB);
+ 		if (!nest) {
+ 			kfree_skb(skb);
+ 			continue;
+@@ -211,7 +241,7 @@
+ 		nest2 = nla_find_nested(nest, MDBA_MDB_ENTRY);
+ 		if (nest2) {
+ 			info = nla_find_nested(nest2, MDBA_MDB_ENTRY_INFO);
+-			if (!info) {
++			if (!info || nla_len(info) < sizeof(*entry)) {
+ 				kfree_skb(skb);
+ 				continue;
+ 			}
+@@ -243,7 +273,7 @@
+ {
+ 	struct socket *sock = NULL;
+ 	int ret;
+-	struct sockaddr_nl addr;
++	struct sockaddr_nl addr = { 0 };
+ 
+ 	ret = sock_create_kern(net, PF_NETLINK, SOCK_RAW, NETLINK_ROUTE, &sock);
+ 	if (ret < 0)
+@@ -251,7 +281,7 @@
+ 
+ 	sock->sk->sk_data_ready = hnat_mcast_nlmsg_rcv;
+ 	addr.nl_family = PF_NETLINK;
+-	addr.nl_pid = 65536; /*fix me:how to get an unique id?*/
++	addr.nl_pid = 0;
+ 	addr.nl_groups = RTMGRP_MDB;
+ 	ret = sock->ops->bind(sock, (struct sockaddr *)&addr, sizeof(addr));
+ 	if (ret < 0)
+@@ -271,15 +301,19 @@
+ 	int i, hash_index;
+ 	u16 e_ts, foe_ts;
+ 
++	if (!hnat_priv)
++		return;
++
+ 	for (i = 0; i < CFG_PPE_NUM; i++) {
++		if (!hnat_priv->foe_table_cpu[i])
++			continue;
++
+ 		for (hash_index = 0; hash_index < hnat_priv->foe_etry_num; hash_index++) {
+ 			entry = hnat_priv->foe_table_cpu[i] + hash_index;
+ 			if (entry->bfib1.sta == 1) {
+ 				e_ts = (entry->ipv4_hnapt.m_timestamp) & 0xffff;
+ 				foe_ts = foe_timestamp(hnat_priv);
+-				if ((foe_ts - e_ts) > 0x3000)
+-					foe_ts = (~(foe_ts)) & 0xffff;
+-				if (abs(foe_ts - e_ts) > 20)
++				if ((u16)(foe_ts - e_ts) > 20)
+ 					entry_delete(i, hash_index);
+ 			}
+ 		}
+@@ -287,6 +321,53 @@
+ 	mod_timer(&hnat_priv->hnat_mcast_check_timer, jiffies + 10 * HZ);
+ }
+ 
++static void hnat_mcast_mcport_ppse_map_init(u32 ppe_id)
++{
++	if (!hnat_priv || ppe_id >= CFG_PPE_NUM || !hnat_priv->ppe_base[ppe_id])
++		return;
++
++	/* Enable multicast table lookup */
++	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_GLO_CFG, MCAST_TB_EN, 1);
++	/* multicast port0 map to PDMA */
++	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_MCAST_PPSE,
++		     MC_P0_PPSE, NR_PDMA_PORT);
++	/* multicast port1 map to GMAC1 */
++	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_MCAST_PPSE,
++		     MC_P1_PPSE, NR_GMAC1_PORT);
++	/* multicast port2 map to GMAC2 */
++	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_MCAST_PPSE,
++		     MC_P2_PPSE, NR_GMAC2_PORT);
++	/* multicast port3 map to QDMA */
++	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_MCAST_PPSE,
++		     MC_P3_PPSE, NR_QDMA_PORT);
++}
++
++int hnat_mcast_ser_handle(void)
++{
++	struct ppe_mcast_table *pmcast;
++	u32 ppe_id;
++	u8 idx, max;
++
++	if (!hnat_priv || !hnat_priv->pmcast)
++		return -EINVAL;
++
++	pmcast = hnat_priv->pmcast;
++	mutex_lock(&pmcast->lock);
++	max = min_t(u8, pmcast->max_entry, ARRAY_SIZE(pmcast->mtbl));
++	for (ppe_id = 0; ppe_id < CFG_PPE_NUM; ppe_id++) {
++		if (!hnat_priv->ppe_base[ppe_id])
++			continue;
++		hnat_mcast_mcport_ppse_map_init(ppe_id);
++		for (idx = 0; idx < max; idx++) {
++			if (pmcast->mtbl[idx].valid)
++				set_hnat_mtbl(&pmcast->mtbl[idx], ppe_id, idx);
++		}
++	}
++	mutex_unlock(&pmcast->lock);
++
++	return 0;
++}
++
+ int hnat_mcast_enable(u32 ppe_id)
+ {
+ 	struct ppe_mcast_table *pmcast;
+@@ -301,6 +382,8 @@
+ 	if (!pmcast)
+ 		return -1;
+ 
++	mutex_init(&pmcast->lock);
++
+ 	if (hnat_priv->data->version == MTK_HNAT_V1_1)
+ 		pmcast->max_entry = 0x10;
+ 	else
+@@ -331,16 +414,7 @@
+ 	}
+ 
+ enable_hw:
+-	/* Enable multicast table lookup */
+-	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_GLO_CFG, MCAST_TB_EN, 1);
+-	/* multicast port0 map to PDMA */
+-	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_MCAST_PPSE, MC_P0_PPSE, 0);
+-	/* multicast port1 map to GMAC1 */
+-	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_MCAST_PPSE, MC_P1_PPSE, 1);
+-	/* multicast port2 map to GMAC2 */
+-	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_MCAST_PPSE, MC_P2_PPSE, 2);
+-	/* multicast port3 map to QDMA */
+-	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_MCAST_PPSE, MC_P3_PPSE, 5);
++	hnat_mcast_mcport_ppse_map_init(ppe_id);
+ 
+ 	return 0;
+ err2:
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_mcast.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_mcast.h
+@@ -13,6 +13,8 @@
+ #ifndef NF_HNAT_MCAST_H
+ #define NF_HNAT_MCAST_H
+ 
++#include <linux/mutex.h>
++
+ #define RTMGRP_IPV4_MROUTE 0x20
+ #define RTMGRP_MDB 0x2000000
+ 
+@@ -36,6 +38,7 @@
+ 	struct workqueue_struct *queue;
+ 	struct work_struct work;
+ 	struct socket *msock;
++	struct mutex lock;
+ 	struct ppe_mcast_group mtbl[MAX_MCAST_ENTRY];
+ 	u8 max_entry;
+ };
+@@ -63,6 +66,7 @@
+ 	u32 addr;
+ };
+ 
++int hnat_mcast_ser_handle(void);
+ int hnat_mcast_enable(u32 ppe_id);
+ int hnat_mcast_disable(void);
+ 
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -120,7 +120,7 @@
+ 	return found;
+ }
+ 
+-static inline int get_index_from_dev(const struct net_device *dev)
++int get_index_from_dev(const struct net_device *dev)
+ {
+ 	int i, slot_id = 0;
+ 	struct extdev_entry *ext_entry;

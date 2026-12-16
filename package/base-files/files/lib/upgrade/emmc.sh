@@ -62,6 +62,7 @@ emmc_copy_config() {
 	elif [ "$EMMC_KERNEL_BLOCKS" ]; then
 		dd if="$UPGRADE_BACKUP" of="$EMMC_KERN_DEV" bs=512 seek=$EMMC_KERNEL_BLOCKS
 	fi
+	sync
 }
 
 emmc_do_upgrade() {

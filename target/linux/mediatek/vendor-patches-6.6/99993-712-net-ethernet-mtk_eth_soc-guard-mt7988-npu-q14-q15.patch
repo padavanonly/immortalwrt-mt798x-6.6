@@ -1,0 +1,33 @@
+Subject: [PATCH] net: ethernet: mtk_eth_soc: guard MT7988 NPU Q14/Q15 in PPPQ selection and shaper
+
+On MT7988 (MT7988_CAPS), QDMA TX queues 14 and 15 are reserved for NPU
+TDMA / tunnel offload. Skip mtk_set_queue_speed() and clamp PPPQ queue
+selection off Q14/Q15 only when eth->soc->caps == MT7988_CAPS so
+MT7987/MT7986/MT7981 remain unaffected.
+
+---
+diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+index c8ef559..ceeecb4 100644
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -5319,6 +5319,10 @@ found:
+ 	if (queue >= MTK_QDMA_NUM_QUEUES)
+ 		return NOTIFY_DONE;
+ 
++	/* Q14/Q15 are reserved for MT7988 NPU TDMA/tunnel traffic; never reprogram their shaper. */
++	if (eth->soc->caps == MT7988_CAPS && (queue == 14 || queue == 15))
++		return NOTIFY_DONE;
++
+ 	mtk_set_queue_speed(eth, queue, s.base.speed);
+ 
+ 	return NOTIFY_DONE;
+@@ -8607,6 +8611,9 @@ static u16 mtk_select_queue(struct net_device *dev, struct sk_buff *skb,
+ 	else
+ 		queue = mac->id;
+ 
++	if (eth->soc->caps == MT7988_CAPS && (queue == 14 || queue == 15))
++		queue = 13;
++
+ 	if (queue >= dev->num_tx_queues)
+ 		queue = 0;
+ 

@@ -1,0 +1,654 @@
+diff -ruN --no-dereference v_a/drivers/net/ethernet/mediatek/mtk_eth_reset.h v_b/drivers/net/ethernet/mediatek/mtk_eth_reset.h
+--- a/drivers/net/ethernet/mediatek/mtk_eth_reset.h	2026-11-26 15:18:30.480735599 +0800
++++ b/drivers/net/ethernet/mediatek/mtk_eth_reset.h	2026-11-27 03:53:44.495559266 +0800
+@@ -96,12 +96,18 @@
+ int mtk_eth_resume_ppe_sync(u32 ppe_id);
+ void mtk_eth_set_pse_port_link_down(u32 port, bool link_down);
+ 
++struct net_device;
+ struct sk_buff;
+ 
++bool mtk_eth_is_gmac_dev(const struct net_device *dev);
++
+ typedef bool (*mtk_eth_hnat_hqos_ext_rxd_fn)(u32 rxd5);
+ typedef bool (*mtk_eth_hnat_hqos_ext_skb_fn)(struct sk_buff *skb);
++typedef bool (*mtk_eth_hnat_rx_fastpath_fn)(struct sk_buff *skb);
+ 
+ void mtk_eth_hnat_register_hqos_ext_rx(mtk_eth_hnat_hqos_ext_rxd_fn rxd_fn,
+ 				       mtk_eth_hnat_hqos_ext_skb_fn skb_fn);
+ void mtk_eth_hnat_unregister_hqos_ext_rx(void);
++void mtk_eth_hnat_register_rx_fastpath(mtk_eth_hnat_rx_fastpath_fn fn);
++void mtk_eth_hnat_unregister_rx_fastpath(void);
+ #endif		/* MTK_ETH_RESET_H */
+diff -ruN --no-dereference v_a/drivers/net/ethernet/mediatek/mtk_eth_soc.c v_b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c	2026-11-26 15:18:30.536278685 +0800
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c	2026-11-27 03:53:44.497170664 +0800
+@@ -69,6 +69,20 @@
+ 	RCU_INIT_POINTER(mtk_hnat_hqos_ext_skb_cb, NULL);
+ }
+ EXPORT_SYMBOL_GPL(mtk_eth_hnat_unregister_hqos_ext_rx);
++
++static mtk_eth_hnat_rx_fastpath_fn __rcu mtk_hnat_rx_fastpath_cb;
++
++void mtk_eth_hnat_register_rx_fastpath(mtk_eth_hnat_rx_fastpath_fn fn)
++{
++	rcu_assign_pointer(mtk_hnat_rx_fastpath_cb, fn);
++}
++EXPORT_SYMBOL_GPL(mtk_eth_hnat_register_rx_fastpath);
++
++void mtk_eth_hnat_unregister_rx_fastpath(void)
++{
++	RCU_INIT_POINTER(mtk_hnat_rx_fastpath_cb, NULL);
++}
++EXPORT_SYMBOL_GPL(mtk_eth_hnat_unregister_rx_fastpath);
+ #endif
+ 
+ static int mtk_msg_level = -1;
+@@ -3007,6 +3021,20 @@
+ 			hw_lro_flush_stats_update(ring->ring_no, &trxd);
+ 		}
+ 
++#if IS_ENABLED(CONFIG_NET_MEDIATEK_HNAT)
++		if (sent_ppd) {
++			mtk_eth_hnat_rx_fastpath_fn fp_fn;
++			bool handled = false;
++
++			rcu_read_lock();
++			fp_fn = rcu_dereference(mtk_hnat_rx_fastpath_cb);
++			if (fp_fn)
++				handled = fp_fn(skb);
++			rcu_read_unlock();
++			if (handled)
++				goto skip_rx;
++		}
++#endif
+ 		if (sent_ppd && ppd_dev){
+ 			skb->protocol = eth_hdr(skb)->h_proto;
+ 			skb->dev = ppd_dev;
+@@ -7724,6 +7752,12 @@
+ 	.ndo_select_queue	= mtk_select_queue,
+ };
+ 
++bool mtk_eth_is_gmac_dev(const struct net_device *dev)
++{
++	return dev && dev->netdev_ops == &mtk_netdev_ops;
++}
++EXPORT_SYMBOL_GPL(mtk_eth_is_gmac_dev);
++
+ static void mux_poll(struct work_struct *work)
+ {
+ 	struct mtk_mux *mux = container_of(work, struct mtk_mux, poll.work);
+diff -ruN --no-dereference v_a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c v_b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c	2026-11-26 15:18:30.500298590 +0800
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c	2026-11-27 03:53:44.497991538 +0800
+@@ -1236,6 +1236,7 @@
+ #if defined(CONFIG_MEDIATEK_NETSYS_V3)
+ 	mtk_eth_hnat_unregister_hqos_ext_rx();
+ #endif
++	mtk_eth_hnat_unregister_rx_fastpath();
+ }
+ 
+ int hnat_enable_hook(void)
+@@ -1285,6 +1286,7 @@
+ 		mtk_eth_hnat_register_hqos_ext_rx(mtk_hnat_hqos_ext_rx_match_rxd,
+ 						  mtk_hnat_hqos_ext_rx_match_skb);
+ #endif
++	mtk_eth_hnat_register_rx_fastpath(mtk_hnat_rx_fastpath);
+ 	hook_toggle = 1;
+ 
+ 	return 0;
+@@ -1542,21 +1544,7 @@
+ 		strncpy(hnat_priv->lan, (char *)name, IFNAMSIZ - 1);
+ 	dev_info(&pdev->dev, "lan = %s\n", hnat_priv->lan);
+ 
+-	err = of_property_read_string(np, "mtketh-lan2", &name);
+-	if (err < 0)
+-		strncpy(hnat_priv->lan2, "eth2", IFNAMSIZ);
+-	else
+-		strncpy(hnat_priv->lan2, (char *)name, IFNAMSIZ - 1);
+-	dev_info(&pdev->dev, "lan2 = %s\n", hnat_priv->lan2);
+-
+-	err = of_property_read_string(np, "mtketh-ppd", &name);
+-	if (err < 0)
+-		strncpy(hnat_priv->ppd, "eth0", IFNAMSIZ);
+-	else
+-		strncpy(hnat_priv->ppd, (char *)name, IFNAMSIZ - 1);
+-	dev_info(&pdev->dev, "ppd = %s\n", hnat_priv->ppd);
+-
+-	/*get total gmac num in hnat*/
++	/*get total gmac num in hnat before lan2 default resolution*/
+ 	err = of_property_read_u32_index(np, "mtketh-max-gmac", 0, &val);
+ 
+ 	if (err < 0) {
+@@ -1568,6 +1556,24 @@
+ 
+ 	dev_info(&pdev->dev, "gmac num = %d\n", hnat_priv->gmac_num);
+ 
++	err = of_property_read_string(np, "mtketh-lan2", &name);
++	if (err < 0) {
++		if (hnat_priv->gmac_num >= 3)
++			strncpy(hnat_priv->lan2, "eth2", IFNAMSIZ);
++		else
++			hnat_priv->lan2[0] = '\0';
++	} else {
++		strncpy(hnat_priv->lan2, (char *)name, IFNAMSIZ - 1);
++	}
++	dev_info(&pdev->dev, "lan2 = %s\n", hnat_priv->lan2);
++
++	err = of_property_read_string(np, "mtketh-ppd", &name);
++	if (err < 0)
++		strncpy(hnat_priv->ppd, "eth0", IFNAMSIZ);
++	else
++		strncpy(hnat_priv->ppd, (char *)name, IFNAMSIZ - 1);
++	dev_info(&pdev->dev, "ppd = %s\n", hnat_priv->ppd);
++
+ 	err = of_property_read_u32_index(np, "mtkdsa-wan-port", 0, &val);
+ 
+ 	if (err < 0) {
+diff -ruN --no-dereference v_a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c v_b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c	2026-11-26 15:18:30.530399580 +0800
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c	2026-11-27 03:53:44.498159219 +0800
+@@ -125,7 +125,7 @@
+ 	pr_info("SP=%d\n", skb_hnat_sport(skb));
+ 
+ 	/* some special alert occurred, so entry_num is useless (just skip it) */
+-	if (skb_hnat_entry(skb) == 0x3fff)
++	if (skb_hnat_entry(skb) == HNAT_FOE_ENTRY_INVALID)
+ 		return 1;
+ 
+ 	/* PPE: IPv4 packet=IPV4_HNAT IPv6 packet=IPV6_ROUTE */
+diff -ruN --no-dereference v_a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h v_b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h	2026-11-26 15:18:30.529171755 +0800
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h	2026-11-27 03:53:44.497712597 +0800
+@@ -1197,13 +1197,9 @@
+ #define entry_hnat_is_bound(e) (e->bfib1.state == BIND)
+ #define entry_hnat_state(e) (e->bfib1.state)
+ 
+-#if defined(CONFIG_MEDIATEK_NETSYS_V2) || defined(CONFIG_MEDIATEK_NETSYS_V3)
+-#define skb_hnat_is_hashed(skb)                                                 \
+-	(skb_hnat_entry(skb) != 0x7fff && skb_hnat_entry(skb) < hnat_priv->foe_etry_num)
+-#else
+ #define skb_hnat_is_hashed(skb)                                                 \
+-	(skb_hnat_entry(skb) != 0x3fff && skb_hnat_entry(skb) < hnat_priv->foe_etry_num)
+-#endif
++	(skb_hnat_entry(skb) != HNAT_FOE_ENTRY_INVALID &&                       \
++	 skb_hnat_entry(skb) < hnat_priv->foe_etry_num)
+ #define FROM_GE_LAN_GRP(skb) (FROM_GE_LAN(skb) | FROM_GE_LAN2(skb))
+ #define FROM_GE_LAN(skb) (skb_hnat_iface(skb) == FOE_MAGIC_GE_LAN)
+ #define FROM_GE_LAN2(skb) (skb_hnat_iface(skb) == FOE_MAGIC_GE_LAN2)
+@@ -1267,8 +1263,8 @@
+ #define IS_LAN(dev)								\
+ 	(!strncmp(dev->name, LAN_DEV_NAME, strlen(LAN_DEV_NAME)) ||		\
+ 	 IS_DSA_LAN(dev) || IS_BOND(dev))
+-#define IS_LAN2(dev) (!strncmp(dev->name, LAN2_DEV_NAME,			\
+-		      strlen(LAN2_DEV_NAME)))
++#define IS_LAN2(dev) (LAN2_DEV_NAME[0] && !strncmp((dev)->name, LAN2_DEV_NAME,	\
++		      strlen(LAN2_DEV_NAME)) && !IS_EXT(dev))
+ #define IS_BR(dev) (!strncmp(dev->name, "br", 2))
+ #define IS_BOND(dev) (netif_is_bond_master(dev))
+ #define IS_WHNAT(dev)								\
+@@ -1440,6 +1436,7 @@
+ extern int qos_dl_toggle;
+ extern int qos_ul_toggle;
+ extern int hook_toggle;
++bool mtk_hnat_rx_fastpath(struct sk_buff *skb);
+ extern int mape_toggle;
+ extern int qos_toggle;
+ extern int tnl_toggle;
+diff -ruN --no-dereference v_a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c v_b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c	2026-11-26 15:18:30.537230049 +0800
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c	2026-11-27 03:53:44.504169298 +0800
+@@ -245,7 +245,7 @@
+ 		return -1;
+ 
+ 	if (try_prefix) {
+-		prefix_ok = extif_prefix_match(dev->name);
++		prefix_ok = !mtk_eth_is_gmac_dev(dev) && extif_prefix_match(dev->name);
+ 		if (prefix_ok)
+ 			pre_alloc = kzalloc(sizeof(*pre_alloc), GFP_KERNEL);
+ 	}
+@@ -490,13 +490,13 @@
+ 	return false;
+ }
+ 
+-static bool hnat_is_valid_ppd_candidate(const struct net_device *dev)
++static bool hnat_is_up_wired_ppd_candidate(const struct net_device *dev)
+ {
+ 	if (!dev)
+ 		return false;
+ 	if (dev->reg_state != NETREG_REGISTERED)
+ 		return false;
+-	if (!(dev->flags & IFF_UP) || !netif_carrier_ok(dev))
++	if (!(dev->flags & IFF_UP))
+ 		return false;
+ 	if (netif_is_bond_master(dev) || netif_is_bond_slave(dev))
+ 		return false;
+@@ -508,6 +508,16 @@
+ 	return true;
+ }
+ 
++static bool hnat_is_valid_ppd_candidate(const struct net_device *dev)
++{
++	if (!hnat_is_up_wired_ppd_candidate(dev))
++		return false;
++	if (!netif_carrier_ok(dev))
++		return false;
++
++	return true;
++}
++
+ static void gmac_ppe_fwd_enable(struct net_device *dev)
+ {
+ 	struct net_device *master_dev = dev;
+@@ -526,7 +536,7 @@
+ 	    strcmp(master_dev->name, "eth1") &&
+ 	    strcmp(master_dev->name, "eth2") &&
+ 	    strcmp(master_dev->name, hnat_priv->wan) &&
+-	    strcmp(master_dev->name, hnat_priv->lan2))
++	    (!hnat_priv->lan2[0] || strcmp(master_dev->name, hnat_priv->lan2)))
+ 		return;
+ 
+ 	mac = netdev_priv(master_dev);
+@@ -578,7 +588,19 @@
+ 	if (!new_rxdev && hnat_is_valid_ppd_candidate(READ_ONCE(hnat_priv->g_ppdev)))
+ 		new_rxdev = READ_ONCE(hnat_priv->g_ppdev);
+ 
+-	if (!hnat_is_valid_ppd_candidate(new_ppdev))
++	if (!new_ppdev && br_dev) {
++		struct net_device *dev;
++		struct list_head *pos;
++
++		netdev_for_each_lower_dev(br_dev, dev, pos) {
++			if (!hnat_is_up_wired_ppd_candidate(dev))
++				continue;
++			new_ppdev = dev;
++			break;
++		}
++	}
++
++	if (!new_ppdev)
+ 		new_ppdev = new_rxdev;
+ 
+ 	old_rxdev = READ_ONCE(hnat_priv->g_ppdev);
+@@ -1994,13 +2016,7 @@
+ 			eth = eth_hdr(skb);
+ 		}
+ 
+-		if (IS_BOND(dev) &&
+-		    (((hnat_priv->data->version == MTK_HNAT_V2 ||
+-		       hnat_priv->data->version == MTK_HNAT_V3) &&
+-				(skb_hnat_entry(skb) != 0x7fff)) ||
+-		     ((hnat_priv->data->version != MTK_HNAT_V2 &&
+-		       hnat_priv->data->version != MTK_HNAT_V3) &&
+-				(skb_hnat_entry(skb) != 0x3fff))))
++		if (IS_BOND(dev) && skb_hnat_is_hashed(skb))
+ 			skb_set_hash(skb, skb_hnat_entry(skb) >> 1, PKT_HASH_TYPE_L4);
+ 
+ 		if (dev == READ_ONCE(ppd_dev))
+@@ -2108,6 +2124,24 @@
+ 		if (unlikely(len < VLAN_HLEN))
+ 			return -EINVAL;
+ 		len -= VLAN_HLEN;
++	} else if (!hnat_dev_is_rawip_ext(dev)) {
++		__be16 proto = skb->protocol;
++		unsigned int voff = 0;
++		u8 vcnt = 0;
++
++		while (vcnt < 2 && eth_type_vlan(proto) &&
++		       len >= VLAN_HLEN && skb->len >= voff + VLAN_HLEN) {
++			struct vlan_hdr _vh;
++			const struct vlan_hdr *vh;
++
++			vh = skb_header_pointer(skb, voff, sizeof(_vh), &_vh);
++			if (!vh)
++				break;
++			proto = vh->h_vlan_encapsulated_proto;
++			voff += VLAN_HLEN;
++			len -= VLAN_HLEN;
++			vcnt++;
++		}
+ 	}
+ 
+ 	mtu = READ_ONCE(dev->mtu);
+@@ -2879,6 +2913,51 @@
+ 	return NF_DROP;
+ }
+ 
++bool mtk_hnat_rx_fastpath(struct sk_buff *skb)
++{
++	if (!hnat_priv || !hnat_priv->data || !hnat_priv->data->whnat ||
++	    !READ_ONCE(hnat_priv->fe_base) || !READ_ONCE(hook_toggle) ||
++	    !is_magic_tag_valid(skb))
++		return false;
++
++	if (IS_HQOS_MODE && eth_hdr(skb)->h_proto == HQOS_MAGIC_TAG) {
++		struct vlan_ethhdr *veth;
++
++		if (!pskb_may_pull(skb, VLAN_HLEN))
++			return false;
++		veth = (struct vlan_ethhdr *)skb_mac_header(skb);
++		skb_hnat_entry(skb) = ntohs(veth->h_vlan_TCI) & 0x3fff;
++		skb_hnat_reason(skb) = HIT_BIND_FORCE_TO_CPU;
++	}
++
++	if ((skb_hnat_sport(skb) == NR_PDMA_PORT ||
++	     skb_hnat_sport(skb) == NR_QDMA_PORT) &&
++	    (!qos_toggle || eth_hdr(skb)->h_proto != HQOS_MAGIC_TAG) &&
++	    skb->protocol == htons(ETH_P_8021Q) &&
++	    pskb_may_pull(skb, VLAN_HLEN)) {
++		u16 vid = ntohs(((const struct vlan_hdr *)skb->data)->h_vlan_TCI) &
++			  VLAN_VID_MASK;
++
++		if (get_dev_from_index(vid) ||
++		    (mape_toggle && get_wandev_from_index(vid))) {
++			skb = skb_vlan_untag(skb);
++			if (!skb)
++				return true;
++			if (do_hnat_ext_to_ge2(skb, __func__))
++				kfree_skb(skb);
++			return true;
++		}
++	}
++
++	if (do_ge2ext_fast(NULL, skb)) {
++		if (do_hnat_ge_to_ext(skb, __func__))
++			kfree_skb(skb);
++		return true;
++	}
++
++	return false;
++}
++
+ static void hnat_fill_ext_nexthop_macs(const struct net_device *out,
+ 				       int ext_slot, bool rawip,
+ 				       u8 *dmac, u8 *smac)
+@@ -3944,11 +4023,44 @@
+ #endif
+ 			}
+ 
+-			if (ct && (ct->status & IPS_SRC_NAT)) {
++			if (ct && (ct->status & IPS_NAT_MASK)) {
+ #if defined(CONFIG_MEDIATEK_NETSYS_V3)
++				bool sip_changed =
++					foe->ipv6_3t_route.ipv6_sip0 !=
++						ntohl(ip6h->saddr.s6_addr32[0]) ||
++					foe->ipv6_3t_route.ipv6_sip1 !=
++						ntohl(ip6h->saddr.s6_addr32[1]) ||
++					foe->ipv6_3t_route.ipv6_sip2 !=
++						ntohl(ip6h->saddr.s6_addr32[2]) ||
++					foe->ipv6_3t_route.ipv6_sip3 !=
++						ntohl(ip6h->saddr.s6_addr32[3]);
++				bool dip_changed =
++					foe->ipv6_3t_route.ipv6_dip0 !=
++						ntohl(ip6h->daddr.s6_addr32[0]) ||
++					foe->ipv6_3t_route.ipv6_dip1 !=
++						ntohl(ip6h->daddr.s6_addr32[1]) ||
++					foe->ipv6_3t_route.ipv6_dip2 !=
++						ntohl(ip6h->daddr.s6_addr32[2]) ||
++					foe->ipv6_3t_route.ipv6_dip3 !=
++						ntohl(ip6h->daddr.s6_addr32[3]);
++				bool is_snat;
++
++				if (((ct->status & IPS_NAT_MASK) == IPS_NAT_MASK) ||
++				    (sip_changed && dip_changed))
++					return -1;
++
++				if (sip_changed)
++					is_snat = true;
++				else if (dip_changed)
++					is_snat = false;
++				else
++					is_snat = (ct->status & IPS_SRC_NAT) ?
++						  (CTINFO2DIR(ctinfo) == IP_CT_DIR_ORIGINAL) :
++						  (CTINFO2DIR(ctinfo) == IP_CT_DIR_REPLY);
++
+ 				entry.bfib1.pkt_type = IPV6_HNAPT;
+ 
+-				if (IS_WAN(dev) || IS_DSA_WAN(dev)) {
++				if (is_snat) {
+ 					entry.ipv6_hnapt.eg_ipv6_dir =
+ 						IPV6_SNAT;
+ 					entry.ipv6_hnapt.new_ipv6_ip0 =
+@@ -3980,10 +4092,8 @@
+ 
+ 				entry.ipv6_hnapt.new_sport = ntohs(pptr->src);
+ 				entry.ipv6_hnapt.new_dport = ntohs(pptr->dst);
+-#if defined(CONFIG_MEDIATEK_NETSYS_V3)
+ 				entry.ipv6_hnapt.eg_keep_ecn = 1;
+ 				entry.ipv6_hnapt.eg_keep_cls = 1;
+-#endif
+ #else
+ 				return -1;
+ #endif
+@@ -4182,7 +4292,7 @@
+ 	/* Fill Info Blk*/
+ 	ppe_fill_info_blk(eth, &entry, hw_path);
+ 
+-	if (IS_LAN_GRP(dev) || IS_WAN(dev)) { /* Forward to GMAC Ports */
++	if (!IS_EXT(dev) && (IS_LAN_GRP(dev) || IS_WAN(dev))) { /* Forward to GMAC Ports */
+ 		port_id = hnat_dsa_get_port(&master_dev);
+ #if defined(CONFIG_NET_DSA)
+ 		if (port_id < 0 && hw_path) {
+@@ -4201,7 +4311,7 @@
+ 					       ntohs(eth->h_proto), mape) < 0)
+ 				return 0;
+ 		}
+-		if (IS_BOND(master_dev))
++		if (IS_BOND(master_dev) || !mtk_eth_is_gmac_dev(master_dev))
+ 			return 0;
+ 		mac = netdev_priv(master_dev);
+ 		gmac = HNAT_GMAC_FP(mac->id);
+@@ -5095,35 +5205,56 @@
+ 	struct dst_entry *dst = skb_dst(skb);
+ 	struct neighbour *neigh = NULL;
+ 	struct rtable *rt = (struct rtable *)dst;
++	u8 dmac[ETH_ALEN];
++	u8 smac[ETH_ALEN];
+ 	u32 nexthop;
+ 
+-	rcu_read_lock_bh();
+-	if (l2w) {
+-		ipv6_nexthop = rt6_nexthop((struct rt6_info *)dst,
+-					   &ipv6_hdr(skb)->daddr);
+-		neigh = __ipv6_neigh_lookup_noref(dst->dev, ipv6_nexthop);
+-		if (unlikely(!neigh)) {
+-			dev_notice(hnat_priv->dev, "%s:No neigh (daddr=%pI6)\n",
+-				   __func__, &ipv6_hdr(skb)->daddr);
+-			rcu_read_unlock_bh();
++	if (!out)
++		return -1;
++
++	if (IS_EXT(out)) {
++		int ext_slot = get_index_from_dev(out);
++
++		if (ext_slot < HNAT_EXT_SLOT_BASE ||
++		    ext_slot >= HNAT_EXT_SLOT_BASE + MAX_EXT_DEVS)
+ 			return -1;
+-		}
++		hnat_fill_ext_nexthop_macs(out, ext_slot,
++					   hnat_dev_is_rawip_ext(out),
++					   dmac, smac);
+ 	} else {
+-		nexthop = (__force u32)rt_nexthop(rt, ip_hdr(skb)->daddr);
+-		neigh = __ipv4_neigh_lookup_noref(dst->dev, nexthop);
+-		if (unlikely(!neigh)) {
+-			dev_notice(hnat_priv->dev, "%s:No neigh (daddr=%pI4)\n",
+-				   __func__, &ip_hdr(skb)->daddr);
+-			rcu_read_unlock_bh();
++		if (!dst || !dst->dev)
+ 			return -1;
++
++		rcu_read_lock_bh();
++		if (l2w) {
++			ipv6_nexthop = rt6_nexthop((struct rt6_info *)dst,
++						   &ipv6_hdr(skb)->daddr);
++			neigh = __ipv6_neigh_lookup_noref(dst->dev, ipv6_nexthop);
++			if (unlikely(!neigh)) {
++				dev_notice(hnat_priv->dev, "%s:No neigh (daddr=%pI6)\n",
++					   __func__, &ipv6_hdr(skb)->daddr);
++				rcu_read_unlock_bh();
++				return -1;
++			}
++		} else {
++			nexthop = (__force u32)rt_nexthop(rt, ip_hdr(skb)->daddr);
++			neigh = __ipv4_neigh_lookup_noref(dst->dev, nexthop);
++			if (unlikely(!neigh)) {
++				dev_notice(hnat_priv->dev, "%s:No neigh (daddr=%pI4)\n",
++					   __func__, &ip_hdr(skb)->daddr);
++				rcu_read_unlock_bh();
++				return -1;
++			}
+ 		}
++		memcpy(dmac, neigh->ha, ETH_ALEN);
++		rcu_read_unlock_bh();
++		ether_addr_copy(smac, out->dev_addr);
+ 	}
+-	rcu_read_unlock_bh();
+ 
+-	entry->ipv4_dslite.dmac_hi = swab32(*((u32 *)neigh->ha));
+-	entry->ipv4_dslite.dmac_lo = swab16(*((u16 *)&neigh->ha[4]));
+-	entry->ipv4_dslite.smac_hi = swab32(*((u32 *)out->dev_addr));
+-	entry->ipv4_dslite.smac_lo = swab16(*((u16 *)&out->dev_addr[4]));
++	entry->ipv4_dslite.dmac_hi = swab32(*((u32 *)dmac));
++	entry->ipv4_dslite.dmac_lo = swab16(*((u16 *)&dmac[4]));
++	entry->ipv4_dslite.smac_hi = swab32(*((u32 *)smac));
++	entry->ipv4_dslite.smac_lo = swab16(*((u16 *)&smac[4]));
+ 
+ 	return 0;
+ }
+@@ -5200,15 +5331,65 @@
+ 	}
+ }
+ 
+-void mtk_464xlat_fill_info2(struct foe_entry *entry, bool l2w)
++static int mtk_464xlat_fill_info2(struct foe_entry *entry,
++				  const struct net_device *out, bool l2w)
+ {
++	struct net_device *master_dev = (struct net_device *)out;
++	struct mtk_mac *mac;
++	int port_id, gmac;
++
++	if (!out || IS_WHNAT(out))
++		return -1;
++
+ 	entry->ipv4_dslite.iblk2.mibf = 1;
+ 	entry->ipv4_dslite.iblk2.port_ag = 0xF;
+ 
++	if (IS_EXT(out)) {
++		int ext_idx = get_index_from_dev(out);
++
++		if (ext_idx < HNAT_EXT_SLOT_BASE ||
++		    ext_idx >= HNAT_EXT_SLOT_BASE + MAX_EXT_DEVS)
++			return -1;
++
++		if (l2w) {
++			entry->ipv4_dslite.iblk2.dp = NR_PDMA_PORT;
++			entry->ipv4_dslite.act_dp &= ~UDF_PINGPONG_IFIDX;
++			entry->ipv4_dslite.act_dp |= ext_idx & UDF_PINGPONG_IFIDX;
++		} else {
++			entry->ipv6_6rd.iblk2.dp = NR_PDMA_PORT;
++			entry->ipv6_6rd.act_dp &= ~UDF_PINGPONG_IFIDX;
++			entry->ipv6_6rd.act_dp |= ext_idx & UDF_PINGPONG_IFIDX;
++		}
++		return 0;
++	}
++
++	port_id = hnat_dsa_get_port(&master_dev);
++#if defined(CONFIG_NET_DSA)
++	if (port_id < 0) {
++		struct net_device *dsa_dev = NULL;
++		const struct dsa_port *dp = hnat_dsa_resolve_dp(out, NULL, &dsa_dev);
++
++		if (!IS_ERR(dp) && dsa_dev) {
++			master_dev = dsa_dev;
++			port_id = hnat_dsa_get_port(&master_dev);
++		}
++	}
++#endif
++	if (!master_dev || IS_BOND(master_dev) || IS_BR(master_dev) ||
++	    IS_EXT(master_dev) || !mtk_eth_is_gmac_dev(master_dev))
++		return -1;
++
++	mac = netdev_priv(master_dev);
++	gmac = HNAT_GMAC_FP(mac->id);
++	if (gmac < 0)
++		return -1;
++
+ 	if (l2w)
+-		entry->ipv4_dslite.iblk2.dp = NR_GMAC2_PORT;
++		entry->ipv4_dslite.iblk2.dp = gmac;
+ 	else
+-		entry->ipv6_6rd.iblk2.dp = NR_GMAC1_PORT;
++		entry->ipv6_6rd.iblk2.dp = gmac;
++
++	return 0;
+ }
+ 
+ void mtk_464xlat_fill_ipv4(struct foe_entry *entry, struct sk_buff *skb,
+@@ -5293,7 +5474,7 @@
+ 	u16 sp_tag;
+ 
+ 	if (l2w)
+-		entry->ipv4_dslite.etype = ETH_P_IP;
++		entry->ipv4_dslite.etype = htons(ETH_P_IP);
+ 	else {
+ 		if (IS_DSA_LAN(dev)) {
+ 			port_reg = of_get_property(dev->dev.of_node,
+@@ -5308,7 +5489,7 @@
+ 			entry->bfib1.vpm = 0;
+ 			entry->ipv6_6rd.etype = sp_tag;
+ 		} else
+-			entry->ipv6_6rd.etype = ETH_P_IPV6;
++			entry->ipv6_6rd.etype = htons(ETH_P_IPV6);
+ 	}
+ 
+ 	if (mtk_464xlat_fill_mac(entry, skb, dev, l2w))
+@@ -5359,7 +5540,8 @@
+ 	if (mtk_464xlat_fill_l3(&entry, skb, foe, l2w))
+ 		return -1;
+ 
+-	mtk_464xlat_fill_info2(&entry, l2w);
++	if (mtk_464xlat_fill_info2(&entry, out, l2w))
++		return -1;
+ 
+ 	if (mtk_464xlat_fill_l2(&entry, skb, out, l2w))
+ 		return -1;
+@@ -5547,7 +5729,7 @@
+ 	case HIT_BIND_MULTICAST_TO_CPU:
+ 	case HIT_BIND_MULTICAST_TO_GMAC_CPU:
+ 		/*do not forward to gdma again,if ppe already done it*/
+-		if (IS_LAN_GRP(out) || IS_WAN(out))
++		if (!IS_EXT(out) && (IS_LAN_GRP(out) || IS_WAN(out)))
+ 			return -1;
+ 		break;
+ 	}
+diff -ruN --no-dereference v_a/drivers/net/ethernet/mediatek/mtk_hnat/nf_hnat_mtk.h v_b/drivers/net/ethernet/mediatek/mtk_hnat/nf_hnat_mtk.h
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/nf_hnat_mtk.h	2026-11-26 15:18:30.460163027 +0800
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/nf_hnat_mtk.h	2026-11-27 03:53:44.497435056 +0800
+@@ -86,6 +86,12 @@
+ } __packed;
+ #endif
+ 
++#if defined(CONFIG_MEDIATEK_NETSYS_V3) || defined(CONFIG_MEDIATEK_NETSYS_RX_V2)
++#define HNAT_FOE_ENTRY_INVALID 0x7fff
++#else
++#define HNAT_FOE_ENTRY_INVALID 0x3fff
++#endif
++
+ #define HQOS_MAGIC_TAG 0x5678
+ #define HAS_HQOS_MAGIC_TAG(skb) (qos_toggle && skb->protocol == HQOS_MAGIC_TAG)
+ 
+@@ -149,11 +155,9 @@
+ 	(skb_hnat_ppe2(skb) ? 2 : (skb_hnat_ppe1(skb) ? 1 : 0))
+ #define headroom_iface(h) (h.iface)
+ #define headroom_ppe1(h)						\
+-		((headroom_iface(h) == FOE_MAGIC_GE_LAN2 ||		\
+-		 headroom_iface(h) == FOE_MAGIC_WED2) && CFG_PPE_NUM == 3)
++	(((h).sport == NR_GMAC2_PORT) && (CFG_PPE_NUM >= 2))
+ #define headroom_ppe2(h)						\
+-	((headroom_iface(h) == FOE_MAGIC_GE_LAN2 ||			\
+-	 headroom_iface(h) == FOE_MAGIC_WED2) && CFG_PPE_NUM == 3)
++	(((h).sport == NR_GMAC3_PORT) && (CFG_PPE_NUM >= 3))
+ #define headroom_ppe(h) \
+ 	(headroom_ppe2(h) ? 2 : (headroom_ppe1(h) ? 1 : 0))
+ 

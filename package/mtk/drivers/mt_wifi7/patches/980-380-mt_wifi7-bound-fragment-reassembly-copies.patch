@@ -1,0 +1,183 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi7: bound fragment reassembly copies
+
+Validate first and subsequent fragment lengths against both the maximum
+frame size and the destination skb capacity before copying. Avoid zero-length
+copies and keep the existing receive packet release and reassembly flow.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/mt_wifi/common/cmm_data.c
++++ b/mt_wifi/common/cmm_data.c
+@@ -3329,17 +3329,39 @@
+ 
+ 		ba_reorder(pAd, rx_blk, wdev_idx);
+ }
+ 
++static BOOLEAN frag_buffer_has_room(PNDIS_PACKET packet, ULONG offset, ULONG len)
++{
++	UCHAR *data;
++	UCHAR *end;
++	ULONG capacity;
++
++	if (!packet)
++		return FALSE;
++
++	data = GET_OS_PKT_DATAPTR(packet);
++	end = skb_end_pointer(RTPKT_TO_OSPKT(packet));
++	if (!data || !end || end < data)
++		return FALSE;
++
++	capacity = end - data;
++	if (offset > capacity)
++		return FALSE;
++
++	return len <= capacity - offset;
++}
++
+ VOID de_fragment_data_pkt(RTMP_ADAPTER *pAd, struct _RX_BLK *pRxBlk)
+ {
+ 	FRAME_CONTROL *FC = (FRAME_CONTROL *)pRxBlk->FC;
+ 	UCHAR *pData = pRxBlk->pData;
+ 	USHORT DataSize = pRxBlk->DataSize;
+ 	PNDIS_PACKET pRetPacket = NULL;
+ 	UCHAR *pFragBuffer = NULL;
+ 	BOOLEAN bReassDone = FALSE;
+-	UCHAR HeaderRoom = 0;
++	ULONG HeaderRoom = 0;
++	ULONG fragment_limit = 0;
+ 	union _RXWI_STRUC *pRxWI = pRxBlk->pRxWI;
+ 	struct _RTMP_CHIP_CAP *cap = PD_GET_CHIP_CAP_PTR(pAd->physical_dev);
+ 	UINT8 RXWISize = cap->RXWISize;
+ 	struct tr_counter *tr_cnt = &pAd->tr_ctl.tr_cnt;
+@@ -3350,9 +3372,16 @@
+ 	if (IS_HIF_TYPE(pAd, HIF_MT))
+ 		RXWISize = 0;
+ 
+ #endif /* MT_MAC */
+-	HeaderRoom = pData - pRxBlk->FC;
++	if (!pData || !pRxBlk->FC || pData < pRxBlk->FC) {
++		MTWF_DBG(pAd, DBG_CAT_RX, CATRX_FRAG_RX, DBG_LVL_ERROR,
++			"Invalid fragment data pointers\n");
++		tr_cnt->rx_invalid_frag_drop++;
++		RESET_FRAGFRAME(pAd->FragFrame);
++		goto done;
++	}
++	HeaderRoom = (ULONG)(pData - pRxBlk->FC);
+ 
+ 	if (pRxBlk->FN == 0)
+ 		MTWF_DBG(pAd, DBG_CAT_RX, CATRX_FRAG_RX, DBG_LVL_INFO,
+ 			"Fragment PACKET INIT, %d,%d,%llu - %d,%d,%llu\n",
+@@ -3371,18 +3400,56 @@
+ 		if (FC->MoreFrag && pAd->FragFrame.pFragPacket) {
+ 			pFragBuffer = GET_OS_PKT_DATAPTR(pAd->FragFrame.pFragPacket);
+ #ifdef HDR_TRANS_RX_SUPPORT
+ 			if (RX_BLK_TEST_FLAG(pRxBlk, fRX_HDR_TRANS)) {
+-				pAd->FragFrame.RxSize = DataSize + RXWISize;
+-				NdisMoveMemory(pFragBuffer, pRxWI, RXWISize);
+-				NdisMoveMemory(pFragBuffer + RXWISize, pData, pAd->FragFrame.RxSize);
++				if ((ULONG)DataSize > MAX_FRAME_SIZE) {
++					MTWF_DBG(pAd, DBG_CAT_RX, CATRX_FRAG_RX, DBG_LVL_ERROR,
++						"First fragment exceeds maximum frame size\n");
++					tr_cnt->rx_invalid_frag_drop++;
++					RESET_FRAGFRAME(pAd->FragFrame);
++					goto done;
++				}
++				pAd->FragFrame.RxSize = (ULONG)DataSize + RXWISize;
++				if (!frag_buffer_has_room(pAd->FragFrame.pFragPacket, 0,
++						pAd->FragFrame.RxSize) || (RXWISize && !pRxWI)) {
++					MTWF_DBG(pAd, DBG_CAT_RX, CATRX_FRAG_RX, DBG_LVL_ERROR,
++						"First fragment exceeds reassembly buffer\n");
++					tr_cnt->rx_invalid_frag_drop++;
++					RESET_FRAGFRAME(pAd->FragFrame);
++					goto done;
++				}
++				if (RXWISize)
++					NdisMoveMemory(pFragBuffer, pRxWI, RXWISize);
++				if (DataSize)
++					NdisMoveMemory(pFragBuffer + RXWISize, pData, DataSize);
+ 				pAd->FragFrame.Header_802_3 = TRUE;
+ 			} else
+ #endif /* HDR_TRANS_RX_SUPPORT */
+ 			{
+-				pAd->FragFrame.RxSize = DataSize + HeaderRoom + RXWISize;
+-				NdisMoveMemory(pFragBuffer, pRxWI, RXWISize);
+-				NdisMoveMemory(pFragBuffer + RXWISize, FC, pAd->FragFrame.RxSize - RXWISize);
++				ULONG copy_len;
++
++				if ((ULONG)DataSize > MAX_FRAME_SIZE ||
++					HeaderRoom > (ULONG)MAX_FRAME_SIZE - DataSize) {
++					MTWF_DBG(pAd, DBG_CAT_RX, CATRX_FRAG_RX, DBG_LVL_ERROR,
++						"First fragment exceeds maximum frame size\n");
++					tr_cnt->rx_invalid_frag_drop++;
++					RESET_FRAGFRAME(pAd->FragFrame);
++					goto done;
++				}
++				copy_len = HeaderRoom + DataSize;
++				pAd->FragFrame.RxSize = copy_len + RXWISize;
++				if (!frag_buffer_has_room(pAd->FragFrame.pFragPacket, 0,
++						pAd->FragFrame.RxSize) || (RXWISize && !pRxWI)) {
++					MTWF_DBG(pAd, DBG_CAT_RX, CATRX_FRAG_RX, DBG_LVL_ERROR,
++						"First fragment exceeds reassembly buffer\n");
++					tr_cnt->rx_invalid_frag_drop++;
++					RESET_FRAGFRAME(pAd->FragFrame);
++					goto done;
++				}
++				if (RXWISize)
++					NdisMoveMemory(pFragBuffer, pRxWI, RXWISize);
++				if (copy_len)
++					NdisMoveMemory(pFragBuffer + RXWISize, FC, copy_len);
+ 				pAd->FragFrame.Header_802_3 = FALSE;
+ 			}
+ 
+ 			pAd->FragFrame.Sequence = pRxBlk->SN;
+@@ -3429,16 +3496,17 @@
+ 			tr_cnt->rx_invalid_frag_drop++;
+ 			RESET_FRAGFRAME(pAd->FragFrame);
+ 			goto done;
+ 		}
+-		/* Fix MT5396 crash issue when Rx fragmentation frame for Wi-Fi TGn 5.2.4 & 5.2.13 test items. */
+-		/* else if ((pAd->FragFrame.RxSize + DataSize) > MAX_FRAME_SIZE) */
+-		else if ((pAd->FragFrame.RxSize + DataSize) > MAX_FRAME_SIZE + RXWISize) {
+-			/* Fragment frame is too large, it exeeds the maximum frame size.*/
+-			/* Reset Fragment control blk*/
++		fragment_limit = (ULONG)MAX_FRAME_SIZE + RXWISize;
++		if (!pAd->FragFrame.pFragPacket ||
++			pAd->FragFrame.RxSize > fragment_limit ||
++			(ULONG)DataSize > fragment_limit - pAd->FragFrame.RxSize ||
++			!frag_buffer_has_room(pAd->FragFrame.pFragPacket,
++				pAd->FragFrame.RxSize, DataSize)) {
+ 			RESET_FRAGFRAME(pAd->FragFrame);
+ 			MTWF_DBG(pAd, DBG_CAT_RX, CATRX_FRAG_RX, DBG_LVL_ERROR,
+-				"Fragment frame is too large, it exeeds the maximum frame size.\n");
++				"Fragment frame exceeds reassembly buffer or maximum frame size.\n");
+ 			tr_cnt->rx_invalid_frag_drop++;
+ #ifdef TXRX_STAT_SUPPORT
+ 			tr_cnt->rx_invalid_large_pkt_drop++;
+ #endif /* TXRX_STAT_SUPPORT */
+@@ -3446,9 +3514,10 @@
+ 		}
+ 
+ 		/* Broadcom AP(BCM94704AGR) will send out LLC in fragment's packet, LLC only can accpet at first fragment.*/
+ 		/* In this case, we will drop it.*/
+-		if (NdisEqualMemory(pData, SNAP_802_1H, sizeof(SNAP_802_1H))) {
++		if (DataSize >= sizeof(SNAP_802_1H) &&
++			NdisEqualMemory(pData, SNAP_802_1H, sizeof(SNAP_802_1H))) {
+ 			MTWF_DBG(pAd, DBG_CAT_RX, CATRX_FRAG_RX, DBG_LVL_ERROR,
+ 				"Find another LLC at Middle or End fragment(SN=%d, Frag=%d)\n",
+ 				pRxBlk->SN, pRxBlk->FN);
+ 			tr_cnt->rx_invalid_frag_drop++;
+@@ -3456,10 +3525,11 @@
+ 		}
+ 
+ 		pFragBuffer = GET_OS_PKT_DATAPTR(pAd->FragFrame.pFragPacket);
+ 		/* concatenate this fragment into the re-assembly buffer*/
+-		NdisMoveMemory((pFragBuffer + pAd->FragFrame.RxSize), pData, DataSize);
+-		pAd->FragFrame.RxSize  += DataSize;
++		if (DataSize)
++			NdisMoveMemory((pFragBuffer + pAd->FragFrame.RxSize), pData, DataSize);
++		pAd->FragFrame.RxSize += DataSize;
+ 		pAd->FragFrame.LastFrag = pRxBlk->FN;	   /* Update fragment number*/
+ 		pAd->FragFrame.LastPN = pRxBlk->CCMP_PN;
+ 
+ 		/* Last fragment*/

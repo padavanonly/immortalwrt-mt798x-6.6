@@ -1,0 +1,57 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net/ipv6/ip6_gre: add ndo_flow_offload_check for ip6gretap
+
+--- a/net/ipv6/ip6_gre.c
++++ b/net/ipv6/ip6_gre.c
+@@ -52,6 +52,7 @@
+ #include <net/gre.h>
+ #include <net/erspan.h>
+ #include <net/dst_metadata.h>
++#include <net/netfilter/nf_flow_table.h>
+ 
+ 
+ static bool log_ecn_error = true;
+@@ -1852,6 +1853,33 @@
+ 	return 0;
+ }
+ 
++#if IS_ENABLED(CONFIG_NF_FLOW_TABLE)
++static int ip6gre_tap_flow_offload_check(struct flow_offload_hw_path *path)
++{
++	struct net_device *dev = path->dev;
++	struct ip6_tnl *tunnel = netdev_priv(dev);
++
++	if (path->flags & BIT(DEV_PATH_TNL))
++		return -EEXIST;
++
++	/* TOPS HW/FW only supports plain 40B IPv6 (no encaplimit DestOpts)
++	 * + 4B GRE (no key/csum/seq) and non-collect_md, non-FOU tunnels.
++	 */
++	if (!(tunnel->parms.flags & IP6_TNL_F_IGN_ENCAP_LIMIT) ||
++	    tunnel->parms.i_flags || tunnel->parms.o_flags ||
++	    tunnel->parms.collect_md ||
++	    tunnel->encap.type != TUNNEL_ENCAP_NONE)
++		return -EOPNOTSUPP;
++
++	path->flags |= BIT(DEV_PATH_TNL);
++	path->tnl_type = FLOW_OFFLOAD_TNL_GRETAP;
++	path->virt_dev = dev;
++	path->dev = tunnel->dev;
++
++	return 0;
++}
++#endif
++
+ static const struct net_device_ops ip6gre_tap_netdev_ops = {
+ 	.ndo_init = ip6gre_tap_init,
+ 	.ndo_uninit = ip6gre_tunnel_uninit,
+@@ -1861,6 +1889,9 @@
+ 	.ndo_change_mtu = ip6_tnl_change_mtu,
+ 	.ndo_get_stats64 = dev_get_tstats64,
+ 	.ndo_get_iflink = ip6_tnl_get_iflink,
++#if IS_ENABLED(CONFIG_NF_FLOW_TABLE)
++	.ndo_flow_offload_check = ip6gre_tap_flow_offload_check,
++#endif
+ };
+ 
+ static int ip6erspan_calc_hlen(struct ip6_tnl *tunnel)

@@ -1,0 +1,284 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] netifd: fix mtwifi MLO multi-radio up/reconf/reload lifecycle
+
+Bringing all radios down via `wifi down` clears autostart across the
+chip, and a single-pass `wifi up` or `wifi reconf` invokes the first
+mtwifi radio handler before peer autostart is restored, omitting active
+peers from the MLO snapshot and latching retry_setup_failed. Likewise,
+restarting or reloading one MLO link leaves down or failed active peers
+unstarted, and single-pass network-enabled checks in
+__wireless_start_pending() expose stale vif->disabled states to peers.
+
+Use two-pass orchestration for global up/reconf and network reload,
+clear retry_setup_failed on explicit start/reconf requests, and co-wake
+only same-chip peers that participate in an active MLO group (preserving
+UCI-disabled links and non-MLO radios, and ordering start passes via
+wireless_devices so the main radio starts first).
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/ubus.c
++++ b/ubus.c
+@@ -1226,12 +1226,10 @@
+ 	if (ret == UBUS_STATUS_NOT_FOUND)
+ 		return ret;
+ 
+-	if (wdev) {
++	if (wdev)
+ 		wireless_device_reconf(wdev);
+-	} else {
+-		vlist_for_each_element(&wireless_devices, wdev, node)
+-			wireless_device_reconf(wdev);
+-	}
++	else
++		wireless_devices_reconf();
+ 
+ 	return 0;
+ }
+@@ -1248,12 +1246,10 @@
+ 	if (ret == UBUS_STATUS_NOT_FOUND)
+ 		return ret;
+ 
+-	if (wdev) {
++	if (wdev)
+ 		wireless_device_set_up(wdev);
+-	} else {
+-		vlist_for_each_element(&wireless_devices, wdev, node)
+-			wireless_device_set_up(wdev);
+-	}
++	else
++		wireless_devices_set_up();
+ 
+ 	return 0;
+ }
+--- a/wireless.c
++++ b/wireless.c
+@@ -464,6 +464,107 @@
+ 		!strcmp(peer_chip, chip);
+ }
+ 
++static bool
++mtwifi_has_active_mlo_group(struct wireless_device *wdev)
++{
++	struct wireless_interface *vif;
++	struct blob_attr *attr;
++	size_t rem;
++
++	if (!mtwifi_driver(wdev) || wdev->disabled || !wdev->config ||
++	    wdev->config_state == IFC_REMOVE)
++		return false;
++
++	vlist_for_each_element(&wdev->interfaces, vif, node) {
++		bool iface_disabled = false;
++		bool is_ap = vif->ap_mode;
++		bool has_group = false;
++
++		if (vif->disabled || !vif->config)
++			continue;
++
++		blobmsg_for_each_attr(attr, vif->config, rem) {
++			const char *name = blobmsg_name(attr);
++
++			if (!strcmp(name, "disabled") &&
++			    blobmsg_type(attr) == BLOBMSG_TYPE_BOOL &&
++			    blobmsg_get_bool(attr))
++				iface_disabled = true;
++			else if (!strcmp(name, "mode") &&
++				 blobmsg_type(attr) == BLOBMSG_TYPE_STRING &&
++				 !strcmp(blobmsg_get_string(attr), "ap"))
++				is_ap = true;
++			else if (!strcmp(name, "mlo_group") &&
++				 blobmsg_type(attr) == BLOBMSG_TYPE_STRING &&
++				 *blobmsg_get_string(attr))
++				has_group = true;
++		}
++
++		if (!iface_disabled && is_ap && has_group)
++			return true;
++	}
++
++	return false;
++}
++
++static bool
++mtwifi_chip_is_mlo_managed(struct wireless_device *wdev, char *chip,
++			   size_t chip_len)
++{
++	struct wireless_device *peer;
++
++	if (!mtwifi_driver(wdev) || !mtwifi_chip_prefix(wdev->name, chip, chip_len))
++		return false;
++
++	vlist_for_each_element(&wireless_devices, peer, node) {
++		if (mtwifi_same_chip(peer, chip) && mtwifi_has_mlo_config(peer))
++			return true;
++	}
++
++	return false;
++}
++
++static void
++wireless_device_prepare_start(struct wireless_device *wdev)
++{
++	if (!wdev || wdev->config_state == IFC_REMOVE)
++		return;
++
++	wdev->retry = WIRELESS_SETUP_RETRY;
++	wdev->retry_setup_failed = false;
++	wdev->autostart = true;
++}
++
++static bool
++mtwifi_peer_needs_wake(struct wireless_device *wdev, struct wireless_device *peer,
++		       const char *chip)
++{
++	return peer != wdev &&
++	       mtwifi_same_chip(peer, chip) &&
++	       mtwifi_has_active_mlo_group(peer) &&
++	       (!peer->autostart || peer->retry_setup_failed);
++}
++
++static bool
++mtwifi_wake_active_peers(struct wireless_device *wdev, char *chip, size_t chip_len)
++{
++	struct wireless_device *peer;
++	bool woke = false;
++
++	if (!mtwifi_chip_is_mlo_managed(wdev, chip, chip_len))
++		return false;
++
++	vlist_for_each_element(&wireless_devices, peer, node) {
++		if (!mtwifi_peer_needs_wake(wdev, peer, chip))
++			continue;
++
++		wireless_device_prepare_start(peer);
++		woke = true;
++	}
++
++	return woke;
++}
++
+ /* Include active same-chip radios, including non-MLO radios needed to render
+  * shared profiles. netifd still invokes one device handler per radio.
+  */
+@@ -916,20 +1017,75 @@
+ 	wireless_device_mark_down(wdev);
+ }
+ 
++static void
++wireless_device_start_one(struct wireless_device *wdev, bool reconf)
++{
++	struct wireless_device *peer;
++	char chip[32] = "";
++	bool woke_peer;
++
++	if (!wdev || wdev->config_state == IFC_REMOVE)
++		return;
++
++	wireless_device_prepare_start(wdev);
++	woke_peer = mtwifi_wake_active_peers(wdev, chip, sizeof(chip));
++
++	if (!woke_peer) {
++		__wireless_device_set_up(wdev,
++			reconf && wdev->reconf && (wdev->state == IFS_UP));
++		return;
++	}
++
++	vlist_for_each_element(&wireless_devices, peer, node) {
++		if (peer == wdev)
++			__wireless_device_set_up(peer,
++				reconf && peer->reconf && (peer->state == IFS_UP));
++		else if (mtwifi_same_chip(peer, chip) &&
++			 mtwifi_has_active_mlo_group(peer) &&
++			 peer->state == IFS_DOWN)
++			__wireless_device_set_up(peer, 0);
++	}
++}
++
++static void
++wireless_devices_start_all(bool reconf)
++{
++	struct wireless_device *wdev;
++
++	vlist_for_each_element(&wireless_devices, wdev, node)
++		wireless_device_prepare_start(wdev);
++
++	vlist_for_each_element(&wireless_devices, wdev, node) {
++		if (wdev->config_state == IFC_REMOVE)
++			continue;
++
++		__wireless_device_set_up(wdev,
++			reconf && wdev->reconf && (wdev->state == IFS_UP));
++	}
++}
++
+ void
+ wireless_device_set_up(struct wireless_device *wdev)
+ {
+-	wdev->retry = WIRELESS_SETUP_RETRY;
+-	wdev->autostart = true;
+-	__wireless_device_set_up(wdev, 0);
++	wireless_device_start_one(wdev, false);
++}
++
++void
++wireless_devices_set_up(void)
++{
++	wireless_devices_start_all(false);
+ }
+ 
+ void
+ wireless_device_reconf(struct wireless_device *wdev)
+ {
+-	wdev->retry = WIRELESS_SETUP_RETRY;
+-	wdev->autostart = true;
+-	__wireless_device_set_up(wdev, wdev->reconf && (wdev->state == IFS_UP));
++	wireless_device_start_one(wdev, true);
++}
++
++void
++wireless_devices_reconf(void)
++{
++	wireless_devices_start_all(true);
+ }
+ 
+ static void
+@@ -1945,8 +2101,24 @@
+ {
+ 	struct wireless_device *wdev;
+ 
+-	vlist_for_each_element(&wireless_devices, wdev, node) {
++	vlist_for_each_element(&wireless_devices, wdev, node)
+ 		wdev_check_network_enabled(wdev);
++
++	vlist_for_each_element(&wireless_devices, wdev, node) {
++		char chip[32] = "";
++
++		if (wdev->disabled || !wdev->autostart ||
++		    wdev->config_state == IFC_REMOVE)
++			continue;
++
++		if (!wdev->config_update &&
++		    !(wdev->state == IFS_DOWN && !wdev->retry_setup_failed))
++			continue;
++
++		mtwifi_wake_active_peers(wdev, chip, sizeof(chip));
++	}
++
++	vlist_for_each_element(&wireless_devices, wdev, node) {
+ 		if (wdev->config_update)
+ 			wdev_set_config_state(wdev, IFC_RELOAD);
+ 		__wireless_device_set_up(wdev, 0);
+--- a/wireless.h
++++ b/wireless.h
+@@ -140,8 +140,10 @@
+ 
+ void wireless_device_create(struct wireless_driver *drv, const char *name, struct blob_attr *data);
+ void wireless_device_set_up(struct wireless_device *wdev);
++void wireless_devices_set_up(void);
+ void wireless_device_set_down(struct wireless_device *wdev);
+ void wireless_device_reconf(struct wireless_device *wdev);
++void wireless_devices_reconf(void);
+ void wireless_device_status(struct wireless_device *wdev, struct blob_buf *b);
+ void wireless_device_get_validate(struct wireless_device *wdev, struct blob_buf *b);
+ struct wireless_interface* wireless_interface_create(struct wireless_device *wdev, struct blob_attr *data, const char *section);

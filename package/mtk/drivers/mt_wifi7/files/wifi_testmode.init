@@ -1,0 +1,92 @@
+#!/bin/sh /etc/rc.common
+
+START=08
+
+tm_path=/tmp/.testmode
+
+
+find_emmc_factory_partition() {
+        for device in /sys/class/block/mmcblk0p*; do
+                if grep -qi 'factory' "$device/uevent"; then
+                        # Extract the partition number
+                        part=$(echo "$device" | grep -o 'mmcblk0p[0-9]*')
+                        echo "$part"
+                        return
+                fi
+        done
+}
+
+check_testmode() {
+
+	local factory_part=$(find_emmc_factory_partition)
+	local ate_cmd=""
+	[ -f /etc/wireless/l1profile.dat ] || return 0
+
+	if [ -x /usr/sbin/mwctl ]; then
+		ate_cmd="/usr/sbin/mwctl"
+	elif [ -x /usr/sbin/iwpriv ]; then
+		ate_cmd="/usr/sbin/iwpriv"
+	fi
+
+        # boot up to check 0x1af[0]
+
+        for idx in 0 1 2; do
+                local option profile_list profile_path first_profile=""
+                local CardAccessMode="" CardE2p1AF="" CardTestModeEn="" IF=""
+                local old_ifs="$IFS"
+
+                option="INDEX${idx}_profile_path"
+                profile_list="$(grep -i "^${option}=" /etc/wireless/l1profile.dat | head -n 1 | awk -F'=' '{print $2}' | tr -d ' \r\n')"
+                [ -n "$profile_list" ] || continue
+
+                IFS=';'
+                for profile_path in $profile_list; do
+                        [ -f "$profile_path" ] || continue
+                        first_profile="$profile_path"
+                        CardAccessMode=$(grep -m 1 '^AccessMode=' "$profile_path" | cut -d "=" -f 2 | tr -d ' \r\n')
+                        break
+                done
+                IFS="$old_ifs"
+                [ -n "$first_profile" ] || continue
+
+                if [ -n "$factory_part" ]; then
+                       CardE2p1AF=$(hexdump -v -n 1 -s 0x1af -e '1/1 "%x" 1/1 "%x"' "/dev/$factory_part" 2>/dev/null)
+                else
+                       CardE2p1AF=$(mtk_factory_rw.sh -r 1 0x1af)
+                fi
+                IF="$(grep -i "^INDEX${idx}_main_ifname=" /etc/wireless/l1profile.dat | head -n 1 | cut -d "=" -f 2 | cut -d ";" -f 1 | tr -d ' \r\n')"
+
+                echo "idx ${idx} 2:${profile_list} 3:${CardAccessMode}, 4:${CardE2p1AF}"
+                if [ $((CardAccessMode)) -eq 2 ]; then
+                        if [ $((CardE2p1AF & 1)) -eq 1 ]; then
+                                echo "card${idx} e2p_1af: Test mode"
+                                IFS=';'
+                                for profile_path in $profile_list; do
+                                        [ -f "$profile_path" ] && sed -i 's/TestModeEn=0/TestModeEn=1/g' "$profile_path"
+                                done
+                                IFS="$old_ifs"
+                                touch "${tm_path}" && chmod +x "${tm_path}"
+                                [ -n "${IF}" ] && [ -n "${ate_cmd}" ] && echo "${ate_cmd} ${IF} set ATE=ATESTART" >> "${tm_path}"
+                        else
+                                echo "card${idx} e2p_1af: Normal mode"
+                                IFS=';'
+                                for profile_path in $profile_list; do
+                                        [ -f "$profile_path" ] && sed -i 's/TestModeEn=1/TestModeEn=0/g' "$profile_path"
+                                done
+                                IFS="$old_ifs"
+                        fi
+                else
+                        CardTestModeEn=$(grep -m 1 '^TestModeEn=' "$first_profile" | cut -d "=" -f 2 | tr -d ' \r\n')
+                        if [ $((CardTestModeEn & 1)) -eq 1 ]; then
+                                touch "${tm_path}" && chmod +x "${tm_path}"
+                                [ -n "${IF}" ] && [ -n "${ate_cmd}" ] && echo "${ate_cmd} ${IF} set ATE=ATESTART" >> "${tm_path}"
+                        fi
+                fi
+        done
+}
+
+
+boot() {
+	rm -f /tmp/.testmode
+	check_testmode
+}

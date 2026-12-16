@@ -1,0 +1,455 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi7: redact authentication key material dumps
+
+Remove raw key, PMK, PTK, GTK, IGTK, SAE scalar and credential output from
+AP, WPA, PMF, SAE, and RX-error diagnostics. Preserve nonsecret association,
+cipher, WCID, PMKID, and frame-authentication diagnostics.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/mt_wifi/ap/ap_sec.c
++++ b/mt_wifi/ap/ap_sec.c
+@@ -111,9 +111,6 @@
+ 		MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_BCNPROT, DBG_LVL_NOTICE,
+ 			"BIGTK Cipher = 0x%x (%s)\n", secConfig->bcn_prot_cfg.bigtk_cipher,
+ 			GetEncryModeStr(GET_INTEGRITY_GROUP_CIPHER(secConfig)));
+-		hex_dump_with_lvl("BIGTK in bcn_prot_cfg of wdev",
+-			(UCHAR *)wdev->SecConfig.bcn_prot_cfg.bigtk[wdev->SecConfig.bcn_prot_cfg.bigtk_key_idx - 6],
+-			LEN_MAX_BIGTK, DBG_LVL_NOTICE);
+ 		bss.u8BssInfoFeature = BSS_INFO_BCN_PROT_FEATURE;
+ 		bss.bcn_prot_cfg.show_bcn_prot_info = 1;
+ 		AsicBssInfoUpdate(pAd, &bss);
+@@ -947,17 +944,15 @@
+ #endif
+ 			if (IS_CIPHER_WEP(GET_PAIRWISE_CIPHER(pSecConfig))
+ 					&& (pSecConfig->PairwiseKeyId < SEC_KEY_NUM)) {
+-				MTWF_PRINT("keyid(%d), Key = %s keylen = %d\n",
++				MTWF_PRINT("keyid(%d), keylen = %d\n",
+ 					pSecConfig->PairwiseKeyId,
+-					pSecConfig->WepKey[pSecConfig->PairwiseKeyId].Key,
+ 					pSecConfig->WepKey[pSecConfig->PairwiseKeyId].KeyLen);
+-				hex_dump_with_lvl("hex key", pSecConfig->WepKey[pSecConfig->PairwiseKeyId].Key, pSecConfig->WepKey[pSecConfig->PairwiseKeyId].KeyLen, 1);
+ 			} else if (IS_CIPHER_TKIP(GET_PAIRWISE_CIPHER(pSecConfig)) ||
+ 				   IS_CIPHER_CCMP128(GET_PAIRWISE_CIPHER(pSecConfig)) ||
+ 				   IS_CIPHER_CCMP256(GET_PAIRWISE_CIPHER(pSecConfig)) ||
+ 				   IS_CIPHER_GCMP128(GET_PAIRWISE_CIPHER(pSecConfig)) ||
+ 				   IS_CIPHER_GCMP256(GET_PAIRWISE_CIPHER(pSecConfig))) {
+-				MTWF_PRINT("Key = %s\n", pSecConfig->PSK);
++				MTWF_PRINT("Pairwise key configured\n");
+ 			}
+ #if defined(DOT11_SAE_SUPPORT) && !defined(RT_CFG80211_SUPPORT)
+ 			if (!DlListEmpty(&pSecConfig->pwd_id_list_head.list)) {
+@@ -965,9 +960,8 @@
+ 				UCHAR i = 0;
+ 
+ 				DlListForEach(list, &pSecConfig->pwd_id_list_head.list, struct pwd_id_list, list) {
+-					MTWF_PRINT("%d pwdid = %s, pwd = %s\n", i++, list->pwd_id, list->pwd);
++					MTWF_PRINT("%d pwdid = %s\n", i++, list->pwd_id);
+ 					hex_dump_with_lvl("pwdid", list->pwd_id, 40, 1);
+-					hex_dump_with_lvl("pwd", list->pwd, LEN_PSK, 1);
+ 				}
+ 			}
+ 
+@@ -1077,10 +1071,6 @@
+ #endif /* !SW_CONNECT_SUPPORT */
+ 					 );
+ 
+-			if (IS_AKM_WPA_CAPABILITY_Entry(pEntry)) {
+-				hex_dump_with_cat_and_lvl("PTK", &pEntry->SecConfig.PTK[LEN_PTK_KCK + LEN_PTK_KEK], (LEN_TK + LEN_TK2),
+-				DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_NOTICE);
+-			}
+ 
+ 		}
+ 	}
+--- a/mt_wifi/common/cmm_data.c
++++ b/mt_wifi/common/cmm_data.c
+@@ -6280,12 +6280,10 @@
+ 					&& IS_CIPHER_NONE(pEntry->SecConfig.PairwiseCipher))
+ 					bDump = FALSE;
+ 				else {
+-					/* dump AKM & Cipher & PTK & WTBL */
++					/* dump AKM, cipher, and WTBL */
+ 					if (pAd->Counters8023.RxErrors <= 3) {
+ 						MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_NOTICE,
+ 							"wcid(%d), AKM(%d), PairwiseCipher(%d)\n", pRxBlk->wcid, pEntry->SecConfig.AKMMap, pEntry->SecConfig.PairwiseCipher);
+-						hex_dump_with_cat_and_lvl("PTK", &pEntry->SecConfig.PTK[LEN_PTK_KCK + LEN_PTK_KEK], (LEN_TK + LEN_TK2),
+-						DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_NOTICE);
+ 						/* WTBL */
+ 						asic_dump_wtbl_info(pAd, pRxBlk->wcid);
+ 						/* DUMP UWTBL.Own MLD Addr */
+--- a/mt_wifi/common/security/cmm_wpa.c
++++ b/mt_wifi/common/security/cmm_wpa.c
+@@ -1631,8 +1631,8 @@
+ 
+ 	if ((keyStringLen < 8) || (keyStringLen > 64)) {
+ 		MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_ERROR,
+-			"WPAPSK Key length(%d) error, required 8 ~ 64 characters!(keyStr=%s)\n",
+-			keyStringLen, keyString);
++			"WPAPSK Key length(%d) error, required 8 ~ 64 characters\n",
++			keyStringLen);
+ 		return FALSE;
+ 	}
+ 
+@@ -3119,7 +3119,6 @@
+ 		NdisMoveMemory(&concatenation[CurrPos], SNonce, 32);
+ 
+ 	CurrPos += 32;
+-	hex_dump("[PMF]PMK", PMK, LEN_PMK);
+ 	hex_dump("[PMF]concatenation=", concatenation, 76);
+ 	/* Calculate a key material through FT-KDF */
+ 
+@@ -3221,7 +3220,6 @@
+ 		NdisMoveMemory(&concatenation[CurrPos], SNonce, 32);
+ 
+ 	CurrPos += 32;
+-	hex_dump("[PMF]PMK", PMK, LEN_PMK_SHA384);
+ 	hex_dump("[PMF]concatenation=", concatenation, 76);
+ 	/* Calculate a key material through FT-KDF */
+ 	KDF_384(PMK, LEN_PMK_SHA384, Prefix, 22, concatenation, 76, output, len);
+@@ -4369,7 +4367,6 @@
+ 				} else if (kde->DataType == KDE_MLO_GTK &&
+ 					   ele_ptr->mlo_gtk_num < MLD_LINK_MAX) {
+ 					ele_ptr->mlo_gtk_kde_ptr[ele_ptr->mlo_gtk_num++] = (UCHAR *)eid_ptr;
+-					hex_dump("KDE_MLO_GTK", (UCHAR *)kde, (kde->Len)+2);
+ 				} else if (kde->DataType == KDE_MLO_IGTK &&
+ 					   ele_ptr->mlo_igtk_num < MLD_LINK_MAX) {
+ 					ele_ptr->mlo_igtk_kde_ptr[ele_ptr->mlo_igtk_num++] = (UCHAR *)eid_ptr;
+@@ -4395,7 +4392,6 @@
+ 		if (eid_ptr->Len + 2 > len) { /* it would be a normal behavior if need to padding */
+ 			MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_DEBUG,
+ 				"IE len is larger than total len\n");
+-			hex_dump_with_cat_and_lvl("key data", data, data_len, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_DEBUG);
+ 			break;
+ 		}
+ 		vie_ptr += (eid_ptr->Len + 2);
+@@ -5275,7 +5271,6 @@
+ 		}
+ 
+ 		hex_dump("PMKID", pSecConfig->pmkid, LEN_PMKID);
+-		hex_dump("PMK", pSecConfig->pmk_cache, pmk_len);
+ 
+ 		key_data_len_ptr = eapol_key_mic_data(pEapolFrame) + mic_len;
+ 		key_data_ptr = key_data_len_ptr + CONV_ARRARY_TO_UINT16(key_data_len_ptr) + 2;
+@@ -5534,7 +5529,6 @@
+ 		os_move_mem(pSecConfig->HsUniGTK, HSClientGTK, LEN_MAX_GTK);
+ 		MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_INFO,
+ 			"Random unique GTK for each mobile device when dgaf disable\n");
+-		hex_dump("GTK", pSecConfig->HsUniGTK, 32);
+ 	}
+ 
+ #endif
+@@ -5863,7 +5857,6 @@
+ 			MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_OWE, DBG_LVL_INFO,
+ 							"Store PMKID for MAC=>"MACSTR"\n", MAC2STR(pEntry->Addr));
+ 			hex_dump("PMK cache ID", owe->pmkid, LEN_PMKID);
+-			hex_dump("PMK key", pSecConfig->PMK, pmk_len);
+ 		}
+ 	}
+ #endif /*CONFIG_OWE_SUPPORT*/
+@@ -6187,7 +6180,6 @@
+ 					  PTK,
+ 					  len_ptk);
+ 		NdisMoveMemory(pSecConfig->PTK, PTK, len_ptk);
+-		hex_dump("SHA384 PTK", PTK, len_ptk);
+ 	} else if (IS_AKM_OWE(pSecConfig->AKMMap)) {
+ 		INT key_len = LEN_PMK;
+ 
+@@ -6202,7 +6194,6 @@
+ 					  len_ptk,
+ 					  key_len);
+ 		NdisMoveMemory(pSecConfig->PTK, PTK, len_ptk);
+-		hex_dump("PTK", PTK, len_ptk);
+ 	} else if (IS_AKM_SAE(pSecConfig->AKMMap)) {
+ 		len_ptk = LEN_PTK_KCK + LEN_PTK_KEK;
+ 		len_ptk += sec_get_cipher_key_len(pSecConfig->PairwiseCipher);
+@@ -6227,7 +6218,6 @@
+ 					  PTK,
+ 					  len_ptk);   /* Must is 48 bytes */
+ 		NdisMoveMemory(pSecConfig->PTK, PTK, len_ptk);
+-		hex_dump("PTK", PTK, len_ptk);
+ 	} else
+ #endif /* DOT11W_PMF_SUPPORT */
+ 	{
+@@ -6444,7 +6434,6 @@
+ 			pHandshake4Way->SAddr,
+ 			PTK,
+ 			ptkLen);
+-		hex_dump("PTK SHA384", PTK, ptkLen);
+ 	} else
+ 	if (IS_AKM_OWE(pSecConfig->AKMMap)) {
+ 		INT key_len = LEN_PMK;
+@@ -6459,7 +6448,6 @@
+ 			PTK,
+ 			ptkLen,
+ 			key_len);
+-		hex_dump("OWE PTK", PTK, ptkLen);
+ 	} else
+ 	if (IS_AKM_SAE(pSecConfig->AKMMap)) {
+ 		ptkLen = LEN_PTK_KCK + LEN_PTK_KEK;
+@@ -6471,7 +6459,6 @@
+ 					  pHandshake4Way->SAddr,
+ 					  PTK,
+ 					  ptkLen);   /* Must is 48 bytes */
+-		hex_dump("PTK", PTK, ptkLen);
+ 	} else
+ #ifdef DOT11W_PMF_SUPPORT
+ 	if (pSecConfig->key_deri_alg == SEC_KEY_DERI_SHA256) {
+@@ -6708,16 +6695,13 @@
+ #ifdef MAP_R3
+ 	if (IS_MAP_ENABLE(pAd) && IS_MAP_R3_ENABLE(pAd) && IS_MAP_CERT_ENABLE(pAd)) {
+ 		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_INFO,
+-					 "Connection (%s) to ssid:%s - AKMMap=%s, Passphrase=%s, wcid=%d from=%02X:%02X:%02X:%02X:%02X:%02X\n\n",
++					 "Connection (%s) to ssid:%s - AKMMap=%s, wcid=%d from=%02X:%02X:%02X:%02X:%02X:%02X\n\n",
+ 					  RTMP_OS_NETDEV_GET_DEVNAME(pEntry->wdev->if_dev),
+ 					  pAd->StaCfg[pEntry->func_tb_idx].Ssid,
+ 					  GetAuthModeStr(pSecConfig->AKMMap),
+-					  pEntry->wdev->SecConfig.PSK,
+ 					  pEntry->wcid,
+ 					  PRINT_MAC(pEntry->wdev->if_addr));
+ 
+-		hex_dump("PMK", pEntry->SecConfig.PMK, pEntry->SecConfig.pmk_len);
+-		hex_dump("PTK", pEntry->SecConfig.PTK, pEntry->SecConfig.ptk_len);
+ 		wext_send_sta_info(pAd, pEntry->wdev, pEntry);
+ 	}
+ #endif /* MAP_R3 */
+@@ -7180,16 +7164,13 @@
+ 
+ #ifdef MAP_R3
+ 	MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_INFO,
+-				 "Connection (%s) to ssid:%s - AKMMap=%s, Passphrase=%s, wcid=%d from=%02X:%02X:%02X:%02X:%02X:%02X\n\n",
++				 "Connection (%s) to ssid:%s - AKMMap=%s, wcid=%d from=%02X:%02X:%02X:%02X:%02X:%02X\n\n",
+ 				  RTMP_OS_NETDEV_GET_DEVNAME(pEntry->wdev->if_dev),
+ 				  pAd->ApCfg.MBSSID[pEntry->func_tb_idx].Ssid,
+ 				  GetAuthModeStr(pSecConfig->AKMMap),
+-				  pEntry->wdev->SecConfig.PSK,
+ 				  pEntry->wcid,
+ 				  PRINT_MAC(pEntry->Addr));
+ 
+-	hex_dump("PMK", pEntry->SecConfig.PMK, pEntry->SecConfig.pmk_len);
+-	hex_dump("PTK", pEntry->SecConfig.PTK, pEntry->SecConfig.ptk_len);
+ 	wext_send_sta_info(pAd, pEntry->wdev, pEntry);
+ #endif /* MAP_R3 */
+ 	log_time_end(LOG_TIME_CONNECTION, "peer_msg4", DBG_LVL_INFO, &tl);
+--- a/mt_wifi/common/security/pmf/pmf.c
++++ b/mt_wifi/common/security/pmf/pmf.c
+@@ -1403,12 +1403,10 @@
+ 			pHdr->FC.Wep = 0;
+ 			return PMF_ENCAP_BIP_FAILURE;
+ 		} else if (IS_CIPHER_BIP_GMAC128(pPmfCfg->igtk_cipher)) {
+-			hex_dump_with_lvl("PMF IGTK", (UCHAR *)pKey, LEN_BIP128_IGTK, DBG_LVL_INFO);
+ 			hex_dump_with_lvl("PMF IPN", (UCHAR *)pMMIE->IPN, 6, DBG_LVL_INFO);
+ 			hex_dump_with_lvl("PMF AAD", (UCHAR *)aad_hdr, LEN_PMF_BIP_AAD_HDR, DBG_LVL_INFO);
+ 			PMF_CalculateBIPGMAC(pAd, pMgmtFrame, pMMIE->IPN, aad_hdr, pFrameBody, body_len, pKey, LEN_BIP128_IGTK, BIP_MIC);
+ 		} else if (IS_CIPHER_BIP_GMAC256(pPmfCfg->igtk_cipher)) {
+-			hex_dump_with_lvl("PMF IGTK", (UCHAR *)pKey, LEN_BIP256_IGTK, DBG_LVL_INFO);
+ 			hex_dump_with_lvl("PMF IPN", (UCHAR *)pMMIE->IPN, 6, DBG_LVL_INFO);
+ 			hex_dump_with_lvl("PMF AAD", (UCHAR *)aad_hdr, LEN_PMF_BIP_AAD_HDR, DBG_LVL_INFO);
+ 			PMF_CalculateBIPGMAC(pAd, pMgmtFrame, pMMIE->IPN, aad_hdr, pFrameBody, body_len, pKey, LEN_BIP256_IGTK, BIP_MIC);
+@@ -1578,13 +1576,11 @@
+ 				"[PMF] : HW check and no need to check\n");
+ 			return PMF_STATUS_SUCCESS;
+ 		} else if (IS_CIPHER_BIP_GMAC128(pPmfCfg->igtk_cipher)) {
+-			hex_dump_with_lvl("PMF IGTK", (UCHAR *)pKey, LEN_BIP128_IGTK, DBG_LVL_INFO);
+ 			hex_dump_with_lvl("PMF IPN", (UCHAR *)pMMIE->IPN, 6, DBG_LVL_INFO);
+ 			hex_dump_with_lvl("PMF AAD", (UCHAR *)aad_hdr, LEN_PMF_BIP_AAD_HDR, DBG_LVL_INFO);
+ 			PMF_CalculateBIPGMAC(pAd, pMgmtFrame, pMMIE->IPN, aad_hdr,
+ 				pMgmtFrame + LENGTH_802_11, body_len, pKey, LEN_BIP128_IGTK, cal_mic);
+ 		} else if (IS_CIPHER_BIP_GMAC256(pPmfCfg->igtk_cipher)) {
+-			hex_dump_with_lvl("PMF IGTK", (UCHAR *)pKey, LEN_BIP256_IGTK, DBG_LVL_INFO);
+ 			hex_dump_with_lvl("PMF IPN", (UCHAR *)pMMIE->IPN, 6, DBG_LVL_INFO);
+ 			hex_dump_with_lvl("PMF AAD", (UCHAR *)aad_hdr, LEN_PMF_BIP_AAD_HDR, DBG_LVL_INFO);
+ 			PMF_CalculateBIPGMAC(pAd, pMgmtFrame, pMMIE->IPN, aad_hdr,
+@@ -2763,8 +2759,6 @@
+ 	OUT PULONG pFrameLen)
+ {
+ 	insert_igtk_kde(pAd, apidx, KDE_BIGTK, pFrameBuf, pFrameLen);
+-	hex_dump_with_cat_and_lvl("bigtk kde", pFrameBuf,
+-		LEN_KDE_HDR + 8 + LEN_BIP128_IGTK, DBG_CAT_SEC, CATSEC_BCNPROT, DBG_LVL_INFO); /* todo: change to trace*/
+ }
+ 
+ UCHAR get_bigtk_table_idx(struct bcn_protection_cfg *bcn_prot_cfg)
+--- a/mt_wifi/common/security/wpa3/sae.c
++++ b/mt_wifi/common/security/wpa3/sae.c
+@@ -211,7 +211,6 @@
+ 
+ 	str_to_bin(arg, private_key_override, &private_key_len);
+ 
+-	hex_dump_with_lvl("private_key_override", private_key_override, private_key_len, 1);
+ 
+ 	return TRUE;
+ }
+@@ -1268,7 +1267,6 @@
+ 		ecc_point_dump_time();
+ 		if (pmk) {
+ 			*pmk = pSaeIns->pmk;
+-			hex_dump_with_lvl("sae success, pmk:", (char *)*pmk, LEN_PMK, DBG_LVL_INFO);
+ 		}
+ 		if (mlo_ie && pSaeIns->is_mlo_connect) {
+ 			*mlo_ie = pSaeIns->mlo_ie_ptr;
+@@ -2246,7 +2244,6 @@
+ 	hkdf_extract(salt, salt_len, k,
+ 				   pSaeIns->prime_len, keyseed, hash_len);
+ 
+-	hex_dump_with_lvl("keyseed:", (char *)keyseed, hash_len, SAE_DEBUG_LEVEL);
+ 
+ 	/* KCK || PMK = KDF-512(keyseed, "SAE KCK and PMK",
+ 	  *                      (commit-scalar + peer-commit-scalar) modulo r)
+@@ -2261,7 +2258,6 @@
+ 	SAE_BN_INIT(&tmp);
+ 	SAE_BN_MOD_ADD(pSaeIns->own_commit_scalar, pSaeIns->peer_commit_scalar, pSaeIns->order, &tmp);
+ 	SAE_BN_BI2BIN_WITH_PAD(tmp, val, &val_len, pSaeIns->prime_len);
+-	hex_dump_with_lvl("(commit-scalar + peer-commit-scalar) modulo r:", (char *)val, val_len, SAE_DEBUG_LEVEL);
+ 
+ 	if (val_len < pSaeIns->prime_len) {
+ 		SAE_BN_FREE(&tmp);
+@@ -2281,9 +2277,6 @@
+ 	NdisCopyMemory(pSaeIns->kck, keys, hash_len);
+ 	NdisCopyMemory(pSaeIns->pmk, keys + hash_len, pmk_len);
+ 	pSaeIns->pmk_len = (UINT8)pmk_len;
+-	hex_dump_with_lvl("kck:", (char *)pSaeIns->kck, hash_len, SAE_DEBUG_LEVEL);
+-	hex_dump_with_lvl("pmk:", (char *)pSaeIns->pmk, pmk_len, SAE_DEBUG_LEVEL);
+-	hex_dump_with_lvl("kek:", (char *)pSaeIns->kek, hash_len, SAE_DEBUG_LEVEL);
+ 	pSaeIns->kck_kek_len = hash_len;
+ Free:
+ 	SAE_BN_RELEASE_BACK_TO_POOL(&tmp);
+@@ -2639,7 +2632,6 @@
+ 				rand[0] &= BITS(0, group_info->prime_len_bit % 8 - 1);
+ 		}
+ 
+-		hex_dump_with_lvl("rand:", (char *)rand, pSaeIns->order_len, SAE_DEBUG_LEVEL);
+ 		SAE_BN_BIN2BI(rand, pSaeIns->order_len, &rand_bi);
+ 
+ 		if (SAE_BN_IS_ZERO(rand_bi)
+@@ -3701,8 +3693,6 @@
+ 		pwd_base[i] = lowercase_base32(val);
+ 	}
+ 
+-	hex_dump_with_cat_and_lvl("pwd_base", pwd_base, sae_pk->lambda,
+-						DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_INFO);
+ }
+ 
+ static VOID sae_pk_base32_decode(
+@@ -3971,25 +3961,25 @@
+ 
+ 	if (!is_sae_pk_pwd_format(psk)) {
+ 		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_ERROR,
+-			 "wrong password format, psk = %s\n", psk);
++			 "wrong password format\n");
+ 		return FALSE;
+ 	}
+ 
+ 	if (!sae_pk_verhoeff_checksum_verify(psk)) {
+ 		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_ERROR,
+-			 "wrong checksum, psk = %s\n", psk);
++			 "wrong checksum\n");
+ 		return FALSE;
+ 	}
+ 	sae_pk_del_separators(psk, pwd);
+ 	sae_pk->lambda = strlen(pwd);
+ 	if (sae_pk->lambda < SAE_PK_AUTO_GEN_DEF_LAMBDA) {
+ 		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_ERROR,
+-			 "Password length is not valid, psk and Len is = %s %ld\n", psk, strlen(pwd));
++			 "Password length is not valid, length=%ld\n", strlen(pwd));
+ 		return FALSE;
+ 	}
+ 	if (!sae_pk_pwd_sec_encode_check(pwd)) {
+ 		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_ERROR,
+-			"wrong Sec Encoding, pwd = %s\n", pwd);
++			"wrong password encoding\n");
+ 		return FALSE;
+ 	}
+ 	if (sae_pk->finger_print)
+@@ -4028,7 +4018,7 @@
+ 		sae_pk->lambda = strlen(pwd);
+ 		if (sae_pk->lambda < SAE_PK_AUTO_GEN_DEF_LAMBDA) {
+ 			MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_ERROR,
+-				"Password length is not valid, psk and Len is  = %s %ld\n", psk, strlen(pwd));
++				"Password length is not valid, length=%ld\n", strlen(pwd));
+ 			return FALSE;
+ 		}
+ 		os_alloc_mem(NULL, (UCHAR **) &sae_pk->finger_print, SAE_PK_MAX_FINGER_PRINT_BYTES_LEN);
+@@ -4038,7 +4028,7 @@
+ 		sae_pk_base32_decode(sae_pk, pwd, sae_pk->finger_print);
+ 		if (!sae_pk_verhoeff_checksum_verify(psk)) {
+ 			MTWF_DBG(ad, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_INFO,
+-				"warning! wrong checksum, psk = %s\n", psk);
++				"warning! wrong checksum\n");
+ 		}
+ 	} else {
+ 		MTWF_DBG(ad, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_INFO,
+@@ -4144,7 +4134,7 @@
+ 			return FALSE;
+ 	}
+ 
+-	MTWF_DBG(ad, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_INFO, "\x1b[32m password = %s\x1b[m\n", psk);
++	MTWF_DBG(ad, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_INFO, "SAE-PK password check completed\n");
+ 
+ 	return TRUE;
+ }
+@@ -4716,14 +4706,12 @@
+ 		hkdf_extract(addrs, sizeof(addrs), msg, msg_len, pwd_seed, sizeof(pwd_seed));
+ 		lsb_pwd_seed = pwd_seed[SHA256_DIGEST_SIZE - 1] & BIT0;
+ 
+-		hex_dump_with_lvl("pwd_seed:", (char *)pwd_seed, sizeof(pwd_seed), SAE_DEBUG_LEVEL);
+ 		/*  z = len(p)
+ 		     pwd-value = KDF-z(pwd-seed, ¡§SAE Hunting and Pecking¡¨, p) */
+ 		KDF_256_bit_len(pwd_seed, sizeof(pwd_seed), (UINT8 *)"SAE Hunting and Pecking", 23,
+ 			(UINT8 *)ec_group->prime, ec_group->prime_len,
+ 			pwd_value, pSaeIns->prime_len, ec_group->prime_len_bit, FALSE);
+ 
+-		hex_dump_with_lvl("pwd_value:", (char *)pwd_value, pSaeIns->prime_len, SAE_DEBUG_LEVEL);
+ 		/* pwd-value should be less than prime */
+ 		shift_idx = ec_group->prime_len - (pSaeIns->prime_len);
+ 
+@@ -4904,7 +4892,6 @@
+ 	}
+ 
+ 
+-	hex_dump_with_lvl("psk:", (char *)pSaeIns->psk, strlen(pSaeIns->psk), SAE_DEBUG_LEVEL);
+ 	dh_group = (DH_GROUP_INFO *)pSaeIns->group_info;
+ 	/* dh_group_bi->prime == pSaeIns->prime, dh_group_bi->order == pSaeIns->order */
+ 	dh_group_bi = (DH_GROUP_INFO_BI *)pSaeIns->group_info_bi;
+@@ -4929,7 +4916,6 @@
+ 				password || counter) */
+ 		NdisMoveMemory(msg, pSaeIns->psk, strlen(pSaeIns->psk));
+ 		len += strlen(pSaeIns->psk);
+-		hex_dump_with_lvl("msg:", (char *)msg, strlen(pSaeIns->psk), SAE_DEBUG_LEVEL);
+ 		if (pSaeIns->pwd_id_ptr) {
+ 			NdisMoveMemory(msg + len,
+ 				pSaeIns->pwd_id_ptr->pwd_id, strlen(pSaeIns->pwd_id_ptr->pwd_id));
+@@ -4938,19 +4924,16 @@
+ 		NdisMoveMemory(msg + len, &counter, sizeof(counter));
+ 		msg_len = len + sizeof(counter);
+ 		hex_dump_with_lvl("addr:", (char *)addrs, 2 * MAC_ADDR_LEN, SAE_DEBUG_LEVEL);
+-		hex_dump_with_lvl("msg:", (char *)msg, msg_len, SAE_DEBUG_LEVEL);
+ 		RT_HMAC_SHA256(addrs, sizeof(addrs), msg, msg_len, pwd_seed, sizeof(pwd_seed));
+ 		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_INFO,
+ 			"z = len(p) = %d\n", SAE_BN_GET_LEN(pSaeIns->prime));
+ 
+-		hex_dump_with_lvl("pwd_seed:", (char *)pwd_seed, SHA256_DIGEST_SIZE, SAE_DEBUG_LEVEL);
+ 		hex_dump_with_lvl("prime:", (char *)dh_group->prime, dh_group->prime_len, SAE_DEBUG_LEVEL);
+ 		/*  z = len(p)
+ 		     pwd-value = KDF-z(pwd-seed, ¡§SAE Hunting and Pecking¡¨, p) */
+ 		KDF_256(pwd_seed, sizeof(pwd_seed), (UINT8 *)"SAE Hunting and Pecking", 23,
+ 			(UINT8 *)dh_group->prime, dh_group->prime_len,
+ 			pwd_value, pSaeIns->prime_len);
+-		hex_dump_with_lvl("pwd_value:", (char *)pwd_value, pSaeIns->prime_len, SAE_DEBUG_LEVEL);
+ 		/* pwd-value should be less than prime */
+ 		shift_idx = dh_group->prime_len - pSaeIns->prime_len;
+ 
+@@ -5033,7 +5016,6 @@
+ 
+ 	/* k = F(K) (= x coordinate) */
+ 	SAE_BN_BI2BIN_WITH_PAD(K->x, k, &len, pSaeIns->prime_len);
+-	hex_dump_with_lvl("k:", (char *)k, len, SAE_DEBUG_LEVEL2);
+ 	ecc_point_free(&K);
+ 	return TRUE;
+ }
+@@ -5080,7 +5062,6 @@
+ 
+ 	/* k = F(K) (= x coordinate) */
+ 	SAE_BN_BI2BIN_WITH_PAD(K, k, &len, pSaeIns->prime_len);
+-	hex_dump_with_lvl("k:", (char *)k, len, SAE_DEBUG_LEVEL);
+ Free:
+ 	SAE_BN_RELEASE_BACK_TO_POOL(&K);
+ 	SAE_BN_RELEASE_BACK_TO_POOL(&tmp);

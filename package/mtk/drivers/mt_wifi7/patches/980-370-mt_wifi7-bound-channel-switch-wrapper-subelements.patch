@@ -1,0 +1,68 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi7: bound channel switch wrapper subelements
+
+Walk channel switch wrapper subelements using the remaining wrapper length.
+Reject truncated headers and payloads before reading or copying them, while
+preserving the existing wide bandwidth element width and valid response data.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/mt_wifi/common/cmm_sanity.c
++++ b/mt_wifi/common/cmm_sanity.c
+@@ -1489,14 +1489,32 @@
+ 			break;
+ 
+ 		case IE_CH_SWITCH_WRAPPER: {
+-			INT8 ch_sw_wrp_len = pEid->Len;
+ 			UCHAR *subelement = &pEid->Octet[0];
+-			INT8		len_subelement = 0;
++			UINT ch_sw_wrp_len = pEid->Len;
+ 
+ 			while (ch_sw_wrp_len > 0) {
+-				len_subelement = *(subelement + 1);
+-
+-				if (*subelement == IE_WIDE_BW_CH_SWITCH) {
++				UCHAR len_subelement;
++
++				if (ch_sw_wrp_len < 2) {
++					MTWF_DBG(pAd, DBG_CAT_MLME, DBG_SUBCAT_MISC, DBG_LVL_ERROR,
++						"%s:%d: truncated channel switch subelement header\n",
++						__func__, __LINE__);
++					if (pPeerWscIe)
++						os_free_mem(pPeerWscIe);
++					return FALSE;
++				}
++
++				len_subelement = subelement[1];
++				if (len_subelement > ch_sw_wrp_len - 2) {
++					MTWF_DBG(pAd, DBG_CAT_MLME, DBG_SUBCAT_MISC, DBG_LVL_ERROR,
++						"%s:%d: truncated channel switch subelement (%u)\n",
++						__func__, __LINE__, len_subelement);
++					if (pPeerWscIe)
++						os_free_mem(pPeerWscIe);
++					return FALSE;
++				}
++
++				if (subelement[0] == IE_WIDE_BW_CH_SWITCH) {
+ 					if (len_subelement != sizeof(ie_list->cmm_ies.wb_info)) {
+ 						MTWF_DBG(pAd, DBG_CAT_MLME, DBG_SUBCAT_MISC, DBG_LVL_ERROR,
+ 							"%s:%d: invalid subelement length:%u\n",
+@@ -1507,13 +1525,14 @@
+ 					NdisMoveMemory(&ie_list->cmm_ies.wb_info, subelement, len_subelement);
+ 					MTWF_DBG(pAd, DBG_CAT_TEST, CATTEST_SANITY, DBG_LVL_DEBUG,
+ 						"%d Rx IE_WIDE_BW_CH_SWITCH, width:%u, CCFS0:%u, CCFS1%u\n",
+-						__LINE__, ie_list->cmm_ies.wb_info.new_ch_width, ie_list->cmm_ies.wb_info.center_freq_1,
++						__LINE__, ie_list->cmm_ies.wb_info.new_ch_width,
++						ie_list->cmm_ies.wb_info.center_freq_1,
+ 						ie_list->cmm_ies.wb_info.center_freq_2);
+ 					break;
+-				} else {
+-					subelement  += ch_sw_wrp_len;
+-					ch_sw_wrp_len -= ch_sw_wrp_len;
+ 				}
++
++				subelement += 2 + len_subelement;
++				ch_sw_wrp_len -= 2 + len_subelement;
+ 			}
+ 		}
+ 		break;

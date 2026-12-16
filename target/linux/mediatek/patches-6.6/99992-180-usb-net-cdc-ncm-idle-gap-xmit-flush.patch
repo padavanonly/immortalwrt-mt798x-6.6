@@ -1,0 +1,174 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] usb: net: cdc_ncm: gate xmit_flush on idle gap and trim SuperSpeed timer pending
+
+On SuperSpeed USB 3.x links, usbnet dev->txq.qlen is nearly always 0
+during continuous upload or download ACK streams, causing the upstream
+99992-090 !xmit_more && txq.qlen == 0 heuristic to flush ~95% of NTBs
+immediately with ~1.3 datagrams per NTB. Furthermore, upstream
+CDC_NCM_TIMER_PENDING_CNT = 2 spins the 150 us hrtimer three times
+(450 us) when fewer than 3 datagrams are buffered.
+
+- Capture fresh_ntb = (ctx->tx_curr_skb == NULL) at TX frame entry and
+  only allow immediate xmit_flush for a single datagram into a fresh NTB
+  with no queued remainder when the elapsed time since the previous
+  submitted NTB is at least tx_idle_flush_us (default 1000 us, tunable
+  0644, 0 disables).
+- Return tx_timer_pending = 0 on SuperSpeed links with <= 200 us
+  timer_interval so timer-driven coalescing fires on a single window
+  without 3x timer wakeups.
+
+Dependency: applies on top of 99992-170.
+Scope: drivers/net/usb/cdc_ncm.c and include/linux/usb/cdc_ncm.h only.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff -ruN a/drivers/net/usb/cdc_ncm.c b/drivers/net/usb/cdc_ncm.c
+--- a/drivers/net/usb/cdc_ncm.c	2026-12-01 15:44:23.124296939 +0800
++++ b/drivers/net/usb/cdc_ncm.c	2026-12-01 15:46:57.136204141 +0800
+@@ -67,6 +67,11 @@
+ MODULE_PARM_DESC(rx_frag_thresh,
+ 		 "Minimum packet length for NCM RX page-frag header split (default 512; min 144, 0=off)");
+ 
++static unsigned int __read_mostly tx_idle_flush_us = 1000;
++module_param(tx_idle_flush_us, uint, 0644);
++MODULE_PARM_DESC(tx_idle_flush_us,
++		 "Idle gap in microseconds to immediately flush a single-datagram NTB (default 1000, 0=off)");
++
+ static void cdc_ncm_txpath_bh(struct tasklet_struct *t);
+ static void cdc_ncm_tx_timeout_start(struct cdc_ncm_ctx *ctx);
+ static enum hrtimer_restart cdc_ncm_tx_timer_cb(struct hrtimer *hr_timer);
+@@ -682,6 +687,8 @@
+ 	else
+ 		ctx->timer_interval = CDC_NCM_TIMER_INTERVAL_USEC * NSEC_PER_USEC;
+ 
++	ctx->tx_last_submit_ns = 0;
++
+ 	return 0;
+ }
+ 
+@@ -871,6 +878,7 @@
+ 	}
+ 
+ 	cdc_ncm_drop_curr_tx_locked(ctx);
++	ctx->tx_last_submit_ns = 0;
+ 
+ 	if (ctx->is_ndp16)
+ 		kfree(ctx->delayed_ndp16);
+@@ -1604,6 +1612,35 @@
+ 	return true;
+ }
+ 
++static bool cdc_ncm_should_idle_flush(const struct usbnet *dev,
++				      const struct cdc_ncm_ctx *ctx,
++				      bool fresh_ntb, u16 n, bool xmit_more)
++{
++	unsigned int idle_us = READ_ONCE(tx_idle_flush_us);
++	u64 last_ns;
++
++	if (!idle_us || xmit_more || !fresh_ntb || n != 1 || ctx->tx_rem_skb)
++		return false;
++	if (READ_ONCE(dev->txq.qlen) != 0)
++		return false;
++
++	last_ns = ctx->tx_last_submit_ns;
++	if (!last_ns)
++		return true;
++
++	return (ktime_get_ns() - last_ns) >= (u64)idle_us * NSEC_PER_USEC;
++}
++
++static u8 cdc_ncm_timer_pending_cnt(const struct usbnet *dev,
++				    const struct cdc_ncm_ctx *ctx)
++{
++	if (dev->udev->speed >= USB_SPEED_SUPER &&
++	    ctx->timer_interval <= 200UL * NSEC_PER_USEC)
++		return 0;
++
++	return CDC_NCM_TIMER_PENDING_CNT;
++}
++
+ static struct sk_buff *
+ cdc_ncm_fill_tx_frame_sg(struct usbnet *dev, struct sk_buff *skb,
+ 			 __le32 sign, u16 min_tx_pkt)
+@@ -1622,6 +1659,7 @@
+ 	u8 ready2send = 0;
+ 	u32 delayed_ndp_size, ndp_align = 0;
+ 	size_t full_pad = 0, short_pad = 0, total_after_ndp;
++	bool fresh_ntb = (ctx->tx_curr_skb == NULL);
+ 	bool xmit_more = skb ? netdev_xmit_more() : false;
+ 
+ 	if (!skb && !ctx->tx_curr_skb && !ctx->tx_rem_skb)
+@@ -1856,13 +1894,15 @@
+ 		return NULL;
+ 	} else if ((accepted < ctx->tx_max_datagrams) && (ready2send == 0) &&
+ 		   (ctx->timer_interval > 0)) {
+-		if (!xmit_more && READ_ONCE(dev->txq.qlen) == 0) {
++		if (cdc_ncm_should_idle_flush(dev, ctx, fresh_ntb, accepted,
++					      xmit_more)) {
+ 			ctx->tx_reason_xmit_flush++;
+ 		} else {
+ 			ctx->tx_curr_skb = skb_out;
+ 			ctx->tx_curr_is_sg = true;
+ 			if (accepted < CDC_NCM_RESTART_TIMER_DATAGRAM_CNT)
+-				ctx->tx_timer_pending = CDC_NCM_TIMER_PENDING_CNT;
++				ctx->tx_timer_pending =
++					cdc_ncm_timer_pending_cnt(dev, ctx);
+ 			goto exit_no_skb;
+ 		}
+ 	} else if (accepted == ctx->tx_max_datagrams) {
+@@ -1971,6 +2011,8 @@
+ 	if (ctx->tx_rem_skb)
+ 		cdc_ncm_tx_timeout_start(ctx);
+ 
++	ctx->tx_last_submit_ns = ktime_get_ns();
++
+ 	return skb_out;
+ 
+ invalid_ntb:
+@@ -2010,6 +2052,7 @@
+ 	u8 ready2send = 0;
+ 	u32 delayed_ndp_size;
+ 	size_t padding_count;
++	bool fresh_ntb = (ctx->tx_curr_skb == NULL);
+ 	bool xmit_more = skb ? netdev_xmit_more() : false;
+ 
+ 	/* When our NDP gets written in cdc_ncm_ndp(), then skb_out->len gets updated
+@@ -2206,7 +2249,7 @@
+ 		goto exit_no_skb;
+ 
+ 	} else if ((n < ctx->tx_max_datagrams) && (ready2send == 0) && (ctx->timer_interval > 0)) {
+-		if (!xmit_more && READ_ONCE(dev->txq.qlen) == 0) {
++		if (cdc_ncm_should_idle_flush(dev, ctx, fresh_ntb, n, xmit_more)) {
+ 			ctx->tx_reason_xmit_flush++;
+ 		} else {
+ 			/* wait for more frames */
+@@ -2214,7 +2257,8 @@
+ 			ctx->tx_curr_skb = skb_out;
+ 			/* set the pending count */
+ 			if (n < CDC_NCM_RESTART_TIMER_DATAGRAM_CNT)
+-				ctx->tx_timer_pending = CDC_NCM_TIMER_PENDING_CNT;
++				ctx->tx_timer_pending =
++					cdc_ncm_timer_pending_cnt(dev, ctx);
+ 			goto exit_no_skb;
+ 		}
+ 
+@@ -2292,6 +2336,8 @@
+ 	usbnet_set_skb_tx_stats(skb_out, n,
+ 				(long)ctx->tx_curr_frame_payload - skb_out->len);
+ 
++	ctx->tx_last_submit_ns = ktime_get_ns();
++
+ 	return skb_out;
+ 
+ alloc_failed:
+diff -ruN a/include/linux/usb/cdc_ncm.h b/include/linux/usb/cdc_ncm.h
+--- a/include/linux/usb/cdc_ncm.h	2026-12-01 15:44:23.125432654 +0800
++++ b/include/linux/usb/cdc_ncm.h	2026-12-01 15:46:16.272092460 +0800
+@@ -163,6 +163,7 @@
+ 	u64 tx_sg_fallback_linear;
+ 	struct sk_buff *tx_sg_tail;
+ 	struct sk_buff *tx_sg_tail_skb;
++	u64 tx_last_submit_ns;
+ 	u16 tx_sg_cnt;
+ 	u16 tx_sg_max;
+ 	bool tx_curr_is_sg;

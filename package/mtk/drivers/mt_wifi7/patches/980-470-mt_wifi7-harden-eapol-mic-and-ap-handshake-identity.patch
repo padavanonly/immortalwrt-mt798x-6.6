@@ -1,0 +1,433 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi7: harden EAPOL KeyDescVer, MIC checks, and AP handshake identity
+
+Enforce an explicit five-tier KeyDescVer allowlist across WpaEAPOLKeyAction()
+and WpaMessageSanity(), add full frame length bounds and closed else branches
+for MIC calculation and key unwrap, free mpool on Msg4 error exits, guard
+owe->pmkid and copy full pmk_len on PMKID cache hit, and validate
+WDEV_TYPE_AP before reading the BSS handshake identity.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+ mt_wifi/common/security/cmm_wpa.c | 300 +++++++++++++++++++-----------
+ 1 file changed, 187 insertions(+), 113 deletions(-)
+
+diff --git a/mt_wifi/common/security/cmm_wpa.c b/mt_wifi/common/security/cmm_wpa.c
+index 613027d..33277b9 100644
+--- a/mt_wifi/common/security/cmm_wpa.c
++++ b/mt_wifi/common/security/cmm_wpa.c
+@@ -4888,6 +4888,96 @@ BOOLEAN WPAParseEapolKeyData(
+ }
+ 
+ 
++static BOOLEAN wpa_key_desc_ver_valid(
++	IN const struct _SECURITY_CONFIG *pSecConfig,
++	IN const MAC_TABLE_ENTRY *pEntry,
++	IN UCHAR key_desc_ver)
++{
++	if (!pSecConfig)
++		return FALSE;
++
++	if (IS_AKM_SHA384(pSecConfig->AKMMap) ||
++	    (pSecConfig->key_deri_alg == SEC_KEY_DERI_SHA384))
++		return (key_desc_ver == KEY_DESC_NOT_DEFINED);
++
++	if (IS_AKM_OWE(pSecConfig->AKMMap) ||
++#ifdef DPP_SUPPORT
++	    IS_AKM_DPP(pSecConfig->AKMMap) ||
++#endif /* DPP_SUPPORT */
++#ifdef OCE_FILS_SUPPORT
++	    (pEntry && IS_AKM_FILS_Entry(pEntry)) ||
++#endif /* OCE_FILS_SUPPORT */
++#ifdef CONFIG_HOTSPOT_R2
++	    (pEntry && CLIENT_STATUS_TEST_FLAG(pEntry, fCLIENT_STATUS_OSEN_CAPABLE)) ||
++#endif /* CONFIG_HOTSPOT_R2 */
++#ifdef CONFIG_HOTSPOT_R3
++	    (pSecConfig->bIsWPA2EntOSEN == TRUE) ||
++	    IS_AKM_OSEN(pSecConfig->AKMMap) ||
++#endif /* CONFIG_HOTSPOT_R3 */
++	    FALSE)
++		return (key_desc_ver == KEY_DESC_NOT_DEFINED);
++
++	if (IS_AKM_WPA3PSK(pSecConfig->AKMMap) ||
++	    IS_AKM_SHA256(pSecConfig->AKMMap) ||
++	    (pSecConfig->key_deri_alg == SEC_KEY_DERI_SHA256))
++		return (key_desc_ver == KEY_DESC_NOT_DEFINED ||
++			key_desc_ver == KEY_DESC_EXT);
++
++	if (IS_CIPHER_TKIP(pSecConfig->PairwiseCipher))
++		return (key_desc_ver == KEY_DESC_TKIP);
++
++	if (IS_CIPHER_CCMP128(pSecConfig->PairwiseCipher) ||
++	    IS_CIPHER_CCMP256(pSecConfig->PairwiseCipher) ||
++	    IS_CIPHER_GCMP128(pSecConfig->PairwiseCipher) ||
++	    IS_CIPHER_GCMP256(pSecConfig->PairwiseCipher))
++		return (key_desc_ver == KEY_DESC_AES);
++
++	return FALSE;
++}
++
++#ifdef CONFIG_AP_SUPPORT
++static BOOLEAN ap_wpa_handshake_identity_valid(
++	IN PRTMP_ADAPTER pAd,
++	IN const struct _SECURITY_CONFIG *pSecConfig,
++	IN const MAC_TABLE_ENTRY *pEntry)
++{
++	BSS_STRUCT *pMbss;
++	BOOLEAN bIdentityValid = FALSE;
++
++	if (!pAd || !pEntry || IS_ENTRY_NONE(pEntry))
++		return FALSE;
++
++	if (!pSecConfig || pSecConfig != &pEntry->SecConfig)
++		return FALSE;
++
++	if (!pEntry->wdev || pEntry->wdev->wdev_type != WDEV_TYPE_AP ||
++	    !pEntry->wdev->func_dev)
++		return FALSE;
++
++	pMbss = (BSS_STRUCT *)pEntry->wdev->func_dev;
++	if (pEntry->wdev != &pMbss->wdev)
++		return FALSE;
++
++	if (!IS_ENTRY_CLIENT(pEntry) || pEntry->Sst != SST_ASSOC)
++		return FALSE;
++
++	if (MAC_ADDR_EQUAL(pSecConfig->Handshake.AAddr, pMbss->wdev.bssid) &&
++	    MAC_ADDR_EQUAL(pSecConfig->Handshake.SAddr, pEntry->Addr))
++		bIdentityValid = TRUE;
++#ifdef DOT11_EHT_BE
++	if (!bIdentityValid && pEntry->mlo.mlo_en &&
++	    !MAC_ADDR_EQUAL(pMbss->wdev.bss_info_argument.mld_info.mld_addr,
++			    ZERO_MAC_ADDR) &&
++	    !MAC_ADDR_EQUAL(pEntry->mlo.mld_addr, ZERO_MAC_ADDR) &&
++	    MAC_ADDR_EQUAL(pSecConfig->Handshake.AAddr,
++			   pMbss->wdev.bss_info_argument.mld_info.mld_addr) &&
++	    MAC_ADDR_EQUAL(pSecConfig->Handshake.SAddr, pEntry->mlo.mld_addr))
++		bIdentityValid = TRUE;
++#endif /* DOT11_EHT_BE */
++	return bIdentityValid;
++}
++#endif /* CONFIG_AP_SUPPORT */
++
+ BOOLEAN WpaMessageSanity(
+ 	IN PRTMP_ADAPTER pAd,
+ 	IN PEAPOL_PACKET pMsg,
+@@ -4929,6 +5019,13 @@ BOOLEAN WpaMessageSanity(
+ 	NdisMoveMemory((PUCHAR)&EapolKeyInfo, (PUCHAR)&pMsg->KeyDesc.KeyInfo, sizeof(KEY_INFO));
+ 	*((USHORT *)&EapolKeyInfo) = cpu2le16(*((USHORT *)&EapolKeyInfo));
+ 
++	if (!wpa_key_desc_ver_valid(pSecConfig, pEntry, EapolKeyInfo.KeyDescVer)) {
++		MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_ERROR,
++			"Invalid KeyDescVer=%d for AKM=0x%x PairwiseCipher=0x%x\n",
++			EapolKeyInfo.KeyDescVer, pSecConfig->AKMMap, pSecConfig->PairwiseCipher);
++		goto LabelErr;
++	}
++
+ 	/* Choose WPA2 or not*/
+ 	if (IS_AKM_WPA1(pSecConfig->AKMMap) || IS_AKM_WPA1PSK(pSecConfig->AKMMap))
+ 		bWPA2 = FALSE;
+@@ -4988,6 +5085,11 @@ BOOLEAN WpaMessageSanity(
+ 		UINT eapol_len = CONV_ARRARY_TO_UINT16(pMsg->Body_Len) + 4;
+ 		UINT min_eapol_len = MIN_LEN_OF_EAPOL_KEY_FRAME_EXCEPT_MIC + mic_len;
+ 		UINT max_eapol_len = min_eapol_len + MAX_LEN_OF_EAPOL_KEYDATA;
++
++		if ((MsgLen < min_eapol_len) || (eapol_len < min_eapol_len) ||
++		    (eapol_len > max_eapol_len) || (eapol_len > MsgLen))
++			goto LabelErr;
++
+ 		/* Record the received MIC for check later*/
+ 		NdisMoveMemory(rcvd_mic, pMsg->KeyDesc.KeyMicAndData, mic_len);
+ 		NdisZeroMemory(pMsg->KeyDesc.KeyMicAndData, mic_len);
+@@ -4995,55 +5097,43 @@ BOOLEAN WpaMessageSanity(
+ 		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_INFO,
+ 			"peer KeyDescVer = %d\n", EapolKeyInfo.KeyDescVer);
+ 
+-		if (EapolKeyInfo.KeyDescVer == KEY_DESC_TKIP) { /* TKIP*/
+-			if ((eapol_len < min_eapol_len) || (eapol_len > max_eapol_len))
+-				goto LabelErr;
+-			RT_HMAC_MD5(PTK, LEN_PTK_KCK, (PUCHAR)pMsg, eapol_len, mic, MD5_DIGEST_SIZE);
+-		} else if (EapolKeyInfo.KeyDescVer == KEY_DESC_AES) {	/* AES        */
+-			if ((eapol_len < min_eapol_len) || (eapol_len > max_eapol_len))
+-				goto LabelErr;
+-			RT_HMAC_SHA1(PTK, LEN_PTK_KCK, (PUCHAR)pMsg, eapol_len, digest, SHA1_DIGEST_SIZE);
+-			NdisMoveMemory(mic, digest, LEN_KEY_DESC_MIC);
+-		} else if (EapolKeyInfo.KeyDescVer == KEY_DESC_NOT_DEFINED && IS_AKM_SHA384(pSecConfig->AKMMap)) {
+-			if ((eapol_len < min_eapol_len) || (eapol_len > max_eapol_len))
+-				goto LabelErr;
+-			RT_HMAC_SHA384(PTK, LEN_PTK_KCK_SHA384, (PUCHAR)pMsg, eapol_len, mic, LEN_KEY_DESC_MIC_SHA384);
+-		} else if (IS_AKM_WPA3PSK(pSecConfig->AKMMap)) {
+-			UINT mlen = AES_KEY128_LENGTH;
+-			if ((eapol_len < min_eapol_len) || (eapol_len > max_eapol_len) ||
+-			    (eapol_len > MsgLen))
+-				goto LabelErr;
+-			AES_CMAC((PUCHAR)pMsg, eapol_len, PTK, LEN_PTK_KCK, mic, &mlen);
+-		} else if (IS_AKM_OWE(pSecConfig->AKMMap) && (pSecConfig->key_deri_alg == SEC_KEY_DERI_SHA256)) {
+-			/*FIXME: OWE SHA521 support*/
+-			if ((eapol_len < min_eapol_len) || (eapol_len > max_eapol_len) ||
+-			    (eapol_len > MsgLen))
+-				goto LabelErr;
+-			RT_HMAC_SHA256(PTK, LEN_PTK_KCK, (PUCHAR)pMsg, eapol_len, mic, LEN_KEY_DESC_MIC);
++		if ((EapolKeyInfo.KeyDescVer == KEY_DESC_NOT_DEFINED) &&
++		    (IS_AKM_SHA384(pSecConfig->AKMMap) ||
++		     (pSecConfig->key_deri_alg == SEC_KEY_DERI_SHA384))) {
++			RT_HMAC_SHA384(PTK, LEN_PTK_KCK_SHA384, (PUCHAR)pMsg,
++				       eapol_len, mic, LEN_KEY_DESC_MIC_SHA384);
++		} else if ((EapolKeyInfo.KeyDescVer == KEY_DESC_NOT_DEFINED) &&
++			   (IS_AKM_OWE(pSecConfig->AKMMap)
+ #ifdef DPP_SUPPORT
+-		} else if (IS_AKM_DPP(pSecConfig->AKMMap) && (pSecConfig->key_deri_alg == SEC_KEY_DERI_SHA256)) {
+-			if ((eapol_len < min_eapol_len) || (eapol_len > max_eapol_len) ||
+-			    (eapol_len > MsgLen))
+-				goto LabelErr;
+-			RT_HMAC_SHA256(PTK, LEN_PTK_KCK, (PUCHAR)pMsg, eapol_len, mic, LEN_KEY_DESC_MIC);
++			    || IS_AKM_DPP(pSecConfig->AKMMap)
+ #endif /* DPP_SUPPORT */
+-		} else if (IS_AKM_OWE(pSecConfig->AKMMap) && (pSecConfig->key_deri_alg == SEC_KEY_DERI_SHA384)) {
+-			if ((eapol_len < min_eapol_len) || (eapol_len > max_eapol_len) ||
+-			    (eapol_len > MsgLen))
+-				goto LabelErr;
+-			RT_HMAC_SHA384(PTK,
+-				       LEN_PTK_KCK_SHA384,
+-				       (PUCHAR)pMsg,
+-				       eapol_len,
+-				       mic,
+-				       LEN_KEY_DESC_MIC_SHA384);
+-		} else if ((EapolKeyInfo.KeyDescVer == KEY_DESC_EXT)
+-			|| (EapolKeyInfo.KeyDescVer == KEY_DESC_NOT_DEFINED)) { /* AES-128 */
++			   )) {
++			RT_HMAC_SHA256(PTK, LEN_PTK_KCK, (PUCHAR)pMsg,
++				       eapol_len, mic, LEN_KEY_DESC_MIC);
++		} else if ((EapolKeyInfo.KeyDescVer == KEY_DESC_NOT_DEFINED ||
++			    EapolKeyInfo.KeyDescVer == KEY_DESC_EXT) &&
++			   (IS_AKM_WPA3PSK(pSecConfig->AKMMap) ||
++			    IS_AKM_SHA256(pSecConfig->AKMMap) ||
++#ifdef CONFIG_HOTSPOT_R2
++			    CLIENT_STATUS_TEST_FLAG(pEntry, fCLIENT_STATUS_OSEN_CAPABLE) ||
++#endif /* CONFIG_HOTSPOT_R2 */
++#ifdef CONFIG_HOTSPOT_R3
++			    (pSecConfig->bIsWPA2EntOSEN == TRUE) ||
++			    IS_AKM_OSEN(pSecConfig->AKMMap) ||
++#endif /* CONFIG_HOTSPOT_R3 */
++			    (pSecConfig->key_deri_alg == SEC_KEY_DERI_SHA256))) {
+ 			UINT mlen = AES_KEY128_LENGTH;
+-			if ((eapol_len < min_eapol_len) || (eapol_len > max_eapol_len) ||
+-			    (eapol_len > MsgLen))
+-				goto LabelErr;
++
+ 			AES_CMAC((PUCHAR)pMsg, eapol_len, PTK, LEN_PTK_KCK, mic, &mlen);
++		} else if (EapolKeyInfo.KeyDescVer == KEY_DESC_TKIP) { /* TKIP */
++			RT_HMAC_MD5(PTK, LEN_PTK_KCK, (PUCHAR)pMsg,
++				    eapol_len, mic, MD5_DIGEST_SIZE);
++		} else if (EapolKeyInfo.KeyDescVer == KEY_DESC_AES) { /* AES */
++			RT_HMAC_SHA1(PTK, LEN_PTK_KCK, (PUCHAR)pMsg,
++				     eapol_len, digest, SHA1_DIGEST_SIZE);
++			NdisMoveMemory(mic, digest, LEN_KEY_DESC_MIC);
++		} else {
++			goto LabelErr;
+ 		}
+ 
+ 		if (!NdisEqualMemory(rcvd_mic, mic, mic_len)) {
+@@ -5115,12 +5205,15 @@ BOOLEAN WpaMessageSanity(
+ 					goto LabelErr;
+ 				SET_UINT16_TO_ARRARY(key_data_len_ptr, aes_unwrap_len);
+ 				parse_len = aes_unwrap_len;
+-			} else {
++			} else if ((EapolKeyInfo.KeyDescVer == KEY_DESC_TKIP) &&
++				   IS_CIPHER_TKIP(pSecConfig->PairwiseCipher)) {
+ 				TKIP_GTK_KEY_UNWRAP(&PTK[LEN_PTK_KCK],
+ 						pMsg->KeyDesc.KeyIv,
+ 						key_data_ptr,
+ 						key_data_len,
+ 						KEYDATA);
++			} else {
++				goto LabelErr;
+ 			}
+ 
+ 			if (!bWPA2 && (MsgType == EAPOL_GROUP_MSG_1))
+@@ -5197,48 +5290,9 @@ VOID WPABuildPairMsg1(
+ #ifdef CONFIG_AP_SUPPORT
+ 	IF_DEV_CONFIG_OPMODE_ON_AP(pAd)
+ 	{
+-		BSS_STRUCT *pMbss;
+-		BOOLEAN bIdentityValid = FALSE;
+-
+-		if (!pSecConfig || pSecConfig != &pEntry->SecConfig) {
+-			MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_ERROR,
+-				"[ERROR] : security context does not belong to AP entry.\n");
+-			return;
+-		}
+-		if (!pEntry->wdev || !pEntry->wdev->func_dev) {
+-			MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_ERROR,
+-				"[ERROR] : missing AP wdev binding.\n");
+-			return;
+-		}
+-		pMbss = (BSS_STRUCT *)pEntry->wdev->func_dev;
+-
+-		if (pEntry->wdev != &pMbss->wdev) {
+-			MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_ERROR, "[ERROR] : cannot get binding wdev(%p).\n", pEntry->wdev);
+-			return;
+-		}
+-
+-		if (!IS_ENTRY_CLIENT(pEntry) || pEntry->Sst != SST_ASSOC) {
+-			MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_WARN,
+-				"Drop 4-way handshake for non-associated AP client entry %d\n", pEntry->wcid);
+-			return;
+-		}
+-
+-		if (MAC_ADDR_EQUAL(pSecConfig->Handshake.AAddr, pMbss->wdev.bssid) &&
+-			MAC_ADDR_EQUAL(pSecConfig->Handshake.SAddr, pEntry->Addr))
+-			bIdentityValid = TRUE;
+-#ifdef DOT11_EHT_BE
+-		if (!bIdentityValid && pEntry->mlo.mlo_en &&
+-			!MAC_ADDR_EQUAL(pMbss->wdev.bss_info_argument.mld_info.mld_addr,
+-				ZERO_MAC_ADDR) &&
+-			!MAC_ADDR_EQUAL(pEntry->mlo.mld_addr, ZERO_MAC_ADDR) &&
+-			MAC_ADDR_EQUAL(pSecConfig->Handshake.AAddr,
+-				pMbss->wdev.bss_info_argument.mld_info.mld_addr) &&
+-			MAC_ADDR_EQUAL(pSecConfig->Handshake.SAddr, pEntry->mlo.mld_addr))
+-			bIdentityValid = TRUE;
+-#endif /* DOT11_EHT_BE */
+-		if (!bIdentityValid) {
++		if (!ap_wpa_handshake_identity_valid(pAd, pSecConfig, pEntry)) {
+ 			MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_WARN,
+-				"Drop 4-way handshake with stale AP/STA identity for entry %d\n",
++				"Drop 4-way handshake with invalid AP/STA identity for entry %d\n",
+ 				pEntry->wcid);
+ 			return;
+ 		}
+@@ -5383,13 +5437,19 @@ VOID WPABuildPairMsg1(
+ 			if (IS_AKM_OWE(pSecConfig->AKMMap)) {
+ 				OWE_INFO *owe = &pSecConfig->owe;
+ 
++				if (!owe->pmkid) {
++					MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_ERROR,
++						"missing OWE PMKID!\n");
++					os_free_mem(mpool);
++					return;
++				}
+ 				NdisMoveMemory(key_data_ptr + 6, owe->pmkid, LEN_PMKID);
+ 			} else
+ #endif /*CONFIG_OWE_SUPPORT*/
+ 				NdisMoveMemory(key_data_ptr + 6, digest, LEN_PMKID);
+ 		} else {
+ 			NdisMoveMemory(key_data_ptr + 6, pSecConfig->pmkid, LEN_PMKID);
+-			NdisMoveMemory(&pSecConfig->PMK, pSecConfig->pmk_cache, LEN_PMK);
++			NdisMoveMemory(&pSecConfig->PMK, pSecConfig->pmk_cache, pmk_len);
+ 			MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_INFO,
+ 					"PMKID found for WPA2PSK/WPA3PSK\n");
+ 		}
+@@ -5741,6 +5801,7 @@ VOID WPABuildPairMsg4(
+ 	tr_entry = tr_entry_get(pAd, pEntry->wcid);
+ 	if (tr_entry == NULL) {
+ 		MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_ERROR, "tr_entry is NULL!\n");
++		os_free_mem(mpool);
+ 		return;
+ 	}
+ 
+@@ -6319,6 +6380,14 @@ VOID PeerPairMsg2Action(
+ 
+ 	log_time_begin(LOG_TIME_UNIT_US, &tl);
+ 
++#ifdef CONFIG_AP_SUPPORT
++	IF_DEV_CONFIG_OPMODE_ON_AP(pAd)
++	{
++		if (!ap_wpa_handshake_identity_valid(pAd, pSecConfig, pEntry))
++			return;
++	}
++#endif /* CONFIG_AP_SUPPORT */
++
+ 	MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_INFO,
+ 		"===> wcid = %d\n", pEntry->wcid);
+ 
+@@ -6770,6 +6839,14 @@ VOID PeerPairMsg4Action(
+ 
+ 	log_time_begin(LOG_TIME_UNIT_US, &tl);
+ 
++#ifdef CONFIG_AP_SUPPORT
++	IF_DEV_CONFIG_OPMODE_ON_AP(pAd)
++	{
++		if (!ap_wpa_handshake_identity_valid(pAd, pSecConfig, pEntry))
++			return;
++	}
++#endif /* CONFIG_AP_SUPPORT */
++
+ 	MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_INFO,
+ 		"===> wcid = %d\n", pEntry->wcid);
+ 
+@@ -7311,6 +7388,13 @@ VOID PeerGroupMsg2Action(
+ 	unsigned char hdr_len = LENGTH_802_11;
+ 
+ 	MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_INFO, "===>\n");
++#ifdef CONFIG_AP_SUPPORT
++	IF_DEV_CONFIG_OPMODE_ON_AP(pAd)
++	{
++		if (!ap_wpa_handshake_identity_valid(pAd, pSecConfig, pEntry))
++			return;
++	}
++#endif /* CONFIG_AP_SUPPORT */
+ 	/* pointer to 802.11 header*/
+ 	pHeader = (PHEADER_802_11)Elem->Msg;
+ 
+@@ -7435,6 +7519,8 @@ static VOID WpaEAPOLStartAction(
+ 	log_time_begin(LOG_TIME_UNIT_US, &tl);
+ 
+ 	wdev = Elem->wdev;
++	if (!wdev || !wdev->wdev_ops)
++		return;
+ 	ops = wdev->wdev_ops;
+ 
+ 	MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_INFO,
+@@ -7483,6 +7569,15 @@ static VOID WpaEAPOLStartAction(
+ 
+ 	pSecConfig = &pEntry->SecConfig;
+ 
++#ifdef CONFIG_AP_SUPPORT
++	IF_DEV_CONFIG_OPMODE_ON_AP(pAd)
++	{
++		if (wdev->wdev_type == WDEV_TYPE_AP &&
++		    !ap_wpa_handshake_identity_valid(pAd, pSecConfig, pEntry))
++			return;
++	}
++#endif /* CONFIG_AP_SUPPORT */
++
+ 	tr_entry = tr_entry_get(pAd, pEntry->wcid);
+ 	MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_INFO,
+ 		"PortSecured(%d), WpaState(%d),AKM(0x%x),is_cache(%d)\n",
+@@ -7611,32 +7706,11 @@ static VOID WpaEAPOLKeyAction(
+ 	pSecConfig = &pEntry->SecConfig;
+ 	pHandshake4Way = &pSecConfig->Handshake;
+ 
+-	/* The value 1 shall be used for all EAPOL-Key frames to and from a STA when */
+-	/* neither the group nor pairwise ciphers are CCMP for Key Descriptor 1.*/
+-	if (IS_CIPHER_TKIP(pSecConfig->PairwiseCipher) && (peerKeyInfo.KeyDescVer != KEY_DESC_TKIP)) {
+-		MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_ERROR, "Key descripter version not match(TKIP) from "MACSTR"\n", MAC2STR(pHeader->Addr2));
+-		return;
+-	}
+-
+-#ifdef DOT11W_PMF_SUPPORT
+-	else if ((pSecConfig->key_deri_alg == SEC_KEY_DERI_SHA256) &&
+-		!(peerKeyInfo.KeyDescVer == KEY_DESC_EXT || peerKeyInfo.KeyDescVer == KEY_DESC_NOT_DEFINED)) {
++	if (!wpa_key_desc_ver_valid(pSecConfig, pEntry, peerKeyInfo.KeyDescVer)) {
+ 		MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_ERROR,
+-			"[PMF] Key descripter version not match(AES-128/NOT_DEFINED)\n");
+-		return;
+-	}
+-
+-#endif  /* DOT11W_PMF_SUPPORT */
+-	/* The value 2 shall be used for all EAPOL-Key frames to and from a STA when */
+-	/* either the pairwise or the group cipher is AES-CCMP for Key Descriptor 2 or 3.*/
+-	else if ((peerKeyInfo.KeyDescVer == KEY_DESC_AES)
+-			 && (!(IS_CIPHER_TKIP(pSecConfig->PairwiseCipher)
+-				   || IS_CIPHER_CCMP128(pSecConfig->PairwiseCipher)
+-				   || IS_CIPHER_CCMP256(pSecConfig->PairwiseCipher)
+-				   || IS_CIPHER_GCMP128(pSecConfig->PairwiseCipher)
+-				   || IS_CIPHER_GCMP256(pSecConfig->PairwiseCipher)))) {
+-		MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_ERROR, "Key descripter version not match peerKeyInfo.KeyDescVer=%d, PairwiseCipher=0x%x  from "MACSTR"\n"
+-				 , peerKeyInfo.KeyDescVer, pSecConfig->PairwiseCipher, MAC2STR(pHeader->Addr2));
++			"Key descriptor version mismatch ver=%d AKM=0x%x PairwiseCipher=0x%x from "MACSTR"\n",
++			peerKeyInfo.KeyDescVer, pSecConfig->AKMMap, pSecConfig->PairwiseCipher,
++			MAC2STR(pHeader->Addr2));
+ 		return;
+ 	}
+ 

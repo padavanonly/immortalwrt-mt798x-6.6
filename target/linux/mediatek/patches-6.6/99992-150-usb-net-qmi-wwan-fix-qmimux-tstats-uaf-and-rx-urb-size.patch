@@ -1,0 +1,146 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] usb: net: qmi_wwan: fix qmimux tstats UAF and scope 31K rx_urb_size to QMAP/pass_through
+
+Let netdev core manage qmimux per-cpu tstats lifecycle via
+NETDEV_PCPU_STAT_TSTATS (avoiding UAF across batched
+unregister_netdevice_queue and double-free on registration unwind), and
+only expand dev->rx_urb_size to 31 KiB when QMAP muxing or pass_through
+mode is active.
+---
+--- a/drivers/net/usb/qmi_wwan.c
++++ b/drivers/net/usb/qmi_wwan.c
+@@ -146,6 +146,7 @@ static void qmimux_setup(struct net_devi
+ 	dev->mtu             = 1500;
+ 	dev->needed_headroom = sizeof(struct qmimux_hdr) + ETH_HLEN + 16;
+ 	dev->needs_free_netdev = true;
++	dev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
+ }
+ 
+ static struct net_device *qmimux_find_dev(struct usbnet *dev, u8 mux_id)
+@@ -313,12 +314,6 @@ static int qmimux_register_device(struct
+ 	new_dev->hw_features |= (real_dev->hw_features & NETIF_F_SG);
+ 	new_dev->features |= (real_dev->features & NETIF_F_SG);
+ 
+-	new_dev->tstats = netdev_alloc_pcpu_stats(struct pcpu_sw_netstats);
+-	if (!new_dev->tstats) {
+-		err = -ENOBUFS;
+-		goto out_free_newdev;
+-	}
+-
+ 	new_dev->sysfs_groups[0] = &qmi_wwan_sysfs_qmimux_attr_group;
+ 
+ 	err = register_netdevice(new_dev);
+@@ -339,6 +334,7 @@ static int qmimux_register_device(struct
+ out_unregister_netdev:
+ 	unregister_netdevice(new_dev);
+ 	dev_put(real_dev);
++	return err;
+ 
+ out_free_newdev:
+ 	free_netdev(new_dev);
+@@ -351,7 +347,6 @@ static void qmimux_unregister_device(str
+ 	struct qmimux_priv *priv = netdev_priv(dev);
+ 	struct net_device *real_dev = priv->real_dev;
+ 
+-	free_percpu(dev->tstats);
+ 	netdev_upper_dev_unlink(real_dev, dev);
+ 	unregister_netdevice_queue(dev, head);
+ 
+@@ -462,6 +457,27 @@ static ssize_t add_mux_show(struct devic
+ 	return count;
+ }
+ 
++static void qmi_wwan_update_rx_urb_size(struct usbnet *dev)
++{
++	struct qmi_wwan_state *info = (void *)&dev->data;
++	size_t old_rx_urb_size = dev->rx_urb_size;
++
++	if (info->flags & (QMI_WWAN_FLAG_MUX | QMI_WWAN_FLAG_PASS_THROUGH))
++		dev->rx_urb_size = 31 * 1024;
++	else
++		dev->rx_urb_size = dev->hard_mtu;
++
++	if (dev->rx_urb_size == old_rx_urb_size)
++		return;
++
++	if (netif_running(dev->net)) {
++		usbnet_pause_rx(dev);
++		usbnet_unlink_rx_urbs(dev);
++		usbnet_resume_rx(dev);
++	}
++	usbnet_update_max_qlen(dev);
++}
++
+ static ssize_t add_mux_store(struct device *d,  struct device_attribute *attr, const char *buf, size_t len)
+ {
+ 	struct usbnet *dev = netdev_priv(to_net_dev(d));
+@@ -488,6 +504,7 @@ static ssize_t add_mux_store(struct devi
+ 	ret = qmimux_register_device(dev->net, mux_id);
+ 	if (!ret) {
+ 		info->flags |= QMI_WWAN_FLAG_MUX;
++		qmi_wwan_update_rx_urb_size(dev);
+ 		ret = len;
+ 	}
+ err:
+@@ -524,6 +541,7 @@ static ssize_t del_mux_store(struct devi
+ 
+ 	if (!qmimux_has_slaves(dev))
+ 		info->flags &= ~QMI_WWAN_FLAG_MUX;
++	qmi_wwan_update_rx_urb_size(dev);
+ 	ret = len;
+ err:
+ 	rtnl_unlock();
+@@ -547,6 +565,7 @@ static ssize_t pass_through_store(struct
+ {
+ 	struct usbnet *dev = netdev_priv(to_net_dev(d));
+ 	struct qmi_wwan_state *info;
++	ssize_t ret;
+ 	bool enable;
+ 
+ 	if (kstrtobool(buf, &enable))
+@@ -554,15 +573,21 @@ static ssize_t pass_through_store(struct
+ 
+ 	info = (void *)&dev->data;
+ 
++	if (!rtnl_trylock())
++		return restart_syscall();
++
+ 	/* no change? */
+-	if (enable == (info->flags & QMI_WWAN_FLAG_PASS_THROUGH))
+-		return len;
++	if (enable == !!(info->flags & QMI_WWAN_FLAG_PASS_THROUGH)) {
++		ret = len;
++		goto out;
++	}
+ 
+ 	/* pass through mode can be set for raw ip devices only */
+ 	if (!(info->flags & QMI_WWAN_FLAG_RAWIP)) {
+ 		netdev_err(dev->net,
+ 			   "Cannot set pass through mode on non ip device\n");
+-		return -EINVAL;
++		ret = -EINVAL;
++		goto out;
+ 	}
+ 
+ 	if (enable)
+@@ -570,7 +595,11 @@ static ssize_t pass_through_store(struct
+ 	else
+ 		info->flags &= ~QMI_WWAN_FLAG_PASS_THROUGH;
+ 
+-	return len;
++	qmi_wwan_update_rx_urb_size(dev);
++	ret = len;
++out:
++	rtnl_unlock();
++	return ret;
+ }
+ 
+ static DEVICE_ATTR_RW(raw_ip);
+@@ -900,7 +929,6 @@ static int qmi_wwan_bind(struct usbnet *
+ 	}
+ 	dev->net->netdev_ops = &qmi_wwan_netdev_ops;
+ 	dev->net->sysfs_groups[0] = &qmi_wwan_sysfs_attr_group;
+-	dev->rx_urb_size = 31 * 1024;
+ 	if (!status && usb_device_no_sg_constraint(dev->udev)) {
+ 		dev->can_dma_sg = 1;
+ 		dev->net->features |= NETIF_F_SG;

@@ -1,0 +1,163 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi7: adapt MP 6.0 all-STA ADM stride and BSSINFO BCN TLV sizes
+
+Neptune MP 6.0 (20251225/20260310/20260311) Wi-Fi 7 MCU firmware introduces
+three host-FW ABI updates relative to 8.2.1.4 while keeping older 20240805
+and 20250423 (MP 3.0) firmwares compatible when the host sends padded TLVs:
+
+1. UNI_EVENT_ALL_STA_TXRX_ADM_STAT (tag=2) packs 25 STAs at 52-byte stride
+   into a fixed 1300-byte payload (preserving the first 36 bytes and adding
+   16 bytes per entry) instead of 40 STAs at 36-byte stride (1440 bytes).
+   Dispatch strictly between 52-byte (Length == 25 * 52) and 36-byte
+   layouts with BUILD_BUG_ON() and two-pass WCID validation, convert
+   counters with le2cpu32(), and reset tx_bytes_adm[]/rx_bytes_adm[] per STA
+   so MBSS WMM byte stats are not duplicated across STAs.
+2. UNI_CMD_BSSINFO_BCN_CRIT_UPD (tag=0x20) requires u2Length > 0x8f (144 B),
+   adding ucNeedCritUpdEvent (kept 0 so firmware skips unsupported event
+   0x74) plus 3 reserved bytes.
+3. UNI_CMD_BSSINFO_BCN_AT2LM (tag=0x27) requires u2Length > 0x6b (108 B),
+   extending u2T2lmIeOffset[3] plus 11v MBSS AT2LM bitmap/offset arrays.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff -ruN a/mt_wifi/chip/mcu/cmm_fw_uni_cmd.c b/mt_wifi/chip/mcu/cmm_fw_uni_cmd.c
+--- a/mt_wifi/chip/mcu/cmm_fw_uni_cmd.c
++++ b/mt_wifi/chip/mcu/cmm_fw_uni_cmd.c
+@@ -1075,6 +1075,8 @@
+ 	/* reset the flag */
+ 	wdev->bcn_buf.cu_info.crit_upd_flag = FALSE;
+ 
++	BUILD_BUG_ON(sizeof(struct UNI_CMD_BSSINFO_BCN_CRIT_UPD_T) != 144);
++
+ 	/* Fill TLV format */
+ 	pBssInfoBcnCritUpd->u2Tag = UNI_CMD_BSSINFO_BCN_CRIT_UPD;
+ 	pBssInfoBcnCritUpd->u2Length = sizeof(struct UNI_CMD_BSSINFO_BCN_CRIT_UPD_T);
+@@ -1098,6 +1100,7 @@
+ 	pBssInfoBcnCritUpd->u4UpdatedBSSBitmap = cpu2le32(wdev->bcn_buf.cu_info.crit_upd_bitmap);
+ 	pBssInfoBcnCritUpd->u4BypassSeqHandleBmap =
+ 		cpu2le32(wdev->bcn_buf.cu_info.bypass_bcn_seq_bmap);
++	pBssInfoBcnCritUpd->ucNeedCritUpdEvent = 0;
+ 	MTWF_DBG(pAd, DBG_CAT_FW, CATFW_BSSINFO, DBG_LVL_INFO,
+ 		"Updated BSS Bitmap=%d, Bypass=0x%x\n",
+ 		pBssInfoBcnCritUpd->u4UpdatedBSSBitmap,
+@@ -1201,6 +1204,9 @@
+ 	if (!at2lm_info->vld_id)
+ 		return NDIS_STATUS_FAILURE;
+ 
++	BUILD_BUG_ON(sizeof(struct UNI_CMD_BSSINFO_BCN_AT2LM_T) != 108);
++	BUILD_BUG_ON(BSS_MNGR_MAX_AT2LM_SET_NUM > UNI_CMD_BSSINFO_BCN_AT2LM_MAX_SET_NUM);
++
+ 	pBssInfoBcnAt2lm->u2Tag = UNI_CMD_BSSINFO_BCN_AT2LM;
+ 	pBssInfoBcnAt2lm->u2Length = sizeof(struct UNI_CMD_BSSINFO_BCN_AT2LM_T);
+ 	pBssInfoBcnAt2lm->u2Tag = cpu2le16(pBssInfoBcnAt2lm->u2Tag);
+diff -ruN a/mt_wifi/chip/mcu/cmm_fw_uni_event.c b/mt_wifi/chip/mcu/cmm_fw_uni_event.c
+--- a/mt_wifi/chip/mcu/cmm_fw_uni_event.c
++++ b/mt_wifi/chip/mcu/cmm_fw_uni_event.c
+@@ -7570,22 +7570,30 @@
+ 	UINT16 StaNum,
+ 	UINT32 Length)
+ {
+-	struct UNI_EVENT_ALL_STA_TXRX_ADM_STAT_T *prEventResult;
+ 	PMAC_TABLE_ENTRY pEntry = NULL;
+ 	UINT32 Idx, k;
+ 	ULONG tx_bytes, rx_bytes;
+ 	struct _RTMP_ADAPTER *pMacEntrypAd = NULL;
+ 	UINT32 tx_bytes_adm[MAX_ACCESS_CAT_NUM] = {0};
+ 	UINT32 rx_bytes_adm[MAX_ACCESS_CAT_NUM] = {0};
++	size_t elem_size;
++
++	BUILD_BUG_ON(sizeof(struct UNI_EVENT_ONE_STA_TXRX_ADM_STAT_T) != 36);
++	BUILD_BUG_ON(sizeof(struct UNI_EVENT_ONE_STA_TXRX_ADM_STAT_V2_T) != 52);
++
++	elem_size = (Length == (UNI_EVENT_ALL_STA_TXRX_ADM_STAT_V2_PER_EVENT *
++				sizeof(struct UNI_EVENT_ONE_STA_TXRX_ADM_STAT_V2_T)))
++			? sizeof(struct UNI_EVENT_ONE_STA_TXRX_ADM_STAT_V2_T)
++			: sizeof(struct UNI_EVENT_ONE_STA_TXRX_ADM_STAT_T);
+ 
+ 	if (!uni_event_all_sta_validate_layout(pAd, UNI_EVENT_ALL_STA_TXRX_ADM_STAT,
+-			Data, StaNum, Length, sizeof(struct UNI_EVENT_ONE_STA_TXRX_ADM_STAT_T)))
++			Data, StaNum, Length, elem_size))
+ 		return;
+ 
+-	prEventResult = (struct UNI_EVENT_ALL_STA_TXRX_ADM_STAT_T *)Data;
+-
+ 	for (Idx = 0; Idx < StaNum; Idx++) {
+-		UINT16 wcid = le2cpu16(prEventResult->arTxRxAdmStatResult[Idx].u2WlanIdx);
++		const struct UNI_EVENT_ONE_STA_TXRX_ADM_STAT_T *item =
++			(const struct UNI_EVENT_ONE_STA_TXRX_ADM_STAT_T *)(Data + (Idx * elem_size));
++		UINT16 wcid = le2cpu16(item->u2WlanIdx);
+ 
+ 		if (!IS_WCID_VALID(pAd, wcid))
+ 			continue;
+@@ -7596,10 +7604,10 @@
+ 			tx_bytes = 0;
+ 			rx_bytes = 0;
+ 			for (k = 0; k < MAX_ACCESS_CAT_NUM; k++) {
+-				tx_bytes_adm[k] += prEventResult->arTxRxAdmStatResult[Idx].au4TxBytesAdm[k];
+-				rx_bytes_adm[k] += prEventResult->arTxRxAdmStatResult[Idx].au4RxBytesAdm[k];
+-				tx_bytes += prEventResult->arTxRxAdmStatResult[Idx].au4TxBytesAdm[k];
+-				rx_bytes += prEventResult->arTxRxAdmStatResult[Idx].au4RxBytesAdm[k];
++				tx_bytes_adm[k] = le2cpu32(item->au4TxBytesAdm[k]);
++				rx_bytes_adm[k] = le2cpu32(item->au4RxBytesAdm[k]);
++				tx_bytes += tx_bytes_adm[k];
++				rx_bytes += rx_bytes_adm[k];
+ 			}
+ 
+ 			/* sta counter by mpdu, per link */
+diff -ruN a/mt_wifi/include/hw_ctrl/cmm_fw_uni_cmd.h b/mt_wifi/include/hw_ctrl/cmm_fw_uni_cmd.h
+--- a/mt_wifi/include/hw_ctrl/cmm_fw_uni_cmd.h
++++ b/mt_wifi/include/hw_ctrl/cmm_fw_uni_cmd.h
+@@ -940,6 +940,8 @@
+ 	UINT32 u4BypassSeqHandleBmap;
+ 	UINT16 u2TimIeOffset[32];
+ 	UINT16 u2CapInfoOffset[32];
++	UINT8  ucNeedCritUpdEvent;
++	UINT8  aucReserved[3];
+ };
+ 
+ typedef INT32 (*PFN_BSSINFO_BCN_CRIT_UPD_HANDLE)(struct _RTMP_ADAPTER *pAd,
+@@ -978,12 +980,17 @@
+ };
+ 
+ /* BssInfo BCN AT2LM Expected duration (Tag 0x27) */
++#define UNI_CMD_BSSINFO_BCN_AT2LM_MAX_SET_NUM	3
++#define UNI_CMD_BSSINFO_BCN_AT2LM_MAX_11V_MBSS	32
++
+ struct GNU_PACKED UNI_CMD_BSSINFO_BCN_AT2LM_T {
+ 	UINT16 u2Tag;       /* Tag = 0x27 */
+ 	UINT16 u2Length;
+ 	UINT8 ucVldIdBitmap;
+ 	UINT8 Rsvd;
+-	UINT16 u2T2lmIeOffset[BSS_MNGR_MAX_AT2LM_SET_NUM];
++	UINT16 u2T2lmIeOffset[UNI_CMD_BSSINFO_BCN_AT2LM_MAX_SET_NUM];
++	UINT8 uc11vMbssVldIdBitmap[UNI_CMD_BSSINFO_BCN_AT2LM_MAX_11V_MBSS];
++	UINT16 u211vMbssT2lmIeOffset[UNI_CMD_BSSINFO_BCN_AT2LM_MAX_11V_MBSS];
+ };
+ 
+ /* ============== UNI_CMD_ID_BSSINFO End ============== */
+diff -ruN a/mt_wifi/include/hw_ctrl/cmm_fw_uni_event.h b/mt_wifi/include/hw_ctrl/cmm_fw_uni_event.h
+--- a/mt_wifi/include/hw_ctrl/cmm_fw_uni_event.h
++++ b/mt_wifi/include/hw_ctrl/cmm_fw_uni_event.h
+@@ -3832,6 +3832,7 @@
+ #define UNI_EVENT_ALL_STA_TX_RATE_PER_EVENT                 70
+ #define UNI_EVENT_ALL_STA_TX_STAT_PER_EVENT                 120
+ #define UNI_EVENT_ALL_STA_TXRX_ADM_STAT_PER_EVENT           40
++#define UNI_EVENT_ALL_STA_TXRX_ADM_STAT_V2_PER_EVENT        25
+ #define UNI_EVENT_ALL_STA_TXRX_AIR_TIME_PER_EVENT           40
+ #define UNI_EVENT_ALL_STA_DATA_TX_RETRY_COUNT_PER_EVENT     180
+ #define UNI_EVENT_ALL_STA_GI_MODE_PER_EVENT                 180
+@@ -3902,6 +3903,14 @@
+ 	UINT_32 au4RxBytesAdm[MAX_ACCESS_CAT_NUM];
+ };
+ 
++struct GNU_PACKED UNI_EVENT_ONE_STA_TXRX_ADM_STAT_V2_T {
++	UINT_16 u2WlanIdx;
++	UINT_8  au1Reserved[2];
++	UINT_32 au4TxBytesAdm[MAX_ACCESS_CAT_NUM];
++	UINT_32 au4RxBytesAdm[MAX_ACCESS_CAT_NUM];
++	UINT_32 au4Mp6Extra[MAX_ACCESS_CAT_NUM];
++};
++
+ struct GNU_PACKED UNI_EVENT_ALL_STA_TXRX_ADM_STAT_T {
+ 	struct UNI_EVENT_ONE_STA_TXRX_ADM_STAT_T arTxRxAdmStatResult[UNI_EVENT_ALL_STA_TXRX_ADM_STAT_PER_EVENT];
+ };

@@ -1,0 +1,476 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] netifd: pass revision-gated mtwifi peer snapshots
+
+Keep mtwifi setup scoped to its device callback while providing a coherent,
+same-chip view for the package MLO planner. Peer serialization is read-only:
+it does not prepare bridges or activate network devices.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/wireless.c
++++ b/wireless.c
+@@ -27,6 +27,11 @@
+  */
+ 
+ #include <signal.h>
++#include <ctype.h>
++#include <stdio.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
+ #include "netifd.h"
+ #include "wireless.h"
+ #include "handler.h"
+@@ -41,6 +46,56 @@
+ static LIST_HEAD(handlers);
+ static bool handler_pending;
+ 
++static unsigned int mtwifi_config_generation;
++static bool mtwifi_config_changed;
++static char mtwifi_instance[40];
++
++static bool
++mtwifi_driver(const struct wireless_device *wdev)
++{
++	return wdev && wdev->drv && wdev->drv->name &&
++		!strcmp(wdev->drv->name, "mtwifi");
++}
++
++static void
++mtwifi_generation_init(void)
++{
++	if (mtwifi_instance[0])
++		return;
++
++	snprintf(mtwifi_instance, sizeof(mtwifi_instance), "%ld-%ld",
++		 (long) getpid(), (long) time(NULL));
++}
++
++static void
++mtwifi_generation_commit(void)
++{
++	struct wireless_device *wdev;
++
++	mtwifi_generation_init();
++	if (mtwifi_config_changed) {
++		mtwifi_config_generation++;
++		if (!mtwifi_config_generation)
++			mtwifi_config_generation = 1;
++		mtwifi_config_changed = false;
++	}
++
++	vlist_for_each_element(&wireless_devices, wdev, node)
++		wdev->mtwifi_generation = mtwifi_config_generation;
++}
++
++static void
++mtwifi_add_epoch(struct blob_buf *buf, struct wireless_device *wdev)
++{
++	void *epoch;
++
++	mtwifi_generation_init();
++	epoch = blobmsg_open_table(buf, "mtwifi_epoch");
++	blobmsg_add_string(buf, "instance", mtwifi_instance);
++	blobmsg_add_u32(buf, "generation", wdev->mtwifi_generation);
++	blobmsg_close_table(buf, epoch);
++}
++
+ enum {
+ 	WDEV_ATTR_DISABLED,
+ 	WDEV_ATTR_RECONF,
+@@ -187,6 +242,103 @@
+ 			       dev->settings.multicast_to_unicast);
+ }
+ 
++/* Use parser-generated names for preliminary same-chip filtering. The MLO
++ * package verifies the radio topology with l1util before applying a plan.
++ */
++static bool
++mtwifi_chip_prefix(const char *name, char *prefix, size_t prefix_len)
++{
++	const char *first, *last, *p;
++	size_t len;
++
++	if (!name || (strncmp(name, "MT7990_", 7) && strncmp(name, "MT7992_", 7)))
++		return false;
++
++	first = strchr(name, '_');
++	last = strrchr(name, '_');
++	if (!first || first == last || !last[1])
++		return false;
++
++	for (p = first + 1; p < last; p++)
++		if (!isdigit((unsigned char) *p))
++			return false;
++	for (p = last + 1; *p; p++)
++		if (!isdigit((unsigned char) *p))
++			return false;
++
++	len = last - name;
++	if (len >= prefix_len)
++		return false;
++	memcpy(prefix, name, len);
++	prefix[len] = '\0';
++	return true;
++}
++
++static bool
++mtwifi_has_mlo_config(struct wireless_device *wdev)
++{
++	struct wireless_interface *vif;
++	struct blob_attr *attr;
++	size_t rem;
++
++	if (!mtwifi_driver(wdev) || !wdev->config)
++		return false;
++
++	blobmsg_for_each_attr(attr, wdev->config, rem) {
++		if (!strcmp(blobmsg_name(attr), "mlo_managed") &&
++		    blobmsg_type(attr) == BLOBMSG_TYPE_BOOL &&
++		    blobmsg_get_bool(attr))
++			return true;
++	}
++
++	vlist_for_each_element(&wdev->interfaces, vif, node) {
++		if (!vif->config)
++			continue;
++		blobmsg_for_each_attr(attr, vif->config, rem) {
++			if (!strcmp(blobmsg_name(attr), "mlo_group") &&
++			    blobmsg_type(attr) == BLOBMSG_TYPE_STRING &&
++			    *blobmsg_get_string(attr))
++				return true;
++		}
++	}
++
++	return false;
++}
++
++/* Read directly available bridge metadata without invoking hotplug prepare. */
++static bool
++mtwifi_snapshot_add_bridge(struct blob_buf *buf, struct blob_attr *networks)
++{
++	struct interface *iface;
++	struct device *dev = NULL;
++	struct blob_attr *cur;
++	size_t rem;
++
++	if (!networks)
++		return true;
++
++	blobmsg_for_each_attr(cur, networks, rem) {
++		iface = vlist_find(&interfaces, blobmsg_get_string(cur), iface, node);
++		if (!iface)
++			return false;
++
++		dev = iface->main_dev.dev;
++		if (!dev || !dev->type || !dev->type->bridge_capability)
++			return false;
++	}
++
++	if (!dev || !dev->ifname[0])
++		return false;
++
++	blobmsg_add_string(buf, "bridge", dev->ifname);
++	blobmsg_add_string(buf, "bridge-ifname", dev->ifname);
++	if (dev->settings.flags & DEV_OPT_MULTICAST_TO_UNICAST)
++		blobmsg_add_u8(buf, "multicast_to_unicast",
++			       dev->settings.multicast_to_unicast);
++
++	return true;
++}
++
+ static void
+ prepare_config(struct wireless_device *wdev, struct blob_buf *buf, bool up)
+ {
+@@ -194,47 +346,187 @@
+ 	struct wireless_vlan *vlan;
+ 	struct wireless_station *sta;
+ 	void *l, *i, *j, *k;
++	unsigned int mtwifi_order = 0;
++	bool mtwifi = mtwifi_driver(wdev);
+ 
+-	blob_buf_init(&b, 0);
+-	put_container(&b, wdev->config, "config");
++	blob_buf_init(buf, 0);
++	put_container(buf, wdev->config, "config");
+ 	if (wdev->data)
+-		blobmsg_add_blob(&b, wdev->data);
++		blobmsg_add_blob(buf, wdev->data);
+ 
+-	l = blobmsg_open_table(&b, "interfaces");
++	l = blobmsg_open_table(buf, "interfaces");
+ 	vlist_for_each_element(&wdev->interfaces, vif, node) {
+ 		if (vif->disabled)
+ 			continue;
+ 
+-		i = blobmsg_open_table(&b, vif->name);
+-		vif_config_add_bridge(&b, vif->network, up);
+-		put_container(&b, vif->config, "config");
++		char vif_name[16];
++		const char *name = vif->name;
++
++		if (mtwifi) {
++			snprintf(vif_name, sizeof(vif_name), "%u", mtwifi_order);
++			name = vif_name;
++		}
++
++		i = blobmsg_open_table(buf, name);
++		if (mtwifi) {
++			blobmsg_add_string(buf, "mtwifi_netifd_name", vif->name);
++			blobmsg_add_u32(buf, "mtwifi_order", mtwifi_order++);
++		}
++		vif_config_add_bridge(buf, vif->network, up);
++		put_container(buf, vif->config, "config");
+ 		if (vif->data)
+-			blobmsg_add_blob(&b, vif->data);
++			blobmsg_add_blob(buf, vif->data);
+ 
+-		j = blobmsg_open_table(&b, "vlans");
++		j = blobmsg_open_table(buf, "vlans");
+ 		vlist_for_each_element(&vif->vlans, vlan, node) {
+-			k = blobmsg_open_table(&b, vlan->name);
+-			vif_config_add_bridge(&b, vlan->network, up);
+-			put_container(&b, vlan->config, "config");
++			k = blobmsg_open_table(buf, vlan->name);
++			vif_config_add_bridge(buf, vlan->network, up);
++			put_container(buf, vlan->config, "config");
+ 			if (vlan->data)
+-				blobmsg_add_blob(&b, vlan->data);
+-			blobmsg_close_table(&b, k);
++				blobmsg_add_blob(buf, vlan->data);
++			blobmsg_close_table(buf, k);
+ 		}
+-		blobmsg_close_table(&b, j);
++		blobmsg_close_table(buf, j);
+ 
+-		j = blobmsg_open_table(&b, "stas");
++		j = blobmsg_open_table(buf, "stas");
+ 		vlist_for_each_element(&vif->stations, sta, node) {
+-			k = blobmsg_open_table(&b, sta->name);
+-			put_container(&b, sta->config, "config");
++			k = blobmsg_open_table(buf, sta->name);
++			put_container(buf, sta->config, "config");
+ 			if (sta->data)
+-				blobmsg_add_blob(&b, sta->data);
+-			blobmsg_close_table(&b, k);
++				blobmsg_add_blob(buf, sta->data);
++			blobmsg_close_table(buf, k);
++		}
++		blobmsg_close_table(buf, j);
++		blobmsg_close_table(buf, i);
++	}
++	blobmsg_close_table(buf, l);
++
++}
++
++static void
++prepare_mtwifi_peer_config(struct wireless_device *wdev, struct blob_buf *buf)
++{
++	struct wireless_interface *vif;
++	struct wireless_vlan *vlan;
++	struct wireless_station *sta;
++	void *entry, *interfaces, *iface, *vlans, *stations, *item;
++	unsigned int order = 0;
++	char name[16];
++
++	entry = blobmsg_open_table(buf, NULL);
++	blobmsg_add_string(buf, "device", wdev->name);
++	put_container(buf, wdev->config, "config");
++	interfaces = blobmsg_open_table(buf, "interfaces");
++	vlist_for_each_element(&wdev->interfaces, vif, node) {
++		bool policy_known;
++
++		if (vif->disabled)
++			continue;
++
++		snprintf(name, sizeof(name), "%u", order);
++		iface = blobmsg_open_table(buf, name);
++		blobmsg_add_string(buf, "mtwifi_netifd_name", vif->name);
++		blobmsg_add_u32(buf, "mtwifi_order", order++);
++		policy_known = mtwifi_snapshot_add_bridge(buf, vif->network);
++		blobmsg_add_u8(buf, "mtwifi_bridge_policy_known", policy_known);
++		put_container(buf, vif->config, "config");
++
++		vlans = blobmsg_open_table(buf, "vlans");
++		vlist_for_each_element(&vif->vlans, vlan, node) {
++			item = blobmsg_open_table(buf, vlan->name);
++			policy_known = mtwifi_snapshot_add_bridge(buf, vlan->network);
++			blobmsg_add_u8(buf, "mtwifi_bridge_policy_known", policy_known);
++			put_container(buf, vlan->config, "config");
++			blobmsg_close_table(buf, item);
++		}
++		blobmsg_close_table(buf, vlans);
++
++		stations = blobmsg_open_table(buf, "stas");
++		vlist_for_each_element(&vif->stations, sta, node) {
++			item = blobmsg_open_table(buf, sta->name);
++			put_container(buf, sta->config, "config");
++			blobmsg_close_table(buf, item);
+ 		}
+-		blobmsg_close_table(&b, j);
+-		blobmsg_close_table(&b, i);
++		blobmsg_close_table(buf, stations);
++		blobmsg_close_table(buf, iface);
+ 	}
+-	blobmsg_close_table(&b, l);
++	blobmsg_close_table(buf, interfaces);
++	blobmsg_close_table(buf, entry);
++}
+ 
++static bool
++mtwifi_same_chip(struct wireless_device *wdev, const char *chip)
++{
++	char peer_chip[32];
++
++	return mtwifi_driver(wdev) &&
++		mtwifi_chip_prefix(wdev->name, peer_chip, sizeof(peer_chip)) &&
++		!strcmp(peer_chip, chip);
++}
++
++/* Include active same-chip radios, including non-MLO radios needed to render
++ * shared profiles. netifd still invokes one device handler per radio.
++ */
++static void
++prepare_mtwifi_snapshot(struct wireless_device *wdev, struct blob_buf *buf)
++{
++	struct wireless_device *peer;
++	char chip[32];
++	bool managed = false, complete = true, have_chip;
++	void *snapshot, *members;
++
++	if (!mtwifi_driver(wdev))
++		return;
++
++	have_chip = mtwifi_chip_prefix(wdev->name, chip, sizeof(chip));
++	if (have_chip) {
++		vlist_for_each_element(&wireless_devices, peer, node) {
++			if (mtwifi_same_chip(peer, chip) && mtwifi_has_mlo_config(peer)) {
++				managed = true;
++				break;
++			}
++		}
++	} else {
++		managed = mtwifi_has_mlo_config(wdev);
++	}
++
++	if (!managed)
++		return;
++
++	if (!have_chip || mtwifi_config_changed ||
++	    wdev->mtwifi_generation != mtwifi_config_generation)
++		complete = false;
++
++	if (have_chip) {
++		vlist_for_each_element(&wireless_devices, peer, node) {
++			if (peer == wdev || !mtwifi_same_chip(peer, chip) ||
++			    peer->disabled || !peer->autostart ||
++			    peer->config_state == IFC_REMOVE)
++				continue;
++			if (!peer->config || peer->mtwifi_generation != wdev->mtwifi_generation)
++				complete = false;
++		}
++	}
++
++	mtwifi_generation_init();
++	snapshot = blobmsg_open_table(buf, "mtwifi_snapshot");
++	blobmsg_add_u32(buf, "version", 1);
++	blobmsg_add_string(buf, "instance", mtwifi_instance);
++	blobmsg_add_u32(buf, "generation", wdev->mtwifi_generation);
++	blobmsg_add_u8(buf, "complete", complete);
++	members = blobmsg_open_array(buf, "members");
++	if (have_chip) {
++		vlist_for_each_element(&wireless_devices, peer, node) {
++			if (peer == wdev || !mtwifi_same_chip(peer, chip) ||
++			    peer->disabled || !peer->autostart || !peer->config ||
++			    peer->config_state == IFC_REMOVE ||
++			    peer->mtwifi_generation != wdev->mtwifi_generation)
++				continue;
++			prepare_mtwifi_peer_config(peer, buf);
++		}
++	}
++	blobmsg_close_array(buf, members);
++	blobmsg_close_table(buf, snapshot);
+ }
+ 
+ static bool
+@@ -486,8 +778,12 @@
+ 		wdev->prev_config = NULL;
+ 	} else {
+ 		prepare_config(wdev, &b, up);
++		if (mtwifi_driver(wdev))
++			mtwifi_add_epoch(&b, wdev);
+ 		free(wdev->prev_config);
+ 		wdev->prev_config = up ? blob_memdup(b.head) : NULL;
++		if (up && mtwifi_driver(wdev))
++			prepare_mtwifi_snapshot(wdev, &b);
+ 		config = blobmsg_format_json(b.head, true);
+ 	}
+ 
+@@ -743,6 +1039,8 @@
+ wdev_prepare_prev_config(struct wireless_device *wdev)
+ {
+ 	prepare_config(wdev, &b, false);
++	if (mtwifi_driver(wdev))
++		mtwifi_add_epoch(&b, wdev);
+ 	free(wdev->prev_config);
+ 	wdev->prev_config = blob_memdup(b.head);
+ }
+@@ -765,6 +1063,7 @@
+ 	wdev->config = blob_memdup(new_config);
+ 	wdev->disabled = disabled;
+ 	wdev->config_update = true;
++	mtwifi_config_changed = true;
+ }
+ 
+ static void
+@@ -792,6 +1091,8 @@
+ 		D(WIRELESS, "Create wireless device '%s'", wd_new->name);
+ 		wdev_create(wd_new);
+ 	}
++	if (!wd_old || !wd_new)
++		mtwifi_config_changed = true;
+ }
+ 
+ /* wireless netifd script handler */
+@@ -944,6 +1245,7 @@
+ 	}
+ 
+ 	wdev->config_update = true;
++	mtwifi_config_changed = true;
+ }
+ 
+ /* parse blob config into the vlan object */
+@@ -1011,6 +1313,7 @@
+ 	}
+ 
+ 	wdev->config_update = true;
++	mtwifi_config_changed = true;
+ }
+ 
+ /* vlist update call for station list */
+@@ -1047,6 +1350,7 @@
+ 	}
+ 
+ 	wdev->config_update = true;
++	mtwifi_config_changed = true;
+ }
+ 
+ static void
+@@ -1655,6 +1959,7 @@
+ 		.cb = __wireless_start_pending
+ 	};
+ 
++	mtwifi_generation_commit();
+ 	if (timeout) {
+ 		uloop_timeout_set(&timer, timeout);
+ 		return;
+--- a/wireless.h
++++ b/wireless.h
+@@ -71,6 +71,7 @@
+ 	int retry;
+ 
+ 	int vif_idx;
++	unsigned int mtwifi_generation;
+ };
+ 
+ struct wireless_interface {

@@ -1,0 +1,163 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] rtl837x-dsa: add Linux 6.6 compatibility guards
+
+Adapt phylink PCS callbacks, mdio/gpio/vlan helpers, and debugfs/HWMON
+APIs in upstream rtl837x-dsa 310c4eaf for OpenWrt Linux 6.6 kernels.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff --git a/src/rtl8372n.c b/src/rtl8372n.c
+index 33deec7..3b0877f 100644
+--- a/src/rtl8372n.c
++++ b/src/rtl8372n.c
+@@ -846,12 +846,20 @@ static unsigned int rtl8372n_sds_pcs_inband_caps(struct phylink_pcs *pcs,
+ 	}
+ }
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
+ static void rtl8372n_sds_pcs_get_state(struct phylink_pcs *pcs, unsigned int neg_mode,
+ 				       struct phylink_link_state *state)
++#else
++static void rtl8372n_sds_pcs_get_state(struct phylink_pcs *pcs,
++				       struct phylink_link_state *state)
++#endif
+ {
+ 	struct rtl8372n_port *port_priv = container_of(pcs, struct rtl8372n_port, pcs);
+ 	struct realtek_priv *priv = port_priv->priv;
+ 	int port = port_priv->index;
++#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 13, 0)
++	unsigned int neg_mode = 0;
++#endif
+ 
+ 	switch (state->interface) {
+ 	case PHY_INTERFACE_MODE_SGMII:
+@@ -1128,7 +1136,11 @@ static int rtl8372n_set_tag_rtl(struct dsa_switch *ds)
+ 	if (!cpu_dp)
+ 		return -ENODEV;
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
+ 	master_dev = cpu_dp->conduit;
++#else
++	master_dev = cpu_dp->master;
++#endif
+ 
+ 	if (!master_dev) {
+ 		dev_err(priv->dev, "Cannot get master netdev from cpu port\n");
+@@ -1197,7 +1209,11 @@ static int rtl8372n_teardown_tag_rtl(struct dsa_switch *ds)
+ 	if (!cpu_dp)
+ 		return -ENODEV;
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
+ 	master_dev = cpu_dp->conduit;
++#else
++	master_dev = cpu_dp->master;
++#endif
+ 
+ 	if (!master_dev) {
+ 		dev_err(priv->dev, "Cannot get master netdev from cpu port\n");
+@@ -2713,7 +2729,11 @@ static int rtl8372n_setup_mdio(struct realtek_priv *priv)
+ 	}
+ 
+ 	if (!mdio_dn)
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
+ 		ds->user_mii_bus = bus;
++#else
++		ds->slave_mii_bus = bus;
++#endif
+ 
+ 	bus->priv = priv;
+ 	bus->name = KBUILD_MODNAME "-mdio";
+@@ -2895,6 +2915,9 @@ static int rtl8372n_setup_port(struct realtek_priv *priv, int port)
+ 		} else if (port_type == RTL837X_SMI_MAC_TYPE_SERDES) {
+ 			port_priv->have_pcs = true;
+ 			port_priv->pcs.ops = &rtl8372n_sds_pcs_ops;
++#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 18, 0)
++			port_priv->pcs.neg_mode = true;
++#endif
+ 			port_priv->pcs.poll = true;
+ 		}
+ 
+@@ -3276,7 +3299,9 @@ static const struct dsa_switch_ops rtl8372n_switch_ops_mdio = {
+ 	.tag_8021q_vlan_add = rtl8372n_tag_8021q_vlan_add,
+ 	.tag_8021q_vlan_del = rtl8372n_tag_8021q_vlan_del,
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
+ 	.support_eee		= dsa_supports_eee,
++#endif
+ 	.set_mac_eee		= rtl8372n_set_mac_eee,
+ };
+ 
+diff --git a/src/rtl837x_gpio.c b/src/rtl837x_gpio.c
+index b683b46..789ad30 100644
+--- a/src/rtl837x_gpio.c
++++ b/src/rtl837x_gpio.c
+@@ -229,7 +229,11 @@ static int rtl837x_gpiochip_request(struct gpio_chip *gc, unsigned int offset)
+ 	return 0;
+ }
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+ static int rtl837x_gpiochip_set(struct gpio_chip *gc, unsigned int offset, int value)
++#else
++static void rtl837x_gpiochip_set(struct gpio_chip *gc, unsigned int offset, int value)
++#endif
+ {
+ 	struct rtl837x_gpio *gpio = gpiochip_get_data(gc);
+ 	struct realtek_priv *priv = gpio->priv;
+@@ -238,9 +242,13 @@ static int rtl837x_gpiochip_set(struct gpio_chip *gc, unsigned int offset, int v
+ 	ret = rtl837x_gpio_value_set(priv, offset, value);
+ 	if (ret) {
+ 		dev_err(priv->dev, "gpio(%d): failed to write gpio val %x", offset, ret);
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+ 		return -EIO;
++#endif
+ 	}
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+ 	return 0;
++#endif
+ }
+ 
+ static int rtl837x_gpiochip_get(struct gpio_chip *gc, unsigned int offset)
+diff --git a/src/rtl837x_led.c b/src/rtl837x_led.c
+index 631d23f..fedb6c2 100644
+--- a/src/rtl837x_led.c
++++ b/src/rtl837x_led.c
+@@ -475,8 +475,13 @@ static struct device *rtl837x_cled_hw_control_get_device(struct led_classdev *ld
+ 	if (!dp)
+ 		return NULL;
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
+ 	if (dp->user)
+ 		return &dp->user->dev;
++#else
++	if (dp->slave)
++		return &dp->slave->dev;
++#endif
+ 
+ 	return NULL;
+ }
+diff --git a/src/rtl837x_serdes.c b/src/rtl837x_serdes.c
+index afec939..b302b98 100644
+--- a/src/rtl837x_serdes.c
++++ b/src/rtl837x_serdes.c
+@@ -666,7 +666,9 @@ int rtl837x_serdes_ana_patch(struct realtek_priv *priv, u8 sds_idx, phy_interfac
+ 	}
+ 
+ 	switch (interface) {
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 44)
+ 	case PHY_INTERFACE_MODE_10G_QXGMII:
++#endif
+ 	case PHY_INTERFACE_MODE_USXGMII:
+ 	case PHY_INTERFACE_MODE_10GBASER:
+ 		if (chip_ver == 0) {
+@@ -1073,7 +1075,11 @@ int rtl837x_serdes_get_status_c37(struct realtek_priv *priv, u8 sds_idx,
+ 	if (ret)
+ 		return ret;
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0)
+ 	phylink_mii_c22_pcs_decode_state(state, neg_mode, bmsr, lpa);
++#else
++	phylink_mii_c22_pcs_decode_state(state, bmsr, lpa);
++#endif
+ 	return ret;
+ }
+ 

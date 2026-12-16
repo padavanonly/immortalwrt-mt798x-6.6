@@ -1,0 +1,268 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi: harden SR, MBO, RRM, WNM, and MURU bounds and allocs
+
+Harden residual bounds and allocation gaps:
+- sr_cmd.c: validate prSrDropTaInfo/u1StaIdx (< SR_STA_NUM) in
+  PrintSrDropTaInfo(), check prSrStaInfo and mode[]/state[]/rastate[]
+  array bounds in PrintSrStaInfo(), and check u1Bssid < SR_BSSID_NUM and
+  wdev != NULL in PrintSrSiga().
+- mbo.c: check net_dev/NeighborRepList and os_alloc_mem() failure in
+  WextMboSendNeighborReportToDaemonEvent().
+- rrm.c & wnm.c: validate pointer, ioctl ifIndex, and minimum payload
+  lengths before MBSSID/header dereference in rrm_send_nr_rsp_param(),
+  rrm_send_nr_rsp_ie(), and send_btm_req_param().
+- ap_muru.c: allocate result before AndesAllocCmdMsg() to prevent msg
+  leaks, pass struct size and pointer properly in ShowMuruSplCnt() and
+  ShowMuruUlRuStatus(), and free result on exit/error.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/mt_wifi/embedded/common/sr_cmd.c
++++ b/mt_wifi/embedded/common/sr_cmd.c
+@@ -9746,6 +9746,9 @@
+ VOID PrintSrDropTaInfo(IN P_SR_DROP_TA_INFO_T prSrDropTaInfo, IN UINT_8 u1DropTaIdx,
+ 		       IN UINT_8 u1StaIdx)
+ {
++	if (!prSrDropTaInfo)
++		return;
++
+ 	MTWF_PRINT("    DropTa %2d - Address : %x\n",
+ 		  u1DropTaIdx, prSrDropTaInfo->u4Address2);
+ 
+@@ -9753,7 +9756,7 @@
+ 		for (u1StaIdx = 0; u1StaIdx < SR_STA_NUM; u1StaIdx++) {
+ 			PrintSrStaInfo(&(prSrDropTaInfo->rSrStaInfo[u1StaIdx]), u1StaIdx);
+ 		}
+-	} else {
++	} else if (u1StaIdx < SR_STA_NUM) {
+ 		PrintSrStaInfo(&(prSrDropTaInfo->rSrStaInfo[u1StaIdx]), u1StaIdx);
+ 	}
+ 
+@@ -9761,17 +9764,25 @@
+ 
+ VOID PrintSrStaInfo(IN P_SR_STA_INFO_T prSrStaInfo, IN UINT_8 u1StaIdx)
+ {
+-	UINT_32 per = prSrStaInfo->u2SrTtlTxCnt == 0 ? 0 : 1000 * (prSrStaInfo->u2SrTtlTxCnt - prSrStaInfo->u2SrSucCnt) / prSrStaInfo->u2SrTtlTxCnt;
++	UINT_32 per;
+ 	CHAR *mode[2] = {"AUTO", "FIXED"};
+ 	CHAR *state[5] = {"Invailid", "Not Stable", "Good", "Bad", "Timeout"};
+ 	CHAR *rastate[2] = {"Stable", "Active"};
+ 
++	if (!prSrStaInfo)
++		return;
++
++	per = prSrStaInfo->u2SrTtlTxCnt == 0 ? 0 : 1000 * (prSrStaInfo->u2SrTtlTxCnt - prSrStaInfo->u2SrSucCnt) / prSrStaInfo->u2SrTtlTxCnt;
++
+ 	MTWF_PRINT("        STA %2d\n"
+ 		  "        u2WlanId       = %d, u1Mode       = %s,  u1State = %s\n",
+-		  u1StaIdx, prSrStaInfo->u2WlanId, mode[prSrStaInfo->u1Mode], state[prSrStaInfo->u1State]);
++		  u1StaIdx, prSrStaInfo->u2WlanId,
++		  (prSrStaInfo->u1Mode < ARRAY_SIZE(mode)) ? mode[prSrStaInfo->u1Mode] : (CHAR *)"UNKNOWN",
++		  (prSrStaInfo->u1State < ARRAY_SIZE(state)) ? state[prSrStaInfo->u1State] : (CHAR *)"UNKNOWN");
+ 
+ 	MTWF_PRINT("        u1SrRateOffset = %d, u1SrRaTryCnt = %x, u1SrRaRound = %x, u1SrRaState = %s\n",
+-		  prSrStaInfo->u1SrRateOffset, prSrStaInfo->u1SrRaTryCnt, prSrStaInfo->u1SrRaRound, rastate[prSrStaInfo->u1SrRaState]);
++		  prSrStaInfo->u1SrRateOffset, prSrStaInfo->u1SrRaTryCnt, prSrStaInfo->u1SrRaRound,
++		  (prSrStaInfo->u1SrRaState < ARRAY_SIZE(rastate)) ? rastate[prSrStaInfo->u1SrRaState] : (CHAR *)"UNKNOWN");
+ 
+ 	MTWF_PRINT("        u2SrSucCnt  = %x, u2SrTtlTxCnt = %x, PER = %d.%1d%%\n",
+ 		  prSrStaInfo->u2SrSucCnt, prSrStaInfo->u2SrTtlTxCnt, per / 10, per % 10);
+@@ -9993,7 +10004,7 @@
+ 
+ 			u1Bssid = counterdev->DevInfo.OwnMacIdx > 3 ? counterdev->DevInfo.OwnMacIdx - SR_BSSID_OMAC_OFFSET : counterdev->DevInfo.OwnMacIdx;
+ 			flaginfo = "Reserved";
+-			if (counterdev->if_up_down_state) {
++			if ((u1Bssid < SR_BSSID_NUM) && counterdev->if_up_down_state) {
+ 				if (u1DbdcIdx == HcGetBandByWdev(counterdev)) {
+ 					for (PENUM_WH_SR_SIGA_FLAG_T = ENUM_WH_SR_SIGA_FLAG_T; PENUM_WH_SR_SIGA_FLAG_T->name ; PENUM_WH_SR_SIGA_FLAG_T++) {
+ 						if (PENUM_WH_SR_SIGA_FLAG_T->u1srflag == prSrSigaflag->u1SigaFlag[u1Bssid]) {
+@@ -10007,16 +10018,20 @@
+ 			}
+ 		}
+ 	} else {
++		if (!wdev)
++			return;
+ 		u1Bssid = wdev->DevInfo.OwnMacIdx > 3 ? wdev->DevInfo.OwnMacIdx - SR_BSSID_OMAC_OFFSET : wdev->DevInfo.OwnMacIdx;
+ 
+-		for (PENUM_WH_SR_SIGA_FLAG_T = ENUM_WH_SR_SIGA_FLAG_T; PENUM_WH_SR_SIGA_FLAG_T->name ; PENUM_WH_SR_SIGA_FLAG_T++) {
+-			if (PENUM_WH_SR_SIGA_FLAG_T->u1srflag == prSrSigaflag->u1SigaFlag[u1Bssid]) {
+-				flaginfo = PENUM_WH_SR_SIGA_FLAG_T->name;
+-				break;
++		if (u1Bssid < SR_BSSID_NUM) {
++			for (PENUM_WH_SR_SIGA_FLAG_T = ENUM_WH_SR_SIGA_FLAG_T; PENUM_WH_SR_SIGA_FLAG_T->name ; PENUM_WH_SR_SIGA_FLAG_T++) {
++				if (PENUM_WH_SR_SIGA_FLAG_T->u1srflag == prSrSigaflag->u1SigaFlag[u1Bssid]) {
++					flaginfo = PENUM_WH_SR_SIGA_FLAG_T->name;
++					break;
++				}
+ 			}
++			MTWF_PRINT("Interface = %s  omac_indx = %2d, Flag = %2d (%s)\n",
++						RtmpOsGetNetDevName(wdev->if_dev), wdev->DevInfo.OwnMacIdx, prSrSigaflag->u1SigaFlag[u1Bssid], flaginfo);
+ 		}
+-		MTWF_PRINT("Interface = %s  omac_indx = %2d, Flag = %2d (%s)\n",
+-					RtmpOsGetNetDevName(wdev->if_dev), wdev->DevInfo.OwnMacIdx, prSrSigaflag->u1SigaFlag[u1Bssid], flaginfo);
+ 	}
+ }
+ 
+--- a/mt_wifi/embedded/common/mbo.c
++++ b/mt_wifi/embedded/common/mbo.c
+@@ -391,10 +391,15 @@
+ {
+ 	struct neighbor_list_data *neighbor_list_data;
+ 	UINT16 buflen = 0;
+-	char *buf;
++	char *buf = NULL;
++
++	if (!net_dev || !NeighborRepList)
++		return;
+ 	/* 8 = sizeof(neighbor_list_data->ifindex) + sizeof(neighbor_list_data->neighbor_list_len) */
+ 	buflen = 8 + report_buf_len;
+ 	os_alloc_mem(NULL, (UCHAR **)&buf, buflen);
++	if (!buf)
++		return;
+ 	NdisZeroMemory(buf, buflen);
+ 
+ 
+--- a/mt_wifi/embedded/common/rrm.c
++++ b/mt_wifi/embedded/common/rrm.c
+@@ -1453,6 +1453,11 @@
+ 	UINT32 Len = 0;
+ 	UCHAR ifIndex = pObj->ioctl_if;
+ 
++	if (!p_nr_rsp_data || ifIndex >= pAd->ApCfg.BssidNum ||
++	    ifIndex >= MAX_MBSSID_NUM(pAd) ||
++	    nr_rsp_data_len < (MAC_ADDR_LEN + 2))
++		return NDIS_STATUS_FAILURE;
++
+ 	pMbss = &pAd->ApCfg.MBSSID[ifIndex];
+ 	if (pMbss->wdev.RrmCfg.bDot11kRRMEnable == FALSE) {
+ 		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_RRM, DBG_LVL_ERROR,
+@@ -1825,10 +1830,16 @@
+ 	BSS_STRUCT *pMbss = NULL;
+ 	PNR_EVENT_DATA Event = NULL;
+ 	PUCHAR pBuf = NULL;
+-	UINT32 FrameLen = p_nr_rsp_data->nr_rsp_len;
++	UINT32 FrameLen;
+ 	UINT32 Len = 0;
+ 	UINT8 ifIndex = pObj->ioctl_if;
+ 
++	if (!p_nr_rsp_data || ifIndex >= pAd->ApCfg.BssidNum ||
++	    ifIndex >= MAX_MBSSID_NUM(pAd) ||
++	    nr_rsp_data_len < sizeof(*p_nr_rsp_data))
++		return NDIS_STATUS_FAILURE;
++
++	FrameLen = p_nr_rsp_data->nr_rsp_len;
+ 	pMbss = &pAd->ApCfg.MBSSID[ifIndex];
+ 	if (pMbss->wdev.RrmCfg.bDot11kRRMEnable == FALSE) {
+ 		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_RRM, DBG_LVL_ERROR,
+--- a/mt_wifi/embedded/common/wnm.c
++++ b/mt_wifi/embedded/common/wnm.c
+@@ -2373,6 +2373,11 @@
+ 	UCHAR ifIndex = pObj->ioctl_if;
+ 	BOOLEAN IsFound = FALSE;
+ 
++	if (!p_btm_req_data || ifIndex >= pAd->ApCfg.BssidNum ||
++	    ifIndex >= MAX_MBSSID_NUM(pAd) ||
++	    btm_req_data_len < sizeof(*p_btm_req_data))
++		return NDIS_STATUS_FAILURE;
++
+ 	pMbss = &pAd->ApCfg.MBSSID[ifIndex];
+ 	pWNMCtrl = &pMbss->WNMCtrl;
+ 	if (pWNMCtrl->WNMBTMEnable == FALSE) {
+--- a/mt_wifi/embedded/ap/ap_muru.c
++++ b/mt_wifi/embedded/ap/ap_muru.c
+@@ -1759,14 +1759,6 @@
+ 	UINT32 cmd = MURU_GET_SPL_CNT;
+ 	struct cmd_msg *msg = NULL;
+ 
+-	/* Allocate memory for msg */
+-	msg = AndesAllocCmdMsg(pAd, sizeof(cmd));
+-
+-	if (!msg) {
+-		Ret = 0;
+-		goto error;
+-	}
+-
+ 	os_alloc_mem(pAd, (UCHAR **)&result, sizeof(EVENT_MURU_GET_SPL_CNT));
+ 	if (!result) {
+ 		MTWF_DBG(pAd, DBG_CAT_FW, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
+@@ -1776,13 +1768,21 @@
+ 	}
+ 	os_zero_mem(result, sizeof(EVENT_MURU_GET_SPL_CNT));
+ 
++	/* Allocate memory for msg */
++	msg = AndesAllocCmdMsg(pAd, sizeof(cmd));
++
++	if (!msg) {
++		Ret = 0;
++		goto error;
++	}
++
+ 	SET_CMD_ATTR_MCU_DEST(attr, HOST2N9);
+ 	SET_CMD_ATTR_TYPE(attr, EXT_CID);
+ 	SET_CMD_ATTR_EXT_TYPE(attr, EXT_CMD_ID_MURU_CTRL);
+ 	SET_CMD_ATTR_CTRL_FLAGS(attr, INIT_CMD_QUERY_AND_WAIT_RSP);
+ 	SET_CMD_ATTR_RSP_WAIT_MS_TIME(attr, 0);
+-	SET_CMD_ATTR_RSP_EXPECT_SIZE(attr, sizeof(result));
+-	SET_CMD_ATTR_RSP_WB_BUF_IN_CALBK(attr, &result);
++	SET_CMD_ATTR_RSP_EXPECT_SIZE(attr, sizeof(EVENT_MURU_GET_SPL_CNT));
++	SET_CMD_ATTR_RSP_WB_BUF_IN_CALBK(attr, result);
+ 	SET_CMD_ATTR_RSP_HANDLER(attr, muruEventDispatcher);
+ 	AndesInitCmdMsg(msg, attr);
+ #ifdef RT_BIG_ENDIAN
+@@ -1791,6 +1791,8 @@
+ 	AndesAppendCmdMsg(msg, (char *)&cmd, sizeof(cmd));
+ 	AndesSendCmdMsg(pAd, msg);
+ error:
++	if (result)
++		os_free_mem(result);
+ 	MTWF_DBG(pAd, DBG_CAT_ALL, DBG_SUBCAT_ALL, Ret ? DBG_LVL_INFO : DBG_LVL_ERROR, ":Ret = %d\n", Ret);
+ 	return Ret;
+ }
+@@ -1847,14 +1849,6 @@
+ 		return UniCmdMuruParameterGet(pAd, arg, UNI_CMD_MURU_DBG_INFO);
+ #endif /* WIFI_UNIFIED_COMMAND */
+ 
+-	/* Allocate memory for msg */
+-	msg = AndesAllocCmdMsg(pAd, sizeof(cmd));
+-
+-	if (!msg) {
+-		Ret = 0;
+-		goto error;
+-	}
+-
+ 	os_alloc_mem(pAd, (UCHAR **)&result, sizeof(EVENT_MURU_GET_SPL_CNT));
+ 	if (!result) {
+ 		MTWF_DBG(pAd, DBG_CAT_FW, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
+@@ -1864,13 +1858,21 @@
+ 	}
+ 	os_zero_mem(result, sizeof(EVENT_MURU_GET_SPL_CNT));
+ 
++	/* Allocate memory for msg */
++	msg = AndesAllocCmdMsg(pAd, sizeof(cmd));
++
++	if (!msg) {
++		Ret = 0;
++		goto error;
++	}
++
+ 	SET_CMD_ATTR_MCU_DEST(attr, HOST2N9);
+ 	SET_CMD_ATTR_TYPE(attr, EXT_CID);
+ 	SET_CMD_ATTR_EXT_TYPE(attr, EXT_CMD_ID_MURU_CTRL);
+ 	SET_CMD_ATTR_CTRL_FLAGS(attr, INIT_CMD_SET);
+ 	SET_CMD_ATTR_RSP_WAIT_MS_TIME(attr, 0);
+-	SET_CMD_ATTR_RSP_EXPECT_SIZE(attr, sizeof(result));
+-	SET_CMD_ATTR_RSP_WB_BUF_IN_CALBK(attr, &result);
++	SET_CMD_ATTR_RSP_EXPECT_SIZE(attr, sizeof(EVENT_MURU_GET_SPL_CNT));
++	SET_CMD_ATTR_RSP_WB_BUF_IN_CALBK(attr, result);
+ 	SET_CMD_ATTR_RSP_HANDLER(attr, NULL);
+ 	AndesInitCmdMsg(msg, attr);
+ #ifdef RT_BIG_ENDIAN
+@@ -1879,6 +1881,8 @@
+ 	AndesAppendCmdMsg(msg, (char *)&cmd, sizeof(cmd));
+ 	AndesSendCmdMsg(pAd, msg);
+ error:
++	if (result)
++		os_free_mem(result);
+ 	MTWF_DBG(pAd, DBG_CAT_ALL, DBG_SUBCAT_ALL, Ret ? DBG_LVL_INFO : DBG_LVL_ERROR, ":Ret = %d\n", Ret);
+ 	return Ret;
+ }

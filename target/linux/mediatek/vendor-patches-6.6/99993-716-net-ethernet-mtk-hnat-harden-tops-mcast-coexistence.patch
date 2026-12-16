@@ -1,0 +1,918 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk_hnat: harden tops-mcast coexistence and auto-enable
+
+- Route un-offloaded Wi-Fi (IS_WHNAT until hnat_mcast_wifi_offload_ready()),
+  bridge host listeners (IS_BR, e.g. rtp2httpd), and non-MTK DSA ports
+  (e.g. RTL8372N lan3..lan7) to MCAST_TO_PDMA instead of MCAST_TO_TDMA/GDMA1,
+  and exempt non-MTK DSA ports from the PDMA duplicate-drop in post-routing.
+- Guard MCAST_TO_TDMA rewrite and tops_entry=30 setup on actual GDMA1
+  presence; clear iblk2.fqos on mcast enable/disable; reject PDMA-only binds;
+  program all MTK DSA ports on from_bind multi-port entries; teardown NPU
+  groups cleanly when transitioning to PDMA-only or empty.
+- Keep CPU-originated multicast (!hnat_skb_is_mcast) out of do_hnat_cpu_to_ge()
+  even when mcast_hook_toggle=1, and skip L3 mcast unicast-DMAC / non-DSA VLAN
+  egress binds in skb_to_hnat_info().
+- Fix IS_ENABLED(CONFIG_NET_DSA) guards, exempt 224.0.0.0/24, 239.255.255.250,
+  ff01::/16, ff02::/16, fix IPv6 prefix-mask blist matching, add CIDR parsing
+  to debugfs mcast_blist, guard MC_P3/P4_PPSE on MTK_HNAT_V3, and auto-enable
+  mcast_hook_toggle=1 after hnat_mcast_enable completes in ops_register().
+
+---
+diff -uNr a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c	2026-12-08 10:31:37.801351726 +0800
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c	2026-12-08 14:59:38.030267769 +0800
+@@ -3185,11 +3185,13 @@
+ 				      size_t count, loff_t *data)
+ {
+ 	struct mtk_hnat *h = hnat_priv;
+-	char buf[256] = { 0 }, v4_str[65] = { 0 }, v6_str[65] = { 0 };
+-	struct mcast_blist_data *m = NULL, *mcast = NULL, *next = NULL;
+-	struct ppe_mcast_table *pmcast;
++	char buf[256] = { 0 }, ip_str[65] = { 0 };
+ 	struct in6_addr ipv6;
++	char *slash;
++	u32 mask;
+ 	u32 ipv4;
++	bool add, is_ipv4;
++	int ret;
+ 
+ 	if (!h || !h->pmcast)
+ 		return -ENODEV;
+@@ -3201,100 +3203,52 @@
+ 		return -EFAULT;
+ 
+ 	buf[count] = '\0';
+-	pmcast = h->pmcast;
+ 
+ 	if (!strncmp(buf, "ipv4 add", 8)) {
+-		if (sscanf(buf, "ipv4 add %64s", v4_str) != 1 ||
+-		    in4_pton(v4_str, -1, (u8 *)&ipv4, -1, NULL) != 1)
+-			return -EINVAL;
+-
+-		mcast = kzalloc(sizeof(*mcast), GFP_KERNEL);
+-		if (!mcast)
+-			return -ENOMEM;
+-
+-		mcast->is_ipv4 = true;
+-		mcast->ipv4 = ipv4;
+-		mcast->mask = 0xffffffffU;
+-
+-		write_lock_bh(&pmcast->mcast_lock);
+-		list_for_each_entry(m, &h->mcast_blist_list, list) {
+-			if (m->is_ipv4 && m->ipv4 == ipv4 &&
+-			    m->mask == mcast->mask) {
+-				write_unlock_bh(&pmcast->mcast_lock);
+-				kfree(mcast);
+-				return count;
+-			}
+-		}
+-		list_add(&mcast->list, &h->mcast_blist_list);
+-		write_unlock_bh(&pmcast->mcast_lock);
+-
+-		pr_info("add mcast ip: %pI4\n", &mcast->ipv4);
++		is_ipv4 = true;
++		add = true;
++		ret = sscanf(buf, "ipv4 add %64s", ip_str);
++	} else if (!strncmp(buf, "ipv4 del", 8)) {
++		is_ipv4 = true;
++		add = false;
++		ret = sscanf(buf, "ipv4 del %64s", ip_str);
+ 	} else if (!strncmp(buf, "ipv6 add", 8)) {
+-		if (sscanf(buf, "ipv6 add %64s", v6_str) != 1 ||
+-		    in6_pton(v6_str, -1, (u8 *)&ipv6, -1, NULL) != 1)
+-			return -EINVAL;
++		is_ipv4 = false;
++		add = true;
++		ret = sscanf(buf, "ipv6 add %64s", ip_str);
++	} else if (!strncmp(buf, "ipv6 del", 8)) {
++		is_ipv4 = false;
++		add = false;
++		ret = sscanf(buf, "ipv6 del %64s", ip_str);
++	} else {
++		return -EINVAL;
++	}
+ 
+-		mcast = kzalloc(sizeof(*mcast), GFP_KERNEL);
+-		if (!mcast)
+-			return -ENOMEM;
+-
+-		mcast->is_ipv4 = false;
+-		mcast->ipv6 = ipv6;
+-		mcast->mask = 128;
+-
+-		write_lock_bh(&pmcast->mcast_lock);
+-		list_for_each_entry(m, &h->mcast_blist_list, list) {
+-			if (!m->is_ipv4 && ipv6_addr_equal(&m->ipv6, &ipv6) &&
+-			    m->mask == mcast->mask) {
+-				write_unlock_bh(&pmcast->mcast_lock);
+-				kfree(mcast);
+-				return count;
+-			}
+-		}
+-		list_add(&mcast->list, &h->mcast_blist_list);
+-		write_unlock_bh(&pmcast->mcast_lock);
++	if (ret != 1)
++		return -EINVAL;
+ 
+-		pr_info("add mcast ip: %pI6\n", &mcast->ipv6);
+-	} else if (!strncmp(buf, "ipv4 del", 8)) {
+-		if (sscanf(buf, "ipv4 del %64s", v4_str) != 1 ||
+-		    in4_pton(v4_str, -1, (u8 *)&ipv4, -1, NULL) != 1)
++	mask = is_ipv4 ? 32 : 128;
++	slash = strchr(ip_str, '/');
++	if (slash) {
++		*slash++ = '\0';
++		if (kstrtou32(slash, 10, &mask) ||
++		    mask > (is_ipv4 ? 32 : 128))
+ 			return -EINVAL;
++	}
+ 
+-		write_lock_bh(&pmcast->mcast_lock);
+-		list_for_each_entry_safe(m, next, &h->mcast_blist_list, list) {
+-			if (m->is_ipv4 && ipv4 == m->ipv4) {
+-				list_del(&m->list);
+-				kfree(m);
+-				write_unlock_bh(&pmcast->mcast_lock);
+-				pr_info("ipv4 del: %s\n", v4_str);
+-				return count;
+-			}
+-		}
+-		write_unlock_bh(&pmcast->mcast_lock);
+-
+-		pr_info("not found: %s\n", v4_str);
+-	} else if (!strncmp(buf, "ipv6 del", 8)) {
+-		if (sscanf(buf, "ipv6 del %64s", v6_str) != 1 ||
+-		    in6_pton(v6_str, -1, (u8 *)&ipv6, -1, NULL) != 1)
++	if (is_ipv4) {
++		if (in4_pton(ip_str, -1, (u8 *)&ipv4, -1, NULL) != 1)
+ 			return -EINVAL;
+-
+-		write_lock_bh(&pmcast->mcast_lock);
+-		list_for_each_entry_safe(m, next, &h->mcast_blist_list, list) {
+-			if (!m->is_ipv4 && ipv6_addr_equal(&ipv6, &m->ipv6)) {
+-				list_del(&m->list);
+-				kfree(m);
+-				write_unlock_bh(&pmcast->mcast_lock);
+-				pr_info("ipv6 del: %s\n", v6_str);
+-				return count;
+-			}
+-		}
+-		write_unlock_bh(&pmcast->mcast_lock);
+-
+-		pr_info("not found: %s\n", v6_str);
++		ret = hnat_mcast_blist_handle((u8 *)&ipv4, mask, add, true);
+ 	} else {
+-		return -EINVAL;
++		if (in6_pton(ip_str, -1, (u8 *)&ipv6, -1, NULL) != 1)
++			return -EINVAL;
++		ret = hnat_mcast_blist_handle((u8 *)&ipv6, mask, add, false);
+ 	}
+ 
++	if (ret < 0)
++		return ret;
++
+ 	return count;
+ }
+ 
+diff -uNr a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h	2026-12-08 10:31:37.802011470 +0800
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h	2026-12-08 14:59:37.950267476 +0800
+@@ -1402,7 +1402,7 @@
+ #define IS_DSA_LAN(dev) (!strncmp(dev->name, "lan", 3))
+ #define IS_DSA_1G_LAN(dev) (!strncmp(dev->name, "lan", 3))
+ #define IS_DSA_WAN(dev) (!strncmp(dev->name, "wan", 3))
+-#if defined(CONFIG_NET_DSA)
++#if IS_ENABLED(CONFIG_NET_DSA)
+ #define IS_DSA_TAG_PROTO_8021Q(dp)					\
+ 	((dp)->cpu_dp && (dp)->cpu_dp->tag_ops &&			\
+ 	 ((dp)->cpu_dp->tag_ops->proto == DSA_TAG_PROTO_8021Q ||	\
+@@ -1411,6 +1411,9 @@
+ #define IS_DSA_TAG_PROTO_MTK(dp)					\
+ 	((dp)->cpu_dp && (dp)->cpu_dp->tag_ops &&			\
+ 	 (dp)->cpu_dp->tag_ops->proto == DSA_TAG_PROTO_MTK)
++#else
++#define IS_DSA_TAG_PROTO_8021Q(dp)	0
++#define IS_DSA_TAG_PROTO_MTK(dp)	0
+ #endif
+ #define NONE_DSA_PORT 0xff
+ #define MAX_CRSN_NUM 32
+diff -uNr a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_mcast.c b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_mcast.c
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_mcast.c	2026-12-08 10:31:37.802404142 +0800
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_mcast.c	2026-12-08 15:01:55.282774593 +0800
+@@ -4,6 +4,8 @@
+  */
+ 
+ #include <linux/if_bridge.h>
++#include <linux/in.h>
++#include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/netlink.h>
+ #include <linux/rtnetlink.h>
+@@ -16,6 +18,36 @@
+ #include "../mtk_eth_reset.h"
+ #include "hnat.h"
+ 
++static bool mcast_auto_enable = true;
++module_param(mcast_auto_enable, bool, 0644);
++MODULE_PARM_DESC(mcast_auto_enable,
++		 "Auto-enable HNAT multicast hook when npu-mcast registers ops");
++
++bool hnat_mcast_wifi_offload_ready(void)
++{
++	return false;
++}
++
++bool hnat_mcast_is_non_mtk_dsa_dev(const struct net_device *dev)
++{
++#if IS_ENABLED(CONFIG_NET_DSA)
++	const struct dsa_port *dp;
++
++	if (!dev)
++		return false;
++
++	dp = dsa_port_from_netdev((struct net_device *)dev);
++	return !IS_ERR_OR_NULL(dp) && !IS_DSA_TAG_PROTO_MTK(dp);
++#else
++	return false;
++#endif
++}
++
++static inline bool hnat_mcast_bmp_is_pdma_only(u32 bmp)
++{
++	return bmp == 0 || bmp == (1U << MCAST_TO_PDMA);
++}
++
+ struct npu_hnat_mcast_ops __rcu *hnat_mc_ops;
+ EXPORT_SYMBOL(hnat_mc_ops);
+ 
+@@ -199,17 +231,17 @@
+ 	if (IS_IPV4_GRP(entry)) {
+ #if defined(CONFIG_MEDIATEK_NETSYS_V3)
+ 		entry->ipv4_hnapt.tport_id = 0;
+-		if (to_npu)
+-			entry->ipv4_hnapt.tops_entry = HNAT_NPU_ENTRY_MC;
++		entry->ipv4_hnapt.tops_entry = to_npu ? HNAT_NPU_ENTRY_MC : 0;
+ #endif
++		entry->ipv4_hnapt.iblk2.fqos = 0;
+ 		entry->ipv4_hnapt.iblk2.mcast = 1;
+ 		entry->ipv4_hnapt.iblk2.dp = 0;
+ 	} else if (IS_IPV6_GRP(entry)) {
+ #if defined(CONFIG_MEDIATEK_NETSYS_V3)
+ 		entry->ipv6_5t_route.tport_id = 0;
+-		if (to_npu)
+-			entry->ipv6_5t_route.tops_entry = HNAT_NPU_ENTRY_MC;
++		entry->ipv6_5t_route.tops_entry = to_npu ? HNAT_NPU_ENTRY_MC : 0;
+ #endif
++		entry->ipv6_5t_route.iblk2.fqos = 0;
+ 		entry->ipv6_5t_route.iblk2.mcast = 1;
+ 		entry->ipv6_5t_route.iblk2.dp = 0;
+ 	}
+@@ -236,11 +268,18 @@
+ 	*clr_cache = true;
+ }
+ 
+-static void hnat_mcast_foe_mc_disable(struct foe_entry *foe, u32 pse_bmp,
+-				      bool *clr_cache)
++static int hnat_mcast_foe_mc_disable(struct foe_entry *foe, u32 pse_bmp,
++				     bool *clr_cache)
+ {
+ 	int dp;
+ 
++	if (hnat_mcast_bmp_is_pdma_only(pse_bmp) ||
++	    !BMP_IS_SINGLE_PORT(pse_bmp)) {
++		if (pse_bmp && debug_level >= 5)
++			pr_info("Invalid pse_bmp=%x\n", pse_bmp);
++		return -EINVAL;
++	}
++
+ 	switch (__ffs(pse_bmp)) {
+ 	case MCAST_TO_GDMA1:
+ 		dp = NR_GMAC1_PORT;
+@@ -257,12 +296,13 @@
+ 	default:
+ 		if (debug_level >= 5)
+ 			pr_info("Invalid pse_bmp=%x\n", pse_bmp);
+-		return;
++		return -EINVAL;
+ 	}
+ 
+ 	if (IS_IPV4_GRP(foe)) {
+ 		foe->ipv4_hnapt.iblk2.dp = dp;
+ 		foe->ipv4_hnapt.iblk2.mcast = 0;
++		foe->ipv4_hnapt.iblk2.fqos = 0;
+ #if defined(CONFIG_MEDIATEK_NETSYS_V3)
+ 		foe->ipv4_hnapt.tport_id = 0;
+ 		if (dp == NR_TDMA_PORT)
+@@ -273,6 +313,7 @@
+ 	} else if (IS_IPV6_GRP(foe)) {
+ 		foe->ipv6_5t_route.iblk2.dp = dp;
+ 		foe->ipv6_5t_route.iblk2.mcast = 0;
++		foe->ipv6_5t_route.iblk2.fqos = 0;
+ #if defined(CONFIG_MEDIATEK_NETSYS_V3)
+ 		foe->ipv6_5t_route.tport_id = 0;
+ 		if (dp == NR_TDMA_PORT)
+@@ -292,6 +333,8 @@
+ 	}
+ 
+ 	*clr_cache = true;
++
++	return 0;
+ }
+ 
+ static int hnat_mcast_alloc_mtbl_entry(int ppe_id)
+@@ -340,8 +383,8 @@
+ 		}
+ 	}
+ 
+-	if (to_npu) {
+-		bmp = (pse_bmp & ~(1 << MCAST_TO_GDMA1)) | (1 << MCAST_TO_TDMA);
++	if (to_npu && (pse_bmp & (1U << MCAST_TO_GDMA1))) {
++		bmp = (pse_bmp & ~(1U << MCAST_TO_GDMA1)) | (1U << MCAST_TO_TDMA);
+ 		set_hnat_mtbl(group->mac, group->mtbl_idx, group->ppe_id, bmp);
+ 	} else {
+ 		set_hnat_mtbl(group->mac, group->mtbl_idx, group->ppe_id, pse_bmp);
+@@ -393,6 +436,24 @@
+ 	return 0;
+ }
+ 
++#if IS_ENABLED(CONFIG_NET_DSA)
++static int hnat_mcast_handle_dsa_dp(const struct dsa_port *dp,
++				    u32 *pse_bmp, u32 *stag)
++{
++	if (!IS_DSA_TAG_PROTO_MTK(dp)) {
++		*pse_bmp |= (1U << MCAST_TO_PDMA);
++		return 0;
++	}
++
++	if (dp->index >= 8)
++		return -EINVAL;
++
++	*pse_bmp |= (1U << MCAST_TO_GDMA1);
++	*stag |= BIT(dp->index);
++
++	return 0;
++}
++#else
+ static int hnat_mcast_handle_dsa(struct net_device *dev, u32 *pse_bmp, u32 *stag)
+ {
+ 	const unsigned int *port_reg;
+@@ -414,6 +475,32 @@
+ 
+ 	return 0;
+ }
++#endif
++
++static void hnat_mcast_resolve_dev_pse_bit(struct net_device *dev,
++					   u32 *pse_bmp, u32 *stag)
++{
++#if IS_ENABLED(CONFIG_NET_DSA)
++	const struct dsa_port *dp = dsa_port_from_netdev(dev);
++
++	if (!IS_ERR_OR_NULL(dp)) {
++		hnat_mcast_handle_dsa_dp(dp, pse_bmp, stag);
++		return;
++	}
++#else
++	if (IS_DSA_LAN(dev)) {
++		hnat_mcast_handle_dsa(dev, pse_bmp, stag);
++		return;
++	}
++#endif
++	if (IS_BR(dev))
++		*pse_bmp |= (1U << MCAST_TO_PDMA);
++	else if (IS_WHNAT(dev))
++		*pse_bmp |= hnat_mcast_wifi_offload_ready() ?
++			    (1U << MCAST_TO_TDMA) : (1U << MCAST_TO_PDMA);
++	else if (IS_LAN_GRP(dev) || IS_WAN(dev))
++		hnat_mcast_set_gmac_bit(dev, pse_bmp);
++}
+ 
+ static u32 hnat_mcast_get_single_dev_pse_bit(int ifindex, u32 *stag)
+ {
+@@ -424,24 +511,23 @@
+ 	if (!dev)
+ 		return 0;
+ 
+-	if (IS_DSA_LAN(dev))
+-		hnat_mcast_handle_dsa(dev, &pse_bmp, stag);
+-	else if (IS_WHNAT(dev))
+-		pse_bmp |= (1 << MCAST_TO_TDMA);
+-	else if (IS_LAN_GRP(dev) || IS_WAN(dev))
+-		hnat_mcast_set_gmac_bit(dev, &pse_bmp);
++	hnat_mcast_resolve_dev_pse_bit(dev, &pse_bmp, stag);
+ 
+ 	dev_put(dev);
+ 	return pse_bmp;
+ }
+ 
+-static u32 hnat_mcast_get_pse_tx_bmp(struct ppe_mcast_group *group, u32 *stag)
++static u32 hnat_mcast_get_pse_tx_bmp_except(struct ppe_mcast_group *group,
++					    u32 *stag, int skip_ifindex)
+ {
+ 	struct net_device *dev = NULL;
+ 	struct ppe_mcast_member *member;
+ 	u32 pse_bmp = 0;
+ 
+ 	list_for_each_entry(member, &group->members, list) {
++		if (skip_ifindex >= 0 && (int)member->ifindex == skip_ifindex)
++			continue;
++
+ 		dev = dev_get_by_index(&init_net, member->ifindex);
+ 		if (!dev)
+ 			continue;
+@@ -451,23 +537,18 @@
+ 			continue;
+ 		}
+ 
+-		if (IS_DSA_LAN(dev)) {
+-			hnat_mcast_handle_dsa(dev, &pse_bmp, stag);
+-			dev_put(dev);
+-			continue;
+-		}
+-
+-		if (IS_WHNAT(dev))
+-			pse_bmp |= (1 << MCAST_TO_TDMA);
+-		else if (IS_LAN_GRP(dev) || IS_WAN(dev))
+-			hnat_mcast_set_gmac_bit(dev, &pse_bmp);
+-
++		hnat_mcast_resolve_dev_pse_bit(dev, &pse_bmp, stag);
+ 		dev_put(dev);
+ 	}
+ 
+ 	return pse_bmp;
+ }
+ 
++static u32 hnat_mcast_get_pse_tx_bmp(struct ppe_mcast_group *group, u32 *stag)
++{
++	return hnat_mcast_get_pse_tx_bmp_except(group, stag, -1);
++}
++
+ static void hnat_mcast_prepare_offload_info(struct mcast_offload_info *mc_info,
+ 					    struct ppe_mcast_group *group,
+ 					    struct foe_entry *foe)
+@@ -499,23 +580,28 @@
+ static int hnat_mcast_get_dsa_port(int ifindex)
+ {
+ 	struct net_device *dev = NULL;
+-	const unsigned int *port_reg;
+ 	int port_index = INVLD_IDX;
+ 
+ 	dev = dev_get_by_index(&init_net, ifindex);
+ 	if (!dev)
+ 		return INVLD_IDX;
+ 
+-	if (!IS_DSA_LAN(dev)) {
+-		dev_put(dev);
+-		return INVLD_IDX;
++#if IS_ENABLED(CONFIG_NET_DSA)
++	{
++		const struct dsa_port *dp = dsa_port_from_netdev(dev);
++
++		if (!IS_ERR_OR_NULL(dp) && IS_DSA_TAG_PROTO_MTK(dp))
++			port_index = dp->index;
+ 	}
++#else
++	if (IS_DSA_LAN(dev) && dev->dev.of_node) {
++		const unsigned int *port_reg =
++			of_get_property(dev->dev.of_node, "reg", NULL);
+ 
+-	if (dev->dev.of_node) {
+-		port_reg = of_get_property(dev->dev.of_node, "reg", NULL);
+ 		if (port_reg)
+ 			port_index = be32_to_cpup(port_reg);
+ 	}
++#endif
+ 
+ 	dev_put(dev);
+ 	return port_index;
+@@ -600,7 +686,7 @@
+ 	if (!hnat_npu_mcast_active())
+ 		return;
+ 
+-	if (is_dsa) {
++	if (is_dsa && !(from_bind && !BMP_IS_SINGLE_PORT(pse_bmp))) {
+ 		hnat_mcast_queue_npu_op(npu_ops, HNAT_MCAST_OP_ADD,
+ 					mc_info, group, -1, from_bind);
+ 	} else if (!BMP_IS_SINGLE_PORT(pse_bmp)) {
+@@ -787,12 +873,14 @@
+ 				       struct foe_entry *foe,
+ 				       u32 pse_bmp, bool *clr_cache)
+ {
++	bool use_npu = !!(pse_bmp & (1U << MCAST_TO_GDMA1));
++
+ 	if (BMP_IS_SINGLE_PORT(pse_bmp)) {
+ 		hnat_mcast_foe_mc_disable(foe, pse_bmp, clr_cache);
+ 		hnat_mcast_mtbl_teardown(group);
+ 	} else {
+-		if (!hnat_mcast_mtbl_setup(group, pse_bmp, foe, clr_cache, true))
+-			hnat_mcast_foe_mc_enable(foe, clr_cache, true);
++		if (!hnat_mcast_mtbl_setup(group, pse_bmp, foe, clr_cache, use_npu))
++			hnat_mcast_foe_mc_enable(foe, clr_cache, use_npu);
+ 	}
+ }
+ 
+@@ -903,7 +991,8 @@
+ 		return false;
+ 
+ 	is_single    = BMP_IS_SINGLE_PORT(pse_bmp);
+-	is_wifi_only = is_single && (pse_bmp & (1 << MCAST_TO_TDMA));
++	is_wifi_only = is_single && ((pse_bmp & (1U << MCAST_TO_TDMA)) ||
++				     hnat_mcast_bmp_is_pdma_only(pse_bmp));
+ 	is_gdma_only = is_single && !is_wifi_only;
+ 	is_multi     = !is_single && (pse_bmp != 0);
+ 	is_multi_eth = is_multi && !(pse_bmp & (1 << MCAST_TO_TDMA));
+@@ -916,7 +1005,7 @@
+ 		hnat_mcast_no_npu_single_gdma(group, foe, stag, pse_bmp,
+ 					      clr_cache, ret);
+ 	else
+-		*ret = 0;
++		*ret = -1;
+ 
+ 	return true;
+ }
+@@ -973,6 +1062,37 @@
+ 	return ret;
+ }
+ 
++static void hnat_mcast_teardown_group_locked(struct ppe_mcast_group *group,
++					     struct foe_entry *foe,
++					     int ifindex, u32 rem_stag,
++					     struct list_head *hw_ops,
++					     struct list_head *npu_ops)
++{
++	if (group->npu_grp_idx != INVLD_IDX ||
++	    (group->psebmp & (1U << MCAST_TO_GDMA1))) {
++		struct mcast_offload_info mc_info;
++		u32 del_stag = rem_stag;
++
++		hnat_mcast_prepare_offload_info(&mc_info, group, foe);
++		if (ifindex > 0) {
++			int dsaport = hnat_mcast_get_dsa_port(ifindex);
++
++			if (dsaport >= 0 && dsaport < HNAT_NPU_MCAST_DSA_PORT_MAX)
++				del_stag |= BIT(dsaport);
++		}
++		if (hnat_npu_mcast_active() && del_stag)
++			hnat_mcast_queue_npu_delete_multi(npu_ops, &mc_info,
++							  group, del_stag);
++		group->npu_grp_idx = INVLD_IDX;
++	}
++
++	hnat_mcast_queue_hw_delete(hw_ops, group->ppe_id, group->foe_idx);
++	hnat_mcast_mtbl_teardown(group);
++	group->psebmp = 0;
++	group->ppe_id = INVLD_IDX;
++	group->foe_idx = INVLD_IDX;
++}
++
+ static int hnat_mcast_event_hw_handle_locked(struct ppe_mcast_group *group,
+ 					     int type, int ifindex,
+ 					     struct list_head *hw_ops,
+@@ -997,7 +1117,7 @@
+ 		pr_info("event handle.mac:%pM type:%d ppe:%d foe:%d bmp:%x\n",
+ 			group->mac, type, group->ppe_id, group->foe_idx, pse_bmp);
+ 
+-	if (pse_bmp) {
++	if (!hnat_mcast_bmp_is_pdma_only(pse_bmp)) {
+ 		ret = hnat_mcast_hw_update_locked(group, &local_foe, (u8)stag,
+ 						  pse_bmp, type, ifindex,
+ 						  &clr_cache, hw_ops, npu_ops,
+@@ -1008,11 +1128,8 @@
+ 						   group->foe_idx, &local_foe,
+ 						   clr_cache);
+ 	} else {
+-		hnat_mcast_queue_hw_delete(hw_ops, group->ppe_id, group->foe_idx);
+-		hnat_mcast_mtbl_teardown(group);
+-		group->psebmp = 0;
+-		group->ppe_id = INVLD_IDX;
+-		group->foe_idx = INVLD_IDX;
++		hnat_mcast_teardown_group_locked(group, &local_foe, ifindex,
++						 stag, hw_ops, npu_ops);
+ 	}
+ 
+ 	return ret;
+@@ -1028,7 +1145,8 @@
+ 
+ 	pre_bmp       = hnat_mcast_get_pse_tx_bmp(group, &pre_stag);
+ 	pre_single    = BMP_IS_SINGLE_PORT(pre_bmp);
+-	pre_wifi_only = pre_single && (pre_bmp & (1 << MCAST_TO_TDMA));
++	pre_wifi_only = pre_single && ((pre_bmp & (1U << MCAST_TO_TDMA)) ||
++				       hnat_mcast_bmp_is_pdma_only(pre_bmp));
+ 	pre_multi     = !pre_single && (pre_bmp != 0);
+ 
+ 	return (pre_wifi_only || pre_multi) &&
+@@ -1086,17 +1204,23 @@
+ 	}
+ 
+ 	pse_bmp = hnat_mcast_get_pse_tx_bmp(group, &stag);
++	if (hnat_mcast_bmp_is_pdma_only(pse_bmp)) {
++		group->psebmp = 0;
++		group->ppe_id = INVLD_IDX;
++		group->foe_idx = INVLD_IDX;
++		write_unlock_bh(&hnat_priv->pmcast->mcast_lock);
++		return -1;
++	}
+ 
+ 	if (debug_level >= 5)
+ 		pr_info("foe bind ifidx:%d mac:%pM ppe:%d foe_idx:%d dip:%pI4 sip:%pI4 dip6:%pI6c sip6:%pI6c\n",
+ 			ifindex, dmac, group->ppe_id, group->foe_idx,
+ 			&group->dip, &group->sip, &group->dip6, &group->sip6);
+ 
+-	if (pse_bmp)
+-		ret = hnat_mcast_hw_update_locked(group, entry, (u8)stag,
+-						  pse_bmp, RTM_NEWMDB, ifindex,
+-						  &clr_cache, &hw_ops, &npu_ops,
+-						  false, true);
++	ret = hnat_mcast_hw_update_locked(group, entry, (u8)stag,
++					  pse_bmp, RTM_NEWMDB, ifindex,
++					  &clr_cache, &hw_ops, &npu_ops,
++					  false, true);
+ 
+ 	write_unlock_bh(&hnat_priv->pmcast->mcast_lock);
+ 
+@@ -1157,18 +1281,18 @@
+ 
+ 		dummy_stag = 0;
+ 		down_bmp = hnat_mcast_get_single_dev_pse_bit(ifindex, &dummy_stag);
+-		new_bmp = group->psebmp & ~down_bmp;
++		new_stag = 0;
++		new_bmp = hnat_mcast_get_pse_tx_bmp_except(group, &new_stag,
++							   ifindex);
+ 
+ 		if (debug_level >= 5)
+ 			pr_info("ifdwn idx:%d dbmp:0x%x obmp:0x%x nbmp:0x%x\n",
+ 				ifindex, down_bmp, group->psebmp, new_bmp);
+ 
+-		if (new_bmp) {
++		if (!hnat_mcast_bmp_is_pdma_only(new_bmp)) {
+ 			bool clr_cache = false;
+ 			int ret;
+ 
+-			new_stag = 0;
+-			new_bmp = hnat_mcast_get_pse_tx_bmp(group, &new_stag);
+ 			ret = hnat_mcast_hw_update_locked(group, &local_foe,
+ 							  (u8)new_stag, new_bmp,
+ 							  RTM_DELMDB, ifindex,
+@@ -1181,12 +1305,9 @@
+ 							   group->foe_idx, &local_foe,
+ 							   clr_cache);
+ 		} else {
+-			hnat_mcast_queue_hw_delete(&hw_ops, group->ppe_id,
+-						   group->foe_idx);
+-			hnat_mcast_mtbl_teardown(group);
+-			group->psebmp = 0;
+-			group->ppe_id = INVLD_IDX;
+-			group->foe_idx = INVLD_IDX;
++			hnat_mcast_teardown_group_locked(group, &local_foe,
++							 ifindex, new_stag,
++							 &hw_ops, &npu_ops);
+ 		}
+ 	}
+ 	write_unlock_bh(&pmcast->mcast_lock);
+@@ -1459,43 +1580,49 @@
+ 	return min_t(u32, mask, 128);
+ }
+ 
++static bool hnat_mcast_ipv6_prefix_match(const struct in6_addr *pfx,
++					 u32 prefix_len,
++					 const struct in6_addr *target)
++{
++	u32 remaining = min_t(u32, prefix_len, 128);
++	int i;
++
++	for (i = 0; i < 4; i++) {
++		u32 target_word = ntohl(target->s6_addr32[i]);
++		u32 pfx_word = ntohl(pfx->s6_addr32[i]);
++		u32 word_mask;
++
++		if (remaining == 0)
++			break;
++		else if (remaining >= 32)
++			word_mask = 0xffffffffU;
++		else
++			word_mask = 0xffffffffU << (32 - remaining);
++
++		if ((target_word & word_mask) != (pfx_word & word_mask))
++			return false;
++
++		remaining = (remaining > 32) ? (remaining - 32) : 0;
++	}
++
++	return true;
++}
++
+ static bool hnat_mcast_ip_match_blist(const struct ppe_mcast_group *group,
+ 				      const struct mcast_blist_data *blist)
+ {
+-	bool found = false;
+-
+ 	if (blist->is_ipv4 && group->is_ipv4) {
+ 		u32 group_ip = ntohl(group->dip);
+ 		u32 blist_ip = ntohl(blist->ipv4);
+ 
+-		found = (group_ip & blist->mask) == (blist_ip & blist->mask);
+-	} else if (!blist->is_ipv4 && !group->is_ipv4) {
+-		u32 remaining = min_t(u32, blist->mask, 128);
+-		int i;
+-
+-		found = true;
+-		for (i = 0; i < 4; i++) {
+-			u32 group_word = ntohl(group->dip6.s6_addr32[i]);
+-			u32 blist_word = ntohl(blist->ipv6.s6_addr32[i]);
+-			u32 word_mask;
+-
+-			if (remaining == 0)
+-				break;
+-			else if (remaining >= 32)
+-				word_mask = 0xffffffffU;
+-			else
+-				word_mask = 0xffffffffU << (32 - remaining);
+-
+-			if ((group_word & word_mask) != (blist_word & word_mask)) {
+-				found = false;
+-				break;
+-			}
+-
+-			remaining = (remaining > 32) ? (remaining - 32) : 0;
+-		}
++		return (group_ip & blist->mask) == (blist_ip & blist->mask);
+ 	}
+ 
+-	return found;
++	if (!blist->is_ipv4 && !group->is_ipv4)
++		return hnat_mcast_ipv6_prefix_match(&blist->ipv6, blist->mask,
++						    &group->dip6);
++
++	return false;
+ }
+ 
+ static bool hnat_mcast_blist_entry_match(const struct mcast_blist_data *blist,
+@@ -1622,12 +1749,18 @@
+ 	if (IS_IPV4_GRP(entry)) {
+ 		is_ipv4 = true;
+ 		ipv4 = htonl(entry->ipv4_hnapt.dip);
++		if (ipv4_is_local_multicast(ipv4) ||
++		    ipv4 == htonl(0xeffffffaU))
++			return true;
+ 	} else if (IS_IPV6_GRP(entry)) {
+ 		is_ipv4 = false;
+ 		ipv6.s6_addr32[0] = htonl(entry->ipv6_3t_route.ipv6_dip0);
+ 		ipv6.s6_addr32[1] = htonl(entry->ipv6_3t_route.ipv6_dip1);
+ 		ipv6.s6_addr32[2] = htonl(entry->ipv6_3t_route.ipv6_dip2);
+ 		ipv6.s6_addr32[3] = htonl(entry->ipv6_3t_route.ipv6_dip3);
++		if (ipv6.s6_addr[0] == 0xff &&
++		    (ipv6.s6_addr[1] & 0x0f) <= 2)
++			return true;
+ 	} else {
+ 		return false;
+ 	}
+@@ -1639,7 +1772,8 @@
+ 			read_unlock_bh(&pmcast->mcast_lock);
+ 			return true;
+ 		} else if (!is_ipv4 && !m->is_ipv4 &&
+-			   ipv6_addr_equal(&m->ipv6, &ipv6)) {
++			   hnat_mcast_ipv6_prefix_match(&m->ipv6, m->mask,
++							&ipv6)) {
+ 			read_unlock_bh(&pmcast->mcast_lock);
+ 			return true;
+ 		}
+@@ -1712,10 +1846,14 @@
+ 	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_MCAST_PPSE, MC_P1_PPSE, NR_GMAC1_PORT);
+ 	/* multicast port2 map to GMAC2 */
+ 	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_MCAST_PPSE, MC_P2_PPSE, NR_GMAC2_PORT);
+-	/* multicast port3 map to TDMA */
+-	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_MCAST_PPSE, MC_P3_PPSE, NR_TDMA_PORT);
+-	/* multicast port4 map to GMAC3 */
+-	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_MCAST_PPSE, MC_P4_PPSE, NR_GMAC3_PORT);
++	if (hnat_priv->data->version == MTK_HNAT_V3) {
++		/* multicast port3 map to TDMA */
++		cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_MCAST_PPSE,
++			     MC_P3_PPSE, NR_TDMA_PORT);
++		/* multicast port4 map to GMAC3 */
++		cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_MCAST_PPSE,
++			     MC_P4_PPSE, NR_GMAC3_PORT);
++	}
+ 
+ 	return 0;
+ }
+@@ -1901,7 +2039,8 @@
+ 
+ int mtk_npu_hnat_mcast_ops_register(struct npu_hnat_mcast_ops *hnat_mcast_ops)
+ {
+-	int i;
++	int i, ret = 0;
++	bool created_pmcast = false;
+ 
+ 	if (!hnat_mcast_ops)
+ 		return -EINVAL;
+@@ -1913,11 +2052,22 @@
+ 		return -EBUSY;
+ 	}
+ 
+-	rcu_assign_pointer(hnat_mc_ops, hnat_mcast_ops);
+ 	if (hnat_priv && !hnat_priv->pmcast) {
+-		for (i = 0; i < CFG_PPE_NUM; i++)
+-			__hnat_mcast_enable_locked(i);
++		created_pmcast = true;
++		for (i = 0; i < CFG_PPE_NUM; i++) {
++			ret = __hnat_mcast_enable_locked(i);
++			if (ret) {
++				if (created_pmcast && hnat_priv->pmcast)
++					__hnat_mcast_disable_locked();
++				mutex_unlock(&hnat_mcast_ops_mutex);
++				return ret;
++			}
++		}
+ 	}
++
++	rcu_assign_pointer(hnat_mc_ops, hnat_mcast_ops);
++	if (mcast_auto_enable)
++		WRITE_ONCE(mcast_hook_toggle, 1);
+ 	mutex_unlock(&hnat_mcast_ops_mutex);
+ 
+ 	return 0;
+diff -uNr a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_mcast.h b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_mcast.h
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_mcast.h	2026-12-08 10:31:37.802806574 +0800
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_mcast.h	2026-12-08 14:59:37.974267563 +0800
+@@ -16,6 +16,7 @@
+ #include <linux/workqueue.h>
+ 
+ struct br_mdb_entry;
++struct net_device;
+ struct socket;
+ 
+ #define RTMGRP_IPV4_MROUTE 0x20
+@@ -195,5 +196,7 @@
+ extern bool (*hnat_mcast_eth_ext_link_handle)(bool up);
+ int hnat_register_wifi_info_hook(int (*hook_func)(u32 id, void *data));
+ void hnat_unregister_wifi_info_hook(void);
++bool hnat_mcast_wifi_offload_ready(void);
++bool hnat_mcast_is_non_mtk_dsa_dev(const struct net_device *dev);
+ 
+ #endif
+diff -uNr a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c	2026-12-08 10:31:37.803226267 +0800
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c	2026-12-08 14:59:38.002267666 +0800
+@@ -2868,7 +2868,7 @@
+ 	if (unlikely(skb_is_gso(skb) || skb_shinfo(skb)->frag_list))
+                 return -1;
+ 
+-	if (!hnat_mcast_enabled() && hnat_skb_is_mcast(skb))
++	if (hnat_skb_is_mcast(skb))
+                 return -1;
+ 
+ 	/*
+@@ -5368,13 +5368,17 @@
+ 		u32 m_idx = skb_hnat_entry(skb);
+ 		int m_ifidx = skb->dev ? skb->dev->ifindex :
+ 			      (dev ? dev->ifindex : 0);
+-		bool skip_bind;
++		bool skip_bind = false;
+ 
+ 		/* Release entry_lock before mcast_lock / NPU ops to keep lock order clean. */
+ 		spin_unlock_bh(&hnat_priv->entry_lock);
+-		skip_bind = hnat_mcast_chk_blist(&local_foe);
+-		if (!skip_bind && !whnat &&
+-		    is_multicast_ether_addr(eth->h_dest)) {
++		if (!is_multicast_ether_addr(eth->h_dest) ||
++		    (entry.bfib1.vlan_layer > 0 && !(dev && IS_DSA_LAN(dev))) ||
++		    (whnat && !hnat_mcast_wifi_offload_ready()))
++			skip_bind = true;
++		if (!skip_bind)
++			skip_bind = hnat_mcast_chk_blist(&local_foe);
++		if (!skip_bind && !whnat) {
+ 			if (hnat_mcast_foe_bind_handle(eth->h_dest, m_ppe,
+ 						       m_idx, &local_foe,
+ 						       m_ifidx))
+@@ -5810,8 +5814,10 @@
+ 		bool skip_bind;
+ 
+ 		spin_unlock_bh(&hnat_priv->entry_lock);
+-		skip_bind = hnat_mcast_chk_blist(&local_foe);
+-		if (!skip_bind && is_multicast_ether_addr(eth->h_dest)) {
++		skip_bind = (!hnat_mcast_wifi_offload_ready() ||
++			     !is_multicast_ether_addr(eth->h_dest)) ?
++			    true : hnat_mcast_chk_blist(&local_foe);
++		if (!skip_bind) {
+ 			if (hnat_mcast_foe_bind_handle(eth->h_dest, m_ppe,
+ 						       m_idx, &local_foe,
+ 						       m_ifidx))
+@@ -7062,7 +7068,8 @@
+ 	case HIT_BIND_MULTICAST_TO_CPU:
+ 	case HIT_BIND_MULTICAST_TO_GMAC_CPU:
+ 		/*do not forward to gdma again,if ppe already done it*/
+-		if (!IS_EXT(out) && (IS_LAN_GRP(out) || IS_WAN(out)))
++		if (!IS_EXT(out) && (IS_LAN_GRP(out) || IS_WAN(out)) &&
++		    !hnat_mcast_is_non_mtk_dsa_dev(out))
+ 			return -1;
+ 		break;
+ 	}
+@@ -7295,7 +7302,7 @@
+ 
+ 	if (!br_fwd_bypass && !strncmp(state->out->name, "ra", 2) &&
+ 	    !is_from_extge(skb) &&
+-	    (hnat_mcast_enabled() || !hnat_skb_is_mcast(skb)) &&
++	    !hnat_skb_is_mcast(skb) &&
+ 	    !(IS_SPACE_AVAILABLE_HEAD(skb) && is_magic_tag_valid(skb) &&
+ 	      (FROM_GE_PPD(skb) || FROM_GE_LAN(skb) || FROM_GE_WAN(skb) ||
+ 	       FROM_WED(skb) || FROM_EXT(skb) || FROM_GE_VIRTUAL(skb)))) {

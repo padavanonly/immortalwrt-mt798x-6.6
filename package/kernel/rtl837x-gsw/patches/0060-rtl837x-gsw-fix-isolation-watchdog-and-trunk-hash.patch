@@ -1,0 +1,114 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] rtl837x-gsw: fix port isolation mask mapping, watchdog netif_running gate, and trunk hash groups
+
+1. Map logical port isolation bitmask to physical RTL837x portmask via
+   PORT_MAPPED() in rtl837x_sw_set_port_isolation() and reverse-map back
+   to logical bitmask in rtl837x_sw_get_port_isolation(), rejecting out-of-range
+   logical masks >= (1U << gsw->num_ports). On RTL8372N (logical 0..5 ->
+   physical 3..8), logical mask 0x1 (CPU port 0) now correctly permits
+   physical bit 3 (0x8) instead of physical bit 0.
+2. Defer SerDes link watchdog checks until netif_running(gsw->ethernet_master)
+   is true, preventing boot-time spurious SerDes reset retries before eth2 UP.
+3. Apply trunk distribution hash algorithm to both Trunk Group 0 and Group 1
+   in rtl837x_sw_set_trunk_hash().
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/src/rtl837x_mdio.c	2026-12-03 01:31:57.192688234 +0800
++++ b/src/rtl837x_mdio.c	2026-12-03 01:31:57.206359988 +0800
+@@ -17,6 +17,7 @@
+ #include <linux/jiffies.h>
+ #include <linux/errno.h>
+ #include <linux/sfp.h>
++#include <linux/netdevice.h>
+ #include <net/rtnetlink.h>
+ 
+ #include "./rtl837x_common.h"
+@@ -536,6 +537,9 @@
+ 	if (!gsw->ethernet_master)
+ 		return;
+ 
++	if (!netif_running(gsw->ethernet_master))
++		goto requeue;
++
+ 	ret = rtk_port_macStatus_get(PORT_MAPPED(gsw->cpu_port), &port_status);
+ 	if (ret != RT_ERR_OK) {
+ 		dev_warn(gsw->dev, "Failed to read CPU port status: %d\n", ret);
+--- a/src/rtl837x_swconfig.c	2026-12-03 01:31:57.191255646 +0800
++++ b/src/rtl837x_swconfig.c	2026-12-03 01:31:57.206249137 +0800
+@@ -759,11 +759,12 @@
+ 
+ static int rtl837x_sw_set_trunk_hash(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
+ {
+-	rtk_api_ret_t ret;
++	rtk_api_ret_t ret0, ret1;
+ 	if (val->value.i < 0 || val->value.i > 7)
+ 		return -EINVAL;
+-	ret = dal_rtl8373_trunk_distributionAlgorithm_set(0, (rtk_uint32)val->value.i);
+-	return (ret == RT_ERR_OK) ? 0 : -EIO;
++	ret0 = dal_rtl8373_trunk_distributionAlgorithm_set(0, (rtk_uint32)val->value.i);
++	ret1 = dal_rtl8373_trunk_distributionAlgorithm_set(1, (rtk_uint32)val->value.i);
++	return (ret0 == RT_ERR_OK && ret1 == RT_ERR_OK) ? 0 : -EIO;
+ }
+ 
+ static int rtl837x_sw_get_trunk_hash(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
+@@ -875,31 +876,52 @@
+ static int rtl837x_sw_set_port_isolation(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
+ {
+ 	struct rtk_gsw *gsw = container_of(dev, struct rtk_gsw, sw_dev);
+-	rtk_uint32 mask;
++	rtk_uint32 lmask, pmask = 0;
+ 	rtk_api_ret_t ret;
++	int i;
++
++	if (val->port_vlan >= gsw->num_ports || val->value.i < 0)
++		return -EINVAL;
+ 
+-	if (val->port_vlan >= gsw->num_ports || val->value.i < 0 || val->value.i > RTL8373_PORTMASK)
++	lmask = (rtk_uint32)val->value.i;
++	if (lmask >= (1U << gsw->num_ports))
+ 		return -EINVAL;
+ 
+-	mask = (val->value.i == 0) ? RTL8373_PORTMASK : (rtk_uint32)val->value.i;
+-	ret = rtk_port_isolation_set(PORT_MAPPED(val->port_vlan), mask);
++	if (lmask == 0) {
++		pmask = RTL8373_PORTMASK;
++	} else {
++		for (i = 0; i < gsw->num_ports; i++) {
++			if (lmask & BIT(i))
++				pmask |= BIT(PORT_MAPPED(i));
++		}
++	}
++
++	ret = rtk_port_isolation_set(PORT_MAPPED(val->port_vlan), pmask);
+ 	return (ret == RT_ERR_OK) ? 0 : -EIO;
+ }
+ 
+ static int rtl837x_sw_get_port_isolation(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
+ {
+ 	struct rtk_gsw *gsw = container_of(dev, struct rtk_gsw, sw_dev);
+-	rtk_uint32 mask = 0;
++	rtk_uint32 pmask = 0, lmask = 0, all_phys = 0;
+ 	rtk_api_ret_t ret;
++	int i;
+ 
+ 	if (val->port_vlan >= gsw->num_ports)
+ 		return -EINVAL;
+ 
+-	ret = rtk_port_isolation_get(PORT_MAPPED(val->port_vlan), &mask);
++	ret = rtk_port_isolation_get(PORT_MAPPED(val->port_vlan), &pmask);
+ 	if (ret != RT_ERR_OK)
+ 		return -EIO;
+ 
+-	val->value.i = (mask == RTL8373_PORTMASK) ? 0 : (int)mask;
++	for (i = 0; i < gsw->num_ports; i++) {
++		rtk_uint32 pbit = BIT(PORT_MAPPED(i));
++		all_phys |= pbit;
++		if (pmask & pbit)
++			lmask |= BIT(i);
++	}
++
++	val->value.i = (pmask == RTL8373_PORTMASK || (pmask & all_phys) == all_phys) ? 0 : (int)lmask;
+ 	return 0;
+ }
+ 

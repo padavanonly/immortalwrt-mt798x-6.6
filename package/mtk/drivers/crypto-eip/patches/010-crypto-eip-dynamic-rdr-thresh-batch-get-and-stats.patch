@@ -1,0 +1,670 @@
+diff -ruN a/ddk/inc/crypto-eip/ddk/slad/adapter_pecdev_dma.h b/ddk/inc/crypto-eip/ddk/slad/adapter_pecdev_dma.h
+--- a/ddk/inc/crypto-eip/ddk/slad/adapter_pecdev_dma.h	2026-12-08 15:25:38.774397722 +0800
++++ b/ddk/inc/crypto-eip/ddk/slad/adapter_pecdev_dma.h	2026-12-08 15:26:22.752175989 +0800
+@@ -328,6 +328,12 @@
+ Adapter_PECDev_Enable_ResultIRQ(
+         const unsigned int InterfaceId);
+ 
++void
++Adapter_PECDev_Enable_ResultIRQ_Config(
++        const unsigned int InterfaceId,
++        const unsigned int Threshold,
++        const unsigned int Timeout);
++
+ 
+ /*----------------------------------------------------------------------------
+  * Adapter_PECDev_Disable_ResultIRQ
+diff -ruN a/ddk/slad/adapter_pec_dma.c b/ddk/slad/adapter_pec_dma.c
+--- a/ddk/slad/adapter_pec_dma.c	2026-12-08 15:25:38.784014333 +0800
++++ b/ddk/slad/adapter_pec_dma.c	2026-12-08 15:26:22.800176165 +0800
+@@ -1396,7 +1396,11 @@
+ 
+             if (!fSuccess)
+             {
+-                PEC_Rc = PEC_ERROR_INTERNAL;
++                if (GatherParticles > ADAPTER_PEC_MAX_LOGICDESCR ||
++                    ScatterParticles > ADAPTER_PEC_MAX_LOGICDESCR)
++                    PEC_Rc = PEC_ERROR_BAD_PARAMETER;
++                else
++                    PEC_Rc = PEC_STATUS_BUSY;
+                 break;
+             }
+ 
+@@ -1853,7 +1857,7 @@
+        to PEC_ResultNotify_Request and the associated interrupts may already
+        be pending. In this case the interrupt will occur immediately.
+      */
+-    Adapter_PECDev_Enable_ResultIRQ(InterfaceId);
++    Adapter_PECDev_Enable_ResultIRQ_Config(InterfaceId, ResultsCount, 24);
+ 
+     (void)RPM_DEVICE_IO_STOP_MACRO(ADAPTER_PEC_RPM_EIP202_DEVICE0_ID + InterfaceId,
+                                    RPM_FLAG_ASYNC);
+diff -ruN a/ddk/slad/adapter_ring_eip202.c b/ddk/slad/adapter_ring_eip202.c
+--- a/ddk/slad/adapter_ring_eip202.c	2026-12-08 15:25:38.780889139 +0800
++++ b/ddk/slad/adapter_ring_eip202.c	2026-12-08 15:26:22.772176062 +0800
+@@ -2577,12 +2577,25 @@
+  * Adapter_PECDev_Enable_ResultIRQ
+  */
+ void
+-Adapter_PECDev_Enable_ResultIRQ(
+-        const unsigned int InterfaceId)
++Adapter_PECDev_Enable_ResultIRQ_Config(
++        const unsigned int InterfaceId,
++        const unsigned int Threshold,
++        const unsigned int Timeout)
+ {
++    unsigned int thresh = Threshold;
++    unsigned int timeout = Timeout ? Timeout : 16;
++
+     if (InterfaceId >= ADAPTER_EIP202_DEVICE_COUNT)
+         return;
+ 
++    if (thresh == 0)
++        thresh = 1;
++    else if (thresh > 16)
++        thresh = 16;
++
++    if (timeout > 255)
++        timeout = 255;
++
+     LOG_INFO(
+       "\n\t\t\t EIP202_RDR_Processed_FillLevel_High_INT_ClearAndDisable \n");
+ 
+@@ -2594,8 +2607,8 @@
+ 
+     EIP202_RDR_Processed_FillLevel_High_INT_Enable(
+         RDR_IOArea + InterfaceId,
+-        ADAPTER_EIP202_DESCRIPTORDONECOUNT,
+-        ADAPTER_EIP202_DESCRIPTORDONETIMEOUT,
++        thresh,
++        timeout,
+         true);
+ 
+     Adapter_Interrupt_Enable(EIP202_Devices[InterfaceId].RDR_IRQ_ID,
+@@ -2604,6 +2617,17 @@
+     EIP202_Interrupts[InterfaceId] |= BIT_0;
+ }
+ 
++void
++Adapter_PECDev_Enable_ResultIRQ(
++        const unsigned int InterfaceId)
++{
++    Adapter_PECDev_Enable_ResultIRQ_Config(
++        InterfaceId,
++        ADAPTER_EIP202_DESCRIPTORDONECOUNT,
++        ADAPTER_EIP202_DESCRIPTORDONETIMEOUT ?
++            ADAPTER_EIP202_DESCRIPTORDONETIMEOUT : 24);
++}
++
+ 
+ /*----------------------------------------------------------------------------
+  * Adapter_PECDev_Disable_ResultIRQ
+diff -ruN a/ddk-wrapper.c b/ddk-wrapper.c
+--- a/ddk-wrapper.c	2026-12-08 15:25:38.796014377 +0800
++++ b/ddk-wrapper.c	2026-12-08 15:26:22.876176442 +0800
+@@ -14,6 +14,7 @@
+ #include <crypto/skcipher.h>
+ #include <linux/delay.h>
+ #include <linux/jiffies.h>
++#include <linux/minmax.h>
+ #include <crypto/internal/hash.h>
+ #include <crypto/internal/aead.h>
+ 
+@@ -183,36 +184,6 @@
+ 	return mtk_ddk_supported_funcs;
+ }
+ 
+-static int crypto_pe_get_one(IOToken_Output_Dscr_t *const OutTokenDscr_p,
+-			      u32 *OutTokenData_p,
+-			      PEC_ResultDescriptor_t *RD_p, int ring)
+-{
+-	int IOToken_Rc;
+-	unsigned int Counter = 0;
+-	PEC_Status_t pecres;
+-
+-	ZEROINIT(*OutTokenDscr_p);
+-	ZEROINIT(*RD_p);
+-
+-	RD_p->OutputToken_p = OutTokenData_p;
+-
+-	pecres = PEC_Packet_Get(ring, RD_p, 1, &Counter);
+-	if (pecres == PEC_STATUS_BUSY || !Counter)
+-		return 0;
+-	if (pecres != PEC_STATUS_OK) {
+-		CRYPTO_ERR("PEC_Packet_Get error %d, ring id %d\n", pecres, ring);
+-		return -EIO;
+-	}
+-
+-	IOToken_Rc = IOToken_Parse(OutTokenData_p, OutTokenDscr_p);
+-	if (IOToken_Rc < 0) {
+-		CRYPTO_ERR("IOToken_Parse error %d\n", IOToken_Rc);
+-		return -EIO;
+-	}
+-
+-	return (int)Counter;
+-}
+-
+ static SABuilder_Crypto_Mode_t lookaside_match_alg_mode(enum mtk_crypto_cipher_mode mode)
+ {
+ 	switch (mode) {
+@@ -279,64 +250,167 @@
+ 
+ void (*mtk_crypto_interrupt_handler[PEC_MAX_INTERFACE_NUM])(void);
+ 
++static void mtk_ddk_arm_irq_locked(int ring)
++{
++	struct mtk_crypto_ring *r = &priv->mtk_eip_ring[ring];
++	unsigned int thresh;
++	PEC_Status_t rc;
++
++	if (r->irq_armed)
++		return;
++	if (!r->hw_in_flight && list_empty(&r->list))
++		return;
++
++	thresh = clamp_t(unsigned int, r->hw_in_flight, 1U, 16U);
++	r->irq_armed = true;
++	rc = PEC_ResultNotify_Request(ring, mtk_crypto_interrupt_handler[ring],
++				      thresh);
++	if (rc != PEC_STATUS_OK) {
++		r->irq_armed = false;
++		CRYPTO_ERR("PEC_ResultNotify_Request failed: %d (ring=%d thresh=%u)\n",
++			   rc, ring, thresh);
++	}
++}
++
++static int mtk_ddk_pec_put_one(int ring, PEC_CommandDescriptor_t *cmd,
++			       struct mtk_crypto_result *result)
++{
++	struct mtk_crypto_ring *r = &priv->mtk_eip_ring[ring];
++	unsigned int count = 0;
++	int retries = 16;
++	int rc;
++
++	spin_lock_bh(&r->ring_lock);
++	list_add_tail(&result->list, &r->list);
++	r->hw_in_flight++;
++	spin_unlock_bh(&r->ring_lock);
++
++	do {
++		rc = PEC_Packet_Put(ring, cmd, 1, &count);
++		if (rc != PEC_STATUS_BUSY || !--retries)
++			break;
++		cpu_relax();
++	} while (true);
++
++	if (rc != PEC_STATUS_OK || count != 1) {
++		spin_lock_bh(&r->ring_lock);
++		list_del(&result->list);
++		if (r->hw_in_flight > 0)
++			r->hw_in_flight--;
++		spin_unlock_bh(&r->ring_lock);
++		kfree(result);
++		rc = (rc == PEC_STATUS_BUSY) ? -EBUSY : -EIO;
++		CRYPTO_ERR("PEC_Packet_Put error: %d\n", rc);
++		return rc;
++	}
++
++	spin_lock_bh(&r->ring_lock);
++	mtk_ddk_arm_irq_locked(ring);
++	spin_unlock_bh(&r->ring_lock);
++	return 0;
++}
++
+ static void mtk_crypto_ring_handler(int ring)
+ {
++	struct mtk_crypto_ring *r = &priv->mtk_eip_ring[ring];
+ 	struct mtk_crypto_result *rd;
+ 	struct mtk_crypto_context *ctx;
+-	IOToken_Output_Dscr_t OutTokenDscr;
+-	PEC_ResultDescriptor_t Res;
+-	uint32_t OutputToken[IOTOKEN_OUT_WORD_COUNT];
++
++	spin_lock_bh(&r->ring_lock);
++	r->la_irqs++;
++	spin_unlock_bh(&r->ring_lock);
+ 
+ 	while (true) {
+-		int rc;
+-		int ret = 0;
++		unsigned int pending_hint = 0;
++		unsigned int limit, done = 0, complete_cnt = 0, i;
++		bool has_pending;
++		PEC_Status_t pecres;
++
++		spin_lock_bh(&r->ring_lock);
++		has_pending = !list_empty(&r->list);
++		pending_hint = r->hw_in_flight;
++		spin_unlock_bh(&r->ring_lock);
++		if (!has_pending)
++			break;
+ 
+-		spin_lock_bh(&priv->mtk_eip_ring[ring].ring_lock);
+-		if (list_empty(&priv->mtk_eip_ring[ring].list)) {
+-			spin_unlock_bh(&priv->mtk_eip_ring[ring].ring_lock);
+-			return;
+-		}
+-		rd = list_first_entry(&priv->mtk_eip_ring[ring].list,
+-				      struct mtk_crypto_result, list);
+-		spin_unlock_bh(&priv->mtk_eip_ring[ring].ring_lock);
++		limit = clamp_t(unsigned int,
++				pending_hint ? pending_hint : 1U,
++				1U, MTK_CRYPTO_BATCH_SIZE);
++		memset(r->batch_rdr_res, 0,
++		       limit * sizeof(r->batch_rdr_res[0]));
++		for (i = 0; i < limit; i++)
++			r->batch_rdr_res[i].OutputToken_p =
++				r->batch_out_tokens[i];
+ 
+-		rc = crypto_pe_get_one(&OutTokenDscr, OutputToken, &Res, ring);
+-		if (rc == 0) {
++		pecres = PEC_Packet_Get(ring, r->batch_rdr_res, limit, &done);
++		if (pecres == PEC_STATUS_BUSY || !done)
++			break;
++		if (pecres != PEC_STATUS_OK) {
++			CRYPTO_ERR("PEC_Packet_Get error %d, ring id %d\n",
++				   pecres, ring);
+ 			break;
+-		} else if (rc < 0) {
+-			ret = rc;
+-		} else if (OutTokenDscr.ErrorCode != 0) {
+-			if (OutTokenDscr.ErrorCode & BIT(9))
+-				ret = -EBADMSG;
+-			else if (OutTokenDscr.ErrorCode == 0x4003)
+-				ret = 0;
+-			else
+-				ret = -EIO;
+-
+-			if (ret)
+-				CRYPTO_ERR("Result descriptor error 0x%x (ret=%d)\n",
+-					   OutTokenDscr.ErrorCode, ret);
+ 		}
+ 
+-		spin_lock_bh(&priv->mtk_eip_ring[ring].ring_lock);
+-		list_del(&rd->list);
+-		spin_unlock_bh(&priv->mtk_eip_ring[ring].ring_lock);
++		for (i = 0; i < done; i++) {
++			IOToken_Output_Dscr_t OutTokenDscr;
++			int io_rc;
++			int ret = 0;
++
++			ZEROINIT(OutTokenDscr);
++			io_rc = IOToken_Parse(r->batch_out_tokens[i],
++					      &OutTokenDscr);
++			if (io_rc < 0) {
++				CRYPTO_ERR("IOToken_Parse error %d\n", io_rc);
++				ret = -EIO;
++			} else if (OutTokenDscr.ErrorCode != 0) {
++				if (OutTokenDscr.ErrorCode & BIT(9))
++					ret = -EBADMSG;
++				else if (OutTokenDscr.ErrorCode == 0x4003)
++					ret = 0;
++				else
++					ret = -EIO;
++
++				if (ret)
++					CRYPTO_ERR("Result descriptor error 0x%x (ret=%d)\n",
++						   OutTokenDscr.ErrorCode, ret);
++			}
++			r->batch_done_ret[i] = ret;
++		}
+ 
+-		ctx = crypto_tfm_ctx(rd->async->tfm);
+-		ctx->handle_result(rd, ret);
+-		kfree(rd);
++		spin_lock_bh(&r->ring_lock);
++		for (i = 0; i < done; i++) {
++			rd = list_first_entry_or_null(&r->list,
++						      struct mtk_crypto_result,
++						      list);
++			if (!rd)
++				break;
++			list_del(&rd->list);
++			r->batch_done_res[complete_cnt++] = rd;
++		}
++		if (r->hw_in_flight >= done)
++			r->hw_in_flight -= done;
++		else
++			r->hw_in_flight = 0;
++		r->la_ops += complete_cnt;
++		spin_unlock_bh(&r->ring_lock);
++
++		for (i = 0; i < complete_cnt; i++) {
++			rd = r->batch_done_res[i];
++			ctx = crypto_tfm_ctx(rd->async->tfm);
++			ctx->handle_result(rd, r->batch_done_ret[i]);
++			kfree(rd);
++		}
+ 	}
+ 
+-	spin_lock_bh(&priv->mtk_eip_ring[ring].ring_lock);
+-	if (!list_empty(&priv->mtk_eip_ring[ring].list))
+-		PEC_ResultNotify_Request(ring, mtk_crypto_interrupt_handler[ring], 1);
+-	spin_unlock_bh(&priv->mtk_eip_ring[ring].ring_lock);
+-
+-	spin_lock_bh(&priv->mtk_eip_ring[ring].queue_lock);
+-	if (priv->mtk_eip_ring[ring].queue.qlen)
+-		queue_work(priv->mtk_eip_ring[ring].workqueue,
+-			   &priv->mtk_eip_ring[ring].work_data.work);
+-	spin_unlock_bh(&priv->mtk_eip_ring[ring].queue_lock);
++	spin_lock_bh(&r->ring_lock);
++	r->irq_armed = false;
++	mtk_ddk_arm_irq_locked(ring);
++	spin_unlock_bh(&r->ring_lock);
++
++	spin_lock_bh(&r->queue_lock);
++	if (r->queue.qlen)
++		queue_work(r->workqueue, &r->work_data.work);
++	spin_unlock_bh(&r->queue_lock);
+ }
+ 
+ static void mtk_crypto_ring0_handler(void) { mtk_crypto_ring_handler(0); }
+@@ -471,6 +545,7 @@
+ 	spin_lock_bh(&priv->mtk_eip_ring[ring].ring_lock);
+ 	for (i = 0; i < count; i++)
+ 		list_add_tail(&results[i]->list, &priv->mtk_eip_ring[ring].list);
++	priv->mtk_eip_ring[ring].hw_in_flight += count;
+ 	spin_unlock_bh(&priv->mtk_eip_ring[ring].ring_lock);
+ 
+ 	do {
+@@ -482,16 +557,22 @@
+ 
+ 	*put_cnt_out = put_cnt;
+ 	if (put_cnt < (unsigned int)count) {
++		unsigned int unput = (unsigned int)count - put_cnt;
++
+ 		spin_lock_bh(&priv->mtk_eip_ring[ring].ring_lock);
+ 		for (i = put_cnt; i < count; i++)
+ 			list_del(&results[i]->list);
++		if (priv->mtk_eip_ring[ring].hw_in_flight >= unput)
++			priv->mtk_eip_ring[ring].hw_in_flight -= unput;
++		else
++			priv->mtk_eip_ring[ring].hw_in_flight = 0;
+ 		spin_unlock_bh(&priv->mtk_eip_ring[ring].ring_lock);
+ 	}
+ 
+ 	if (put_cnt > 0) {
+-		rc = PEC_ResultNotify_Request(ring, mtk_crypto_interrupt_handler[ring], 1);
+-		if (rc != PEC_STATUS_OK)
+-			CRYPTO_ERR("PEC_ResultNotify_Request failed: %d\n", rc);
++		spin_lock_bh(&priv->mtk_eip_ring[ring].ring_lock);
++		mtk_ddk_arm_irq_locked(ring);
++		spin_unlock_bh(&priv->mtk_eip_ring[ring].ring_lock);
+ 		return 0;
+ 	}
+ 
+@@ -1287,9 +1368,7 @@
+ 
+ 	TokenBuilder_Params_t TokenParams;
+ 	PEC_CommandDescriptor_t Cmd;
+-	PEC_NotifyFunction_t CBFunc;
+ 
+-	unsigned int count;
+ 	int rc;
+ 
+ 	u32 InputToken[IOTOKEN_IN_WORD_COUNT];
+@@ -1388,32 +1467,9 @@
+ 	result->async = async;
+ 	result->dst = PktHostAddress.p;
+ 
+-	spin_lock_bh(&priv->mtk_eip_ring[ring].ring_lock);
+-	list_add_tail(&result->list, &priv->mtk_eip_ring[ring].list);
+-	spin_unlock_bh(&priv->mtk_eip_ring[ring].ring_lock);
+-
+-	{
+-		int retries = 16;
+-		do {
+-			rc = PEC_Packet_Put(ring, &Cmd, 1, &count);
+-			if (rc != PEC_STATUS_BUSY || !--retries)
+-				break;
+-			cpu_relax();
+-		} while (true);
+-	}
+-
+-	if (rc != PEC_STATUS_OK || count != 1) {
+-		spin_lock_bh(&priv->mtk_eip_ring[ring].ring_lock);
+-		list_del(&result->list);
+-		spin_unlock_bh(&priv->mtk_eip_ring[ring].ring_lock);
+-		kfree(result);
+-		rc = (rc == PEC_STATUS_BUSY) ? -EBUSY : -EIO;
+-		CRYPTO_ERR("PEC_Packet_Put error: %d\n", rc);
++	rc = mtk_ddk_pec_put_one(ring, &Cmd, result);
++	if (rc)
+ 		goto error_exit_unregister;
+-	}
+-
+-	CBFunc = mtk_crypto_interrupt_handler[ring];
+-	PEC_ResultNotify_Request(ring, CBFunc, 1);
+ 	return 0;
+ 
+ error_exit_unregister:
+@@ -1461,9 +1517,7 @@
+ 
+ 	TokenBuilder_Params_t TokenParams;
+ 	PEC_CommandDescriptor_t Cmd;
+-	PEC_NotifyFunction_t CBFunc;
+ 
+-	unsigned int count;
+ 	int i;
+ 
+ 	u32 InputToken[IOTOKEN_IN_WORD_COUNT];
+@@ -1632,32 +1686,9 @@
+ 	result->dst = PktHostAddress.p;
+ 	result->size = InputByteCount;
+ 
+-	spin_lock_bh(&priv->mtk_eip_ring[ring].ring_lock);
+-	list_add_tail(&result->list, &priv->mtk_eip_ring[ring].list);
+-	spin_unlock_bh(&priv->mtk_eip_ring[ring].ring_lock);
+-
+-	{
+-		int retries = 16;
+-		do {
+-			rc = PEC_Packet_Put(ring, &Cmd, 1, &count);
+-			if (rc != PEC_STATUS_BUSY || !--retries)
+-				break;
+-			cpu_relax();
+-		} while (true);
+-	}
+-
+-	if (rc != PEC_STATUS_OK || count != 1) {
+-		spin_lock_bh(&priv->mtk_eip_ring[ring].ring_lock);
+-		list_del(&result->list);
+-		spin_unlock_bh(&priv->mtk_eip_ring[ring].ring_lock);
+-		kfree(result);
+-		rc = (rc == PEC_STATUS_BUSY) ? -EBUSY : -EIO;
+-		CRYPTO_ERR("PEC_Packet_Put error: %d\n", rc);
++	rc = mtk_ddk_pec_put_one(ring, &Cmd, result);
++	if (rc)
+ 		goto error_exit_unregister;
+-	}
+-
+-	CBFunc = mtk_crypto_interrupt_handler[ring];
+-	PEC_ResultNotify_Request(ring, CBFunc, 1);
+ 	return 0;
+ 
+ error_exit_unregister:
+@@ -1706,9 +1737,7 @@
+ 
+ 	TokenBuilder_Params_t TokenParams;
+ 	PEC_CommandDescriptor_t Cmd;
+-	PEC_NotifyFunction_t CBFunc;
+ 
+-	unsigned int count;
+ 	int i;
+ 
+ 	u32 InputToken[IOTOKEN_IN_WORD_COUNT];
+@@ -1891,32 +1920,9 @@
+ 	result->async = async;
+ 	result->dst = PktHostAddress.p;
+ 
+-	spin_lock_bh(&priv->mtk_eip_ring[ring].ring_lock);
+-	list_add_tail(&result->list, &priv->mtk_eip_ring[ring].list);
+-	spin_unlock_bh(&priv->mtk_eip_ring[ring].ring_lock);
+-
+-	{
+-		int retries = 16;
+-		do {
+-			rc = PEC_Packet_Put(ring, &Cmd, 1, &count);
+-			if (rc != PEC_STATUS_BUSY || !--retries)
+-				break;
+-			cpu_relax();
+-		} while (true);
+-	}
+-
+-	if (rc != PEC_STATUS_OK || count != 1) {
+-		spin_lock_bh(&priv->mtk_eip_ring[ring].ring_lock);
+-		list_del(&result->list);
+-		spin_unlock_bh(&priv->mtk_eip_ring[ring].ring_lock);
+-		kfree(result);
+-		rc = (rc == PEC_STATUS_BUSY) ? -EBUSY : -EIO;
+-		CRYPTO_ERR("PEC_Packet_Put error: %d\n", rc);
++	rc = mtk_ddk_pec_put_one(ring, &Cmd, result);
++	if (rc)
+ 		goto error_exit_unregister;
+-	}
+-
+-	CBFunc = mtk_crypto_interrupt_handler[ring];
+-	PEC_ResultNotify_Request(ring, CBFunc, 1);
+ 	return 0;
+ 
+ error_exit_unregister:
+diff -ruN a/debugfs.c b/debugfs.c
+--- a/debugfs.c	2026-12-08 15:25:38.804014408 +0800
++++ b/debugfs.c	2026-12-08 15:26:22.848176338 +0800
+@@ -6,13 +6,17 @@
+  */
+ 
+ #include <linux/debugfs.h>
++#include <linux/minmax.h>
+ #include <linux/spinlock.h>
+ #include <linux/netdevice.h>
++#include <linux/slab.h>
+ 
++#include <crypto-eip/ddk/slad/api_global_status_eip97.h>
+ #include <pce/cdrt.h>
+ 
+ #include "crypto-eip/crypto-eip.h"
+ #include "crypto-eip/debugfs.h"
++#include "crypto-eip/lookaside.h"
+ 
+ struct dentry *mtk_crypto_debugfs_root;
+ int mac_filter_enable;
+@@ -158,6 +162,88 @@
+ 	.release = single_release,
+ };
+ 
++static int mtk_crypto_stats_read(struct seq_file *s, void *private)
++{
++	GlobalControl97_Debug_Statistics_t *dbg;
++	GlobalControl97_Error_t rc;
++	unsigned int nof_pes = 0, nof_rings = 0, nof_la = 0, nof_inline = 0;
++	u64 hw_pipe_pkts = 0, hw_pipe_data = 0;
++	u64 hw_ifc_in = 0, hw_ifc_out = 0;
++	u64 la_ops = 0, la_irqs = 0;
++	unsigned int la_in_flight = 0;
++	u64 xfrm_pkts = 0, xfrm_bytes = 0;
++	struct xfrm_params_list *xfrm_params_list;
++	struct mtk_xfrm_params *xfrm_params;
++	unsigned int i, max_pes;
++
++	dbg = kzalloc(sizeof(*dbg), GFP_KERNEL);
++	if (!dbg)
++		return -ENOMEM;
++
++	GlobalControl97_Interfaces_Get(&nof_pes, &nof_rings, &nof_la, &nof_inline);
++	rc = GlobalControl97_Debug_Statistics_Get(dbg);
++	if (rc == GLOBAL_CONTROL_NO_ERROR) {
++		max_pes = nof_pes ? min_t(unsigned int, nof_pes, 16U) : 16U;
++		for (i = 0; i < max_pes; i++) {
++			hw_pipe_pkts += dbg->Pipe_Total_Packets[i];
++			hw_pipe_data += dbg->Pipe_Data_Count[i];
++		}
++		for (i = 0; i < 16; i++) {
++			hw_ifc_in += dbg->Ifc_Packets_In[i];
++			hw_ifc_out += dbg->Ifc_Packets_Out[i];
++		}
++	}
++	kfree(dbg);
++
++#if defined(CONFIG_CRYPTO_MTK_DDK_LOOKASIDE)
++	if (priv && priv->mtk_eip_ring) {
++		for (i = 0; i < PEC_MAX_INTERFACE_NUM; i++) {
++			struct mtk_crypto_ring *r = &priv->mtk_eip_ring[i];
++
++			spin_lock_bh(&r->ring_lock);
++			la_ops += r->la_ops;
++			la_irqs += r->la_irqs;
++			la_in_flight += r->hw_in_flight;
++			spin_unlock_bh(&r->ring_lock);
++		}
++	}
++#endif
++
++	xfrm_params_list = mtk_xfrm_params_list_get();
++	if (xfrm_params_list) {
++		spin_lock_bh(&xfrm_params_list->lock);
++		list_for_each_entry(xfrm_params, &xfrm_params_list->list, node) {
++			xfrm_pkts += atomic64_read(&xfrm_params->packets);
++			xfrm_bytes += atomic64_read(&xfrm_params->bytes);
++		}
++		spin_unlock_bh(&xfrm_params_list->lock);
++	}
++
++	seq_printf(s, "hw_pipe_pkts: %llu\n", (unsigned long long)hw_pipe_pkts);
++	seq_printf(s, "hw_pipe_data: %llu\n", (unsigned long long)hw_pipe_data);
++	seq_printf(s, "hw_ifc_in: %llu\n", (unsigned long long)hw_ifc_in);
++	seq_printf(s, "hw_ifc_out: %llu\n", (unsigned long long)hw_ifc_out);
++	seq_printf(s, "la_ops: %llu\n", (unsigned long long)la_ops);
++	seq_printf(s, "la_irqs: %llu\n", (unsigned long long)la_irqs);
++	seq_printf(s, "la_in_flight: %u\n", la_in_flight);
++	seq_printf(s, "xfrm_pkts: %llu\n", (unsigned long long)xfrm_pkts);
++	seq_printf(s, "xfrm_bytes: %llu\n", (unsigned long long)xfrm_bytes);
++
++	return 0;
++}
++
++static int mtk_crypto_stats_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, mtk_crypto_stats_read, file->private_data);
++}
++
++static const struct file_operations mtk_crypto_stats_fops = {
++	.open = mtk_crypto_stats_open,
++	.read = seq_read,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++
+ int mtk_crypto_debugfs_init(void)
+ {
+ 	mtk_crypto_debugfs_root = debugfs_create_dir("mtk_crypto", NULL);
+@@ -171,6 +257,9 @@
+ 	debugfs_create_file("mac_filter_enable", 0644, mtk_crypto_debugfs_root, NULL,
+ 			    &mtk_crypto_mac_filter_enable_fops);
+ 
++	debugfs_create_file("stats", 0444, mtk_crypto_debugfs_root, NULL,
++			    &mtk_crypto_stats_fops);
++
+ 	return 0;
+ }
+ 
+diff -ruN a/inc/crypto-eip/lookaside.h b/inc/crypto-eip/lookaside.h
+--- a/inc/crypto-eip/lookaside.h	2026-12-08 15:25:38.792779937 +0800
++++ b/inc/crypto-eip/lookaside.h	2026-12-08 15:26:22.824176252 +0800
+@@ -114,6 +114,16 @@
+ 	struct mtk_crypto_result *batch_res[MTK_CRYPTO_BATCH_SIZE];
+ 	struct crypto_async_request *batch_reqs[MTK_CRYPTO_BATCH_SIZE];
+ 	struct crypto_async_request *batch_backlogs[MTK_CRYPTO_BATCH_SIZE];
++
++	PEC_ResultDescriptor_t batch_rdr_res[MTK_CRYPTO_BATCH_SIZE];
++	u32 batch_out_tokens[MTK_CRYPTO_BATCH_SIZE][IOTOKEN_OUT_WORD_COUNT];
++	struct mtk_crypto_result *batch_done_res[MTK_CRYPTO_BATCH_SIZE];
++	int batch_done_ret[MTK_CRYPTO_BATCH_SIZE];
++
++	unsigned int hw_in_flight;
++	bool irq_armed;
++	u64 la_ops;
++	u64 la_irqs;
+ };
+ 
+ struct mtk_crypto_priv {

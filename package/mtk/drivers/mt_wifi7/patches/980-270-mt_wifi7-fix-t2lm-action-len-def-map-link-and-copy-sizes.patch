@@ -1,0 +1,344 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi7: fix T2LM action bounds, def_link_map, link check, and copy sizes
+
+Harden Negotiated T2LM handling in action.c and t2lm.c:
+- Validate Elem and Elem->MsgLen >= sizeof(struct eht_prot_action_frame)
+  in PeerProtectEHTAction() and nt2lm_peer_t2lm_req_action(), and pass
+  remaining data_len into request/response sanity handlers.
+- Bound response payload length (>= 3 bytes for token and 2-byte status)
+  in nt2lm_peer_t2lm_rsp_sanity_check().
+- Enforce IE length bounds, check return value of
+  nt2lm_t2lm_ie_link_map_to_tid_map(), reject def_link_map == 1 or empty
+  link_map_ind, account for MST/ED fields, and parse only TIDs indicated
+  in link_map_ind.
+- Reject Negotiated T2LM mappings targeting inactive/unallocated or
+  out-of-range links in AP and STA modes (nt2lm_request_sanity_check()).
+- Fix half-size u16 array NdisMoveMemory() copies on req.link_id_to_wcid
+  and t2lm_cmd.tid_to_link_bitmap in nt2lm_peer_t2lm_response_action().
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/mt_wifi/common/action.c
++++ b/mt_wifi/common/action.c
+@@ -1953,13 +1953,20 @@
+ #ifdef DOT11_EHT_BE
+ VOID PeerProtectEHTAction(PRTMP_ADAPTER pAd, MLME_QUEUE_ELEM *Elem)
+ {
+-	struct eht_prot_action_frame *eht_prot_act = (struct eht_prot_action_frame *)Elem->Msg;
+-	UINT8 Action = eht_prot_act->prot_eht_action, *pos;
+-	struct wifi_dev *wdev = Elem->wdev;
++	struct eht_prot_action_frame *eht_prot_act;
++	UINT8 Action, *pos;
++	struct wifi_dev *wdev;
+ 	MAC_TABLE_ENTRY *pEntry = NULL;
+ 	struct mld_entry_t *mld_entry = NULL;
+ 	uint16_t mld_sta_idx, mld_link_num;
+ 
++	if (!Elem || Elem->MsgLen < sizeof(struct eht_prot_action_frame))
++		return;
++
++	eht_prot_act = (struct eht_prot_action_frame *)Elem->Msg;
++	Action = eht_prot_act->prot_eht_action;
++	wdev = Elem->wdev;
++
+ 	if (!VALID_UCAST_ENTRY_WCID(pAd, Elem->Wcid) || !wdev)
+ 		return;
+ 
+--- a/mt_wifi/feature/t2lm/t2lm.c
++++ b/mt_wifi/feature/t2lm/t2lm.c
+@@ -2355,6 +2355,7 @@
+  */
+ int nt2lm_t2lm_ie_link_map_to_tid_map(
+ 	IN u8 *t2lm_ie,
++	IN ULONG ie_buf_len,
+ 	OUT u8 *tid_map,
+ 	OUT u8 *dir
+ )
+@@ -2363,8 +2364,21 @@
+ 	PEID_STRUCT eid = (PEID_STRUCT)(t2lm_ie);
+ 	struct t2lm_ctrl_t t2lm_ctrl = {0};
+ 	u16 link_map = 0;
++	u16 pos_off = 0;
++	u8 octet_sz = 0;
+ 	u8 tid, link_id, mld_link_max;
+ 
++	if (!t2lm_ie || !tid_map || !dir || ie_buf_len < 2) {
++		ret = -EINVAL;
++		goto err;
++	}
++
++	if ((ULONG)eid->Len + 2 > ie_buf_len ||
++	    eid->Len < 1 + sizeof(struct t2lm_ctrl_t)) {
++		ret = -EINVAL;
++		goto err;
++	}
++
+ 	if (eid->Eid != IE_WLAN_EXTENSION ||
+ 		eid->Octet[0] != EID_EXT_EHT_TID2LNK_MAP) {
+ 		ret = -EINVAL;
+@@ -2372,6 +2386,11 @@
+ 	}
+ 
+ 	NdisMoveMemory(&t2lm_ctrl, &eid->Octet[1], sizeof(struct t2lm_ctrl_t));
++	if (t2lm_ctrl.def_link_map || !t2lm_ctrl.link_map_ind) {
++		ret = -EINVAL;
++		goto err;
++	}
++
+ 	*dir = t2lm_ctrl.dir;
+ 	for (link_id = 0; link_id < MLD_LINK_MAX; link_id++)
+ 		tid_map[link_id] = 0;
+@@ -2379,15 +2398,35 @@
+ 	MTWF_DBG(NULL, DBG_CAT_MLO, CATMLO_T2LM, DBG_LVL_INFO,
+ 		 "t2lm_ctrl=0x%x\n", *((u16 *)&t2lm_ctrl));
+ 
++	pos_off = 1 + sizeof(struct t2lm_ctrl_t);
++	if (t2lm_ctrl.mst_present)
++		pos_off += 2;
++	if (t2lm_ctrl.ed_present)
++		pos_off += 3;
++
++	if (t2lm_ctrl.link_map_sz == 0) { /*2 octets*/
++		octet_sz = 2;
++		mld_link_max = MLD_LINK_MAX;
++	} else { /*1 octet*/
++		octet_sz = 1;
++		mld_link_max = MLD_LINK_MAX / 2;
++	}
++
+ 	for (tid = 0 ; tid < TID_MAX; tid++) {
+-		if (t2lm_ctrl.link_map_sz == 0) { /*2 octets*/
+-			mld_link_max = MLD_LINK_MAX;
+-			NdisMoveMemory(&link_map, &eid->Octet[3 + tid * 2], 2);
+-			link_map = cpu_to_le16(link_map);
+-		} else { /*1 octet*/
+-			mld_link_max = MLD_LINK_MAX / 2;
+-			NdisMoveMemory(&link_map, &eid->Octet[3 + tid * 1], 1);
++		if (!(t2lm_ctrl.link_map_ind & (1U << tid)))
++			continue;
++
++		if (pos_off + octet_sz > eid->Len) {
++			ret = -EINVAL;
++			goto err;
+ 		}
++
++		link_map = 0;
++		NdisMoveMemory(&link_map, &eid->Octet[pos_off], octet_sz);
++		if (octet_sz == 2)
++			link_map = le16_to_cpu(link_map);
++		pos_off += octet_sz;
++
+ 		for (link_id = 0; link_id < mld_link_max; link_id++)
+ 			tid_map[link_id] |= ((link_map & (1 << link_id)) >> link_id) << tid;
+ 	}
+@@ -2565,6 +2604,18 @@
+ 		}
+ 		mutex_unlock(&at2lm_crt_ctl->lock);
+ 
++		for (link_id = 0; link_id < MLD_LINK_MAX; link_id++) {
++			if (!tid_map[link_id])
++				continue;
++			if (link_id >= BSS_MNGR_MAX_BAND_NUM ||
++			    !mld_sta->mld_link[link_id].active ||
++			    !mld_sta->mld_link[link_id].priv_ptr) {
++				ret = -EINVAL;
++				goto err;
++			}
++		}
++		nt2lm_contract->link_id_bitmap = 0;
++
+ 		/* Each TID is mapped */
+ 		for (link_id = 0; link_id < BSS_MNGR_MAX_BAND_NUM; link_id++) {
+ 			mld_link = &mld_sta->mld_link[link_id];
+@@ -2589,6 +2640,7 @@
+ 		}
+ 	} else if (wdev->wdev_type == WDEV_TYPE_STA) {
+ 		struct mld_dev *mld = wdev->mld_dev;
++		u16 active_link_bitmap = 0;
+ 
+ 		if (!mld || (mld != &mld_device)) {
+ 			ret =  -1;
+@@ -2614,7 +2666,11 @@
+ 			if (!pEntry)
+ 				continue;
+ 			link_id = sta_mld_link->link_id;
+-			nt2lm_contract->link_id_bitmap |= (1 << link_id);
++			if (link_id >= MLD_LINK_MAX) {
++				ret = -EINVAL;
++				goto err;
++			}
++			active_link_bitmap |= (1U << link_id);
+ 			nt2lm_contract->link_id_to_wcid[link_id] = pEntry->wcid;
+ 			nt2lm_contract_dl_ul_tid_map_get(link_id,
+ 				dir,
+@@ -2628,6 +2684,14 @@
+ 				 "apcli link_id_to_wcid[%d]=%d\n",
+ 				 link_id, nt2lm_contract->link_id_to_wcid[link_id]);
+ 		}
++		for (link_id = 0; link_id < MLD_LINK_MAX; link_id++) {
++			if (tid_map[link_id] &&
++			    !(active_link_bitmap & (1U << link_id))) {
++				ret = -EINVAL;
++				goto err;
++			}
++		}
++		nt2lm_contract->link_id_bitmap = active_link_bitmap;
+ 	} else {
+ 		ret = -EINVAL;
+ 		goto err;
+@@ -2663,6 +2727,7 @@
+ 	IN struct wifi_dev *wdev,
+ 	IN u16 wcid,
+ 	IN struct eht_prot_action_frame *eht_prot_act,
++	IN ULONG data_len,
+ 	OUT u8 *dialog_token
+ )
+ {
+@@ -2670,11 +2735,13 @@
+ 	u8 dir = 0;
+ 	struct nt2lm_contract_t *nt2lm_contract = NULL;
+ 
+-	if (!wdev || !eht_prot_act || !dialog_token) {
++	if (!wdev || !eht_prot_act || !dialog_token || data_len < 1) {
+ 		ret = -EINVAL;
+ 		goto err;
+ 	}
+ 
++	*dialog_token = eht_prot_act->data[0];
++
+ 	if (wdev->wdev_type == WDEV_TYPE_AP) {
+ 		struct bmgr_mld_sta *mld_sta = NULL;
+ 
+@@ -2709,9 +2776,13 @@
+ 	}
+ 
+ 	/* get t2lm ie link map and assign to nt2lm_contract with tid map */
+-	nt2lm_t2lm_ie_link_map_to_tid_map(&eht_prot_act->data[1],
++	ret = nt2lm_t2lm_ie_link_map_to_tid_map(&eht_prot_act->data[1],
++		data_len - 1,
+ 		nt2lm_contract->tid_map,
+ 		&dir);
++	if (ret)
++		goto err;
++
+ 	nt2lm_contract->dir = dir;
+ 	MTWF_DBG(NULL, DBG_CAT_MLO, CATMLO_T2LM, DBG_LVL_INFO,
+ 		 "dir=%d, tid_map=0x%.2x,0x%.2x,0x%.2x\n",
+@@ -2727,8 +2798,6 @@
+ 		goto err;
+ 	}
+ 
+-	*dialog_token = eht_prot_act->data[0];
+-
+ 	ret = nt2lm_request_sanity_check(ad,
+ 		wdev,
+ 		wcid,
+@@ -3229,7 +3298,8 @@
+ 	IN PRTMP_ADAPTER ad,
+ 	IN struct wifi_dev *wdev,
+ 	IN u16 wcid,
+-	IN struct eht_prot_action_frame *eht_prot_act
++	IN struct eht_prot_action_frame *eht_prot_act,
++	IN ULONG data_len
+ )
+ {
+ 	int ret = 0;
+@@ -3243,7 +3313,7 @@
+ 	struct nt2lm_req_arg_t *callback_arg = NULL;
+ 
+ 	if (nt2lm_peer_mld_tid_sanity_check(ad, wdev, wcid,
+-		eht_prot_act, &dialog_token))
++		eht_prot_act, data_len, &dialog_token))
+ 		status_code = MLME_DENIED_TID_TO_LINK_MAPPING;
+ 
+ 	if (wdev->wdev_type == WDEV_TYPE_AP) {
+@@ -3363,14 +3433,15 @@
+ 	IN struct wifi_dev *wdev,
+ 	IN u16 wcid,
+ 	IN struct eht_prot_action_frame *eht_prot_act,
++	IN ULONG data_len,
+ 	OUT u8 *status
+ )
+ {
+ 	int ret = 0;
+ 	//u8 token; /*todo*/
+ 
+-	if (!eht_prot_act)
+-		return -1;
++	if (!eht_prot_act || !status || data_len < 3)
++		return -EINVAL;
+ 	*status = eht_prot_act->data[1];
+ 	return ret;
+ }
+@@ -3431,7 +3502,8 @@
+ 	IN PRTMP_ADAPTER ad,
+ 	IN struct wifi_dev *wdev,
+ 	IN u16 wcid,
+-	IN struct eht_prot_action_frame *eht_prot_act
++	IN struct eht_prot_action_frame *eht_prot_act,
++	IN ULONG data_len
+ )
+ {
+ 	int ret = 0;
+@@ -3439,7 +3511,7 @@
+ 	struct nt2lm_contract_t *nt2lm_contract = NULL;
+ 	struct nt2lm_req_t req = {0};
+ 
+-	if (nt2lm_peer_t2lm_rsp_sanity_check(ad, wdev, wcid, eht_prot_act, &status)) {
++	if (nt2lm_peer_t2lm_rsp_sanity_check(ad, wdev, wcid, eht_prot_act, data_len, &status)) {
+ 		MTWF_DBG(NULL, DBG_CAT_MLO, CATMLO_T2LM, DBG_LVL_ERROR,
+ 			"t2lm rsp sanity check fail\n");
+ 		return -1;
+@@ -3489,7 +3561,7 @@
+ 		nt2lm_contract->in_nego_tid = 1;
+ 		req.mld_idx = 0xff;
+ 		req.link_id_bitmap = nt2lm_contract->link_id_bitmap;
+-		NdisMoveMemory(req.link_id_to_wcid, nt2lm_contract->link_id_to_wcid, MLD_LINK_MAX);
++		NdisMoveMemory(req.link_id_to_wcid, nt2lm_contract->link_id_to_wcid, sizeof(req.link_id_to_wcid));
+ 		NdisMoveMemory(req.tid_map_dl, nt2lm_contract->tid_map_dl, MLD_LINK_MAX);
+ 		NdisMoveMemory(req.tid_map_ul, nt2lm_contract->tid_map_ul, MLD_LINK_MAX);
+ 		HW_SET_NT2LM(wdev, &req);
+@@ -3505,7 +3577,7 @@
+ 		struct nl_80211_t2lm_cmd t2lm_cmd = {0};
+ 
+ 		t2lm_cmd.tid_bit_map = nt2lm_contract->tid_bit_map;
+-		NdisMoveMemory(t2lm_cmd.tid_to_link_bitmap, nt2lm_contract->link_map, TID_MAX);
++		NdisMoveMemory(t2lm_cmd.tid_to_link_bitmap, nt2lm_contract->link_map, TID_MAX * sizeof(u16));
+ 		t2lm_cmd.dir = nt2lm_contract->dir;
+ 		NdisMoveMemory(t2lm_cmd.ra_addr, wdev->bssid, MAC_ADDR_LEN);
+ 		t2lm_cmd.status_code = status;
+@@ -3884,17 +3956,28 @@
+ 	IN MLME_QUEUE_ELEM * Elem
+ )
+ {
+-	struct eht_prot_action_frame *eht_prot_act = (struct eht_prot_action_frame *)Elem->Msg;
+-	u8 action = eht_prot_act->prot_eht_action;
+-	struct wifi_dev *wdev = Elem->wdev;
+-	u16 wcid = Elem->Wcid;
++	struct eht_prot_action_frame *eht_prot_act;
++	u8 action;
++	struct wifi_dev *wdev;
++	u16 wcid;
++	ULONG data_len;
++
++	if (!Elem || !Elem->wdev ||
++	    Elem->MsgLen < sizeof(struct eht_prot_action_frame))
++		return;
++
++	eht_prot_act = (struct eht_prot_action_frame *)Elem->Msg;
++	action = eht_prot_act->prot_eht_action;
++	wdev = Elem->wdev;
++	wcid = Elem->Wcid;
++	data_len = Elem->MsgLen - sizeof(struct eht_prot_action_frame);
+ 
+ 	switch (action) {
+ 	case EHT_PROT_ACT_T2LM_REQUEST:
+-		nt2lm_peer_t2lm_request_action(ad, wdev, wcid, eht_prot_act);
++		nt2lm_peer_t2lm_request_action(ad, wdev, wcid, eht_prot_act, data_len);
+ 		break;
+ 	case EHT_PROT_ACT_T2LM_RESPONSE:
+-		nt2lm_peer_t2lm_response_action(ad, wdev, wcid, eht_prot_act);
++		nt2lm_peer_t2lm_response_action(ad, wdev, wcid, eht_prot_act, data_len);
+ 		break;
+ 	case EHT_PROT_ACT_T2LM_TEARDOWN:
+ 		nt2lm_peer_t2lm_teardown_action(ad, wdev, wcid, eht_prot_act);

@@ -1,0 +1,179 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk: carry ppe_id in struct hnat_desc
+
+Store the resolved PPE index inside struct hnat_desc (ppe_id bitfield)
+on RX instead of inferring it from skb_hnat_sport(), so both
+gdm_ppe_cfg GMAC->PPE overrides and MT7988 TOPS tunnel decapsulation
+(where NPU forwards decapsulated frames to the PPE matching ingress GMAC
+regardless of gdm_ppe_cfg) look up the right PPE table:
+
+1. Repurpose reserved bits in all three struct hnat_desc layouts
+   (NETSYS_V3, NETSYS_RX_V2, and V1/V2 fallback) for ppe_id without
+   changing sizeof(struct hnat_desc), and replace skb_hnat_ppe() and
+   headroom_ppe() with bounded ppe_id lookups (< CFG_PPE_NUM).
+2. In mtk_poll_rx(), apply the MT7988 TOPS decap override when
+   tops_crsn != 0 and mac < ppe_num, and write skb_hnat_set_ppe_id()
+   outside the NETSYS_V3-only block so NETSYS_V2 receives ppe_id too.
+3. Zero skb_hnat_set_ppe_id(skb, 0) in mtk_sw_nat_hook_rx() and pass
+   skb_hnat_ppe(skb) directly in mtk_hnat_hqos_ext_rx_match_skb().
+
+Origin: mtk-openwrt-feeds:5b1915d8255
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -3046,10 +3046,13 @@
+ 			     !eth->netdev[mac]))
+ 			goto release_desc;
+ 
++		u8 tops_crsn = 0;
++
+ 		if (mtk_is_netsys_v3_or_greater(eth)) {
+ 			struct net_device *(*get_tnl_dev)(u8 tops_crsn) =
+ 				READ_ONCE(mtk_get_tnl_dev);
+-			u8 tops_crsn = RX_DMA_GET_TOPS_CRSN(trxd.rxd6);
++
++			tops_crsn = RX_DMA_GET_TOPS_CRSN(trxd.rxd6);
+ 
+ 			if (get_tnl_dev && tops_crsn) {
+ 				netdev = get_tnl_dev(tops_crsn);
+@@ -3061,6 +3064,13 @@
+ 		if (!netdev)
+ 			netdev = eth->netdev[mac];
+ 		ppe_idx = READ_ONCE(eth->mac[mac]->ppe_idx);
++		/* NPU tunnel decap: CLS steers the packet to NPU, and NPU
++		 * forwards it to the PPE that matches the ingress GMAC
++		 * (source PSE port): GMAC1/2/3 -> PPE0/1/2.
++		 */
++		if (tops_crsn && eth->soc->caps == MT7988_CAPS &&
++		    mac < eth->soc->ppe_num)
++			ppe_idx = mac;
+ 
+ 		if (unlikely(test_bit(MTK_RESETTING, &eth->state)))
+ 			goto release_desc;
+@@ -3220,6 +3230,7 @@
+ 		skb_hnat_alg(skb) = 0;
+ 		skb_hnat_filled(skb) = 0;
+ 		skb_hnat_magic_tag(skb) = HNAT_MAGIC_TAG;
++		skb_hnat_set_ppe_id(skb, ppe_idx);
+ 		if (mtk_is_netsys_v3_or_greater(eth)) {
+ 			skb_hnat_set_cdrt(skb, RX_DMA_GET_CDRT(trxd.rxd7));
+ 			skb_hnat_set_tops(skb, 0);
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -5462,6 +5462,7 @@
+ 	skb_hnat_set_cdrt(skb, 0);
+ 	skb_hnat_set_is_pppoe(skb, 0);
+ 	skb_hnat_set_is_decrypt(skb, 0);
++	skb_hnat_set_ppe_id(skb, 0);
+ 	skb_hnat_magic_tag(skb) = HNAT_MAGIC_TAG;
+ 
+ 	if (skb_hnat_iface(skb) == FOE_MAGIC_WED0)
+@@ -7441,12 +7442,11 @@
+ 	       foe_sip[3] == be32_to_cpu(sip->s6_addr32[3]);
+ }
+ 
+-static const struct foe_entry *hnat_lookup_hqos_ext_entry(u32 entry_idx,
+-							  u32 sport)
++static const struct foe_entry *hnat_lookup_hqos_ext_entry(u32 ppe_id,
++							  u32 entry_idx)
+ {
+ 	struct mtk_hnat *h = READ_ONCE(hnat_priv);
+ 	struct foe_entry *table;
+-	u32 ppe_id;
+ 
+ 	if (!h || !READ_ONCE(h->fe_base) || !READ_ONCE(hook_toggle) ||
+ 	    !h->data || h->data->version != MTK_HNAT_V3)
+@@ -7455,7 +7455,6 @@
+ 	if (entry_idx == 0x7fff || entry_idx >= READ_ONCE(h->foe_etry_num))
+ 		return NULL;
+ 
+-	ppe_id = hnat_sport_to_ppe(h, sport);
+ 	if (ppe_id >= h->ppe_num || ppe_id >= MAX_PPE_NUM)
+ 		return NULL;
+ 
+@@ -7468,10 +7467,15 @@
+ 
+ bool mtk_hnat_hqos_ext_rx_match_rxd(u32 rxd5)
+ {
++	struct mtk_hnat *h = READ_ONCE(hnat_priv);
+ 	const struct foe_entry *entry;
+ 
+-	entry = hnat_lookup_hqos_ext_entry(rxd5 & MTK_RXD5_FOE_ENTRY,
+-					   FIELD_GET(MTK_RXD5_SRC_PORT, rxd5));
++	if (!h)
++		return false;
++
++	entry = hnat_lookup_hqos_ext_entry(
++		hnat_sport_to_ppe(h, FIELD_GET(MTK_RXD5_SRC_PORT, rxd5)),
++		rxd5 & MTK_RXD5_FOE_ENTRY);
+ 	return entry && hnat_foe_is_hqos_ext_entry(entry);
+ }
+ 
+@@ -7489,8 +7493,8 @@
+ 	if (!skb || !skb_mac_header_was_set(skb))
+ 		return false;
+ 
+-	entry = hnat_lookup_hqos_ext_entry(skb_hnat_entry(skb),
+-					   skb_hnat_sport(skb));
++	entry = hnat_lookup_hqos_ext_entry(skb_hnat_ppe(skb),
++					   skb_hnat_entry(skb));
+ 	if (!entry || !hnat_foe_is_hqos_ext_entry(entry))
+ 		return false;
+ 
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/nf_hnat_mtk.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/nf_hnat_mtk.h
+@@ -30,7 +30,8 @@
+ 	u32 entry : 15;
+ 	u32 filled : 3;
+ 	u32 crsn : 5;
+-	u32 resv1 : 3;
++	u32 ppe_id : 2;
++	u32 resv1 : 1;
+ 	u32 sport : 4;
+ 	u32 resv2 : 1;
+ 	u32 alg : 1;
+@@ -59,7 +60,8 @@
+ 	u32 entry : 15;
+ 	u32 filled : 3;
+ 	u32 crsn : 5;
+-	u32 resv1 : 3;
++	u32 ppe_id : 2;
++	u32 resv1 : 1;
+ 	u32 sport : 4;
+ 	u32 resv2 : 1;
+ 	u32 alg : 1;
+@@ -79,7 +81,7 @@
+ 	u32 alg : 1;
+ 	u32 iface : 8;
+ 	u32 filled : 3;
+-	u32 resv : 1;
++	u32 ppe_id : 1;
+ 	u32 magic_tag_protect : 16;
+ 	u32 wdmaid : 8;
+ 	u32 rxid : 2;
+@@ -153,19 +155,13 @@
+ #define skb_hnat_is_sp(skb) (((struct hnat_desc *)((skb)->head))->is_sp)
+ #define skb_hnat_hf(skb) (((struct hnat_desc *)((skb)->head))->hf)
+ #define skb_hnat_amsdu(skb) (((struct hnat_desc *)((skb)->head))->amsdu)
+-#define skb_hnat_ppe2(skb)						\
+-	((skb_hnat_sport(skb) == NR_GMAC3_PORT) && (CFG_PPE_NUM >= 3))
+-#define skb_hnat_ppe1(skb)						\
+-	((skb_hnat_sport(skb) == NR_GMAC2_PORT) && (CFG_PPE_NUM >= 2))
++#define skb_hnat_ppe_id(skb) (((struct hnat_desc *)((skb)->head))->ppe_id)
++#define skb_hnat_set_ppe_id(skb, ppe_id) (skb_hnat_ppe_id(skb) = (ppe_id))
+ #define skb_hnat_ppe(skb)						\
+-	(skb_hnat_ppe2(skb) ? 2 : (skb_hnat_ppe1(skb) ? 1 : 0))
++	(skb_hnat_ppe_id(skb) < CFG_PPE_NUM ? skb_hnat_ppe_id(skb) : 0)
+ #define headroom_iface(h) (h.iface)
+-#define headroom_ppe1(h)						\
+-	(((h).sport == NR_GMAC2_PORT) && (CFG_PPE_NUM >= 2))
+-#define headroom_ppe2(h)						\
+-	(((h).sport == NR_GMAC3_PORT) && (CFG_PPE_NUM >= 3))
+-#define headroom_ppe(h) \
+-	(headroom_ppe2(h) ? 2 : (headroom_ppe1(h) ? 1 : 0))
++#define headroom_ppe(h)						\
++	((h).ppe_id < CFG_PPE_NUM ? (h).ppe_id : 0)
+ 
+ #define do_ext2ge_fast_try(dev, skb)						\
+ 	(IS_EXT(dev) && !is_from_extge(skb))

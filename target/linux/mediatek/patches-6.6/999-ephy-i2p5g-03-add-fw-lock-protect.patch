@@ -1,0 +1,128 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: phy: mtk-2p5g: add MDIO bus lock protection around firmware load
+
+Backport (mtk/main
+999-ephy-i2p5g-03-fix-reg-helper-and-add-fw-lock-protect.patch):
+serialize MDIO accesses during mt7987_2p5ge_phy_load_fw() and
+mt7988_2p5ge_phy_load_fw() with phy_lock_mdio_bus() / unlocked __phy_*
+helpers while preserving masked reg_modify() semantics and unlocking on
+both MT7987 DSPBITTB error paths.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/phy/mediatek/mtk-2p5ge.c
++++ b/drivers/net/phy/mediatek/mtk-2p5ge.c
+@@ -406,10 +406,12 @@
+ 		goto release_fw;
+ 	}
+ 
++	phy_lock_mdio_bus(phydev);
++
+ 	/* Force 2.5Gphy back to AN state */
+-	phy_set_bits(phydev, MII_BMCR, BMCR_RESET);
++	__phy_set_bits(phydev, MII_BMCR, BMCR_RESET);
+ 	usleep_range(5000, 6000);
+-	phy_set_bits(phydev, MII_BMCR, BMCR_PDOWN);
++	__phy_set_bits(phydev, MII_BMCR, BMCR_PDOWN);
+ 
+ 	reg = readw(apb_base + SW_RESET);
+ 	writew(reg & ~MD32_RESTART_EN_CLEAR, apb_base + SW_RESET);
+@@ -450,17 +452,17 @@
+ 		dev_err(dev, "Fail to enable 2.5Gbps module clock: %d\n", ret);
+ 
+ 	/* Disable AN */
+-	phy_clear_bits(phydev, MII_BMCR, BMCR_ANENABLE);
++	__phy_clear_bits(phydev, MII_BMCR, BMCR_ANENABLE);
+ 
+ 	/* Force to run at 2.5G speed */
+-	phy_modify_mmd(phydev, MDIO_MMD_VEND1, MTK_PHY_AN_FORCE_SPEED_REG,
+-		       MTK_PHY_MASTER_FORCE_SPEED_SEL_MASK,
+-		       MTK_PHY_MASTER_FORCE_SPEED_SEL_EN |
+-		       FIELD_PREP(MTK_PHY_MASTER_FORCE_SPEED_SEL_MASK, 0x1b));
+-
+-	phy_set_bits_mmd(phydev, MDIO_MMD_VEND1, MTK_PHY_LINK_STATUS_RELATED,
+-			 MTK_PHY_BYPASS_LINK_STATUS_OK |
+-			 MTK_PHY_FORCE_LINK_STATUS_HCD);
++	__phy_modify_mmd(phydev, MDIO_MMD_VEND1, MTK_PHY_AN_FORCE_SPEED_REG,
++			 MTK_PHY_MASTER_FORCE_SPEED_SEL_MASK,
++			 MTK_PHY_MASTER_FORCE_SPEED_SEL_EN |
++			 FIELD_PREP(MTK_PHY_MASTER_FORCE_SPEED_SEL_MASK, 0x1b));
++
++	__phy_set_bits_mmd(phydev, MDIO_MMD_VEND1, MTK_PHY_LINK_STATUS_RELATED,
++			   MTK_PHY_BYPASS_LINK_STATUS_OK |
++			   MTK_PHY_FORCE_LINK_STATUS_HCD);
+ 
+ 	/* Set xbz, pma and rx as "do not reset" in order to input DSP code. */
+ 	reg_set_bits(priv, MTK_2P5GPHY_PMD_REG + DO_NOT_RESET,
+@@ -501,13 +503,14 @@
+ 	if (ret) {
+ 		dev_err(dev, "failed to load firmware: %s, ret: %d\n",
+ 			MT7987_2P5GE_DSPBITTB, ret);
+-		return -EINVAL;
++		ret = -EINVAL;
++		goto unlock_mdio;
+ 	}
+ 	if (fw->size != MT7987_2P5GE_DSPBITTB_SIZE) {
+ 		dev_err(dev, "DSPBITTB size 0x%zx != 0x%x\n",
+ 			fw->size, MT7987_2P5GE_DSPBITTB_SIZE);
+ 		ret = -EINVAL;
+-		goto release_fw;
++		goto release_dsp_fw;
+ 	}
+ 
+ 	for (i = 0; i < fw->size - 1; i += 16) {
+@@ -528,10 +531,16 @@
+ 
+ 	reg = reg_readw(priv, MTK_2P5GPHY_MCU_CSR + MD32_EN_CFG);
+ 	reg_writew(priv, MTK_2P5GPHY_MCU_CSR + MD32_EN_CFG, reg | MD32_EN);
+-	phy_set_bits(phydev, MII_BMCR, BMCR_RESET);
++	__phy_set_bits(phydev, MII_BMCR, BMCR_RESET);
+ 	/* We need a delay here to stabilize initialization of MCU */
+ 	usleep_range(7000, 8000);
+ 
++release_dsp_fw:
++	release_firmware(fw);
++unlock_mdio:
++	phy_unlock_mdio_bus(phydev);
++	return ret;
++
+ release_fw:
+ 	release_firmware(fw);
+ 
+@@ -560,16 +569,18 @@
+ 		goto release_fw;
+ 	}
+ 
++	phy_lock_mdio_bus(phydev);
++
+ 	reg = reg_readw(priv, MTK_2P5GPHY_MCU_CSR + MD32_EN_CFG);
+ 	if (reg & MD32_EN) {
+-		phy_set_bits(phydev, MII_BMCR, BMCR_RESET);
++		__phy_set_bits(phydev, MII_BMCR, BMCR_RESET);
+ 		usleep_range(10000, 11000);
+ 	}
+-	phy_set_bits(phydev, MII_BMCR, BMCR_PDOWN);
++	__phy_set_bits(phydev, MII_BMCR, BMCR_PDOWN);
+ 
+ 	/* Write magic number to safely stall MCU */
+-	phy_write_mmd(phydev, MDIO_MMD_VEND1, MTK_PHY_HOST_CMD1, 0x1100);
+-	phy_write_mmd(phydev, MDIO_MMD_VEND1, MTK_PHY_HOST_CMD2, 0x00df);
++	__phy_write_mmd(phydev, MDIO_MMD_VEND1, MTK_PHY_HOST_CMD1, 0x1100);
++	__phy_write_mmd(phydev, MDIO_MMD_VEND1, MTK_PHY_HOST_CMD2, 0x00df);
+ 
+ 	for (i = 0; i < MT7988_2P5GE_PMB_FW_SIZE - 1; i += 4)
+ 		reg_writel(priv, MTK_2P5GPHY_PMB_FW + i,
+@@ -577,10 +588,12 @@
+ 
+ 	reg_writew(priv, MTK_2P5GPHY_MCU_CSR + MD32_EN_CFG, reg & ~MD32_EN);
+ 	reg_writew(priv, MTK_2P5GPHY_MCU_CSR + MD32_EN_CFG, reg | MD32_EN);
+-	phy_set_bits(phydev, MII_BMCR, BMCR_RESET);
++	__phy_set_bits(phydev, MII_BMCR, BMCR_RESET);
+ 	/* We need a delay here to stabilize initialization of MCU */
+ 	usleep_range(7000, 8000);
+ 
++	phy_unlock_mdio_bus(phydev);
++
+ 	mtk_2p5ge_fw_info(dev, priv, fw, MT7988_2P5GE_PMB_FW_SIZE);
+ 
+ release_fw:

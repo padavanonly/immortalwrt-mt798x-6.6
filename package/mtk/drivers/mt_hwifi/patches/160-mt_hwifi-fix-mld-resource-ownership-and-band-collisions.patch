@@ -1,0 +1,308 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_hwifi: unwind MLD resources and reject conflicting BSS links
+
+Make MLD allocation transactional across OM remap, MAT, and debugfs setup,
+using 0xff sentinels so partially freed groups never double-free active
+slots. Reuse an existing group only when type and address match, guard
+single-link attach and state order against -EBUSY clobbers, keep sibling
+non-AP teardown working while links remain, and serialize these checks with
+the per-group mutex.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/wlan_hwifi/wsys.c
++++ b/wlan_hwifi/wsys.c
+@@ -33,6 +33,10 @@
+ #include "core.h"
+ #include "wsys.h"
+ 
++#ifndef MLD_MAT_IDX_NONE
++#define MLD_MAT_IDX_NONE 0xff
++#endif
++
+ static char *sta_type[] = {
+ 	"normal", "group", "mld"
+ };
+@@ -288,7 +292,8 @@
+ 		entry = &mld_bss_mgmt->entries[i];
+ 		mutex_init(&entry->mutex);
+ 		entry->ref_cnt = 0;
+-		entry->remap_id = 0;
++		entry->remap_id = OM_REMAP_IDX_NONE;
++		entry->mat_idx = MLD_MAT_IDX_NONE;
+ 		for (j = 0 ; j < MLD_LINK_MAX; j++)
+ 			entry->mld_bss[j] = NULL;
+ 		ret = mtk_idr_entry_register(&mld_bss_mgmt->base, &entry->mld_group_idx, entry);
+@@ -309,7 +314,8 @@
+ 	for (i = 0 ; i < WSYS_MLD_BSS_MAX; i++) {
+ 		entry = &mld_bss_mgmt->entries[i];
+ 		entry->ref_cnt = 0;
+-		entry->remap_id = 0;
++		entry->remap_id = OM_REMAP_IDX_NONE;
++		entry->mat_idx = MLD_MAT_IDX_NONE;
+ 		for (j = 0 ; j < MLD_LINK_MAX; j++)
+ 			entry->mld_bss[j] = NULL;
+ 		mutex_init(&entry->mutex);
+@@ -421,7 +427,7 @@
+ 
+ 	/* MLD Destroy */
+ 	ret = mtk_wsys_unregister_mld(dev, bss->mld_cfg.mld_group_idx);
+-	if (ret)
++	if (ret && ret != -EBUSY)
+ 		goto err;
+ 	return 0;
+ 
+@@ -469,6 +475,8 @@
+ 	struct mtk_wsys_mld_bss_mgmt *mld_bss_mgmt = &wsys->mld_bss_mgmt;
+ 	struct mtk_idr_mgmt *idrm = (struct mtk_idr_mgmt *) &mld_bss_mgmt->base;
+ 	struct mtk_mld_bss_entry *entry = mtk_idr_entry_find(idrm, mld_cfg->mld_group_idx);
++	bool remap_allocated = false;
++	bool mat_allocated = false;
+ 	int ret = -EINVAL;
+ 
+ 	if (!entry)
+@@ -477,32 +485,66 @@
+ 	if (entry->mld_group_idx.idx != mld_cfg->mld_group_idx)
+ 		goto err;
+ 
+-	/*mld entry not used*/
+-	if (!entry->ref_cnt) {
+-		entry->mld_type = mld_cfg->mld_type;
+-		memcpy(entry->mld_addr, mld_cfg->mld_addr, MAC_ADDR_LEN);
++	if (mld_cfg->mld_type != MTK_MLD_TYPE_SINGLE &&
++	    mld_cfg->mld_type != MTK_MLD_TYPE_MULTI)
++		goto err;
+ 
+-		ret = mtk_hwctrl_om_remap_alloc(dev, entry);
++	mutex_lock(&entry->mutex);
++	if (entry->mld_type != MTK_MLD_TYPE_NONE) {
++		if (entry->mld_type == mld_cfg->mld_type &&
++		    !memcmp(entry->mld_addr, mld_cfg->mld_addr, MAC_ADDR_LEN))
++			ret = 0;
++		else
++			ret = -EBUSY;
++		mutex_unlock(&entry->mutex);
+ 		if (ret)
+ 			goto err;
++		return 0;
++	}
+ 
+-		if (entry->mld_type == MTK_MLD_TYPE_MULTI) {
+-			ret = mtk_hwctrl_mat_tb_alloc(dev, entry->mld_addr,
+-				MAT_ADDR_TYPE_MLD, &entry->mat_idx);
+-			if (ret)
+-				goto err;
+-		}
++	entry->mld_type = mld_cfg->mld_type;
++	memcpy(entry->mld_addr, mld_cfg->mld_addr, MAC_ADDR_LEN);
+ 
+-		ret = mtk_idr_entry_register_debugfs(idrm, &entry->mld_group_idx,
+-			"mld_bss", mtk_wsys_mld_bss_debugfs);
++	ret = mtk_hwctrl_om_remap_alloc(dev, entry);
++	if (ret)
++		goto err_reset;
++	remap_allocated = true;
++
++	if (entry->mld_type == MTK_MLD_TYPE_MULTI) {
++		ret = mtk_hwctrl_mat_tb_alloc(dev, entry->mld_addr,
++			MAT_ADDR_TYPE_MLD, &entry->mat_idx);
+ 		if (ret)
+-			goto err;
+-	} else {
+-		dev_err(dev->dev, "%s(): MLD already existed\n", __func__);
+-		// goto err;
++			goto err_reset;
++		mat_allocated = true;
+ 	}
+ 
++	ret = mtk_idr_entry_register_debugfs(idrm, &entry->mld_group_idx,
++		"mld_bss", mtk_wsys_mld_bss_debugfs);
++	if (ret)
++		goto err_reset;
++
++	mutex_unlock(&entry->mutex);
+ 	return 0;
++
++err_reset:
++	if (mat_allocated && entry->mat_idx != MLD_MAT_IDX_NONE) {
++		int free_ret = mtk_hwctrl_mat_tb_free(dev, entry->mat_idx);
++
++		if (free_ret)
++			dev_err(dev->dev, "%s(): MAT unwind err %d\n", __func__, free_ret);
++	}
++	if (remap_allocated && entry->remap_id != OM_REMAP_IDX_NONE) {
++		int free_ret = mtk_hwctrl_om_remap_free(dev, entry);
++
++		if (free_ret)
++			dev_err(dev->dev, "%s(): remap unwind err %d\n", __func__, free_ret);
++	}
++	entry->mld_type = MTK_MLD_TYPE_NONE;
++	entry->mat_idx = MLD_MAT_IDX_NONE;
++	entry->remap_id = OM_REMAP_IDX_NONE;
++	memset(entry->mld_addr, 0, MAC_ADDR_LEN);
++	entry->mld_group_idx.relate_dir = NULL;
++	mutex_unlock(&entry->mutex);
+ err:
+ 	dev_err(dev->dev, "%s(): register mld err %d\n", __func__, ret);
+ 	return ret;
+@@ -526,17 +568,44 @@
+ 	if (entry->mld_group_idx.idx != mld_group_idx)
+ 		goto err;
+ 
+-	if (!entry->ref_cnt) {
+-		mt_debugfs_remove_recursive(entry->mld_group_idx.relate_dir);
+-		entry->mld_group_idx.relate_dir = NULL;
+-		if (entry->mld_type == MTK_MLD_TYPE_MULTI)
+-			mtk_hwctrl_mat_tb_free(dev, entry->mat_idx);
+-		mtk_hwctrl_om_remap_free(dev, entry);
+-	} else {
+-		dev_err(dev->dev, "%s(): MLD not empty\n", __func__);
+-		// goto err;
++	mutex_lock(&entry->mutex);
++	if (entry->ref_cnt) {
++		ret = -EBUSY;
++		mutex_unlock(&entry->mutex);
++		goto err;
++	}
++
++	if (entry->mld_type == MTK_MLD_TYPE_NONE) {
++		mutex_unlock(&entry->mutex);
++		return 0;
++	}
++
++	if (entry->mld_type == MTK_MLD_TYPE_MULTI &&
++	    entry->mat_idx != MLD_MAT_IDX_NONE) {
++		ret = mtk_hwctrl_mat_tb_free(dev, entry->mat_idx);
++		if (ret) {
++			mutex_unlock(&entry->mutex);
++			goto err;
++		}
++		entry->mat_idx = MLD_MAT_IDX_NONE;
++	}
++
++	if (entry->remap_id != OM_REMAP_IDX_NONE) {
++		ret = mtk_hwctrl_om_remap_free(dev, entry);
++		if (ret) {
++			mutex_unlock(&entry->mutex);
++			goto err;
++		}
++		entry->remap_id = OM_REMAP_IDX_NONE;
+ 	}
+ 
++	mt_debugfs_remove_recursive(entry->mld_group_idx.relate_dir);
++	entry->mld_group_idx.relate_dir = NULL;
++	entry->mld_type = MTK_MLD_TYPE_NONE;
++	entry->mat_idx = MLD_MAT_IDX_NONE;
++	entry->remap_id = OM_REMAP_IDX_NONE;
++	memset(entry->mld_addr, 0, MAC_ADDR_LEN);
++	mutex_unlock(&entry->mutex);
+ 	return 0;
+ err:
+ 	dev_err(dev->dev, "%s(): unregister mld err %d\n", __func__, ret);
+@@ -559,26 +628,48 @@
+ 	if (!entry)
+ 		goto err;
+ 
+-	if (entry->mld_group_idx.idx != mld_group_idx)
++	if (entry->mld_group_idx.idx != mld_group_idx || band_idx >= MLD_LINK_MAX)
+ 		goto err;
+ 
++	mutex_lock(&entry->mutex);
++	/* AP BSS objects start with NONE and acquire their MLD later. */
++	if (entry->mld_type == MTK_MLD_TYPE_NONE ||
++	    (bss->mld_cfg.mld_type != MTK_MLD_TYPE_NONE &&
++	     entry->mld_type != bss->mld_cfg.mld_type)) {
++		ret = -EINVAL;
++		goto err_unlock;
++	}
++
+ 	if (entry->mld_type == MTK_MLD_TYPE_SINGLE) {
+-		if (!memcmp(entry->mld_addr, bss->if_addr, MAC_ADDR_LEN))
+-			entry->mat_idx = bss->mld_addr_idx;
+-		else
+-			goto err;
++		if (memcmp(entry->mld_addr, bss->if_addr, MAC_ADDR_LEN)) {
++			ret = -EINVAL;
++			goto err_unlock;
++		}
+ 	}
+ 
+-	mutex_lock(&entry->mutex);
+-	if (!entry->mld_bss[band_idx]) {
+-		entry->mld_bss[band_idx] = bss;
+-		entry->ref_cnt++;
++	if (entry->mld_bss[band_idx] == bss && bss->mld_bss_entry == entry) {
++		mutex_unlock(&entry->mutex);
++		return 0;
++	}
++
++	if (entry->mld_bss[band_idx] || bss->mld_bss_entry ||
++	    (entry->mld_type == MTK_MLD_TYPE_SINGLE && entry->ref_cnt)) {
++		ret = -EBUSY;
++		goto err_unlock;
+ 	}
++
++	if (entry->mld_type == MTK_MLD_TYPE_SINGLE)
++		entry->mat_idx = bss->mld_addr_idx;
++
++	entry->mld_bss[band_idx] = bss;
++	entry->ref_cnt++;
+ 	bss->mld_cfg.mld_group_idx = mld_group_idx;
+ 	bss->mld_bss_entry = entry;
+ 	mutex_unlock(&entry->mutex);
+-
+ 	return 0;
++
++err_unlock:
++	mutex_unlock(&entry->mutex);
+ err:
+ 	dev_err(dev->dev, "%s(): register bss(%d) to mld(%d) err %d\n",
+ 		__func__, bss->fw_idx, mld_group_idx, ret);
+@@ -593,26 +684,41 @@
+ {
+ 	struct mtk_mld_bss_entry *entry = bss->mld_bss_entry;
+ 	u32 band_idx = hw_bss_get_band_idx(bss);
++	int ret = -EINVAL;
+ 
+ 	if (!entry)
+ 		goto err;
+ 
+-	if (entry->mld_group_idx.idx != bss->mld_cfg.mld_group_idx)
++	if (entry->mld_group_idx.idx != bss->mld_cfg.mld_group_idx ||
++	    band_idx >= MLD_LINK_MAX)
+ 		goto err;
+ 
++	mutex_lock(&entry->mutex);
+ 	if (entry->mld_bss[band_idx] == bss) {
+-		mutex_lock(&entry->mutex);
++		if (!entry->ref_cnt) {
++			ret = -EINVAL;
++			goto err_unlock;
++		}
+ 		entry->ref_cnt--;
+ 		entry->mld_bss[band_idx] = NULL;
+ 		bss->mld_bss_entry = NULL;
+ 		mutex_unlock(&entry->mutex);
++		return 0;
+ 	}
+ 
+-	return 0;
++	if (!entry->mld_bss[band_idx] && bss->mld_bss_entry == entry) {
++		bss->mld_bss_entry = NULL;
++		mutex_unlock(&entry->mutex);
++		return 0;
++	}
++
++	ret = -EBUSY;
++err_unlock:
++	mutex_unlock(&entry->mutex);
+ err:
+-	dev_err(dev->dev, "%s(): unregister bss(%d) to mld(%d) err\n",
+-		__func__, bss->fw_idx, bss->mld_cfg.mld_group_idx);
+-	return -EINVAL;
++	dev_err(dev->dev, "%s(): unregister bss(%d) to mld(%d) err %d\n",
++		__func__, bss->fw_idx, bss->mld_cfg.mld_group_idx, ret);
++	return ret;
+ }
+ 
+ int

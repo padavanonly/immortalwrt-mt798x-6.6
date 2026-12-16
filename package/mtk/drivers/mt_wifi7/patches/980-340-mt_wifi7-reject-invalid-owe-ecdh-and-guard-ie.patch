@@ -1,0 +1,366 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi7: reject invalid AP OWE ECDH and guard DH response
+
+On an AP OWE PMKID cache miss, reject a missing or malformed peer ECDH
+parameter. Require the exact public-key width for supported groups 19 and
+20, validate the active group and derived secret, and propagate PMKID
+allocation failure.
+
+Guard the AP response builder. If DH response serialization fails, change
+the already-built response status and AID and remove a newly associated
+entry. Keep station caller changes for a separate patch.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/mt_wifi/common/security/wpa3/owe.c
++++ b/mt_wifi/common/security/wpa3/owe.c
+@@ -13,6 +13,18 @@
+ 	return (a[1] << 8) | a[0];
+ }
+ 
++static UINT owe_group_public_key_len(UINT16 group)
++{
++	switch (group) {
++	case ECDH_GROUP_256:
++		return 32;
++	case ECDH_GROUP_384:
++		return 48;
++	default:
++		return 0;
++	}
++}
++
+ static UINT owe_process_peer_pubkey(OWE_INFO *owe, UCHAR *peer_pub_key, UCHAR pubkey_len)
+ {
+ 	SAE_BN *peer_pubkey_bn = NULL;
+@@ -55,27 +67,37 @@
+ 
+ INT owe_calculate_secret(OWE_INFO *owe, SAE_BN **secret)
+ {
+-	BIG_INTEGER_EC_POINT *peer_pub = (BIG_INTEGER_EC_POINT *)owe->peer_pub_key;
+-	SAE_BN *priv_key = owe->priv_key;
++	BIG_INTEGER_EC_POINT *peer_pub;
++	SAE_BN *priv_key;
+ 	BIG_INTEGER_EC_POINT *secret_point = NULL;
+-	EC_GROUP_INFO_BI *ec_group_bi = (EC_GROUP_INFO_BI *)owe->group_info_bi;
++	EC_GROUP_INFO_BI *ec_group_bi;
+ 	INT ret = 0;
+ 
+-	ECC_POINT_MUL(peer_pub, priv_key, ec_group_bi, &secret_point);
+-	SAE_ECC_3D_to_2D(ec_group_bi, secret_point);
++	if (!owe || !secret)
++		return 0;
++	peer_pub = (BIG_INTEGER_EC_POINT *)owe->peer_pub_key;
++	priv_key = owe->priv_key;
++	ec_group_bi = (EC_GROUP_INFO_BI *)owe->group_info_bi;
++	if (!peer_pub || !priv_key || !ec_group_bi)
++		return 0;
+ 
+-	if (secret_point == NULL) {
++	ECC_POINT_MUL(peer_pub, priv_key, ec_group_bi, &secret_point);
++	if (!secret_point) {
+ 		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_OWE, DBG_LVL_ERROR,
+ 			 "can't output the common secret point\n");
+-		return ret;
++		return 0;
+ 	}
++	SAE_ECC_3D_to_2D(ec_group_bi, secret_point);
++	if (!secret_point->x)
++		goto out;
+ 
+ 	SAE_BN_COPY(secret_point->x, secret);
+-
+-	if (secret_point)
+-		ecc_point_free(&secret_point);
++	if (!*secret)
++		goto out;
+ 	ret = 1;
+ 
++out:
++	ecc_point_free(&secret_point);
+ 	return ret;
+ }
+ 
+@@ -84,8 +106,8 @@
+ 	return (BIG_INTEGER_EC_POINT *)owe->pub_key;
+ }
+ 
+-static VOID owe_calculate_pmkid(OWE_INFO *owe,
+-				SAE_BN * my_pubkey,
++static INT owe_calculate_pmkid(OWE_INFO *owe,
++				SAE_BN *my_pubkey,
+ 				UCHAR *peer_pub,
+ 				UCHAR type,
+ 				UCHAR peer_pub_length,
+@@ -94,15 +116,22 @@
+ {
+ 	EC_GROUP_INFO *ec_group = NULL;
+ 	UCHAR *material = NULL;
++	UCHAR *new_pmkid = NULL;
+ 	UINT material_length = 0;
+ 	const UCHAR *_addr[2];
+ 	INT _len[2];
++	INT ret = 0;
++
++	if (!owe || !my_pubkey || !peer_pub || !pmkid)
++		return 0;
+ 
+ 	ec_group = (EC_GROUP_INFO *)owe->group_info;
++	if (!ec_group)
++		return 0;
+ 
+ 	if (os_alloc_mem(NULL, (UCHAR **)&material, ec_group->prime_len) == NDIS_STATUS_FAILURE) {
+ 		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_OWE, DBG_LVL_ERROR,
+-				 "alloc buf for material failed...\n");
++			 "alloc buf for material failed...\n");
+ 		goto err;
+ 	}
+ 
+@@ -123,31 +152,37 @@
+ 	}
+ 
+ 	switch (group) {
+-	case ECDH_GROUP_521:
+-		break;
+ 	case ECDH_GROUP_384:
+ 		rt_sha384_vector(2, _addr, _len, pmkid);
+ 		break;
+ 	case ECDH_GROUP_256:
+-	default:
+ 		rt_sha256_vector(2, _addr, _len, pmkid);
++		break;
++	default:
++		goto err;
+ 	}
+ 
+ 	hex_dump("OWE PMKID:", pmkid, LEN_PMKID);
+ 
+-	if (owe->pmkid)
+-		os_free_mem(owe->pmkid);
+-
+-	if (os_alloc_mem(NULL, (UCHAR **)&owe->pmkid, LEN_PMKID) == NDIS_STATUS_FAILURE) {
++	if (os_alloc_mem(NULL, (UCHAR **)&new_pmkid, LEN_PMKID) == NDIS_STATUS_FAILURE) {
+ 		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_OWE, DBG_LVL_ERROR,
+-				 "alloc pmkid failed...\n");
++			 "alloc pmkid failed...\n");
+ 		goto err;
+ 	}
+-	NdisMoveMemory(owe->pmkid, pmkid, LEN_PMKID);
++	NdisMoveMemory(new_pmkid, pmkid, LEN_PMKID);
++
++	if (owe->pmkid)
++		os_free_mem(owe->pmkid);
++	owe->pmkid = new_pmkid;
++	new_pmkid = NULL;
++	ret = 1;
+ 
+ err:
++	if (new_pmkid)
++		os_free_mem(new_pmkid);
+ 	if (material)
+ 		os_free_mem(material);
++	return ret;
+ }
+ 
+ INT process_ecdh_element(
+@@ -157,7 +192,7 @@
+ 	UCHAR ie_len,
+ 	UCHAR type)
+ {
+-	OWE_INFO *owe = &entry->SecConfig.owe;
++	OWE_INFO *owe;
+ 	UINT16 peer_group = 0;
+ 	UCHAR remain_len = 0;
+ 	UCHAR *pos = NULL;
+@@ -171,11 +206,19 @@
+ 	UINT sec_length = 0;
+ 	UCHAR prk[SHA512_DIGEST_SIZE], pmkid[SHA512_DIGEST_SIZE];
+ 	UCHAR hash_len = 0;
+-	struct _SECURITY_CONFIG *sec_config = &entry->SecConfig;
+-	BOOLEAN ret = MLME_SUCCESS;
+-
+-	if ((ext_ie_ptr->ext_ie_id == 0) && (ext_ie_ptr->length == 0))
+-		return MLME_SUCCESS;
++	UINT pubkey_len = 0;
++	struct _SECURITY_CONFIG *sec_config;
++	INT ret = MLME_UNSPECIFY_FAIL;
++
++	if (!entry || !ext_ie_ptr)
++		return MLME_INVALID_INFORMATION_ELEMENT;
++
++	owe = &entry->SecConfig.owe;
++	sec_config = &entry->SecConfig;
++	if (ext_ie_ptr->ext_ie_id != IE_WLAN_EXTENSION ||
++	    ext_ie_ptr->ext_id_ecdh != IE_EXTENSION_ID_ECDH ||
++	    ext_ie_ptr->length != ie_len)
++		return MLME_INVALID_INFORMATION_ELEMENT;
+ 
+ 	if (ie_len < (1 + sizeof(peer_group))) {
+ 		MTWF_DBG(ad, DBG_CAT_SEC, CATSEC_OWE, DBG_LVL_ERROR,
+@@ -215,17 +258,20 @@
+ 	pos =  pos + sizeof(peer_group);
+ 	remain_len = remain_len - sizeof(peer_group);
+ 
+-	if (remain_len == 0 || remain_len > SAE_MAX_PRIME_LEN) {
+-		MTWF_DBG(ad, DBG_CAT_SEC, CATSEC_OWE, DBG_LVL_ERROR,
+-			 "invalid OWE peer public key length (%u)\n", remain_len);
+-		return MLME_UNSPECIFY_FAIL;
+-	}
++	pubkey_len = owe_group_public_key_len(peer_group);
++	if (pubkey_len == 0 || remain_len != pubkey_len)
++		return MLME_INVALID_INFORMATION_ELEMENT;
+ 
+ 	if (init_owe_group(owe, peer_group) == 0) {
+ 		MTWF_DBG(ad, DBG_CAT_SEC, CATSEC_OWE, DBG_LVL_ERROR,
+ 			 "init_owe_group failed. shall not happen!\n");
+ 		return MLME_UNSPECIFY_FAIL;
+ 	}
++	ec_group = (EC_GROUP_INFO *)owe->group_info;
++	if (!ec_group || ec_group->group_id != peer_group ||
++	    ec_group->prime_len != pubkey_len || !owe->group_info_bi ||
++	    ((EC_GROUP_INFO_BI *)owe->group_info_bi)->group_id != peer_group)
++		return MLME_UNSPECIFY_FAIL;
+ 
+ 	if (os_alloc_mem(NULL, (UCHAR **)&peer_pub, remain_len) == NDIS_STATUS_FAILURE) {
+ 		MTWF_DBG(ad, DBG_CAT_SEC, CATSEC_OWE, DBG_LVL_ERROR,
+@@ -236,7 +282,7 @@
+ 	if (owe_process_peer_pubkey(owe, peer_pub, remain_len) == 0) {
+ 		MTWF_DBG(ad, DBG_CAT_SEC, CATSEC_OWE, DBG_LVL_ERROR,
+ 				 "owe_process_peer_pubkey failed...\n");
+-		ret = MLME_UNSPECIFY_FAIL;
++		ret = MLME_INVALID_INFORMATION_ELEMENT;
+ 		goto LabelErr;
+ 	}
+ 
+@@ -272,7 +318,11 @@
+ 		goto LabelErr;
+ 	}
+ 
+-	owe_calculate_pmkid(owe, my_pubkey->x, peer_pub, type, remain_len, peer_group, pmkid);
++	if (!owe_calculate_pmkid(owe, my_pubkey->x, peer_pub, type, remain_len,
++				 peer_group, pmkid)) {
++		ret = MLME_UNSPECIFY_FAIL;
++		goto LabelErr;
++	}
+ 
+ 	/* C | A | group */
+ 	if (type == SUBTYPE_ASSOC_REQ) {
+@@ -314,6 +364,7 @@
+ 				   sec_config->PMK,
+ 				   LEN_PMK_SHA384);
+ 	}
++	ret = MLME_SUCCESS;
+ 	hex_dump("OWE PRK:", prk, hash_len);
+ 	hex_dump("OWE PMK:", sec_config->PMK, hash_len);
+ 
+@@ -369,7 +420,7 @@
+ 		  UCHAR *buf,
+ 		  UCHAR group)
+ {
+-	OWE_INFO *owe = &pentry->SecConfig.owe;
++	OWE_INFO *owe;
+ 
+ 	EC_GROUP_INFO *ec_group = NULL;
+ 	EC_GROUP_INFO_BI *ec_group_bi = NULL;
+@@ -381,18 +432,35 @@
+ 	UCHAR ext_ie = IE_EXTENSION_ID_ECDH;
+ 	UINT16 g = group;
+ 	UINT pub_buf_length = 0;
++	UINT expected_pub_len = owe_group_public_key_len(group);
++
++	if (!pentry || !buf || expected_pub_len == 0)
++		return 0;
+ 
++	owe = &pentry->SecConfig.owe;
+ 	ec_group = (EC_GROUP_INFO *)owe->group_info;
+ 	ec_group_bi = (EC_GROUP_INFO_BI *)owe->group_info_bi;
+ 
+ 	my_pub_key = (BIG_INTEGER_EC_POINT *)owe->pub_key;
+ 
++	if (!owe->inited || owe->last_try_group != group ||
++	    !ec_group || !ec_group_bi || !my_pub_key || !my_pub_key->x ||
++	    !owe->priv_key || ec_group->group_id != group ||
++	    ec_group->prime_len != expected_pub_len ||
++	    ec_group_bi->group_id != group) {
++		MTWF_DBG(ad, DBG_CAT_SEC, CATSEC_OWE, DBG_LVL_ERROR,
++			"OWE DH state does not match group %u\n", group);
++		return 0;
++	}
++
+ 	if (os_alloc_mem(NULL, (UCHAR **)&pub_buf, ec_group->prime_len) == NDIS_STATUS_FAILURE) {
+ 		MTWF_DBG(ad, DBG_CAT_SEC, CATSEC_OWE, DBG_LVL_ERROR,
+ 				 "alloc mem failed...\n");
+ 		goto err;
+ 	}
+ 	SAE_BN_BI2BIN_WITH_PAD(my_pub_key->x, pub_buf, &pub_buf_length, ec_group->prime_len);
++	if (pub_buf_length != expected_pub_len)
++		goto err;
+ 
+ 	NdisMoveMemory(buf + extend_length, &ie, sizeof(ie));
+ 	extend_length += 1;
+@@ -501,6 +569,10 @@
+ 		need_process_ecdh_ie = TRUE;
+ 
+ 	if (need_process_ecdh_ie == TRUE) {
++		if (!ecdh_ie || ecdh_ie->ext_ie_id != IE_WLAN_EXTENSION ||
++		    ecdh_ie->length == 0 || ecdh_ie_length == 0)
++			return MLME_INVALID_INFORMATION_ELEMENT;
++
+ 		ret = process_ecdh_element(pAd,
+ 						pEntry,
+ 						ecdh_ie,
+--- a/mt_wifi/common/fsm/ap_mgmt_assoc.c
++++ b/mt_wifi/common/fsm/ap_mgmt_assoc.c
+@@ -1709,6 +1709,9 @@
+ 	USHORT CapabilityInfoForAssocResp;
+ 	USHORT StatusCode = MLME_SUCCESS;
+ 	USHORT Aid = 0, PhyMode;
++#if defined(CONFIG_OWE_SUPPORT) && !defined(RT_CFG80211_SUPPORT)
++	BOOLEAN owe_response_failed = FALSE;
++#endif /* CONFIG_OWE_SUPPORT && !RT_CFG80211_SUPPORT */
+ 	PUCHAR pOutBuffer = NULL;
+ 	NDIS_STATUS NStatus;
+ 	ULONG FrameLen = 0;
+@@ -3213,10 +3216,27 @@
+ 			need_ecdh_ie = TRUE;
+ 
+ 		if (need_ecdh_ie == TRUE) {
+-			FrameLen +=  build_owe_dh_ie(pAd,
+-						     pEntry,
+-						     (UCHAR *)pOutBuffer + FrameLen,
+-						     pEntry->SecConfig.owe.last_try_group);
++			INT owe_ie_len;
++
++			owe_ie_len = build_owe_dh_ie(pAd, pEntry,
++				(UCHAR *)pOutBuffer + FrameLen,
++				pEntry->SecConfig.owe.last_try_group);
++			if (owe_ie_len <= 0) {
++				MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_OWE, DBG_LVL_ERROR,
++					"failed to build OWE DH response IE\n");
++				StatusCode = MLME_UNSPECIFY_FAIL;
++				Aid = 0;
++				{
++					UCHAR *status_field = (UCHAR *)pOutBuffer + sizeof(HEADER_802_11)
++						+ sizeof(CapabilityInfoForAssocResp);
++
++					/* Match MakeOutgoingFrame's native USHORT byte order. */
++					NdisMoveMemory(status_field, &StatusCode, sizeof(StatusCode));
++					NdisMoveMemory(status_field + sizeof(StatusCode), &Aid, sizeof(Aid));
++				}
++				owe_response_failed = TRUE;
++			} else
++				FrameLen += owe_ie_len;
+ 		}
+ 	}
+ #endif /*CONFIG_OWE_SUPPORT*/
+@@ -4024,6 +4044,10 @@
+ #endif /* RT_CFG80211_SUPPORT */
+ 
+ assoc_check:
++#if defined(CONFIG_OWE_SUPPORT) && !defined(RT_CFG80211_SUPPORT)
++	if (owe_response_failed && pEntry && !isReassoc)
++		MacTableDeleteEntry(pAd, pEntry->wcid, pEntry->Addr);
++#endif /* CONFIG_OWE_SUPPORT && !RT_CFG80211_SUPPORT */
+ #ifdef WAPP_SUPPORT
+ #ifdef EM_PLUS_SUPPORT
+ 	StatusCode = REASON_QOS_LACK_BANDWIDTH;

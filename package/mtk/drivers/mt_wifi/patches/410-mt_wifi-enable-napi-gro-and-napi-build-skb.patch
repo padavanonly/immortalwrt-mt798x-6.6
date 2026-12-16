@@ -1,0 +1,407 @@
+--- a/mt_wifi/chips/mt7981.c	2026-11-27 03:42:06.862901036 +0800
++++ b/mt_wifi/chips/mt7981.c	2026-11-27 03:42:07.507755814 +0800
+@@ -11875,7 +11875,7 @@
+ #endif
+ 	chip_cap->rx_qm = GENERIC_QM;
+ 	chip_cap->qm_tm = TASKLET_METHOD;
+-	chip_cap->hif_tm = TASKLET_METHOD;
++	chip_cap->hif_tm = TASKLET_NAPI_METHOD;
+ 
+ 	if (chip_cap->rx_qm == GENERIC_QM &&
+ 		chip_cap->qm_tm == TASKLET_METHOD) {
+--- a/mt_wifi/chips/mt7986.c	2026-11-27 03:42:06.654259992 +0800
++++ b/mt_wifi/chips/mt7986.c	2026-11-27 03:42:07.506574970 +0800
+@@ -12347,7 +12347,7 @@
+ #endif
+ 	chip_cap->rx_qm = GENERIC_QM;
+ 	chip_cap->qm_tm = TASKLET_METHOD;
+-	chip_cap->hif_tm = TASKLET_METHOD;
++	chip_cap->hif_tm = TASKLET_NAPI_METHOD;
+ 
+ 	if (chip_cap->rx_qm == GENERIC_QM &&
+ 		chip_cap->qm_tm == TASKLET_METHOD) {
+--- a/mt_wifi/embedded/common/hif_pci.c	2026-11-27 03:42:07.149031494 +0800
++++ b/mt_wifi/embedded/common/hif_pci.c	2026-11-27 03:42:07.509888014 +0800
+@@ -1520,7 +1520,10 @@
+ static VOID build_rx_pkt_skb(PNDIS_PACKET *pkt, VOID *rx_data,
+ 								UINT32 build_skb_len, UINT32 gather_size)
+ {
+-	DEV_BUILD_SKB(*pkt, rx_data, build_skb_len);
++	if (this_cpu_read(mtwifi_active_rx_napi))
++		*pkt = (PNDIS_PACKET)napi_build_skb(rx_data, build_skb_len);
++	else
++		DEV_BUILD_SKB(*pkt, rx_data, build_skb_len);
+ 
+ 	if (*pkt) {
+ 		DEV_SKB_PTR_ADJUST(*pkt, gather_size, rx_data, 0);
+@@ -1554,6 +1557,8 @@
+ 		info.ppe_entry = ((*dw3 & RXDMAD_PPE_ENTRY_MASK) >> RXDMAD_PPE_ENTRY_SHIFT);
+ 		info.csrn = ((*dw3 & RXDMAD_CSRN_MASK) >> RXDMAD_CSRN_SHIFT);
+ 		WLAN_HOOK_CALL(WLAN_HOOK_RX, pAd, &info);
++		if (info.csrn == 0x0f || info.csrn == 0x15)
++			PACKET_CB(skb_pkt, 26) |= MTWIFI_RXCB_SKIP_GRO;
+ 		RTMP_SET_PACKET_TYPE(skb_pkt, RX_PPE_VALID);
+ 	} else {
+ 		RtmpOsPktNatMagicTagInvalid(skb_pkt);
+@@ -4072,7 +4077,6 @@
+ 	RTMP_INT_UNLOCK(&pci_hif_chip->LockInterrupt, flags);
+ }
+ 
+-#ifndef PROPRIETARY_DRIVER_SUPPORT
+ static INT pci_rx_data_done_poll_func(struct napi_struct *napi, int budget)
+ {
+ 	INT done = 0;
+@@ -4082,13 +4086,13 @@
+ 	struct _PCI_HIF_T *pci_hif = pci_hif_chip->hif;
+ 	struct _RTMP_ADAPTER *pAd = RTMP_OS_NETDEV_GET_PRIV(pci_hif->net_dev);
+ 	RTMP_ARCH_OP *arch_ops = hc_get_arch_ops(pAd->hdev_ctrl);
++	struct _RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
+ 	struct ba_control *ba_ctl = &pAd->tr_ctl.ba_ctl;
+-	UINT32 i, int_mask, ring_num;
++	UINT32 k, start_idx, int_mask, ring_num;
+ 	struct hif_pci_ring_bh_group *bh_group = &pci_hif_chip->rx_data_bh_group;
+ 	UINT8 *ring_idx;
+ 	UINT32 int_pending = 0;
+-	UINT32 rx_pending;
+-	static BOOLEAN need_re_schedule = FALSE;
++	UINT32 rx_pending = 0;
+ 	PNDIS_PACKET pkt = NULL;
+ 	RX_BLK rx_blk;
+ 
+@@ -4096,14 +4100,18 @@
+ 	ring_num = bh_group->ring_num;
+ 	ring_idx = bh_group->ring_idx;
+ 
+-	if (ba_ctl->ba_timeout_check) {
++	if (budget <= 0)
++		return 0;
++
++	if (!cap->rx_qm_en && READ_ONCE(ba_ctl->ba_timeout_check)) {
+ 		ba_timeout_flush(pAd);
+ 
+ 		RTMP_INT_LOCK(&pci_hif_chip->LockInterrupt, flags);
+ 		if (!((pci_hif_chip->IntPending & int_mask) ||
+-			(pci_hif_chip->intDisableMask & int_mask))) {
++		      (pci_hif_chip->intDisableMask & int_mask) ||
++		      pci_hif_chip->rx_data_resched)) {
+ 			RTMP_INT_UNLOCK(&pci_hif_chip->LockInterrupt, flags);
+-			napi_complete(napi);
++			napi_complete_done(napi, done);
+ 			return done;
+ 		}
+ 		RTMP_INT_UNLOCK(&pci_hif_chip->LockInterrupt, flags);
+@@ -4112,70 +4120,116 @@
+ 	if (RTMP_TEST_FLAG(pAd, fRTMP_ADAPTER_NIC_NOT_EXIST)) {
+ 		RTMP_INT_LOCK(&pci_hif_chip->LockInterrupt, flags);
+ 		pci_hif_chip->intDisableMask &= ~(int_mask);
++		pci_hif_chip->rx_data_resched = 0;
+ 		RTMP_INT_UNLOCK(&pci_hif_chip->LockInterrupt, flags);
+-		napi_complete(napi);
++		napi_complete_done(napi, done);
+ 		return done;
+ 	}
+ 
+-
+ 	RTMP_INT_LOCK(&pci_hif_chip->LockInterrupt, flags);
+ 	int_pending = pci_hif_chip->IntPending;
+ 	pci_hif_chip->IntPending &= ~(int_mask);
+ 	RTMP_INT_UNLOCK(&pci_hif_chip->LockInterrupt, flags);
+ 
+-	for (i = 0; i < ring_num; i++) {
+-		struct hif_pci_rx_ring *rx_ring;
+-		NDIS_SPIN_LOCK *lock = NULL;
+-		BOOLEAN re_schedule = FALSE;
++	if (ring_num == 0)
++		goto out_complete;
+ 
+-		rx_ring = &pci_hif_chip->RxRing[ring_idx[i]];
+-		lock = &rx_ring->ring_lock;
++	start_idx = pci_hif_chip->rx_poll_ring_idx % ring_num;
+ 
+-		RTMP_SEM_LOCK(lock);
+-		if ((int_pending & rx_ring->hw_int_mask) || need_re_schedule) {
+-			do {
+-				pkt = pci_hif->get_pkt_from_rx_resource[rx_ring->buf_type][rx_ring->get_pkt_method]
+-								(pAd, &re_schedule,
+-								&rx_pending, rx_ring->resource_idx);
+-				if (pkt) {
+-					os_zero_mem(&rx_blk, sizeof(RX_BLK));
+-					arch_ops->rx_pkt_process(pAd, rx_ring->resource_idx, &rx_blk, pkt);
+-				} else {
++	for (k = 0; k < ring_num && done < budget; k++) {
++		UINT32 idx = (start_idx + k) % ring_num;
++		struct hif_pci_rx_ring *rx_ring = &pci_hif_chip->RxRing[ring_idx[idx]];
++
++		if (cap->rx_qm_en) {
++			if ((int_pending & rx_ring->hw_int_mask) ||
++			    test_and_clear_bit(idx, &pci_hif_chip->rx_data_resched)) {
++				if (pci_hif->dma_done_handle[HIF_RX_DATA](pAd, rx_ring->resource_idx))
++					set_bit(idx, &pci_hif_chip->rx_data_resched);
++			}
++			continue;
++		}
++
++		if ((int_pending & rx_ring->hw_int_mask) ||
++		    test_and_clear_bit(idx, &pci_hif_chip->rx_data_resched)) {
++			struct sk_buff_head rx_batch;
++			struct sk_buff *skb;
++			BOOLEAN re_schedule = FALSE;
++
++			__skb_queue_head_init(&rx_batch);
++			this_cpu_write(mtwifi_active_rx_napi, napi);
++
++			RTMP_SEM_LOCK(&rx_ring->ring_lock);
++			while (done < budget) {
++				if (RTMP_TEST_FLAG(pAd, fRTMP_ADAPTER_NIC_NOT_EXIST) &&
++				    !RTMP_TEST_FLAG(pAd, fRTMP_ADAPTER_POLL_IDLE))
++					break;
++
++#ifdef ERR_RECOVERY
++#ifdef WHNAT_SUPPORT
++				if (IsStopingPdma(&pAd->ErrRecoveryCtl)) {
++					if (IsStopingRxDma(&pAd->ErrRecoveryCtl))
++						break;
++
++					pkt = pci_hif->get_pkt_from_rx_resource[rx_ring->buf_type][rx_ring->get_pkt_method]
++									(pAd, &re_schedule, &rx_pending, rx_ring->resource_idx);
++					if (pkt) {
++						RELEASE_NDIS_PACKET_IRQ(pAd, pkt, NDIS_STATUS_SUCCESS);
++						done++;
++						continue;
++					}
+ 					break;
+ 				}
++#else
++				if (IsStopingPdma(&pAd->ErrRecoveryCtl))
++					break;
++#endif
++#endif /* ERR_RECOVERY */
+ 
++				pkt = pci_hif->get_pkt_from_rx_resource[rx_ring->buf_type][rx_ring->get_pkt_method]
++								(pAd, &re_schedule, &rx_pending, rx_ring->resource_idx);
++				if (!pkt)
++					break;
++
++				__skb_queue_tail(&rx_batch, RTPKT_TO_OSPKT(pkt));
+ 				done++;
+-			} while (done < budget);
++			}
+ 
+ 			if (rx_ring->sw_read_idx_inc > 0) {
+ 				HIF_IO_WRITE32(pAd->hdev_ctrl, rx_ring->hw_cidx_addr, rx_ring->RxCpuIdx);
+ 				rx_ring->sw_read_idx_inc = 0;
+ 			}
++			RTMP_SEM_UNLOCK(&rx_ring->ring_lock);
+ 
+-			if (re_schedule)
+-				need_re_schedule = TRUE;
++			if (re_schedule || done >= budget)
++				set_bit(idx, &pci_hif_chip->rx_data_resched);
++
++			while ((skb = __skb_dequeue(&rx_batch)) != NULL) {
++				os_zero_mem(&rx_blk, sizeof(RX_BLK));
++				arch_ops->rx_pkt_process(pAd, rx_ring->resource_idx, &rx_blk, (PNDIS_PACKET)skb);
++			}
++
++			this_cpu_write(mtwifi_active_rx_napi, NULL);
+ 		}
+-		RTMP_SEM_UNLOCK(lock);
+ 	}
+ 
++	pci_hif_chip->rx_poll_ring_idx = (start_idx + 1) % ring_num;
++
++out_complete:
+ 	if (done < budget) {
+-		napi_complete(napi);
+-		RTMP_INT_LOCK(&pci_hif_chip->LockInterrupt, flags);
+-		if ((pci_hif_chip->IntPending & int_mask) || need_re_schedule) {
+-			RTMP_INT_UNLOCK(&pci_hif_chip->LockInterrupt, flags);
+-			napi_reschedule(napi);
+-		} else {
+-			mt_int_enable(pAd, pci_hif_chip, int_mask);
+-			RTMP_INT_UNLOCK(&pci_hif_chip->LockInterrupt, flags);
+-			need_re_schedule = FALSE;
++		if (likely(napi_complete_done(napi, done))) {
++			RTMP_INT_LOCK(&pci_hif_chip->LockInterrupt, flags);
++			if ((pci_hif_chip->IntPending & int_mask) || pci_hif_chip->rx_data_resched) {
++				RTMP_INT_UNLOCK(&pci_hif_chip->LockInterrupt, flags);
++				napi_schedule(napi);
++			} else {
++				mt_int_enable(pAd, pci_hif_chip, int_mask);
++				RTMP_INT_UNLOCK(&pci_hif_chip->LockInterrupt, flags);
++			}
+ 		}
+-	} else {
+-		need_re_schedule = TRUE;
+ 	}
+ 
+ 	return done;
+ }
+-#endif
+ 
+ /*
+ *
+@@ -6074,13 +6128,11 @@
+ 	return NDIS_STATUS_SUCCESS;
+ }
+ 
+-#ifndef PROPRIETARY_DRIVER_SUPPORT
+ static INT napi_schedule_rx_data_done(struct pci_task_group *task_group)
+ {
+ 	napi_schedule(&task_group->rx_data_done_napi_task);
+ 	return NDIS_STATUS_SUCCESS;
+ }
+-#endif
+ 
+ #ifdef ERR_RECOVERY
+ static INT tasklet_schedule_mac_recovery(struct pci_task_group *task_group)
+@@ -6139,10 +6191,12 @@
+ #endif
+ };
+ 
+-#ifndef PROPRIETARY_DRIVER_SUPPORT
+ static struct pci_schedule_task_ops tasklet_napi_schedule_ops = {
+ 	.schedule_tx_dma_done = tasklet_schedule_tx_done,
+ 	.schedule_rx_data_done = napi_schedule_rx_data_done,
++#ifdef CONFIG_WIFI_MSI_SUPPORT
++	.schedule_rx_data_done_msi = tasklet_schedule_rx_data_done_msi,
++#endif
+ 	.schedule_rx_event_done = tasklet_schedule_rx_event_done,
+ 	.schedule_rx_dly_done = tasklet_schedule_rx_dly_done,
+ #ifdef ERR_RECOVERY
+@@ -6157,7 +6211,6 @@
+ 	.schedule_wf_reset = tasklet_schedule_wf_reset,
+ #endif
+ };
+-#endif
+ 
+ /*
+  *
+@@ -6196,11 +6249,11 @@
+ 			RTMP_OS_TASKLET_INIT(NULL, &task_group->wf_reset_task, pci_wf_reset_func, (unsigned long)hif_chip);
+ #endif
+ 		}
+-#ifndef PROPRIETARY_DRIVER_SUPPORT
+ 		else if (cap->hif_tm == TASKLET_NAPI_METHOD) {
+ 			struct _RTMP_ADAPTER *ad = hc_get_hdev_privdata(hdev_ctrl);
+ 
+ 			hif_chip->schedule_task_ops = &tasklet_napi_schedule_ops;
++			memset(&task_group->napi_dev, 0, sizeof(task_group->napi_dev));
+ 			init_dummy_netdev(&task_group->napi_dev);
+ 			task_group->priv = (VOID *)hif_chip;
+ 			netif_napi_add_weight(&task_group->napi_dev, &task_group->rx_data_done_napi_task, pci_rx_data_done_poll_func, NAPI_POLL_WEIGHT);
+@@ -6209,6 +6262,10 @@
+ 			RTMP_OS_TASKLET_INIT(NULL, &task_group->rx_event_done_task, pci_rx_event_done_func, (unsigned long)hif_chip);
+ 			RTMP_OS_TASKLET_INIT(NULL, &task_group->rx_dly_done_task, pci_rx_dly_done_func, (unsigned long)hif_chip);
+ 			RTMP_OS_TASKLET_INIT(NULL, &task_group->tx_dma_done_task, pci_tx_dma_done_func, (unsigned long)hif_chip);
++#ifdef CONFIG_WIFI_MSI_SUPPORT
++			RTMP_OS_TASKLET_INIT(NULL, &task_group->rx_data_done_task_msi_band0, pci_rx_data_done_func_msi_band0, (unsigned long)hif_chip);
++			RTMP_OS_TASKLET_INIT(NULL, &task_group->rx_data_done_task_msi_band1, pci_rx_data_done_func_msi_band1, (unsigned long)hif_chip);
++#endif
+ #ifdef ERR_RECOVERY
+ 			RTMP_OS_TASKLET_INIT(NULL, &task_group->mac_error_recovey_task, pci_mac_recovery_func, (unsigned long)hif_chip);
+ #endif
+@@ -6221,7 +6278,6 @@
+ 			RTMP_OS_TASKLET_INIT(NULL, &task_group->wf_reset_task, pci_wf_reset_func, (unsigned long)hif_chip);
+ #endif
+ 		}
+-#endif
+ 	}
+ 
+ 	return NDIS_STATUS_SUCCESS;
+@@ -6260,10 +6316,17 @@
+ 			RTMP_OS_TASKLET_KILL(&task_group->subsys_int_task);
+ 			RTMP_OS_TASKLET_KILL(&task_group->sw_int_task);
+ 		}
+-#ifndef PROPRIETARY_DRIVER_SUPPORT
+ 		else if (cap->hif_tm == TASKLET_NAPI_METHOD) {
++			struct _RTMP_ADAPTER *ad = hc_get_hdev_privdata(hdev_ctrl);
++
++			ad->tr_ctl.napi = NULL;
+ 			RTMP_OS_TASKLET_KILL(&task_group->tx_dma_done_task);
++			napi_disable(&task_group->rx_data_done_napi_task);
+ 			netif_napi_del(&task_group->rx_data_done_napi_task);
++#ifdef CONFIG_WIFI_MSI_SUPPORT
++			RTMP_OS_TASKLET_KILL(&task_group->rx_data_done_task_msi_band0);
++			RTMP_OS_TASKLET_KILL(&task_group->rx_data_done_task_msi_band1);
++#endif
+ 			RTMP_OS_TASKLET_KILL(&task_group->rx_event_done_task);
+ 			RTMP_OS_TASKLET_KILL(&task_group->rx_dly_done_task);
+ #ifdef ERR_RECOVERY
+@@ -6275,7 +6338,6 @@
+ 			RTMP_OS_TASKLET_KILL(&task_group->subsys_int_task);
+ 			RTMP_OS_TASKLET_KILL(&task_group->sw_int_task);
+ 		}
+-#endif
+ 	}
+ 
+ 	return NDIS_STATUS_SUCCESS;
+--- a/mt_wifi/include/os/pkt_meta.h	2022-11-27 21:58:55.000000000 +0800
++++ b/mt_wifi/include/os/pkt_meta.h	2026-11-27 03:42:07.508253657 +0800
+@@ -303,6 +303,8 @@
+ 
+ 
+ /* [CB_OFF + 26]  */
++#define MTWIFI_RXCB_CSUM_OK	BIT(0)
++#define MTWIFI_RXCB_SKIP_GRO	BIT(1)
+ #ifdef CONFIG_CSO_SUPPORT
+ #define RTMP_SET_TCP_CHKSUM_FAIL(_p, _flg)	(PACKET_CB(_p, 26) = _flg);
+ #define RTMP_GET_TCP_CHKSUM_FAIL(_p)		(PACKET_CB(_p, 26))
+--- a/mt_wifi/include/os/rt_linux.h	2026-11-27 03:42:06.628186658 +0800
++++ b/mt_wifi/include/os/rt_linux.h	2026-11-27 03:42:07.508344007 +0800
+@@ -1271,6 +1271,7 @@
+ #endif /* RTMP_MAC_PCI */
+ 
+ INT rt28xx_ioctl(PNET_DEV net_dev, struct ifreq *rq, INT cmd);
++DECLARE_PER_CPU(struct napi_struct *, mtwifi_active_rx_napi);
+ int rt28xx_send_packets(struct sk_buff *skb, struct net_device *ndev);
+ 
+ extern int ra_mtd_write(int num, loff_t to, size_t len, const u_char *buf);
+--- a/mt_wifi/os/linux/rt_linux.c	2026-11-27 03:42:06.863956632 +0800
++++ b/mt_wifi/os/linux/rt_linux.c	2026-11-27 03:42:07.508604428 +0800
+@@ -2653,11 +2653,16 @@
+  * Note:
+  * ========================================================================
+  */
++DEFINE_PER_CPU(struct napi_struct *, mtwifi_active_rx_napi);
++EXPORT_SYMBOL(mtwifi_active_rx_napi);
++
+ VOID RtmpOsPktRcvHandle(PNDIS_PACKET pNetPkt, VOID *napi)
+ {
+ 	struct sk_buff *skb = RTPKT_TO_OSPKT(pNetPkt);
++	struct napi_struct *active_napi = this_cpu_read(mtwifi_active_rx_napi);
++	bool skip_gro = !!(PACKET_CB(pNetPkt, 26) & MTWIFI_RXCB_SKIP_GRO);
+ #ifdef CONFIG_CSO_SUPPORT
+-	struct net_device *pNetDev =  GET_OS_PKT_NETDEV(pNetPkt);
++	struct net_device *pNetDev = GET_OS_PKT_NETDEV(pNetPkt);
+ #endif /* CONFIG_CSO_SUPPORT */
+ #ifdef IXIA_C50_MODE
+ 	PRTMP_ADAPTER pAd = NULL;
+@@ -2665,19 +2670,22 @@
+ #endif
+ 
+ #ifdef CONFIG_CSO_SUPPORT
+-
+ 	if (pNetDev->features & NETIF_F_HW_CSUM) {
+ 		if (RTMP_GET_TCP_CHKSUM_FAIL(pNetPkt))
+ 			skb->ip_summed = CHECKSUM_NONE;
+ 		else
+ 			skb->ip_summed = CHECKSUM_UNNECESSARY;
+ 	}
+-
+ #endif /* CONFIG_CSO_SUPPORT */
+ 
+-	if (napi && in_serving_softirq())
+-		napi_gro_receive((struct napi_struct *)napi, skb);
+-	else {
++	PACKET_CB(pNetPkt, 26) = 0;
++
++	if (active_napi && active_napi == (struct napi_struct *)napi && in_softirq()) {
++		if (skip_gro)
++			netif_receive_skb(skb);
++		else
++			napi_gro_receive(active_napi, skb);
++	} else {
+ #ifdef IXIA_C50_MODE
+ 		if (IS_EXPECTED_LENGTH(pAd, skb->len + 14))
+ 			pAd->rx_cnt.rx_pkt_to_os[smp_processor_id()]++;

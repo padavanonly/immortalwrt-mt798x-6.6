@@ -1,0 +1,105 @@
+#!/bin/sh
+# Switch active MT7988 EIP-197 kernel driver between DDK crypto-eip-inline and
+# upstream crypto_safexcel when CONFIG_CRYPTO_EIP_COEXIST_SAFEXCEL=y.
+
+MOD_CONF="/etc/modules.conf"
+DT_CRYPTO_COMPAT="/sys/firmware/devicetree/base/soc/crypto@15600000"
+
+ensure_conf() {
+	[ -f "$MOD_CONF" ] || touch "$MOD_CONF"
+}
+
+strip_crypto_blacklists() {
+	local tmp
+	tmp="$(mktemp /tmp/modules.conf.XXXXXX)" || return 1
+	grep -vE '^[[:space:]]*blacklist[[:space:]]+(crypto_safexcel|crypto-safexcel|crypto-eip-inline|crypto_eip_inline)([[:space:]]|$)' "$MOD_CONF" > "$tmp"
+	cat "$tmp" > "$MOD_CONF"
+	rm -f "$tmp"
+}
+
+EIP_AUTOLOAD="/etc/modules.d/60-crypto-eip-autoload"
+
+configured_mode() {
+	if [ -f "$MOD_CONF" ] && grep -qsE '^[[:space:]]*blacklist[[:space:]]+(crypto-eip-inline|crypto_eip_inline)([[:space:]]|$)' "$MOD_CONF"; then
+		echo "safexcel"
+	elif [ -f "$MOD_CONF" ] && grep -qsE '^[[:space:]]*blacklist[[:space:]]+(crypto_safexcel|crypto-safexcel)([[:space:]]|$)' "$MOD_CONF"; then
+		echo "eip"
+	elif [ -f "$EIP_AUTOLOAD" ]; then
+		echo "eip"
+	else
+		echo "safexcel"
+	fi
+}
+
+mod_loaded() {
+	grep -qs "^$1 " /proc/modules 2>/dev/null
+}
+
+show_status() {
+	echo "configured_mode=$(configured_mode)"
+	echo "loaded_crypto_eip_inline=$(mod_loaded crypto_eip_inline && echo yes || echo no)"
+	echo "loaded_crypto_safexcel=$(mod_loaded crypto_safexcel && echo yes || echo no)"
+	if [ -r /proc/crypto ]; then
+		awk '/^(name|driver|priority)[[:space:]]*:/ { printf "%s%s", $0, (/^priority/ ? "\n" : " | ") }' /proc/crypto | grep -E 'eip|safexcel|aes-ce|sha256-ce' | sort -u | head -n 40
+	fi
+}
+
+switch_to_eip() {
+	ensure_conf
+	strip_crypto_blacklists || exit 1
+	echo "blacklist crypto_safexcel" >> "$MOD_CONF"
+	mkdir -p /etc/modules.d
+	echo "crypto-eip-inline" > "$EIP_AUTOLOAD"
+
+	if mod_loaded crypto_safexcel; then
+		if ! rmmod crypto_safexcel 2>/dev/null; then
+			echo "crypto_safexcel is currently busy; /etc/modules.conf updated to eip mode (reboot to switch safely)."
+			return 0
+		fi
+	fi
+
+	if ! mod_loaded crypto_eip_inline && [ -e "$DT_CRYPTO_COMPAT" ]; then
+		modprobe crypto-eip-inline 2>/dev/null || echo "crypto-eip-inline deferred until reboot."
+	fi
+	if mod_loaded crypto_eip_inline && [ -x /sbin/smp.sh ]; then
+		SMP_FORCE=1 /sbin/smp.sh >/dev/null 2>&1 || true
+	fi
+	echo "crypto-mode: active boot mode set to eip"
+}
+
+switch_to_safexcel() {
+	ensure_conf
+	strip_crypto_blacklists || exit 1
+	echo "blacklist crypto-eip-inline" >> "$MOD_CONF"
+
+	if mod_loaded crypto_eip_inline; then
+		if ! rmmod crypto-eip-inline 2>/dev/null; then
+			echo "crypto-eip-inline is currently busy; /etc/modules.conf updated to safexcel mode (reboot to switch safely)."
+			return 0
+		fi
+	fi
+
+	if ! mod_loaded crypto_safexcel && [ -e "$DT_CRYPTO_COMPAT" ]; then
+		modprobe crypto_safexcel 2>/dev/null || echo "crypto_safexcel deferred until reboot."
+	fi
+	if mod_loaded crypto_safexcel && [ -x /sbin/smp.sh ]; then
+		SMP_FORCE=1 /sbin/smp.sh >/dev/null 2>&1 || true
+	fi
+	echo "crypto-mode: active boot mode set to safexcel"
+}
+
+case "${1:-status}" in
+	eip)
+		switch_to_eip
+		;;
+	safexcel)
+		switch_to_safexcel
+		;;
+	status)
+		show_status
+		;;
+	*)
+		echo "Usage: $0 {eip|safexcel|status}" >&2
+		exit 1
+		;;
+esac

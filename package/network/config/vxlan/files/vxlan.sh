@@ -8,23 +8,27 @@
 }
 
 proto_vxlan_setup_peer() {
-	type bridge &> /dev/null || {
+	command -v bridge >/dev/null 2>&1 || {
 		proto_notify_error "$cfg" "MISSING_BRIDGE_COMMAND"
 		exit
 	}
 
 	local peer_config="$1"
+	local mode="$2"
 
 	local vxlan
 	local lladdr
 	local dst
+	local resolved_dst
 	local src_vni
 	local vni
 	local port
 	local via
+	local via_dev
 
 	config_get vxlan   "${peer_config}" "vxlan"
 	config_get lladdr  "${peer_config}" "lladdr"
+	[ -n "$lladdr" ] || config_get lladdr "${peer_config}" "lladr"
 	config_get dst     "${peer_config}" "dst"
 	config_get src_vni "${peer_config}" "src_vni"
 	config_get vni     "${peer_config}" "vni"
@@ -41,14 +45,27 @@ proto_vxlan_setup_peer() {
 		exit
 	}
 
-	bridge fdb append \
-		${lladdr:-00:00:00:00:00:00} \
-		dev ${cfg}                   \
-		dst ${dst}                   \
-		${src_vni:+src_vni $src_vni} \
-		${vni:+vni $vni}             \
-		${port:+port $port}          \
-		${via:+via $via}
+	case "$mode" in
+		vxlan)
+			resolved_dst="$(resolveip -4 -t 5 "$dst" 2>/dev/null | head -n 1)"
+			[ -n "$resolved_dst" ] && dst="$resolved_dst"
+			;;
+		vxlan6)
+			resolved_dst="$(resolveip -6 -t 5 "$dst" 2>/dev/null | head -n 1)"
+			[ -n "$resolved_dst" ] && dst="$resolved_dst"
+			;;
+	esac
+
+	if [ -n "$via" ] && network_get_device via_dev "$via" && [ -n "$via_dev" ]; then
+		via="$via_dev"
+	fi
+
+	set -- "${lladdr:-00:00:00:00:00:00}" dev "$cfg" dst "$dst"
+	[ -n "$src_vni" ] && set -- "$@" src_vni "$src_vni"
+	[ -n "$vni" ] && set -- "$@" vni "$vni"
+	[ -n "$port" ] && set -- "$@" port "$port"
+	[ -n "$via" ] && set -- "$@" via "$via"
+	bridge fdb append "$@"
 }
 
 vxlan_generic_setup() {
@@ -56,11 +73,14 @@ vxlan_generic_setup() {
 	local mode="$2"
 	local local="$3"
 	local remote="$4"
+	local tunlink="$5"
 
 	local link="$cfg"
 
 	local port vid ttl tos mtu macaddr zone rxcsum txcsum srcportmin srcportmax ageing maxaddress learning rsc proxy l2miss l3miss gbp
 	json_get_vars port vid ttl tos mtu macaddr zone rxcsum txcsum srcportmin srcportmax ageing maxaddress learning rsc proxy l2miss l3miss gbp
+
+	[ "$mode" = "vxlan6" ] && [ -z "$tunlink" ] && [ -z "$mtu" ] && mtu="1430"
 
 	proto_init_update "$link" 1
 
@@ -103,16 +123,27 @@ vxlan_generic_setup() {
 	proto_send_update "$cfg"
 
 	config_load network
-	config_foreach proto_vxlan_setup_peer "vxlan_peer"
+	config_foreach proto_vxlan_setup_peer "vxlan_peer" "$mode"
 }
 
 proto_vxlan_setup() {
 	local cfg="$1"
 
-	local ipaddr peeraddr
+	local ipaddr peeraddr tunlink resolved_peer
 	json_get_vars ipaddr peeraddr tunlink
 
-	( proto_add_host_dependency "$cfg" '' "$tunlink" )
+	if [ -n "$peeraddr" ]; then
+		resolved_peer="$(resolveip -4 -t 5 "$peeraddr" 2>/dev/null | head -n 1)"
+		if [ -z "$resolved_peer" ]; then
+			proto_notify_error "$cfg" "DNS_FAIL"
+			return
+		fi
+		peeraddr="$resolved_peer"
+	fi
+
+	if [ -n "$peeraddr" ] || [ -n "$tunlink" ]; then
+		( proto_add_host_dependency "$cfg" "$peeraddr" "$tunlink" )
+	fi
 
 	case "$ipaddr" in
 		"auto"|"")
@@ -120,16 +151,27 @@ proto_vxlan_setup() {
 			;;
 	esac
 
-	vxlan_generic_setup "$cfg" 'vxlan' "$ipaddr" "$peeraddr"
+	vxlan_generic_setup "$cfg" 'vxlan' "$ipaddr" "$peeraddr" "$tunlink"
 }
 
 proto_vxlan6_setup() {
 	local cfg="$1"
 
-	local ip6addr peer6addr
+	local ip6addr peer6addr tunlink resolved_peer
 	json_get_vars ip6addr peer6addr tunlink
 
-	( proto_add_host_dependency "$cfg" '' "$tunlink" )
+	if [ -n "$peer6addr" ]; then
+		resolved_peer="$(resolveip -6 -t 5 "$peer6addr" 2>/dev/null | head -n 1)"
+		if [ -z "$resolved_peer" ]; then
+			proto_notify_error "$cfg" "DNS_FAIL"
+			return
+		fi
+		peer6addr="$resolved_peer"
+	fi
+
+	if [ -n "$peer6addr" ] || [ -n "$tunlink" ]; then
+		( proto_add_host_dependency "$cfg" "$peer6addr" "$tunlink" )
+	fi
 
 	case "$ip6addr" in
 		"auto"|"")
@@ -138,7 +180,7 @@ proto_vxlan6_setup() {
 			;;
 	esac
 
-	vxlan_generic_setup "$cfg" 'vxlan6' "$ip6addr" "$peer6addr"
+	vxlan_generic_setup "$cfg" 'vxlan6' "$ip6addr" "$peer6addr" "$tunlink"
 }
 
 proto_vxlan_teardown() {
@@ -159,7 +201,7 @@ vxlan_generic_init_config() {
 	proto_config_add_int "vid"
 	proto_config_add_int "port"
 	proto_config_add_int "ttl"
-	proto_config_add_int "tos"
+	proto_config_add_string "tos"
 	proto_config_add_int "mtu"
 	proto_config_add_int "srcportmin"
 	proto_config_add_int "srcportmax"

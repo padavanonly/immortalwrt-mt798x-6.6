@@ -1,0 +1,173 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi7: guard show ioctl NULL args and os_str_tol/os_str_toul
+
+When an iwpriv show subcommand expecting '=<arg>' (such as 'iwpriv ra0
+show mldrec') is invoked without '=', RTMPAPPrivIoctlShow() passes
+value == NULL to the handler. Unchecked callers of simple_strtol(),
+os_str_tol(), and sscanf() immediately trigger a kernel NULL pointer
+dereference oops (observed in Show_mldRec_Proc -> os_str_tol ->
+simple_strtol).
+
+Add explicit '!arg || !*arg' guards in Show_mldRec_Proc() (and return
+FALSE cleanly when MldRecIdx > MAX_MLO_MGMT_SUPPORT_MLD_NUM), along with
+the remaining unguarded show ioctl handlers (show_mem_proc,
+show_dfs_debug_proc, ShowMuruLastSplByQid, ShowMuruMuEdcaParam,
+Show_SimSectionUlm_Proc, ShowCsrInfo, ShowCsrFixNofiyPwr,
+ShowCsrFixRate, afc_cmd_show_skip_channel), and add NULL pointer guards
+in os_str_tol() and os_str_toul() as defense in depth.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/mt_wifi/os/linux/rt_linux.c
++++ b/mt_wifi/os/linux/rt_linux.c
+@@ -3235,11 +3235,21 @@
+ 
+ LONG os_str_tol(const CHAR *str, CHAR **endptr, INT32 base)
+ {
++	if (!str) {
++		if (endptr)
++			*endptr = NULL;
++		return 0;
++	}
+ 	return simple_strtol(str, (char **)endptr, base);
+ }
+ 
+ LONG os_str_toul(const CHAR *str, CHAR **endptr, INT32 base)
+ {
++	if (!str) {
++		if (endptr)
++			*endptr = NULL;
++		return 0;
++	}
+ 	return simple_strtoul(str, (char **)endptr, base);
+ }
+ 
+--- a/mt_wifi/common/cmm_info.c
++++ b/mt_wifi/common/cmm_info.c
+@@ -13503,7 +13503,12 @@
+ 	RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
+ 	INT32 Ret = NDIS_STATUS_SUCCESS;
+ #endif /* WIFI_UNIFIED_COMMAND */
+-	UINT Addr = os_str_tol(arg, 0, 16);
++	UINT Addr;
++
++	if (!arg || !*arg)
++		return FALSE;
++
++	Addr = os_str_tol(arg, 0, 16);
+ 
+ #ifdef WIFI_UNIFIED_COMMAND
+ 	if (cap->uni_cmd_support) {
+@@ -23085,12 +23090,17 @@
+ 	UINT32 MldRecIdx;
+ 	INT Status = NDIS_STATUS_SUCCESS;
+ 
++	if (!arg || !*arg) {
++		MTWF_PRINT("Usage: iwpriv ra0 show mldrec=<MldRecIdx>\n");
++		return FALSE;
++	}
++
+ 	MldRecIdx = os_str_tol(arg, 0, 10);
+ 
+ 	if (MldRecIdx > MAX_MLO_MGMT_SUPPORT_MLD_NUM) {
+ 		MTWF_PRINT("MldRecIdx should not be greater than %d\n",
+ 			MAX_MLO_MGMT_SUPPORT_MLD_NUM);
+-		Status = NDIS_STATUS_FAILURE;
++		return FALSE;
+ 	}
+ 
+ 	MTWF_PRINT("MldRecIdx=%d\n",
+--- a/mt_wifi/common/cmm_rdm_mt.c
++++ b/mt_wifi/common/cmm_rdm_mt.c
+@@ -3177,6 +3177,9 @@
+ 	INT16 value = 0;
+ 	UCHAR pls_idx = 0, rdd_idx = 0;
+ 
++	if (!arg || !*arg)
++		return FALSE;
++
+ 	value = (INT16)simple_strtol(arg, 0, 10);
+ 
+ 	if (value == 1) {
+--- a/mt_wifi/ap/ap_muru.c
++++ b/mt_wifi/ap/ap_muru.c
+@@ -2083,6 +2083,9 @@
+ {
+ 	INT32 Ret = TRUE;
+ 
++	if (!arg || !*arg)
++		return FALSE;
++
+ 	if (os_str_tol(arg, 0, 10) > 0)
+ 		pAd->CommonCfg.bShowMuEdcaParam = TRUE;
+ 	else
+@@ -6251,7 +6254,12 @@
+ 	UINT32 cmd = MURU_GET_LAST_SPL;
+ 	struct cmd_msg *msg = NULL;
+ 	struct _CMD_ATTRIBUTE attr = {0};
+-	UINT8 u1Qid = os_str_tol(arg, 0, 10);
++	UINT8 u1Qid;
++
++	if (!arg || !*arg)
++		return FALSE;
++
++	u1Qid = os_str_tol(arg, 0, 10);
+ 
+ 	MTWF_PRINT("%s: u1Qid = %d\n", __func__, u1Qid);
+ 
+--- a/mt_wifi/ap/ap_cfg.c
++++ b/mt_wifi/ap/ap_cfg.c
+@@ -16963,6 +16963,9 @@
+ 	UINT Idx;/* enable load from bin */
+ 	int ret;
+ 
++	if (!arg || !*arg)
++		return FALSE;
++
+ 	Idx = os_str_tol(arg, 0, 10);
+ 
+ 	NdisZeroMemory(fileName, 64);
+--- a/mt_wifi/hw_ctrl/sr_cmd.c
++++ b/mt_wifi/hw_ctrl/sr_cmd.c
+@@ -11050,6 +11050,9 @@
+ 	UINT_32 staId = 0, apId;
+ 	struct UNI_CMD_CSR_INFO_T rCsrInfo = {0};
+ 
++	if (!arg || !*arg)
++		return FALSE;
++
+ 	u4Recv = sscanf(arg, "%d-%d", &staId, &apId);
+ 	if (u4Recv != 2) {
+ 		MTWF_DBG(pAd, DBG_CAT_CFG, CATCFG_SR, DBG_LVL_ERROR,
+@@ -11132,6 +11135,9 @@
+ 	UINT_32 staId = 0, apId;
+ 	struct UNI_CMD_CSR_INFO_T rCsrFixPwr = {0};
+ 
++	if (!arg || !*arg)
++		return FALSE;
++
+ 	u4Recv = sscanf(arg, "%d-%d", &staId, &apId);
+ 	if (u4Recv != 2) {
+ 		MTWF_DBG(pAd, DBG_CAT_CFG, CATCFG_SR, DBG_LVL_ERROR,
+@@ -11158,6 +11164,9 @@
+ 	UINT_32 staId = 0, apId;
+ 	struct UNI_CMD_CSR_INFO_T rCsrFixRate = {0};
+ 
++	if (!arg || !*arg)
++		return FALSE;
++
+ 	u4Recv = sscanf(arg, "%d-%d", &staId, &apId);
+ 	if (u4Recv != 2) {
+ 		MTWF_DBG(pAd, DBG_CAT_CFG, CATCFG_SR, DBG_LVL_ERROR,
+--- a/mt_wifi/common/afc.c
++++ b/mt_wifi/common/afc.c
+@@ -1782,6 +1782,9 @@
+ 		return FALSE;
+ 	}
+ 
++	if (!arg || !*arg)
++		return FALSE;
++
+ 	rv = sscanf(arg, "%d", &value);
+ 
+ 	if (rv == 1) {

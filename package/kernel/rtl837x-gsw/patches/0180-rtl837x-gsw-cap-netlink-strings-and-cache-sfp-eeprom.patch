@@ -1,0 +1,269 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] rtl837x-gsw: cap netlink string attributes below NLMSG_GOODSIZE and cache SFP EEPROM
+
+1. Keep port_mib, igmp_groups, l2_table, vlan_summary, and status_all
+   outputs within RTL837X_SW_MAX_STR_LEN (3584B) so swconfig netlink
+   replies stay below NLMSG_GOODSIZE on 4K-page ARM64 and do not fail
+   with -ENOMEM; convert port_mib snprintf() calls to scnprintf().
+2. Cache 512B SFP A0h/A2h EEPROM reads under rtnl_lock() for 2000ms and
+   invalidate on SFP insert/remove/detach to avoid repeated I2C reads
+   within a single 'swconfig show' invocation.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/src/rtl837x_common.h
++++ b/src/rtl837x_common.h
+@@ -129,6 +129,12 @@
+ 	bool sfp_attached;
+ 	bool sfp_auto_valid;
+ 	bool sfp_upstream_up;
++	bool sfp_eeprom_cache_valid;
++	bool sfp_eeprom_cache_has_a2;
++	int sfp_eeprom_cache_a2_err;
++	unsigned long sfp_eeprom_cache_jiffies;
++	u8 sfp_eeprom_a0[256];
++	u8 sfp_eeprom_a2[256];
+ 	int retry_cnt;
+ 	int sds_down_cnt;
+ 	bool cpu_no_pause;
+--- a/src/rtl837x_mdio.c
++++ b/src/rtl837x_mdio.c
+@@ -825,6 +825,7 @@
+ 	struct rtk_gsw *gsw = upstream;
+ 	(void)bus;
+ 	WRITE_ONCE(gsw->sfp_attached, false);
++	gsw->sfp_eeprom_cache_valid = false;
+ 	dev_dbg(gsw->dev, "SFP module detach\n");
+ }
+ 
+@@ -1018,6 +1019,7 @@
+ 	}
+ 
+ 	gsw->sfp_present = true;
++	gsw->sfp_eeprom_cache_valid = false;
+ 	gsw->sfp_auto_iface = iface;
+ 	gsw->sds1_auto_mode = auto_mode;
+ 	gsw->sfp_auto_valid = auto_valid;
+@@ -1048,6 +1050,7 @@
+ 	struct rtk_gsw *gsw = upstream;
+ 
+ 	gsw->sfp_present = false;
++	gsw->sfp_eeprom_cache_valid = false;
+ 	gsw->sfp_auto_valid = false;
+ 	gsw->sds1_auto_mode = SERDES_OFF;
+ 	gsw->sfp_auto_iface = PHY_INTERFACE_MODE_NA;
+--- a/src/rtl837x_swconfig.c
++++ b/src/rtl837x_swconfig.c
+@@ -11,6 +11,7 @@
+ #include <linux/ctype.h>
+ #include <linux/mdio.h>
+ #include <linux/skbuff.h>
++#include <linux/jiffies.h>
+ #include <linux/rtnetlink.h>
+ #include <linux/switch.h>
+ #include "./rtl837x_common.h"
+@@ -29,6 +30,15 @@
+ #define SWITCH_PORT_SPEED_5000 5000
+ #endif
+ 
++#define RTL837X_SW_MAX_STR_LEN 3584
++#define RTL837X_SFP_EEPROM_CACHE_MS 2000
++
++static inline size_t rtl837x_sw_rem(int len)
++{
++	return (len >= 0 && len < RTL837X_SW_MAX_STR_LEN) ?
++		(size_t)(RTL837X_SW_MAX_STR_LEN - len) : 0;
++}
++
+ enum rtl837x_speed_mode {
+ 	RTL837X_SPD_AUTO = 0,
+ 	RTL837X_SPD_2500,
+@@ -942,15 +952,15 @@
+ 	if (val->port_vlan >= gsw->num_ports)
+ 		return -EINVAL;
+ 
+-	len += snprintf(buf + len, sizeof(gsw->buf) - len, "Port %d MIB counters\n", val->port_vlan);
++	len += scnprintf(buf + len, rtl837x_sw_rem(len), "Port %d MIB counters\n", val->port_vlan);
+ 
+-	for (i = 0; i < gsw->num_mib_counters; ++i) {
+-		len += snprintf(buf + len, sizeof(gsw->buf) - len, "%-36s: ", gsw->mib_counters[i].name);
++	for (i = 0; i < gsw->num_mib_counters && len < RTL837X_SW_MAX_STR_LEN - 64; ++i) {
++		len += scnprintf(buf + len, rtl837x_sw_rem(len), "%-36s: ", gsw->mib_counters[i].name);
+ 
+ 		if (!rtk_stat_port_get(PORT_MAPPED(val->port_vlan), gsw->mib_counters[i].base, &counter))
+-			len += snprintf(buf + len, sizeof(gsw->buf) - len, "%llu\n", counter);
++			len += scnprintf(buf + len, rtl837x_sw_rem(len), "%llu\n", counter);
+ 		else
+-			len += snprintf(buf + len, sizeof(gsw->buf) - len, "%s\n", "error");
++			len += scnprintf(buf + len, rtl837x_sw_rem(len), "%s\n", "error");
+ 	}
+ 
+ 	val->value.s = buf;
+@@ -1822,13 +1832,13 @@
+ 	if (rtl837x_format_dyn_allow(gsw, allow_buf, sizeof(allow_buf), true) < 0)
+ 		strscpy(allow_buf, "unknown", sizeof(allow_buf));
+ 
+-	len += scnprintf(gsw->buf + len, sizeof(gsw->buf) - len,
++	len += scnprintf(gsw->buf + len, rtl837x_sw_rem(len),
+ 			 "dyn_routers=%s\n"
+ 			 "dyn_allow=%s\n"
+ 			 "dyn_timers=%s\n",
+ 			 dyn_buf, allow_buf, timer_buf);
+ 
+-	while (addr <= RTK_MAX_LUT_ADDR_ID && count < 256 && len < (int)sizeof(gsw->buf) - 128) {
++	while (addr <= RTK_MAX_LUT_ADDR_ID && count < 256 && len < RTL837X_SW_MAX_STR_LEN - 128) {
+ 		u32 dip, sip;
+ 		char pbuf[64] = "none";
+ 		int p, plen = 0;
+@@ -1848,7 +1858,7 @@
+ 				plen += scnprintf(pbuf + plen, sizeof(pbuf) - plen, "%s%d", plen ? "," : "", p);
+ 		}
+ 
+-		len += scnprintf(gsw->buf + len, sizeof(gsw->buf) - len,
++		len += scnprintf(gsw->buf + len, rtl837x_sw_rem(len),
+ 				 "group=%u.%u.%u.%u src=%u.%u.%u.%u ports=%s asic=%u\n",
+ 				 (dip >> 24) & 0xff, (dip >> 16) & 0xff, (dip >> 8) & 0xff, dip & 0xff,
+ 				 (sip >> 24) & 0xff, (sip >> 16) & 0xff, (sip >> 8) & 0xff, sip & 0xff,
+@@ -2857,19 +2867,49 @@
+ 	rtnl_lock();
+ 	if (READ_ONCE(gsw->stopping) || !gsw->sfp_bus ||
+ 	    !READ_ONCE(gsw->sfp_attached)) {
++		gsw->sfp_eeprom_cache_valid = false;
+ 		rtnl_unlock();
+ 		return -ENODEV;
+ 	}
+ 
++	if (gsw->sfp_eeprom_cache_valid &&
++	    time_before(jiffies,
++			gsw->sfp_eeprom_cache_jiffies + msecs_to_jiffies(RTL837X_SFP_EEPROM_CACHE_MS))) {
++		bool cache_needs_a2 = a2 &&
++			rtl837x_sfp_is_sff8472_id(gsw->sfp_eeprom_a0[0]) &&
++			(gsw->sfp_eeprom_a0[92] & 0x40);
++
++		if (!cache_needs_a2 || gsw->sfp_eeprom_cache_has_a2 ||
++		    gsw->sfp_eeprom_cache_a2_err != 0) {
++			memcpy(a0, gsw->sfp_eeprom_a0, 256);
++			if (cache_needs_a2) {
++				if (gsw->sfp_eeprom_cache_has_a2) {
++					memcpy(a2, gsw->sfp_eeprom_a2, 256);
++					if (has_a2)
++						*has_a2 = true;
++				} else if (a2_err) {
++					*a2_err = gsw->sfp_eeprom_cache_a2_err;
++				}
++			}
++			rtnl_unlock();
++			return 0;
++		}
++	}
++
+ 	memset(&ee, 0, sizeof(ee));
+ 	ee.offset = 0;
+ 	ee.len = 256;
+ 	ret = sfp_get_module_eeprom(gsw->sfp_bus, &ee, a0);
+ 	if (ret < 0) {
++		gsw->sfp_eeprom_cache_valid = false;
+ 		rtnl_unlock();
+ 		return ret;
+ 	}
+ 
++	memcpy(gsw->sfp_eeprom_a0, a0, 256);
++	gsw->sfp_eeprom_cache_has_a2 = false;
++	gsw->sfp_eeprom_cache_a2_err = 0;
++
+ 	if (a2 && rtl837x_sfp_is_sff8472_id(a0[0]) && (a0[92] & 0x40)) {
+ 		int r2;
+ 
+@@ -2878,12 +2918,18 @@
+ 		ee.len = 256;
+ 		r2 = sfp_get_module_eeprom(gsw->sfp_bus, &ee, a2);
+ 		if (r2 == 0) {
++			memcpy(gsw->sfp_eeprom_a2, a2, 256);
++			gsw->sfp_eeprom_cache_has_a2 = true;
+ 			if (has_a2)
+ 				*has_a2 = true;
+-		} else if (a2_err) {
+-			*a2_err = r2;
++		} else {
++			gsw->sfp_eeprom_cache_a2_err = r2;
++			if (a2_err)
++				*a2_err = r2;
+ 		}
+ 	}
++	gsw->sfp_eeprom_cache_jiffies = jiffies;
++	gsw->sfp_eeprom_cache_valid = true;
+ 	rtnl_unlock();
+ 	return 0;
+ }
+@@ -3353,7 +3399,7 @@
+ 		max_lut = 4160;
+ 
+ 	gsw->buf[0] = '\0';
+-	while (addr < max_lut && count < 4096 && len < (int)sizeof(gsw->buf) - 80) {
++	while (addr < max_lut && count < 4096 && len < RTL837X_SW_MAX_STR_LEN - 80) {
+ 		int lport;
+ 
+ 		memset(&uc, 0, sizeof(uc));
+@@ -3367,7 +3413,7 @@
+ 		}
+ 
+ 		lport = rtl837x_phy_to_logical_port(gsw, uc.port);
+-		len += scnprintf(gsw->buf + len, sizeof(gsw->buf) - len,
++		len += scnprintf(gsw->buf + len, rtl837x_sw_rem(len),
+ 				 "%pM vid=%u port=%d static=%u age=%u\n",
+ 				 uc.mac.octet, uc.vid_fid, lport,
+ 				 uc.is_static ? 1U : 0U, uc.age);
+@@ -3866,7 +3912,7 @@
+ 	struct rtk_gsw *gsw = container_of(dev, struct rtk_gsw, sw_dev);
+ 
+ 	(void)attr;
+-	val->len = rtl837x_format_vlan_summary(gsw, gsw->buf, sizeof(gsw->buf));
++	val->len = rtl837x_format_vlan_summary(gsw, gsw->buf, RTL837X_SW_MAX_STR_LEN);
+ 	val->value.s = gsw->buf;
+ 	return 0;
+ }
+@@ -4113,7 +4159,7 @@
+ 	rtl837x_format_rldp_status(gsw, rldp_str, sizeof(rldp_str), &loop_mask);
+ 	rtl837x_format_vlan_summary(gsw, vlan_str, sizeof(vlan_str));
+ 
+-	len += scnprintf(gsw->buf + len, sizeof(gsw->buf) - len,
++	len += scnprintf(gsw->buf + len, rtl837x_sw_rem(len),
+ 			 "G\tigmp_snooping\t%d\n"
+ 			 "G\tmld_snooping\t%d\n"
+ 			 "G\tigmp_fast_leave\t%d\n"
+@@ -4154,7 +4200,7 @@
+ 		long temp_mc = 0;
+ 
+ 		if (rtl837x_tm_read_mc(gsw, &temp_mc) == 0)
+-			len += scnprintf(gsw->buf + len, sizeof(gsw->buf) - len,
++			len += scnprintf(gsw->buf + len, rtl837x_sw_rem(len),
+ 					 "G\tchip_temp_mc\t%ld\n", temp_mc);
+ 	}
+ 
+@@ -4186,7 +4232,7 @@
+ 		}
+ 		rtnl_unlock();
+ 
+-		len += scnprintf(gsw->buf + len, sizeof(gsw->buf) - len,
++		len += scnprintf(gsw->buf + len, rtl837x_sw_rem(len),
+ 				 "G\tsds1_cfg_mode\t%s\n"
+ 				 "G\tsds1_active_mode\t%s\n"
+ 				 "G\tsds1_auto_mode\t%s\n"
+@@ -4196,7 +4242,7 @@
+ 				 cfg_s, act_s, auto_s, iface_s, nway_s, nway_act);
+ 	}
+ 
+-	for (p = 0; p < (int)gsw->num_ports && len < (int)sizeof(gsw->buf) - 256; p++) {
++	for (p = 0; p < (int)gsw->num_ports && len < RTL837X_SW_MAX_STR_LEN - 256; p++) {
+ 		struct switch_port_link lnk;
+ 		struct rtl837x_port_ext_info ext;
+ 		const char *spd = "";
+@@ -4239,7 +4285,7 @@
+ 			learned_macs = lrn_cnt_reg &
+ 				       RTL8373_L2_LRN_PORT_CONSTRT_CNT_LRN_CNT_MASK;
+ 
+-		len += scnprintf(gsw->buf + len, sizeof(gsw->buf) - len,
++		len += scnprintf(gsw->buf + len, rtl837x_sw_rem(len),
+ 				 "P\t%d\t%s\t%s\t%s\t%d\t%s\t%d\t%u\t%s\t%s\t%s\t%s\t%d\t%d\t%u\t%u\t%u\t%d\t%s\t%s\t%s\t%s\t%d\t%d\t%u\t%d\t%u\t%s\n",
+ 				 p, lnk.link ? "up" : "down", spd, dup,
+ 				 ext.admin, ext.speed_mode, eee, ext.eee_active,

@@ -1,0 +1,141 @@
+diff --git a/lookaside-cipher.c b/lookaside-cipher.c
+index 59e1148..076d500 100644
+--- a/lookaside-cipher.c
++++ b/lookaside-cipher.c
+@@ -50,7 +50,7 @@ static int mtk_crypto_skcipher_prepare(struct crypto_async_request *async,
+ err:
+ 	if (ret != -EBUSY) {
+ 		local_bh_disable();
+-		async->complete(async, ret);
++		crypto_request_complete(async, ret);
+ 		local_bh_enable();
+ 	}
+ 	return ret;
+@@ -75,7 +75,7 @@ static int mtk_crypto_skcipher_send(struct crypto_async_request *async)
+ end:
+ 	if (ret != 0 && ret != -EBUSY) {
+ 		local_bh_disable();
+-		async->complete(async, ret);
++		crypto_request_complete(async, ret);
+ 		local_bh_enable();
+ 	}
+ 
+@@ -108,7 +108,7 @@ static int mtk_crypto_skcipher_handle_result(struct mtk_crypto_result *res, int
+ 	}
+ 
+ 	local_bh_disable();
+-	async->complete(async, err);
++	crypto_request_complete(async, err);
+ 	local_bh_enable();
+ 
+ 	crypto_free_token(res->eip.token_handle);
+@@ -145,7 +145,7 @@ static int mtk_crypto_aead_prepare(struct crypto_async_request *async,
+ 					     cmd, res_out);
+ 	if (ret && ret != -EBUSY) {
+ 		local_bh_disable();
+-		async->complete(async, ret);
++		crypto_request_complete(async, ret);
+ 		local_bh_enable();
+ 	}
+ 	return ret;
+@@ -164,7 +164,7 @@ static int mtk_crypto_aead_send(struct crypto_async_request *async)
+ 
+ 	if (ret != 0 && ret != -EBUSY) {
+ 		local_bh_disable();
+-		async->complete(async, ret);
++		crypto_request_complete(async, ret);
+ 		local_bh_enable();
+ 	}
+ 
+@@ -218,7 +218,7 @@ free_dma:
+ 	}
+ 
+ 	local_bh_disable();
+-	async->complete(async, err);
++	crypto_request_complete(async, err);
+ 	local_bh_enable();
+ 	return 0;
+ }
+diff --git a/lookaside-hash.c b/lookaside-hash.c
+index 5c4eb30..2aa1156 100644
+--- a/lookaside-hash.c
++++ b/lookaside-hash.c
+@@ -209,7 +209,7 @@ zero_length_hmac:
+ 	return 0;
+ exit:
+ 	local_bh_disable();
+-	async->complete(async, ret < 0 ? ret : -EIO);
++	crypto_request_complete(async, ret < 0 ? ret : -EIO);
+ 	local_bh_enable();
+ 
+ 	return 0;
+@@ -233,7 +233,7 @@ static int mtk_crypto_ahash_prepare(struct crypto_async_request *async,
+ 						  req->finish, cmd, res_out);
+ 		if (ret) {
+ 			local_bh_disable();
+-			async->complete(async, ret);
++			crypto_request_complete(async, ret);
+ 			local_bh_enable();
+ 			return ret;
+ 		}
+@@ -308,7 +308,7 @@ static int mtk_crypto_ahash_handle_result(struct mtk_crypto_result *res, int err
+ 		memcpy(req->cache, req->cache_next, cache_len);
+ 
+ 	local_bh_disable();
+-	async->complete(async, err);
++	crypto_request_complete(async, err);
+ 	local_bh_enable();
+ 
+ 	return 0;
+@@ -612,8 +612,7 @@ struct mtk_crypto_ahash_result {
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0))
+ static void mtk_crypto_ahash_complete(void *req, int error)
+ {
+-	struct crypto_async_request *areq = req;
+-	struct mtk_crypto_ahash_result *result = areq->data;
++	struct mtk_crypto_ahash_result *result = req;
+ 
+ 	if (error == -EINPROGRESS)
+ 		return;
+diff --git a/lookaside.c b/lookaside.c
+index 7e68f59..3c59cd1 100644
+--- a/lookaside.c
++++ b/lookaside.c
+@@ -49,7 +49,7 @@ static int mtk_crypto_flush_batch(struct mtk_crypto_ring *r, int ring, int n)
+ 	for (i = 0; i < (int)put_cnt; i++) {
+ 		if (r->batch_backlogs[i]) {
+ 			local_bh_disable();
+-			r->batch_backlogs[i]->complete(r->batch_backlogs[i], -EINPROGRESS);
++			crypto_request_complete(r->batch_backlogs[i], -EINPROGRESS);
+ 			local_bh_enable();
+ 		}
+ 	}
+@@ -60,8 +60,8 @@ static int mtk_crypto_flush_batch(struct mtk_crypto_ring *r, int ring, int n)
+ 		for (i = 0; i < n; i++) {
+ 			local_bh_disable();
+ 			if (r->batch_backlogs[i])
+-				r->batch_backlogs[i]->complete(r->batch_backlogs[i], -EINPROGRESS);
+-			r->batch_reqs[i]->complete(r->batch_reqs[i], err);
++				crypto_request_complete(r->batch_backlogs[i], -EINPROGRESS);
++			crypto_request_complete(r->batch_reqs[i], err);
+ 			local_bh_enable();
+ 		}
+ 		return err;
+@@ -105,7 +105,7 @@ void mtk_crypto_dequeue(struct mtk_crypto_priv *priv, int ring)
+ 				if (ret) {
+ 					if (backlog) {
+ 						local_bh_disable();
+-						backlog->complete(backlog, -EINPROGRESS);
++						crypto_request_complete(backlog, -EINPROGRESS);
+ 						local_bh_enable();
+ 					}
+ 					continue;
+@@ -145,7 +145,7 @@ void mtk_crypto_dequeue(struct mtk_crypto_priv *priv, int ring)
+ 
+ 		if (backlog) {
+ 			local_bh_disable();
+-			backlog->complete(backlog, -EINPROGRESS);
++			crypto_request_complete(backlog, -EINPROGRESS);
+ 			local_bh_enable();
+ 		}
+ 	}

@@ -7,7 +7,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=switch
-PKG_RELEASE:=1
+PKG_RELEASE:=4
 
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)
 include $(INCLUDE_DIR)/package.mk
@@ -32,6 +32,12 @@ TARGET_CPPFLAGS := \
 	-I$(PKG_BUILD_DIR) \
 	$(TARGET_CPPFLAGS) \
 
+define Build/Prepare
+	mkdir -p $(PKG_BUILD_DIR)
+	$(CP) ./src/. $(PKG_BUILD_DIR)/
+	$(Build/Patch)
+endef
+
 define Build/Compile
 	CFLAGS="$(TARGET_CPPFLAGS) $(TARGET_CFLAGS)" \
 	$(MAKE) -C $(PKG_BUILD_DIR) \
@@ -42,10 +48,8 @@ endef
 define Package/switch/install
 	$(INSTALL_DIR) $(1)/usr/sbin
 	$(INSTALL_DIR) $(1)/lib/network
-	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/switch $(1)/usr/sbin/
 	$(INSTALL_BIN) ./files/switch_ctl.sh $(1)/usr/sbin/
-	$(INSTALL_BIN) ./files/switch_ctl.init $(1)/etc/init.d/switch_ctl
 endef
 
 $(eval $(call BuildPackage,switch))

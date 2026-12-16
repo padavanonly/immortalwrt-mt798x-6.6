@@ -1,0 +1,230 @@
+--- a/src/rtl8261d_main.c
++++ b/src/rtl8261d_main.c
+@@ -105,8 +105,11 @@
+ 
+ int Nic_Rtl8261X_phy_init(struct phy_device *phydev)
+ {
+-	int ret;
++	int ret, uret;
+ 	uint16_t value;
++	bool patch_mode_entered = false;
++	bool patch_lock_set = false;
++	bool patch_ram_dirty = false;
+ 
+ 	if (!phydev)
+ 		return -ENXIO;
+@@ -159,118 +162,121 @@
+ 	value |= 0x10u;
+ 	ret = MmdPhyWrite(phydev, MDIO_MMD_VEND2, RTL8261C_VND2_PATCH_MODE_CTRL, value);
+ 	if (ret) return ret;
++	patch_mode_entered = true;
+ 
+ 	ret = Nic_Rtl8261X_wait_for_bit(phydev, RTL8261C_VND2_PATCH_MODE_STAT, 0x40, 1);
+-	if (ret) return ret;
++	if (ret) goto err_unwind;
+ 	ret = MmdPhyWrite(phydev, MDIO_MMD_VEND2, RTL8261C_VND2_INDIRECT_ADDR, 0x8023);
+-	if (ret) return ret;
++	if (ret) goto err_unwind;
+ 	ret = MmdPhyWrite(phydev, MDIO_MMD_VEND2, RTL8261C_VND2_INDIRECT_DATA, RTL8261C_PATCH_SETUP_VAL);
+-	if (ret) return ret;
++	if (ret) goto err_unwind;
+ 	ret = MmdPhyWrite(phydev, MDIO_MMD_VEND2, RTL8261C_VND2_INDIRECT_ADDR, 0xB82E);
+-	if (ret) return ret;
++	if (ret) goto err_unwind;
+ 	ret = MmdPhyWrite(phydev, MDIO_MMD_VEND2, RTL8261C_VND2_INDIRECT_DATA, 1);
+-	if (ret) return ret;
++	if (ret) goto err_unwind;
++	patch_lock_set = true;
+ 	ret = MmdPhyWrite(phydev, MDIO_MMD_VEND2, RTL8261C_VND2_PATCH_MODE_CTRL, 0x90);
+-	if (ret) return ret;
++	if (ret) goto err_unwind;
+ 
++	patch_ram_dirty = true;
+ 	/* debug delete point */ phydev_info(phydev, "RTL8261x patch80\n");
+ 	for (int i=0; i<(sizeof(patch80)/sizeof(struct patch_16_16_16)); i++)
+ 	{
+ 		ret = MmdPhyWrite(phydev, patch80[i].devad, patch80[i].reg, patch80[i].val);
+-		if (ret) return ret;
++		if (ret) goto err_unwind;
+ 	}
+ 
+ 	/* debug delete point */ phydev_info(phydev, "RTL8261x patch85\n");
+ 	for (int i=0; i<(sizeof(patch85)/sizeof(struct patch_16_16_16)); i++)
+ 	{
+ 		ret = MmdPhyWrite(phydev, patch85[i].devad, patch85[i].reg, patch85[i].val);
+-		if (ret) return ret;
++		if (ret) goto err_unwind;
+ 	}
+ 
+ 	/* debug delete point */ phydev_info(phydev, "RTL8261x patch250\n");
+ 	for (int i=0; i<(sizeof(patch250)/sizeof(struct patch_16_16_16)); i++)
+ 	{
+ 		ret = MmdPhyWrite(phydev, patch250[i].devad, patch250[i].reg, patch250[i].val);
+-		if (ret) return ret;
++		if (ret) goto err_unwind;
+ 	}
+ 
+ 	/* debug delete point */ phydev_info(phydev, "RTL8261x patch626\n");
+ 	for (int i=0; i<(sizeof(patch626)/sizeof(struct patch_16_16_16)); i++)
+ 	{
+ 		ret = MmdPhyWrite(phydev, patch626[i].devad, patch626[i].reg, patch626[i].val);
+-		if (ret) return ret;
++		if (ret) goto err_unwind;
+ 	}
+ 
+ 	ret = MmdPhyWrite(phydev, MDIO_MMD_VEND2, RTL8261C_VND2_INDIRECT_ADDR, 0xB87C);
+-	if (ret) return ret;
++	if (ret) goto err_unwind;
+ 	ret = MmdPhyWrite(phydev, MDIO_MMD_VEND2, RTL8261C_VND2_INDIRECT_DATA, 0x8FED);
+-	if (ret) return ret;
++	if (ret) goto err_unwind;
+ 	ret = MmdPhyWrite(phydev, MDIO_MMD_VEND2, RTL8261C_VND2_INDIRECT_ADDR, 0xB87E);
+-	if (ret) return ret;
++	if (ret) goto err_unwind;
+ 	ret = MmdPhyWrite(phydev, MDIO_MMD_VEND2, RTL8261C_VND2_INDIRECT_DATA, 0x4EFF);
+-	if (ret) return ret;
++	if (ret) goto err_unwind;
+ 
+ 	ret = MmdPhyRead(phydev, MDIO_MMD_VEND2, RTL8261C_VND2_PATCH_MODE_CTRL, &value);
+-	if (ret) return ret;
++	if (ret) goto err_unwind;
+ 	value &= ~0x80u;
+ 	ret = MmdPhyWrite(phydev, MDIO_MMD_VEND2, RTL8261C_VND2_PATCH_MODE_CTRL, value);
+-	if (ret) return ret;
++	if (ret) goto err_unwind;
+ 
+ 	/* debug delete point */ phydev_info(phydev, "RTL8261x patch819\n");
+ 	for (int i=0; i<(sizeof(patch819)/sizeof(struct patch_16_16_16)); i++)
+ 	{
+ 		ret = MmdPhyWrite(phydev, patch819[i].devad, patch819[i].reg, patch819[i].val);
+-		if (ret) return ret;
++		if (ret) goto err_unwind;
+ 	}
+ 
+ 	ret = MmdPhyWrite(phydev, MDIO_MMD_VEND2, RTL8261C_VND2_INDIRECT_ADDR, 0x8173);
+-	if (ret) return ret;
++	if (ret) goto err_unwind;
+ 	ret = MmdPhyWrite(phydev, MDIO_MMD_VEND2, RTL8261C_VND2_INDIRECT_DATA, 0x8620);
+-	if (ret) return ret;
++	if (ret) goto err_unwind;
+ 	ret = MmdPhyWrite(phydev, MDIO_MMD_VEND2, RTL8261C_VND2_INDIRECT_ADDR, 0x8175);
+-	if (ret) return ret;
++	if (ret) goto err_unwind;
+ 	ret = MmdPhyWrite(phydev, MDIO_MMD_VEND2, RTL8261C_VND2_INDIRECT_DATA, 0x8671);
+-	if (ret) return ret;
++	if (ret) goto err_unwind;
+ 	ret = MmdPhyWrite(phydev, MDIO_MMD_VEND2, RTL8261C_VND2_INDIRECT_ADDR, 0x8370);
+-	if (ret) return ret;
++	if (ret) goto err_unwind;
+ 	ret = MmdPhyWrite(phydev, MDIO_MMD_VEND2, RTL8261C_VND2_INDIRECT_DATA, 0x8671);
+-	if (ret) return ret;
++	if (ret) goto err_unwind;
+ 	ret = MmdPhyWrite(phydev, MDIO_MMD_VEND2, RTL8261C_VND2_INDIRECT_ADDR, 0x8372);
+-	if (ret) return ret;
++	if (ret) goto err_unwind;
+ 	ret = MmdPhyWrite(phydev, MDIO_MMD_VEND2, RTL8261C_VND2_INDIRECT_DATA, 0x86C8);
+-	if (ret) return ret;
++	if (ret) goto err_unwind;
+ 	ret = MmdPhyWrite(phydev, MDIO_MMD_VEND2, RTL8261C_VND2_INDIRECT_ADDR, 0x8401);
+-	if (ret) return ret;
++	if (ret) goto err_unwind;
+ 	ret = MmdPhyWrite(phydev, MDIO_MMD_VEND2, RTL8261C_VND2_INDIRECT_DATA, 0x86C8);
+-	if (ret) return ret;
++	if (ret) goto err_unwind;
+ 	ret = MmdPhyWrite(phydev, MDIO_MMD_VEND2, RTL8261C_VND2_INDIRECT_ADDR, 0x8403);
+-	if (ret) return ret;
++	if (ret) goto err_unwind;
+ 	ret = MmdPhyWrite(phydev, MDIO_MMD_VEND2, RTL8261C_VND2_INDIRECT_DATA, 0x86DA);
+-	if (ret) return ret;
++	if (ret) goto err_unwind;
+ 	ret = MmdPhyWrite(phydev, MDIO_MMD_VEND2, RTL8261C_VND2_INDIRECT_ADDR, 0);
+-	if (ret) return ret;
++	if (ret) goto err_unwind;
+ 	ret = MmdPhyWrite(phydev, MDIO_MMD_VEND2, RTL8261C_VND2_INDIRECT_DATA, 0);
+-	if (ret) return ret;
++	if (ret) goto err_unwind;
+ 
+ 	ret = MmdPhyRead(phydev, MDIO_MMD_VEND2, RTL8261C_VND2_PATCH_CTRL, &value);
+-	if (ret) return ret;
++	if (ret) goto err_unwind;
+ 	value &= ~1u;
+ 	ret = MmdPhyWrite(phydev, MDIO_MMD_VEND2, RTL8261C_VND2_PATCH_CTRL, value);
+-	if (ret) return ret;
++	if (ret) goto err_unwind;
+ 
+ 	ret = MmdPhyWrite(phydev, MDIO_MMD_VEND2, RTL8261C_VND2_INDIRECT_ADDR, 0x8023);
+-	if (ret) return ret;
++	if (ret) goto err_unwind;
+ 	ret = MmdPhyWrite(phydev, MDIO_MMD_VEND2, RTL8261C_VND2_INDIRECT_DATA, 0);
+-	if (ret) return ret;
++	if (ret) goto err_unwind;
+ 
+ 	ret = MmdPhyRead(phydev, MDIO_MMD_VEND2, RTL8261C_VND2_PATCH_MODE_CTRL, &value);
+-	if (ret) return ret;
++	if (ret) goto err_unwind;
+ 	value &= ~0x10u;
+ 	ret = MmdPhyWrite(phydev, MDIO_MMD_VEND2, RTL8261C_VND2_PATCH_MODE_CTRL, value);
+-	if (ret) return ret;
++	if (ret) goto err_unwind;
+ 
+ 	ret = Nic_Rtl8261X_wait_for_bit(phydev, RTL8261C_VND2_PATCH_MODE_STAT, 0x40, 0);
+-	if (ret) return ret;
++	if (ret) goto err_unwind;
+ 
+ 	ret = MmdPhyRead(phydev, MDIO_MMD_AN, 0x3C, &value);
+ 	if (ret) return ret;
+@@ -302,6 +308,33 @@
+ 
+ 	phydev_info(phydev, "RTL8261X init done !!\n");
+ 	return 0;
++
++err_unwind:
++	if (patch_lock_set) {
++		uret = MmdPhyRead(phydev, MDIO_MMD_VEND2, RTL8261C_VND2_PATCH_CTRL, &value);
++		if (uret < 0)
++			return ret;
++		uret = MmdPhyWrite(phydev, MDIO_MMD_VEND2, RTL8261C_VND2_PATCH_CTRL, value & ~1u);
++		if (uret < 0)
++			return ret;
++		uret = MmdPhyWrite(phydev, MDIO_MMD_VEND2, RTL8261C_VND2_INDIRECT_ADDR, 0x8023);
++		if (uret < 0)
++			return ret;
++		uret = MmdPhyWrite(phydev, MDIO_MMD_VEND2, RTL8261C_VND2_INDIRECT_DATA, 0);
++		if (uret < 0)
++			return ret;
++	}
++	if (patch_mode_entered) {
++		uret = MmdPhyRead(phydev, MDIO_MMD_VEND2, RTL8261C_VND2_PATCH_MODE_CTRL, &value);
++		if (uret < 0)
++			return ret;
++		uret = MmdPhyWrite(phydev, MDIO_MMD_VEND2, RTL8261C_VND2_PATCH_MODE_CTRL, value & ~0x90u);
++		if (uret < 0)
++			return ret;
++	}
++	if (patch_ram_dirty)
++		(void)MmdPhyWrite(phydev, MDIO_MMD_VEND2, RTL8261C_OCP_BASE_MII, 0x9200);
++	return ret;
+ }
+ 
+ int Nic_Rtl8261X_ThermalSensorEnable_set(struct phy_device *phydev, bool enable, uint16_t a3)
+@@ -451,7 +484,8 @@
+ 		if (ret) return ret;
+ 		if ((value & 0x0001) == 0)
+ 			return 0;
+-	} while (timeout > 0);
++		usleep_range(500, 1000);
++	} while (--timeout > 0);
+ 
+ 	return -ETIMEDOUT;
+ }
+@@ -1506,8 +1540,8 @@
+ 		.read_status      = rtl8261x_read_status,
+ 		.config_intr      = rtl8261x_config_intr,
+ 		.handle_interrupt = rtl8261x_handle_intr,
+-		.suspend	      = genphy_suspend,
+-		.resume		      = genphy_resume,
++		.suspend	      = rtl8261x_suspend,
++		.resume		      = rtl8261x_resume,
+ 		.get_tunable      = rtl8261x_get_tunable,
+ 		.set_tunable      = rtl8261x_set_tunable,
+ 		.set_loopback     = rtl8261x_set_loopback,

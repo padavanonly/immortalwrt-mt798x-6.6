@@ -1,0 +1,921 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi: harden FT RRB, FTKD bounds, and disable premature seq1 PTK
+
+Remove premature FT Auth Seq 1 key install in ap_mgmt_auth, add internal MT2_MLME_FT_RRB_ACTION dispatch and over-the-air gates for FT_FtAction/FT_RrbHandler, fix FT_AuthConfirmHandler result shadowing, require RSNIE on secured FT Auth, bound FT_ReqActionParse/FT_FillFtIeInfo/FT_FTIeParse, harden FT_KDP init/release/event/ioctl/daemon bounds and key validation without default password fallback, and bound RT_SET_FT_* ioctl lengths.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+ mt_wifi/embedded/ap/ap_cfg.c        |   6 +
+ mt_wifi/embedded/ap/ap_ftkd.c       | 193 ++++++++++++++++++----------
+ mt_wifi/embedded/common/action.c    |   1 +
+ mt_wifi/embedded/common/ft.c        | 189 +++++++++++++++++----------
+ mt_wifi/embedded/common/mlme.c      |   7 +
+ mt_wifi/embedded/fsm/ap_mgmt_auth.c |  31 -----
+ mt_wifi/embedded/include/ft.h       |  18 ++-
+ mt_wifi/embedded/include/ft_cmm.h   |   1 +
+ mt_wifi/embedded/include/rtmp_def.h |   3 +-
+ 9 files changed, 277 insertions(+), 172 deletions(-)
+
+diff --git a/mt_wifi/embedded/ap/ap_cfg.c b/mt_wifi/embedded/ap/ap_cfg.c
+index 065dc11..ed77f53 100644
+--- a/mt_wifi/embedded/ap/ap_cfg.c
++++ b/mt_wifi/embedded/ap/ap_cfg.c
+@@ -4971,6 +4971,12 @@ INT RTMPAPSetInformation(
+ 	case RT_FT_ACTION_FORWARD: {
+ 		UCHAR *pBuffer;
+ 
++		if (!wrq->u.data.pointer || wrq->u.data.length == 0 ||
++		    wrq->u.data.length > MAX_MGMT_PKT_LEN) {
++			Status = -EINVAL;
++			break;
++		}
++
+ 		FT_MEM_ALLOC(pAd, &pBuffer, wrq->u.data.length + 1);
+ 
+ 		if (pBuffer == NULL)
+diff --git a/mt_wifi/embedded/ap/ap_ftkd.c b/mt_wifi/embedded/ap/ap_ftkd.c
+index 971e26d..dd799d0 100644
+--- a/mt_wifi/embedded/ap/ap_ftkd.c
++++ b/mt_wifi/embedded/ap/ap_ftkd.c
+@@ -86,7 +86,7 @@
+ 
+ #define TYPE_FUNC
+ #define FT_KDP_DEBUG
+-#define FT_KDP_FUNC_TEST
++/* #define FT_KDP_FUNC_TEST */
+ /*#define FT_KDP_EMPTY */ /* empty codes to debug */
+ 
+ #define IAPP_DAEMON_CMD_PARSE(__pInfo, __InfoLen, __PeerIP, __pData, __DataLen)	\
+@@ -158,6 +158,8 @@ VOID TYPE_FUNC FT_KDP_Init(
+ 		return;
+ 	}
+ 
++	NdisZeroMemory(pAd->ApCfg.FtTab.pFT_KDP_Ctrl_BK, sizeof(FT_KDP_CTRL_BLOCK));
++
+ 	NdisAllocateSpinLock(pAd, &(pAd->ApCfg.FtTab.FT_KdpLock));
+ #ifndef FT_KDP_FUNC_SOCK_COMM
+ 	/* init event list */
+@@ -206,38 +208,36 @@ VOID TYPE_FUNC FT_KDP_Release(
+ 		return;
+ 
+ 	MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_INFO, "ap_ftkd> Release FT KDP Module...\n");
++	if (FT_KDP_CB != NULL) {
++#ifdef FT_KDP_FUNC_INFO_BROADCAST
++		{
++			BOOLEAN Status;
++
++			RTMPReleaseTimer(&FT_KDP_CB->TimerReport, &Status);
++		}
++#endif /* FT_KDP_FUNC_INFO_BROADCAST */
+ #ifndef FT_KDP_FUNC_SOCK_COMM
+-	/* free event list */
+-	FT_KDP_EVT_LIST_EMPTY(pAd, &(FT_KDP_CB->EventList));
++		/* free event list */
++		FT_KDP_EVT_LIST_EMPTY(pAd, &(FT_KDP_CB->EventList));
+ #endif /* FT_KDP_FUNC_SOCK_COMM */
+ #ifdef FT_KDP_FUNC_R0KH_IP_RECORD
+-	/* free all R0KH information */
+-	if (!FT_KDP_CB) {
+-		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_WARN, "FT_KDP_CB is Null, return!!!\n");
+-		return;
+-	}
+-	pInfoHead = FT_KDP_CB->R0KH_InfoHead;
+-
+-	while (pInfoHead != NULL) {
+-		pInfo = pInfoHead;
+-		pInfoHead = pInfoHead->pNext;
+-		FT_MEM_FREE(pAd, pInfo);
+-	}
++		/* free all R0KH information */
++		OS_SEM_LOCK(&(pAd->ApCfg.FtTab.FT_KdpLock));
++		pInfoHead = FT_KDP_CB->R0KH_InfoHead;
++
++		while (pInfoHead != NULL) {
++			pInfo = pInfoHead;
++			pInfoHead = pInfoHead->pNext;
++			FT_MEM_FREE(pAd, pInfo);
++		}
++		OS_SEM_UNLOCK(&(pAd->ApCfg.FtTab.FT_KdpLock));
+ 
+ #endif /* FT_KDP_FUNC_R0KH_IP_RECORD */
+ 
+-	if (pAd->ApCfg.FtTab.pFT_KDP_Ctrl_BK != NULL) {
+ 		FT_MEM_FREE(pAd, pAd->ApCfg.FtTab.pFT_KDP_Ctrl_BK);
+ 		pAd->ApCfg.FtTab.pFT_KDP_Ctrl_BK = NULL;
+ 	}
+ 
+-#ifdef FT_KDP_FUNC_INFO_BROADCAST
+-	{
+-		BOOLEAN Status;
+-
+-		RTMPCancelTimer(&FT_KDP_CB->TimerReport, &Status);
+-	}
+-#endif /* FT_KDP_FUNC_INFO_BROADCAST */
+ 	/* free spin lock */
+ 	NdisFreeSpinLock(&(pAd->ApCfg.FtTab.FT_KdpLock));
+ #endif /* FT_KDP_EMPTY */
+@@ -469,11 +469,19 @@ VOID TYPE_FUNC FT_KDP_EventInform(
+ 	}
+ 
+ 	/* init event content */
++	if ((pEvent != NULL && EventLen > (sizeof(pFtKdp->Content) - sizeof(FT_KDP_EVT_HEADER))) ||
++		(pEvent == NULL && EventLen != 0)) {
++		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_ERROR,
++				 "ap_ftkd> EventLen(%u) exceeds content buffer!\n", EventLen);
++		FT_MEM_FREE(pAd, pFtKdp);
++		return;
++	}
++
+ 	EvtHdr.PeerIpAddr = PeerIP;
+ 	EvtHdr.EventLen = EventLen;
+ 	NdisMoveMemory(pFtKdp->Content, &EvtHdr, sizeof(FT_KDP_EVT_HEADER));
+ 
+-	if (pEvent != NULL) {
++	if (pEvent != NULL && EventLen > 0) {
+ 		NdisMoveMemory(pFtKdp->Content+sizeof(FT_KDP_EVT_HEADER),
+ 					   pEvent, EventLen);
+ 	}
+@@ -652,28 +660,9 @@ BOOLEAN TYPE_FUNC FT_KDP_KeyRequestToUs(
+ 		return FALSE;
+ 	}
+ 
+-	if (PeerIP == 0)
++	if (!pEvtKeyReq || PeerIP == 0)
+ 		return FALSE;
+ 
+-	/* sanity check for R0KHID */
+-#ifdef FT_KDP_DEBUG
+-	MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_INFO,
+-			  "ap_ftkd> Key Req: R0KH-ID = 0x%02x:%02x:%02x:%02x:%02x:%02x!\n",
+-			  pEvtKeyReq->KeyInfo.R0KHID[0],
+-			  pEvtKeyReq->KeyInfo.R0KHID[1],
+-			  pEvtKeyReq->KeyInfo.R0KHID[2],
+-			  pEvtKeyReq->KeyInfo.R0KHID[3],
+-			  pEvtKeyReq->KeyInfo.R0KHID[4],
+-			  pEvtKeyReq->KeyInfo.R0KHID[5]);
+-#endif /* FT_KDP_DEBUG */
+-
+-	for (IDR0KH = 0; IDR0KH < FT_KDP_R0KHID_MAX_SIZE; IDR0KH++) {
+-		if (pEvtKeyReq->KeyInfo.R0KHID[IDR0KH] != 0x00) {
+-			/* check if the R0KHID is same as us (MBSS); if not, return FALSE */
+-			/* yet implement */
+-		}
+-	}
+-
+ 	/* check if the request format is correct */
+ 	if ((pEvtKeyReq->ElmId == FT_KDP_ELM_ID_PRI) &&
+ 		(pEvtKeyReq->OUI[0] == FT_KDP_ELM_PRI_OUI_0) &&
+@@ -695,11 +684,25 @@ BOOLEAN TYPE_FUNC FT_KDP_KeyRequestToUs(
+ 
+ 		pEntry = MacTableLookup(pAd, pEvtKeyReq->MacAddr);
+ 
+-		if (!pEntry)
++		if (!pEntry || pEntry->func_tb_idx >= pAd->ApCfg.BssidNum)
+ 			return FALSE;
+ 		else
+ 			ApIdx = pEntry->func_tb_idx;
+ 
++		for (IDR0KH = 0; IDR0KH < FT_KDP_R0KHID_MAX_SIZE; IDR0KH++) {
++			if (pEvtKeyReq->KeyInfo.R0KHID[IDR0KH] != 0x00) {
++				struct wifi_dev *wdev = &pAd->ApCfg.MBSSID[ApIdx].wdev;
++
++				if ((wdev->FtCfg.FtR0khIdLen == 0) ||
++				    (pEvtKeyReq->KeyInfo.R0KHIDLen != wdev->FtCfg.FtR0khIdLen) ||
++				    !RTMPEqualMemory(pEvtKeyReq->KeyInfo.R0KHID,
++						     wdev->FtCfg.FtR0khId,
++						     wdev->FtCfg.FtR0khIdLen))
++					return FALSE;
++				break;
++			}
++		}
++
+ 		/* calculate the PMK-R1 Key for the station vs. the AP */
+ 		if (FT_QueryKeyInfoForKDP(pAd, ApIdx, pEvtKeyReq) == FALSE)
+ 			return FALSE;
+@@ -759,6 +762,12 @@ VOID TYPE_FUNC FT_KDP_KeyResponseToUs(
+ 		return;
+ 	}
+ 
++	if (!pInfo || InfoLen < (INT32)(FT_IP_ADDRESS_SIZE + FT_NONCE_SIZE + sizeof(FT_KDP_EVT_KEY_ELM))) {
++		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_ERROR,
++				 "ap_ftkd> Invalid key response length (%d)\n", InfoLen);
++		return;
++	}
++
+ 	/* init */
+ 	IAPP_DAEMON_CMD_PARSE(pInfo, InfoLen, PeerIP, pData, DataLen);
+ 	pNonce = pData;
+@@ -909,12 +918,18 @@ VOID TYPE_FUNC FT_KDP_StationInform(
+ 		return;
+ 	}
+ 
++	if (!pInfo || InfoLen < (INT32)(FT_IP_ADDRESS_SIZE + ETH_ALEN)) {
++		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_ERROR,
++				 "ap_ftkd> Invalid station inform length (%d)\n", InfoLen);
++		return;
++	}
++
+ 	/* init */
+ 	IAPP_DAEMON_CMD_PARSE(pInfo, InfoLen, PeerIP, pData, DataLen);
+ #ifndef FT_KDP_FUNC_TEST
+ 
+ 	/* check if we are in security mode; if not, return */
+-	if (!IS_AKM_OPEN(pAd->ApCfg.MBSSID[ApIdx].wdev.SecConfig.AKMMap)) {
++	if (IS_AKM_OPEN(pAd->ApCfg.MBSSID[ApIdx].wdev.SecConfig.AKMMap)) {
+ 		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_INFO, "ap_ftkd> BSS ["MACSTR"] is open mode!\n",
+ 			MAC2STR(pAd->ApCfg.MBSSID[ApIdx].wdev.bssid));
+ 		return; /* this BSS are open mode */
+@@ -998,21 +1013,24 @@ VOID TYPE_FUNC FT_KDP_CryptKeySet(
+ 		return;
+ 	}
+ 
+-	/* key set */
+-	if ((KeyLen >= 8) && (KeyLen <= 64)) {
+-		WPAPasswordHash((RTMP_STRING *)pKey,
+-						(PUCHAR)FT_KDP_RALINK_PASSPHRASE,
+-						strlen(FT_KDP_RALINK_PASSPHRASE),
+-						KeyMaterial);
+-	} else {
+-		WPAPasswordHash((RTMP_STRING *)FT_KDP_KEY_DEFAULT,
+-						(PUCHAR)FT_KDP_RALINK_PASSPHRASE,
+-						strlen(FT_KDP_RALINK_PASSPHRASE),
+-						KeyMaterial);
++	if (!pKey || (KeyLen < 8) || (KeyLen > 64)) {
++		FT_KDP_CB->CryptKeyValid = FALSE;
++		NdisZeroMemory(FT_KDP_CB->CryptKey, sizeof(FT_KDP_CB->CryptKey));
++		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_ERROR,
++				 "ap_ftkd> invalid FT KDP key length (%d)!\n", KeyLen);
++		return;
+ 	}
+ 
++	/* key set */
++	WPAPasswordHash((RTMP_STRING *)pKey,
++					(PUCHAR)FT_KDP_RALINK_PASSPHRASE,
++					strlen(FT_KDP_RALINK_PASSPHRASE),
++					KeyMaterial);
++
+ 	/* use the first 16B of KeyMaterial[] */
+ 	NdisMoveMemory(FT_KDP_CB->CryptKey, KeyMaterial, sizeof(KeyMaterial));
++	NdisZeroMemory(KeyMaterial, sizeof(KeyMaterial));
++	FT_KDP_CB->CryptKeyValid = TRUE;
+ #endif /* FT_KDP_EMPTY */
+ }
+ 
+@@ -1042,9 +1060,16 @@ VOID TYPE_FUNC FT_KDP_DataEncrypt(
+ 	UCHAR *pOutputBuf;
+ 	UINT   OutputLen = 0;
+ 
+-	if (pAd->ApCfg.FtTab.FlgIsFtKdpInit == 0) {
++	if (pAd->ApCfg.FtTab.FlgIsFtKdpInit == 0 ||
++	    FT_KDP_CB == NULL || !FT_KDP_CB->CryptKeyValid) {
+ 		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_ERROR,
+-				 "ap_ftkd> FT KDP is not init!\n");
++				 "ap_ftkd> FT KDP key is not ready!\n");
++		return;
++	}
++
++	if (pData == NULL || pDataLen == NULL) {
++		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_ERROR,
++				 "ap_ftkd> pData or pDataLen buffer is null!\n");
+ 		return;
+ 	}
+ 
+@@ -1092,9 +1117,16 @@ VOID TYPE_FUNC FT_KDP_DataDecrypt(
+ 	UCHAR *pOutputBuf;
+ 	UINT   OutputLen = 0;
+ 
+-	if (pAd->ApCfg.FtTab.FlgIsFtKdpInit == 0) {
++	if (pAd->ApCfg.FtTab.FlgIsFtKdpInit == 0 ||
++	    FT_KDP_CB == NULL || !FT_KDP_CB->CryptKeyValid) {
+ 		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_ERROR,
+-				 "ap_ftkd> FT KDP is not init!\n");
++				 "ap_ftkd> FT KDP key is not ready!\n");
++		return;
++	}
++
++	if (pData == NULL || pDataLen == NULL) {
++		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_ERROR,
++				 "ap_ftkd> pData or pDataLen buffer is null!\n");
+ 		return;
+ 	}
+ 
+@@ -1112,9 +1144,13 @@ VOID TYPE_FUNC FT_KDP_DataDecrypt(
+ 	}
+ 
+ 	/* decrypt */
+-	AES_Key_Unwrap(pData, *pDataLen,
++	if (AES_Key_Unwrap(pData, *pDataLen,
+ 				   FT_KDP_CB->CryptKey, 16,
+-				   pOutputBuf, &OutputLen);
++				   pOutputBuf, &OutputLen) != 0 ||
++	    OutputLen > *pDataLen) {
++		FT_MEM_FREE(pAd, pOutputBuf);
++		return;
++	}
+ 	*pDataLen = OutputLen;
+ 	NdisMoveMemory(pData, pOutputBuf, *pDataLen);
+ 	FT_MEM_FREE(pAd, pOutputBuf);
+@@ -1483,6 +1519,9 @@ VOID TYPE_FUNC FT_KDP_NeighborReportHandle(
+ 		return;
+ 	}
+ 
++	if (!pInfo || InfoLen < (INT32)FT_IP_ADDRESS_SIZE)
++		return;
++
+ 	/* init */
+ 	IAPP_DAEMON_CMD_PARSE(pInfo, InfoLen, PeerIP, pData, DataLen);
+ #ifdef FT_KDP_DEBUG
+@@ -1522,7 +1561,7 @@ VOID TYPE_FUNC FT_KDP_NeighborRequestHandle(
+ 	UCHAR *pData;
+ 	UINT32 IdBssNum;
+ 	UINT16 SsidLen;
+-	RTMP_STRING *pSSID;
++	RTMP_STRING SsidBuf[MAX_LEN_OF_SSID + 1];
+ 
+ 	if (pAd->ApCfg.FtTab.FlgIsFtKdpInit == 0) {
+ 		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_ERROR,
+@@ -1530,16 +1569,28 @@ VOID TYPE_FUNC FT_KDP_NeighborRequestHandle(
+ 		return;
+ 	}
+ 
++	if (!pInfo || InfoLen < (INT32)FT_IP_ADDRESS_SIZE) {
++		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_ERROR,
++				 "ap_ftkd> Invalid neighbor request length (%d)\n", InfoLen);
++		return;
++	}
++
+ 	/* init */
+ 	IAPP_DAEMON_CMD_PARSE(pInfo, InfoLen, PeerIP, pData, DataLen);
+-	SsidLen = DataLen;
+-	pSSID = (RTMP_STRING *)pData;
+-	pSSID[SsidLen] = 0x00;
++	if (DataLen > MAX_LEN_OF_SSID) {
++		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_ERROR,
++				 "ap_ftkd> Neighbor request SSID length too large (%u)\n", DataLen);
++		return;
++	}
++	SsidLen = (UINT16)DataLen;
++	NdisZeroMemory(SsidBuf, sizeof(SsidBuf));
++	if (SsidLen > 0)
++		NdisMoveMemory(SsidBuf, pData, SsidLen);
+ 	IdBssNum = BSS0;
+ #ifdef FT_KDP_DEBUG
+ 	MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_INFO,
+ 			  "ap_ftkd> Neighbor Request from Peer IP = %d.%d.%d.%d, SSID = %s\n",
+-			  (htonl(PeerIP) >> 24) & 0xFF, (htonl(PeerIP) >> 16) & 0xFF, (htonl(PeerIP) >> 8) & 0xFF, (htonl(PeerIP) & 0xFF), pSSID);
++			  (htonl(PeerIP) >> 24) & 0xFF, (htonl(PeerIP) >> 16) & 0xFF, (htonl(PeerIP) >> 8) & 0xFF, (htonl(PeerIP) & 0xFF), SsidBuf);
+ #endif /* FT_KDP_DEBUG */
+ 	/* check if the requested SSID is for us */
+ 	/* 11k yet implememnt */
+@@ -1582,6 +1633,12 @@ VOID TYPE_FUNC FT_KDP_NeighborResponseHandle(
+ 		return;
+ 	}
+ 
++	if (!pInfo || InfoLen < (INT32)FT_IP_ADDRESS_SIZE) {
++		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_ERROR,
++				 "ap_ftkd> Invalid neighbor response length (%d)\n", InfoLen);
++		return;
++	}
++
+ 	/* init */
+ 	IAPP_DAEMON_CMD_PARSE(pInfo, InfoLen, PeerIP, pData, DataLen);
+ #ifdef FT_KDP_DEBUG
+diff --git a/mt_wifi/embedded/common/action.c b/mt_wifi/embedded/common/action.c
+index fc78dc9..4362395 100644
+--- a/mt_wifi/embedded/common/action.c
++++ b/mt_wifi/embedded/common/action.c
+@@ -91,6 +91,7 @@ VOID ActionStateMachineInit(
+ #ifdef CONFIG_AP_SUPPORT
+ #ifdef DOT11R_FT_SUPPORT
+ 	StateMachineSetAction(S, ACT_IDLE, FT_CATEGORY_BSS_TRANSITION, (STATE_MACHINE_FUNC)FT_FtAction);
++	StateMachineSetAction(S, ACT_IDLE, MT2_MLME_FT_RRB_ACTION, (STATE_MACHINE_FUNC)FT_FtAction);
+ #endif /* DOT11R_FT_SUPPORT */
+ #endif /* CONFIG_AP_SUPPORT */
+ #ifdef DOT11W_PMF_SUPPORT
+diff --git a/mt_wifi/embedded/common/ft.c b/mt_wifi/embedded/common/ft.c
+index b9cfc89..615b984 100644
+--- a/mt_wifi/embedded/common/ft.c
++++ b/mt_wifi/embedded/common/ft.c
+@@ -227,12 +227,16 @@ static BOOLEAN FT_ReqActionParse(
+ 	PEID_STRUCT eid_ptr;
+ 	UCHAR WPA1_OUI[4] = {0x00, 0x50, 0xF2, 0x01};
+ 	UCHAR WPA2_OUI[3] = {0x00, 0x0F, 0xAC};
++	INT remain_ie_len = Len;
++
++	if (!Ptr || !pFtInfo)
++		return FALSE;
+ 
+ 	eid_ptr = (PEID_STRUCT) Ptr;
+ 	NdisZeroMemory(pFtInfo, sizeof(FT_INFO));
+ 
+ 	/* get variable fields from payload and advance the pointer */
+-	while (((UCHAR *)eid_ptr + eid_ptr->Len + 1) < ((PUCHAR)Ptr + Len)) {
++	while ((remain_ie_len >= 2) && ((eid_ptr->Len + 2) <= remain_ie_len)) {
+ 		switch (eid_ptr->Eid) {
+ 		case IE_FT_MDIE:
+ 			if (FT_FillMdIeInfo(eid_ptr, &pFtInfo->MdIeInfo) == FALSE) {
+@@ -256,7 +260,7 @@ static BOOLEAN FT_ReqActionParse(
+ 			if (pFtInfo->RicInfo.pRicInfo == NULL) {
+ 				pFtInfo->RicInfo.pRicInfo = &eid_ptr->Eid;
+ 				pFtInfo->RicInfo.Len = ((UCHAR *)Ptr + Len)
+-									   - (UCHAR *)eid_ptr + 1;
++									   - (UCHAR *)eid_ptr;
+ 			}
+ 
+ 			break;
+@@ -278,8 +282,12 @@ static BOOLEAN FT_ReqActionParse(
+ 		case IE_WPA:
+ 			if (parse_rsn_ie(eid_ptr)) {
+ 
+-				if (NdisEqualMemory(eid_ptr->Octet, WPA1_OUI, sizeof(WPA1_OUI))
+-						|| NdisEqualMemory(&eid_ptr->Octet[2], WPA2_OUI, sizeof(WPA2_OUI))) {
++				if ((eid_ptr->Len >= sizeof(WPA1_OUI) &&
++					 NdisEqualMemory(eid_ptr->Octet, WPA1_OUI, sizeof(WPA1_OUI))) ||
++					(eid_ptr->Len >= (2 + sizeof(WPA2_OUI)) &&
++					 NdisEqualMemory(&eid_ptr->Octet[2], WPA2_OUI, sizeof(WPA2_OUI)))) {
++					if ((eid_ptr->Len + 2) > sizeof(pFtInfo->RSN_IE))
++						return FALSE;
+ 					NdisMoveMemory(pFtInfo->RSN_IE, eid_ptr, eid_ptr->Len + 2);
+ 					pFtInfo->RSNIE_Len = eid_ptr->Len + 2;
+ 				}
+@@ -295,6 +303,7 @@ static BOOLEAN FT_ReqActionParse(
+ 			break;
+ 		}
+ 
++		remain_ie_len -= (eid_ptr->Len + 2);
+ 		eid_ptr = (PEID_STRUCT)((UCHAR *)eid_ptr + 2 + eid_ptr->Len);
+ 	}
+ 
+@@ -549,6 +558,11 @@ USHORT FT_AuthReqHandler(
+ 
+ 			if (result != MLME_SUCCESS)
+ 				break;
++		} else if (!IS_AKM_OPEN(pAd->ApCfg.MBSSID[ApIdx].wdev.SecConfig.AKMMap)) {
++			MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_ERROR,
++				"FT auth-req missing RSNIE on secured BSS!\n");
++			result = MLME_INVALID_INFORMATION_ELEMENT;
++			break;
+ 		} else {
+ 			/*	FT auth-req with no RSN Ie (OPEN mode).
+ 				reply auth-rsp with success. */
+@@ -625,7 +639,6 @@ USHORT FT_AuthConfirmHandler(
+ 		}
+ 
+ 		if (pFtInfo->RSNIE_Len != 0) {
+-			UINT16	result;
+ 			UINT8	rsnie_len = 0;
+ 			PUINT8  rsnie_ptr = NULL;
+ 			UINT8	ft_len = 0;
+@@ -1087,6 +1100,13 @@ VOID FT_FtAction(
+ 	ULONG FtActFrameLen = 0;
+ 	UINT apidx;
+ 	PFT_CFG pFtCfg;
++	BOOLEAN is_ds_rrb;
++
++	if (!Elem || Elem->MsgLen < LENGTH_802_11 + offsetof(FT_ACTION, Oct) ||
++	    Elem->MsgLen > MAX_MGMT_PKT_LEN)
++		return;
++
++	is_ds_rrb = (Elem->MsgType == MT2_MLME_FT_RRB_ACTION);
+ 
+ 	os_alloc_mem(pAd, (UCHAR **)&pFtInfo, sizeof(FT_INFO));
+ 
+@@ -1126,6 +1146,9 @@ VOID FT_FtAction(
+ 				 "Get FT_ACTION_BT_REQ IsTerminate=%d\n", IsTerminate);
+ 
+ 		if (IsTerminate) {
++			if (!is_ds_rrb || !pFtCfg->FtCapFlag.Dot11rFtEnable || !pFtCfg->FtCapFlag.FtOverDs)
++				goto out;
++
+ 			NStatus = MlmeAllocateMemory(pAd, &pFtActFrame);
+ 
+ 			if (NStatus != NDIS_STATUS_SUCCESS) {
+@@ -1134,9 +1157,6 @@ VOID FT_FtAction(
+ 				goto out;
+ 			}
+ 
+-			if (!pFtCfg->FtCapFlag.Dot11rFtEnable)
+-				goto out;
+-
+ 			pEntry = MacTableLookup(pAd, pHdr->Addr2);
+ 
+ 			if (!pEntry) {
+@@ -1150,7 +1170,7 @@ VOID FT_FtAction(
+ 			}
+ 			NdisZeroMemory(pFtInfo, sizeof(FT_INFO));
+ 			/* Parse FT-Request action frame. */
+-			result = FT_ReqActionParse(pAd, (FtActLen - sizeof(PFT_ACTION)),
++			result = FT_ReqActionParse(pAd, (FtActLen - offsetof(FT_ACTION, Oct)),
+ 							  pFtAction->Oct, pFtInfo);
+ 
+ 			if (result == FALSE)
+@@ -1176,6 +1196,14 @@ VOID FT_FtAction(
+ 			FT_RrbEnqueue(pAd, pHdr->Addr3, (PFT_ACTION)pFtActFrame,
+ 						  FtActFrameLen, pEntry->func_tb_idx);
+ 		} else {
++			if (is_ds_rrb || !pFtCfg->FtCapFlag.Dot11rFtEnable || !pFtCfg->FtCapFlag.FtOverDs ||
++			    !VALID_UCAST_ENTRY_WCID(pAd, Elem->Wcid) || (FtActLen > 512))
++				goto out;
++			pEntry = &pAd->MacTab.Content[Elem->Wcid];
++			if (!IS_ENTRY_CLIENT(pEntry) || (pEntry->Sst != SST_ASSOC) ||
++			    !MAC_ADDR_EQUAL(pHdr->Addr2, pEntry->Addr) ||
++			    !MAC_ADDR_EQUAL(pFtAction->StaMac, pEntry->Addr))
++				goto out;
+ 			FT_RrbEnqueue(pAd, pFtAction->TargetApAddr,
+ 						  (PFT_ACTION)pFtAction, FtActLen, apidx);
+ 		}
+@@ -1187,7 +1215,12 @@ VOID FT_FtAction(
+ 				 "Get FT_ACTION_BT_CONFIRM IsTerminate=%d\n", IsTerminate);
+ 
+ 		if (IsTerminate) {
+-			NDIS_STATUS NStatus = MlmeAllocateMemory(pAd, &pFtActFrame);
++			NDIS_STATUS NStatus;
++
++			if (!is_ds_rrb || !pFtCfg->FtCapFlag.Dot11rFtEnable || !pFtCfg->FtCapFlag.FtOverDs)
++				goto out;
++
++			NStatus = MlmeAllocateMemory(pAd, &pFtActFrame);
+ 
+ 			if (NStatus != NDIS_STATUS_SUCCESS) {
+ 				MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_ERROR, 
+@@ -1195,21 +1228,14 @@ VOID FT_FtAction(
+ 				goto out;
+ 			}
+ 
+-			if (VALID_UCAST_ENTRY_WCID(pAd, Elem->Wcid))
+-				pEntry = &pAd->MacTab.Content[Elem->Wcid];
+-			else {
++			pEntry = MacTableLookup(pAd, pHdr->Addr2);
++			if (!pEntry || pEntry->func_tb_idx >= pAd->ApCfg.BssidNum) {
+ 				MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_ERROR, "invalid STA.\n");
+ 				goto out;
+ 			}
+ 
+-			if (pEntry->func_tb_idx > pAd->ApCfg.BssidNum)
+-				goto out;
+-
+-			if (!pFtCfg->FtCapFlag.Dot11rFtEnable)
+-				goto out;
+-
+ 			/* Parse FT-Request action frame. */
+-			result = FT_ReqActionParse(pAd, (FtActLen - sizeof(PFT_ACTION)),
++			result = FT_ReqActionParse(pAd, (FtActLen - offsetof(FT_ACTION, Oct)),
+ 						  pFtAction->Oct, pFtInfo);
+ 
+ 			if (result == FALSE)
+@@ -1232,9 +1258,18 @@ VOID FT_FtAction(
+ 				os_free_mem(pFtInfoBuf->RicInfo.pRicInfo);
+ 			} else
+ 				goto out;
+-		} else
++		} else {
++			if (is_ds_rrb || !pFtCfg->FtCapFlag.Dot11rFtEnable || !pFtCfg->FtCapFlag.FtOverDs ||
++			    !VALID_UCAST_ENTRY_WCID(pAd, Elem->Wcid) || (FtActLen > 512))
++				goto out;
++			pEntry = &pAd->MacTab.Content[Elem->Wcid];
++			if (!IS_ENTRY_CLIENT(pEntry) || (pEntry->Sst != SST_ASSOC) ||
++			    !MAC_ADDR_EQUAL(pHdr->Addr2, pEntry->Addr) ||
++			    !MAC_ADDR_EQUAL(pFtAction->StaMac, pEntry->Addr))
++				goto out;
+ 			FT_RrbEnqueue(pAd, pFtAction->TargetApAddr,
+ 						  pFtAction, FtActLen, apidx);
++		}
+ 
+ 		break;
+ 
+@@ -1242,6 +1277,8 @@ VOID FT_FtAction(
+ 	case FT_ACTION_BT_ACK:
+ 		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_INFO,
+ 				 "Get FT_ACTION_BT_RSP or FT_ACTION_BT_ACK IsTerminate=%d\n", IsTerminate);
++		if (!is_ds_rrb || !pFtCfg->FtCapFlag.Dot11rFtEnable || !pFtCfg->FtCapFlag.FtOverDs)
++			goto out;
+ 		/* forward it to corrspondign STA. */
+ 		NStatus = MlmeAllocateMemory(pAd, &pFtActFrame);
+ 
+@@ -1344,20 +1381,18 @@ VOID FT_RrbHandler(
+ 	IN PUCHAR pPktSrc,
+ 	IN INT32 PktLen)
+ {
+-	PMAC_TABLE_ENTRY pEntry;
+ 	NDIS_STATUS Status;
+ 	PUCHAR pOutBuffer = NULL;
+ 	ULONG FrameLen;
+ 	HEADER_802_11 Hdr;
+-	PFT_RRB pRrb = (PFT_RRB)(pPktSrc + LENGTH_802_3);
++	PFT_RRB pRrb;
+ 	PUCHAR pDA;
+ 	PUCHAR pSA;
+ 	PFT_ACTION pFtAction;
+-	UINT16 Wcid;
+ 	struct wifi_dev *wdev;
+-	UINT16 ft_act_len = ntohs(pRrb->FTActLen);
++	UINT16 ft_act_len;
+ 
+-	if (ApIdx >= pAd->ApCfg.BssidNum || ApIdx < 0) {
++	if (!pPktSrc || ApIdx >= pAd->ApCfg.BssidNum || ApIdx < 0) {
+ 		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_ERROR,
+ 				 "Unkown ApIdx(=%d)\n",
+ 				  ApIdx);
+@@ -1365,6 +1400,24 @@ VOID FT_RrbHandler(
+ 	}
+ 
+ 	wdev = &pAd->ApCfg.MBSSID[ApIdx].wdev;
++	if (!wdev->FtCfg.FtCapFlag.Dot11rFtEnable || !wdev->FtCfg.FtCapFlag.FtOverDs)
++		return;
++
++	if (PktLen < (INT32)(LENGTH_802_3 + sizeof(FT_RRB))) {
++		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_ERROR,
++				 "invalid RRB len(=%d)\n", PktLen);
++		return;
++	}
++
++	pRrb = (PFT_RRB)(pPktSrc + LENGTH_802_3);
++	ft_act_len = ntohs(pRrb->FTActLen);
++	if (ft_act_len < offsetof(FT_ACTION, Oct) ||
++	    ((ULONG)LENGTH_802_3 + sizeof(FT_RRB) + ft_act_len > (ULONG)PktLen)) {
++		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_ERROR,
++				 "truncated RRB FT action len(%u, PktLen=%d)\n", ft_act_len, PktLen);
++		return;
++	}
++
+ 	Status = MlmeAllocateMemory(pAd, &pOutBuffer);
+ 
+ 	if (Status != NDIS_STATUS_SUCCESS) {
+@@ -1376,18 +1429,12 @@ VOID FT_RrbHandler(
+ 	pFtAction = (PFT_ACTION)pRrb->Oct;
+ 	pDA = pPktSrc;
+ 	pSA = pFtAction->StaMac;
+-	pEntry = MacTableLookup(pAd, pSA);
+-
+-	if (pEntry)
+-		Wcid = pEntry->wcid;
+-	else
+-		Wcid = WCID_NO_MATCHED(pAd);
+ 
+ 	MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_INFO,
+-			"(): Wcid %d, da="MACSTR", sa="MACSTR"\n",
+-			Wcid, MAC2STR(pDA), MAC2STR(pSA));
++			"(): da="MACSTR", sa="MACSTR"\n",
++			MAC2STR(pDA), MAC2STR(pSA));
+ 
+-	if ((ft_act_len + sizeof(HEADER_802_11)) < MAX_MGMT_PKT_LEN) {
++	if ((ft_act_len + sizeof(HEADER_802_11)) <= MAX_MGMT_PKT_LEN) {
+ 		/* Make 802.11 header. */
+ 		ActHeaderInit(pAd, &Hdr, pDA, pSA, pRrb->APAdr);
+ 		/* Make ft action frame. */
+@@ -1395,15 +1442,11 @@ VOID FT_RrbHandler(
+ 				sizeof(HEADER_802_11),		&Hdr,
+ 				ft_act_len,				(PUCHAR)pRrb->Oct,
+ 				END_OF_ARGS);
+-		/* enqueue it into FT action state machine. */
+-		if (pEntry) {
+-			REPORT_MGMT_FRAME_TO_MLME(pAd, Wcid, pOutBuffer, FrameLen,
+-					0, 0, 0, 0, 0, 0, OPMODE_AP, wdev, pEntry->HTPhyMode.field.MODE);
+-		} else {
+-			/* Report basic phymode if pEntry = NULL  */
+-			REPORT_MGMT_FRAME_TO_MLME(pAd, Wcid, pOutBuffer, FrameLen,
+-					0, 0, 0, 0, 0, 0, OPMODE_AP, wdev, WMODE_CAP_5G(wdev->PhyMode) ? MODE_OFDM : MODE_CCK);
+-		}
++		/* enqueue it into FT action state machine with internal DS-RRB MsgType. */
++		if (MlmeEnqueueWithWdev(pAd, ACTION_STATE_MACHINE,
++					MT2_MLME_FT_RRB_ACTION, FrameLen,
++					pOutBuffer, 0, wdev))
++			RTMP_MLME_HANDLER(pAd);
+ 	} else
+ 		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_ERROR, 
+ 				"len is overflow\n");
+@@ -2538,7 +2581,11 @@ BOOLEAN FT_FillFtIeInfo(
+ 	ptr = pFtIe->Option;
+ 
+ 	while (RemainLen > 0) {
++		if (RemainLen < 2)
++			return FALSE;
+ 		subEidPtr = (PFT_OPTION_FIELD)ptr;
++		if (RemainLen < (INT)(subEidPtr->Len + 2))
++			return FALSE;
+ 
+ 		switch (subEidPtr->SubElementId) {
+ 		case FT_R0KH_ID:
+@@ -2568,33 +2615,41 @@ BOOLEAN FT_FillFtIeInfo(
+ 			break;
+ 
+ 		case FT_GTK:
+-			if (subEidPtr->Len > 0) {
++			if ((subEidPtr->Len > 0) && (subEidPtr->Len <= sizeof(pFtIeInfo->GtkSubIE))) {
+ 				pFtIeInfo->GtkLen = subEidPtr->Len;
+ 				NdisMoveMemory(pFtIeInfo->GtkSubIE, &subEidPtr->Oct[0], subEidPtr->Len);
++			} else {
++				return FALSE;
+ 			}
+ 
+ 			break;
+ 
+ 		case FT_IGTK_ID:
+-			if (subEidPtr->Len > 0) {
++			if ((subEidPtr->Len > 0) && (subEidPtr->Len <= sizeof(pFtIeInfo->IGtkSubIE))) {
+ 				pFtIeInfo->IGtkLen = subEidPtr->Len;
+ 				NdisMoveMemory(pFtIeInfo->IGtkSubIE, &subEidPtr->Oct[0], subEidPtr->Len);
++			} else {
++				return FALSE;
+ 			}
+ 
+ 			break;
+ 
+ 		case FT_BIGTK_ID:
+-			if (subEidPtr->Len > 0) {
++			if ((subEidPtr->Len > 0) && (subEidPtr->Len <= sizeof(pFtIeInfo->BIGtkSubIE))) {
+ 				pFtIeInfo->BIGtkLen = subEidPtr->Len;
+ 				NdisMoveMemory(pFtIeInfo->BIGtkSubIE, &subEidPtr->Oct[0], subEidPtr->Len);
++			} else {
++				return FALSE;
+ 			}
+ 
+ 			break;
+ 
+ 		case FT_OCI_ID:
+-			if (subEidPtr->Len > 0) {
++			if ((subEidPtr->Len > 0) && (subEidPtr->Len <= sizeof(pFtIeInfo->OCISubIE))) {
+ 				pFtIeInfo->OCILen = subEidPtr->Len;
+ 				NdisMoveMemory(pFtIeInfo->OCISubIE, &subEidPtr->Oct[0], subEidPtr->Len);
++			} else {
++				return FALSE;
+ 			}
+ 
+ 			break;
+@@ -2625,39 +2680,43 @@ VOID FT_FTIeParse(
+ 	OUT		PUCHAR		pR0KH_Id)
+ {
+ 	UCHAR	*ptr;
+-	UINT8	RemainLen;
++	UINT	RemainLen;
+ 	PFT_OPTION_FIELD subEidPtr;
+ 	*GTKLen = 0;
+ 	*R0KH_IdLen = 0;
++	if (!pFtIe || FtIeLen < sizeof(FT_FTIE))
++		return;
+ 	ptr = (PUCHAR)&pFtIe->Option[0];
+ 	RemainLen = FtIeLen - sizeof(FT_FTIE);
+ 	MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_INFO, "FT_TEMP- FtIeParse (  FtIeLen = %d )\n", FtIeLen);
+-	MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_INFO, "FT_TEMP- FtIeParse ( Len that doesn't include subelement = %d )\n", RemainLen);
++	MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_INFO, "FT_TEMP- FtIeParse ( Len that doesn't include subelement = %u )\n", RemainLen);
+ 
+-	while (RemainLen > 0) {
++	while (RemainLen >= 2) {
+ 		subEidPtr = (PFT_OPTION_FIELD)ptr;
++		if (RemainLen < (UINT)(subEidPtr->Len + 2))
++			break;
+ 
+ 		if (subEidPtr->SubElementId == FT_R1KH_ID) {
+-			RTMPMoveMemory(pR1KH_Id, subEidPtr->Oct, subEidPtr->Len);
+-			MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_INFO, "%s : R1KHID length(%d)\n", __func__, subEidPtr->Len);
++			if (subEidPtr->Len == FT_R1KH_ID_LEN) {
++				RTMPMoveMemory(pR1KH_Id, subEidPtr->Oct, FT_R1KH_ID_LEN);
++				MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_INFO, "%s : R1KHID length(%d)\n", __func__, subEidPtr->Len);
++			}
+ 		} else if (subEidPtr->SubElementId == FT_GTK) {
+-			*GTKLen = subEidPtr->Len;
+-			MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_INFO, "FT_TEMP- FtIeParse ( *GTKLen = %d )\n", *GTKLen);
+-
+-			if ((*GTKLen >= 15) && (*GTKLen <= 64))
++			if ((subEidPtr->Len >= 15) && (subEidPtr->Len <= 64)) {
++				*GTKLen = subEidPtr->Len;
+ 				RTMPMoveMemory(pGTK, subEidPtr->Oct, subEidPtr->Len);
+-			else {
++				MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_INFO, "FT_TEMP- FtIeParse ( *GTKLen = %d )\n", *GTKLen);
++			} else {
+ 				*GTKLen = 0;
+-				MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_ERROR, "FT- FtIeParse ( Invalid  GTKLen  = %d)\n", *GTKLen);
++				MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_ERROR, "FT- FtIeParse ( Invalid  GTKLen  = %d)\n", subEidPtr->Len);
+ 			}
+ 		} else if (subEidPtr->SubElementId == FT_R0KH_ID) {
+-			*R0KH_IdLen = subEidPtr->Len;
+-			MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_INFO, "FT_TEMP- FtIeParse ( *R0KH_IdLen = %d )\n", *R0KH_IdLen);
+-
+-			if ((*R0KH_IdLen >= 1) && (*R0KH_IdLen <= 48))
++			if ((subEidPtr->Len >= 1) && (subEidPtr->Len <= FT_ROKH_ID_LEN)) {
++				*R0KH_IdLen = subEidPtr->Len;
+ 				RTMPMoveMemory(pR0KH_Id, subEidPtr->Oct, subEidPtr->Len);
+-			else {
+-				MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_ERROR, "FT- FtIeParse ( Invalid  R0KH_IdLen = %d )\n", *R0KH_IdLen);
++				MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_INFO, "FT_TEMP- FtIeParse ( *R0KH_IdLen = %d )\n", *R0KH_IdLen);
++			} else {
++				MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_ERROR, "FT- FtIeParse ( Invalid  R0KH_IdLen = %d )\n", subEidPtr->Len);
+ 				*R0KH_IdLen = 0;
+ 			}
+ 		}
+diff --git a/mt_wifi/embedded/common/mlme.c b/mt_wifi/embedded/common/mlme.c
+index 5fe9d6b..f565170 100644
+--- a/mt_wifi/embedded/common/mlme.c
++++ b/mt_wifi/embedded/common/mlme.c
+@@ -6078,6 +6078,13 @@ BOOLEAN MlmeEnqueueForRecv(
+ 					MTWF_DBG(pAd, DBG_CAT_MLME, DBG_SUBCAT_ALL, DBG_LVL_INFO, " NEED CHECK IN %d\n",  __LINE__);
+ 			}
+ 		}
++	if ((Machine == ACTION_STATE_MACHINE) &&
++	    (MsgType >= MT2_MLME_ADD_BA_CATE) &&
++	    (MsgType < MAX_ACT_MSG) &&
++	    (MsgType != MT2_CATEGORY_VSP) &&
++	    (MsgType != MT2_ACT_INVALID))
++		return FALSE;
++
+ 	TimeStampHigh = TimeStampLow = 0;
+ #ifdef RTMP_MAC_PCI
+ 
+diff --git a/mt_wifi/embedded/fsm/ap_mgmt_auth.c b/mt_wifi/embedded/fsm/ap_mgmt_auth.c
+index ecb8a32..1247503 100644
+--- a/mt_wifi/embedded/fsm/ap_mgmt_auth.c
++++ b/mt_wifi/embedded/fsm/ap_mgmt_auth.c
+@@ -1030,37 +1030,6 @@ VOID ap_peer_auth_req_at_idle_action(RTMP_ADAPTER *pAd, MLME_QUEUE_ELEM *Elem)
+ 									&pFtInfoBuf->MdIeInfo, &pFtInfoBuf->FtIeInfo, NULL,
+ 									pFtInfoBuf->RSN_IE, pFtInfoBuf->RSNIE_Len);
+ 				os_free_mem(pFtInfoBuf);
+-
+-				if (result == MLME_SUCCESS) {
+-				struct _ASIC_SEC_INFO *info = NULL;
+-
+-				os_alloc_mem(NULL, (UCHAR **)&info, sizeof(ASIC_SEC_INFO));
+-
+-				if (info) {
+-					struct _SECURITY_CONFIG *pSecConfig = &pEntry->SecConfig;
+-
+-					os_zero_mem(info, sizeof(ASIC_SEC_INFO));
+-					NdisCopyMemory(pSecConfig->PTK, pEntry->FT_PTK, LEN_MAX_PTK);
+-					info->Operation = SEC_ASIC_ADD_PAIRWISE_KEY;
+-					info->Direction = SEC_ASIC_KEY_BOTH;
+-					info->Wcid = pEntry->wcid;
+-					info->BssIndex = pEntry->func_tb_idx;
+-					info->Cipher = pSecConfig->PairwiseCipher;
+-					info->KeyIdx = pSecConfig->PairwiseKeyId;
+-					os_move_mem(&info->PeerAddr[0],
+-								pEntry->Addr, MAC_ADDR_LEN);
+-					os_move_mem(info->Key.Key,
+-								&pEntry->FT_PTK[LEN_PTK_KCK + LEN_PTK_KEK],
+-								(LEN_TK + LEN_TK2));
+-					WPAInstallKey(pAd, info, TRUE, TRUE);
+-					/* Update status and set Port as Secured */
+-					pSecConfig->Handshake.WpaState = AS_PTKINITDONE;
+-					os_free_mem(info);
+-				} else {
+-					MTWF_DBG(pAd, DBG_CAT_SEC, DBG_SUBCAT_ALL,
+-							 DBG_LVL_ERROR, "struct alloc fail\n");
+-				}
+-			}
+ 			}
+ 		}
+ 
+diff --git a/mt_wifi/embedded/include/ft.h b/mt_wifi/embedded/include/ft.h
+index 0d827b7..3ce368d 100644
+--- a/mt_wifi/embedded/include/ft.h
++++ b/mt_wifi/embedded/include/ft.h
+@@ -60,14 +60,18 @@ extern UINT32 FT_KDP_MemAllocNum, FT_KDP_MemFreeNum;
+ #define FT_KDP_SIGNAL					RT_SIGNAL_STRUC
+ 
+ #define FT_KDP_IOCTL_KEY_REQ(__pAd, __pInfo, __InfoLen)				\
+-	{																	\
++	do {																	\
+ 		UINT32 __PeerIP;												\
+-		memcpy(&__PeerIP, __pInfo, FT_IP_ADDRESS_SIZE);					\
+-		FT_KDP_KeyRequestToUs(__pAd, __PeerIP,							\
+-							  (__pInfo)+FT_IP_ADDRESS_SIZE,						\
+-							  (FT_KDP_EVT_KEY_ELM *)								\
+-							  ((__pInfo)+FT_IP_ADDRESS_SIZE+FT_NONCE_SIZE));	\
+-	}
++		if ((__pInfo) && ((__InfoLen) >= (INT32)(FT_IP_ADDRESS_SIZE +	\
++			FT_NONCE_SIZE + sizeof(FT_KDP_EVT_KEY_ELM)))) {				\
++			memcpy(&__PeerIP, __pInfo, FT_IP_ADDRESS_SIZE);				\
++			FT_KDP_KeyRequestToUs(__pAd, __PeerIP,						\
++								  (__pInfo) + FT_IP_ADDRESS_SIZE,		\
++								  (FT_KDP_EVT_KEY_ELM *)				\
++								  ((__pInfo) + FT_IP_ADDRESS_SIZE +		\
++								   FT_NONCE_SIZE));						\
++		}																\
++	} while (0)
+ 
+ /* Macros relative to R1KH Table. */
+ #define FT_R1NAME_HASH(_Data)		(_Data[0] ^ _Data[1] ^ _Data[2] ^ _Data[3] \
+diff --git a/mt_wifi/embedded/include/ft_cmm.h b/mt_wifi/embedded/include/ft_cmm.h
+index e94be6e..ace87ed 100644
+--- a/mt_wifi/embedded/include/ft_cmm.h
++++ b/mt_wifi/embedded/include/ft_cmm.h
+@@ -166,6 +166,7 @@ typedef struct _FT_KDP_CTRL_BLOCK {
+ 
+ 	/* used to encrypt/decrypt the DS packet */
+ 	UCHAR CryptKey[100];
++	BOOLEAN CryptKeyValid;
+ } FT_KDP_CTRL_BLOCK;
+ 
+ /* FT RIC Control Block */
+diff --git a/mt_wifi/embedded/include/rtmp_def.h b/mt_wifi/embedded/include/rtmp_def.h
+index 9c431de..44d4635 100644
+--- a/mt_wifi/embedded/include/rtmp_def.h
++++ b/mt_wifi/embedded/include/rtmp_def.h
+@@ -1285,7 +1285,8 @@ enum _CNTL_MLME_EVENT {
+ #define MT2_MLME_TPC_REQ_TIMEOUT		(MAX_IEEE_STD_CATE + 13)
+ #define MT2_MLME_DABS_CFG_TIMEOUT		(MAX_IEEE_STD_CATE + 14)
+ #define MT2_ACT_INVALID                 (MAX_IEEE_STD_CATE + 15)
+-#define MAX_ACT_MSG                     (MAX_IEEE_STD_CATE + 16)
++#define MT2_MLME_FT_RRB_ACTION          (MAX_IEEE_STD_CATE + 16)
++#define MAX_ACT_MSG                     (MAX_IEEE_STD_CATE + 17)
+ 
+ 
+ /* Category field */

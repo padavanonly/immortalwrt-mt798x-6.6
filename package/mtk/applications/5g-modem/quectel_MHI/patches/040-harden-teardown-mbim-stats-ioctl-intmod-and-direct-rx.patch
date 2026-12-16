@@ -1,0 +1,512 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] quectel_MHI: harden teardown, MBIM bounds, stats syncp, ioctl, intmod, and direct RX
+
+Fix mhi_netdev_remove() delayed work / NAPI / stats64 teardown order and
+register error-path leak (preserving out_free_newdev label block), harden
+rmnet_mbim_rx_handler() (wNdpIndex endianness, loopcount, offset bounds,
+pQmapDev->qmap_mode, protocol check before alloc), guard MHI command
+length, fix u64_stats_update_end typo, add skb_cow_head in add_mbim_hdr,
+require CAP_NET_ADMIN and dl_minimum_padding<=64, lower intmod 5->1ms,
+and decode QMAP/MBIM directly in mhi_netdev_poll().
+---
+--- a/core/mhi_init.c
++++ b/core/mhi_init.c
+@@ -1643,11 +1643,11 @@ static int of_parse_ev_cfg(struct mhi_co
+ 		root@OpenWrt:/# cat /sys/kernel/debug/mhi_q/mhi_netdev/pcie_mhi_0306_00.01.00_0/rx_int 
+ 		*/
+ 		if (i == IPA_IN_EVENT_RING)
+-			mhi_event->intmod = 5;
++			mhi_event->intmod = 1;
+ 
+ #ifdef ENABLE_IP_SW0
+ 		if (i == SW_0_IN_EVT_RING)
+-			mhi_event->intmod = 5;
++			mhi_event->intmod = 1;
+ #endif
+ 
+ #ifdef ENABLE_ADPL
+--- a/devices/mhi_netdev_quectel.c
++++ b/devices/mhi_netdev_quectel.c
+@@ -632,10 +632,8 @@ static struct sk_buff * add_mbim_hdr(str
+ 	if (qmap_mode > 1)
+ 		tci += 1; //rmnet_mhi0.X map to session X
+ 
+-	if (skb_headroom(skb) < sizeof(struct mhi_mbim_hdr)) {
+-		printk("skb_headroom small! headroom is %u, need %zd\n", skb_headroom(skb), sizeof(struct mhi_mbim_hdr));
++	if (skb_cow_head(skb, sizeof(struct mhi_mbim_hdr)))
+ 		return NULL;
+-	}
+ 
+ 	skb_push(skb, sizeof(struct mhi_mbim_hdr));
+ 
+@@ -863,7 +861,7 @@ static uint8_t rmnet_map_do_flow_control
+ 		return RMNET_MAP_COMMAND_UNSUPPORTED;
+ 	}
+ 
+-	vnd = pQmapDev->mpQmapNetDev[mux_id];
++	vnd = READ_ONCE(pQmapDev->mpQmapNetDev[mux_id]);
+ 	if (vnd == NULL) {
+ 		netdev_info(ndev, "drop qmap unknow mux_id %x\n", map_header->mux_id);
+ 		return RMNET_MAP_COMMAND_UNSUPPORTED;
+@@ -1308,9 +1306,11 @@ static void rmnet_mbim_rx_handler(void *
+ 	}
+ 	ctx->rx_seq = wSequence + 1;
+ 
+-	ndpoffset = nth16->wNdpIndex;
++	ndpoffset = le16_to_cpu(nth16->wNdpIndex);
+ 
+-	while (ndpoffset > 0) {
++	{
++	int loopcount = 50;
++	while (ndpoffset > 0 && loopcount--) {
+ 		struct usb_cdc_ncm_ndp16 *ndp16 ;
+ 		struct usb_cdc_ncm_dpe16 *dpe16;
+ 		int nframes, x;
+@@ -1318,7 +1318,7 @@ static void rmnet_mbim_rx_handler(void *
+ 		u16 tci = 0;
+ 		struct net_device *qmap_net;
+ 
+-		if (skb_in->len < (ndpoffset + sizeof(struct usb_cdc_ncm_ndp16))) {
++		if (skb_in->len < ((size_t)ndpoffset + sizeof(struct usb_cdc_ncm_ndp16))) {
+ 			MSG_ERR("invalid NDP offset  <%u>\n", ndpoffset);
+ 			goto error;
+ 		}
+@@ -1332,7 +1332,7 @@ static void rmnet_mbim_rx_handler(void *
+ 
+ 		nframes = ((le16_to_cpu(ndp16->wLength) - sizeof(struct usb_cdc_ncm_ndp16)) / sizeof(struct usb_cdc_ncm_dpe16));
+ 
+-		if (skb_in->len < (sizeof(struct usb_cdc_ncm_ndp16) + nframes * (sizeof(struct usb_cdc_ncm_dpe16)))) {
++		if (skb_in->len < ((size_t)ndpoffset + sizeof(struct usb_cdc_ncm_ndp16) + (size_t)nframes * sizeof(struct usb_cdc_ncm_dpe16))) {
+ 			MSG_ERR("Invalid nframes = %d\n", nframes);
+ 			goto error;
+ 		}
+@@ -1354,18 +1354,24 @@ static void rmnet_mbim_rx_handler(void *
+ 			goto error;
+ 		}
+ 
+-		if ((qmap_mode == 1 && tci != 0) || (qmap_mode > 1 && tci > qmap_mode)) {
++		if ((pQmapDev->qmap_mode == 1 && tci != 0) ||
++		    (pQmapDev->qmap_mode > 1 && (tci < 1 || tci > pQmapDev->qmap_mode))) {
+ 			MSG_ERR("unsupported tci %d by now\n", tci);
+ 			goto error;
+ 		}
+-		tci = abs(tci);
+-		qmap_net = pQmapDev->mpQmapNetDev[qmap_mode == 1 ? 0 : tci - 1];
++		qmap_net = READ_ONCE(pQmapDev->mpQmapNetDev[pQmapDev->qmap_mode == 1 ? 0 : tci - 1]);
++		if (!qmap_net) {
++			MSG_ERR("missing netdev for tci %u\n", tci);
++			goto error;
++		}
+ 
+ 		dpe16 = ndp16->dpe16;
+ 
+ 		for (x = 0; x < nframes; x++, dpe16++) {
+ 			int offset = le16_to_cpu(dpe16->wDatagramIndex);
+ 			int skb_len = le16_to_cpu(dpe16->wDatagramLength);
++			__be16 protocol;
++			int skip_nss = 0;
+ 
+ 			if (offset == 0 || skb_len == 0) {
+ 				break;
+@@ -1377,40 +1383,43 @@ static void rmnet_mbim_rx_handler(void *
+ 				goto error;
+ 			}
+ 
+-			qmap_skb = netdev_alloc_skb(qmap_net,  skb_len);
+-			if (!qmap_skb) {
+-				mhi_netdev->stats.alloc_failed++;
+-				//MSG_ERR("skb_clone fail\n"); //do not print in softirq
+-				goto error;
+-			}
+-
+ 			switch (skb_in->data[offset] & 0xf0) {
+ 				case 0x40:
+ #ifdef CONFIG_QCA_NSS_PACKET_FILTER
+ 					{
+ 						struct iphdr *ip4h = (struct iphdr *)(&skb_in->data[offset]);
+ 						if (ip4h->protocol == IPPROTO_ICMP) {
+-							qmap_skb->cb[0] = 1;
++							skip_nss = 1;
+ 						}
+ 					}
+ #endif
+-					qmap_skb->protocol = htons(ETH_P_IP);
++					protocol = htons(ETH_P_IP);
+ 				break;
+ 				case 0x60:
+ #ifdef CONFIG_QCA_NSS_PACKET_FILTER
+ 					{
+ 						struct ipv6hdr *ip6h = (struct ipv6hdr *)(&skb_in->data[offset]);
+ 						if (ip6h->nexthdr == NEXTHDR_ICMP) {
+-							qmap_skb->cb[0] = 1;
++							skip_nss = 1;
+ 						}
+-		  }
++					}
+ #endif
+-					qmap_skb->protocol = htons(ETH_P_IPV6);
++					protocol = htons(ETH_P_IPV6);
+ 				break;
+ 				default:
+ 					MSG_ERR("unknow skb->protocol %02x\n", skb_in->data[offset]);
+ 					goto error;
+ 			}
++
++			qmap_skb = netdev_alloc_skb(qmap_net,  skb_len);
++			if (!qmap_skb) {
++				mhi_netdev->stats.alloc_failed++;
++				//MSG_ERR("skb_clone fail\n"); //do not print in softirq
++				goto error;
++			}
++			qmap_skb->protocol = protocol;
++			if (skip_nss)
++				qmap_skb->cb[0] = 1;
+ 			
+ 			skb_put(qmap_skb, skb_len);
+ 			memcpy(qmap_skb->data, skb_in->data + offset, skb_len);
+@@ -1441,6 +1450,7 @@ static void rmnet_mbim_rx_handler(void *
+ 		/* are there more NDPs to process? */
+ 		ndpoffset = le16_to_cpu(ndp16->wNextNdpIndex);
+ 	}
++	}
+ 
+ error:
+ 	while ((qmap_skb = __skb_dequeue (&skb_chain))) {
+@@ -1488,7 +1498,9 @@ static void rmnet_qmi_rx_handler(void *d
+ 		}
+ 
+ 		if (map_header->cd_bit) {
+-			rmnet_data_map_command(pQmapDev, map_header);
++			if (!map_header->next_hdr &&
++			    pkt_len >= (int)sizeof(struct rmnet_map_control_command))
++				rmnet_data_map_command(pQmapDev, map_header);
+ 			goto skip_pkt;
+ 		}
+ 
+@@ -1499,7 +1511,7 @@ static void rmnet_qmi_rx_handler(void *d
+ 			netdev_info(ndev, "drop qmap unknow mux_id %x\n", map_header->mux_id);
+ 			goto error_pkt;
+ 		}
+-		qmap_net = pQmapDev->mpQmapNetDev[mux_id];
++		qmap_net = READ_ONCE(pQmapDev->mpQmapNetDev[mux_id]);
+ 		if (qmap_net == NULL) {
+ 			netdev_info(ndev, "drop qmap unknow mux_id %x\n", map_header->mux_id);
+ 			goto skip_pkt;
+@@ -1595,53 +1607,6 @@ error_pkt:
+ }
+ 
+ #ifndef MHI_NETDEV_ONE_CARD_MODE
+-static rx_handler_result_t rmnet_rx_handler(struct sk_buff **pskb)
+-{
+-	struct sk_buff *skb = *pskb;
+-	struct mhi_netdev *mhi_netdev;
+-
+-	if (!skb)
+-		goto done;
+-
+-	//printk("%s skb=%p, protocol=%x, len=%d\n", __func__, skb, skb->protocol, skb->len);
+-
+-	if (skb->pkt_type == PACKET_LOOPBACK)
+-		return RX_HANDLER_PASS;
+-
+-	if (skb->protocol != htons(ETH_P_MAP)) {
+-		WARN_ON(1);
+-		return RX_HANDLER_PASS;
+-	}
+-	/* when open hyfi function, run cm will make system crash */
+-	//dev = rcu_dereference(skb->dev->rx_handler_data);
+-	mhi_netdev = (struct mhi_netdev *)ndev_to_mhi(skb->dev);
+-	
+-	if (mhi_netdev == NULL) {
+-		WARN_ON(1);
+-		return RX_HANDLER_PASS;
+-	}
+-
+-	if (mhi_netdev->net_type == MHI_NET_MBIM)
+-		rmnet_mbim_rx_handler(mhi_netdev, skb);
+-	else
+-		rmnet_qmi_rx_handler(mhi_netdev, skb);
+-
+-	if (!skb_cloned(skb)) {
+-		if (skb_queue_len(&mhi_netdev->rx_allocated) < 128) {
+-			skb->data = skb->head;
+-			skb_reset_tail_pointer(skb);
+-			skb->len = 0;
+-			skb_queue_tail(&mhi_netdev->rx_allocated, skb);
+-			return RX_HANDLER_CONSUMED;
+-		}
+-	}
+-
+-	consume_skb(skb);
+-
+-done:
+-	return RX_HANDLER_CONSUMED;
+-}
+-
+ static struct net_device * rmnet_vnd_register_device(struct mhi_netdev *pQmapDev, u8 offset_id, u8 mux_id)
+ {
+ 	struct net_device *real_dev = pQmapDev->ndev;
+@@ -1732,7 +1697,7 @@ static struct net_device * rmnet_vnd_reg
+ 		//'ifdown wan' for openwrt, why?
+ 	}
+ 	if (err < 0)
+-		goto out_free_newdev;
++		goto out_free_stats64;
+ 
+ 	netif_device_attach (qmap_net);
+ 	netif_carrier_off(qmap_net);
+@@ -1754,6 +1719,11 @@ static struct net_device * rmnet_vnd_reg
+ 
+ 	return qmap_net;
+ 
++out_free_stats64:
++#if defined(MHI_NETDEV_STATUS64)
++	if (priv->stats64)
++		free_percpu(priv->stats64);
++#endif
+ out_free_newdev:
+ 	free_netdev(qmap_net);
+ 	return NULL;
+@@ -1765,6 +1735,7 @@ static void  rmnet_vnd_unregister_device
+ 
+ 	pr_info("%s(%s)\n", __func__, qmap_net->name);
+ 	netif_carrier_off(qmap_net);
++	netif_tx_disable(qmap_net);
+ 
+ 	priv = netdev_priv(qmap_net);
+ 	hrtimer_cancel(&priv->agg_hrtimer);
+@@ -1784,10 +1755,11 @@ static void  rmnet_vnd_unregister_device
+ 		rtnl_unlock();
+ 		nss_cb->nss_free(qmap_net);
+ 	}
++	unregister_netdev (qmap_net);
+ #if defined(MHI_NETDEV_STATUS64)
+-	free_percpu(priv->stats64);
++	if (priv->stats64)
++		free_percpu(priv->stats64);
+ #endif
+-	unregister_netdev (qmap_net);
+ 	free_netdev(qmap_net);
+ }
+ #endif
+@@ -1850,7 +1822,7 @@ static ssize_t link_state_store(struct d
+ 	}
+ 
+ 	if (old_link != mhi_netdev->link_state) {
+-		struct net_device *qmap_net = mhi_netdev->mpQmapNetDev[offset_id];
++		struct net_device *qmap_net = READ_ONCE(mhi_netdev->mpQmapNetDev[offset_id]);
+ 
+ 		if (mhi_netdev->link_state)
+ 			netif_carrier_on(mhi_netdev->ndev);
+@@ -1901,7 +1873,7 @@ static void mhi_netdev_upate_rx_stats(st
+ 	u64_stats_add(&stats64->rx_packets, rx_packets);
+ 	u64_stats_add(&stats64->rx_bytes, rx_bytes);
+ #endif	
+-	u64_stats_update_begin(&stats64->syncp);
++	u64_stats_update_end(&stats64->syncp);
+ #else
+ 	mhi_netdev->ndev->stats.rx_packets += rx_packets;
+ 	mhi_netdev->ndev->stats.rx_bytes += rx_bytes;
+@@ -1921,7 +1893,7 @@ static void mhi_netdev_upate_tx_stats(st
+ 	u64_stats_add(&stats64->tx_packets, tx_packets);
+ 	u64_stats_add(&stats64->tx_bytes, tx_bytes);
+ #endif
+-	u64_stats_update_begin(&stats64->syncp);
++	u64_stats_update_end(&stats64->syncp);
+ #else
+ 	mhi_netdev->ndev->stats.tx_packets += tx_packets;
+ 	mhi_netdev->ndev->stats.tx_bytes += tx_bytes;
+@@ -2067,7 +2039,6 @@ static int mhi_netdev_poll(struct napi_s
+ 
+ 	if (mhi_netdev->net_type == MHI_NET_MBIM || mhi_netdev->net_type == MHI_NET_RMNET) {
+ 	while ((skb = skb_dequeue (&mhi_netdev->qmap_chain))) {
+-#ifdef MHI_NETDEV_ONE_CARD_MODE
+ 		int recly_skb = 0;
+ 
+ 		mhi_netdev_upate_rx_stats(mhi_netdev, 1, skb->len);
+@@ -2087,12 +2058,6 @@ static int mhi_netdev_poll(struct napi_s
+ 		}
+ 		if (recly_skb == 0)
+ 			dev_kfree_skb(skb);
+-#else
+-		mhi_netdev_upate_rx_stats(mhi_netdev, 1, skb->len);
+-		skb->dev = mhi_netdev->ndev;
+-		skb->protocol = htons(ETH_P_MAP);
+-		netif_receive_skb(skb);
+-#endif
+ 	}
+ 	}
+ 	else  if (mhi_netdev->net_type == MHI_NET_ETHER) {
+@@ -2229,7 +2194,7 @@ static netdev_tx_t mhi_netdev_xmit(struc
+ 	if (unlikely(mhi_get_no_free_descriptors(mhi_dev, DMA_TO_DEVICE) < 16)) {
+ 		u32 i = 0;
+ 		for (i = 0; i < mhi_netdev->qmap_mode; i++) {
+-			struct net_device *qmap_net = mhi_netdev->mpQmapNetDev[i];
++			struct net_device *qmap_net = READ_ONCE(mhi_netdev->mpQmapNetDev[i]);
+ 			if (qmap_net) {
+ 				netif_stop_queue(qmap_net);
+ 			}
+@@ -2324,6 +2289,9 @@ static int qmap_setting_store(struct mhi
+ 		return -EOPNOTSUPP;
+ 	}
+ 
++	if (qmap_settings->dl_minimum_padding > 64)
++		return -EINVAL;
++
+ 	mhi_netdev->dl_minimum_padding = qmap_settings->dl_minimum_padding;
+ 
+ 	return 0;
+@@ -2337,24 +2305,30 @@ static int qmap_ndo_do_ioctl(struct net_
+  
+ 	switch (cmd) {
+ 	case 0x89F1: //SIOCDEVPRIVATE
+-		rc = copy_from_user(&link_state, ifr->ifr_ifru.ifru_data, sizeof(link_state));
+-		if (!rc) {
++		if (!capable(CAP_NET_ADMIN))
++			return -EPERM;
++		if (copy_from_user(&link_state, ifr->ifr_ifru.ifru_data, sizeof(link_state))) {
++			rc = -EFAULT;
++		} else {
+ 			char buf[32];
+ 			snprintf(buf, sizeof(buf), "%u", link_state);
+ 			link_state_store(&dev->dev, NULL, buf, strlen(buf));
++			rc = 0;
+ 		}
+ 	break;
+ 
+ 	case 0x89F2: //SIOCDEVPRIVATE
+-		rc = copy_from_user(&qmap_settings, ifr->ifr_ifru.ifru_data, sizeof(qmap_settings));
+-		if (!rc) {
++		if (!capable(CAP_NET_ADMIN))
++			return -EPERM;
++		if (copy_from_user(&qmap_settings, ifr->ifr_ifru.ifru_data, sizeof(qmap_settings)))
++			rc = -EFAULT;
++		else
+ 			rc = qmap_setting_store(mhi_netdev, &qmap_settings, sizeof(qmap_settings));
+-		}
+ 	break;
+ 
+ 	case 0x89F3: //SIOCDEVPRIVATE
+ 		if (mhi_netdev->use_rmnet_usb) {
+-			rc = copy_to_user(ifr->ifr_ifru.ifru_data, &mhi_netdev->rmnet_info, sizeof(RMNET_INFO));
++			rc = copy_to_user(ifr->ifr_ifru.ifru_data, &mhi_netdev->rmnet_info, sizeof(RMNET_INFO)) ? -EFAULT : 0;
+ 		}
+ 	break;
+ 
+@@ -2581,7 +2555,7 @@ static void mhi_netdev_xfer_ul_cb(struct
+ 
+ 			netif_wake_queue(ndev);
+ 			for (i = 0; i < mhi_netdev->qmap_mode; i++) {
+-				struct net_device *qmap_net = mhi_netdev->mpQmapNetDev[i];
++				struct net_device *qmap_net = READ_ONCE(mhi_netdev->mpQmapNetDev[i]);
+ 				if (qmap_net) {
+ 					if (netif_queue_stopped(qmap_net))
+ 						netif_wake_queue(qmap_net);
+@@ -2914,25 +2888,23 @@ static void mhi_netdev_remove(struct mhi
+ 	mhi_netdev->enabled = false;
+ 	write_unlock_irq(&mhi_netdev->pm_lock);
+ 
++	cancel_delayed_work_sync(&mhi_netdev->alloc_work);
++	napi_disable(&mhi_netdev->napi);
++	netif_napi_del(&mhi_netdev->napi);
++
+ 	if (mhi_netdev->use_rmnet_usb) {
+ #ifndef MHI_NETDEV_ONE_CARD_MODE
+ 		unsigned i;
+ 
+ 		for (i = 0; i < mhi_netdev->qmap_mode; i++) {
+-			if (mhi_netdev->mpQmapNetDev[i]) {
+-				rmnet_vnd_unregister_device(mhi_netdev->mpQmapNetDev[i]);
+-				mhi_netdev->mpQmapNetDev[i] = NULL;
++			struct net_device *qmap_net = READ_ONCE(mhi_netdev->mpQmapNetDev[i]);
++
++			if (qmap_net) {
++				WRITE_ONCE(mhi_netdev->mpQmapNetDev[i], NULL);
++				synchronize_net();
++				rmnet_vnd_unregister_device(qmap_net);
+ 			}
+ 		}
+-		
+-		rtnl_lock();
+-#ifdef ANDROID_gki
+-		if (mhi_netdev->ndev && rtnl_dereference(mhi_netdev->ndev->rx_handler))
+-#else
+-		if (netdev_is_rx_handler_busy(mhi_netdev->ndev))
+-#endif
+-			netdev_rx_handler_unregister(mhi_netdev->ndev);
+-		rtnl_unlock();
+ #endif
+ 	}
+ 
+@@ -2944,16 +2916,14 @@ static void mhi_netdev_remove(struct mhi
+ 		dev_kfree_skb_any(skb);
+ 	while ((skb = skb_dequeue (&mhi_netdev->tx_allocated)))
+ 		dev_kfree_skb_any(skb);
+-	
+-	napi_disable(&mhi_netdev->napi);
+-	netif_napi_del(&mhi_netdev->napi);
++
+ 	mhi_netdev_dealloc(mhi_netdev);
+ 	unregister_netdev(mhi_netdev->ndev);
+ #if defined(MHI_NETDEV_STATUS64)
+-	free_percpu(mhi_netdev->stats64);
++	if (mhi_netdev->stats64)
++		free_percpu(mhi_netdev->stats64);
+ #endif
+ 	free_netdev(mhi_netdev->ndev);
+-	flush_delayed_work(&mhi_netdev->alloc_work);
+ 
+ 	if (!IS_ERR_OR_NULL(mhi_netdev->dentry))
+ 		debugfs_remove_recursive(mhi_netdev->dentry);
+@@ -3046,37 +3016,39 @@ static int mhi_netdev_probe(struct mhi_d
+ 	ret = mhi_netdev_enable_iface(mhi_netdev);
+ 	if (ret) {
+ 		pr_err("Error mhi_netdev_enable_iface ret:%d\n", ret);
++#if defined(MHI_NETDEV_STATUS64)
++		if (mhi_netdev->stats64)
++			free_percpu(mhi_netdev->stats64);
++#endif
+ 		return ret;
+ 	}
+ 
+ 	mhi_netdev_create_debugfs(mhi_netdev);
+ 
+ 	if (mhi_netdev->net_type == MHI_NET_ETHER) {
+-		mhi_netdev->mpQmapNetDev[0] = mhi_netdev->ndev;
++		WRITE_ONCE(mhi_netdev->mpQmapNetDev[0], mhi_netdev->ndev);
+ 		netif_carrier_on(mhi_netdev->ndev);
+ 	}
+ 	else if (mhi_netdev->use_rmnet_usb) {
+ #ifdef MHI_NETDEV_ONE_CARD_MODE
+-		mhi_netdev->mpQmapNetDev[0] = mhi_netdev->ndev;
+-		strcpy(mhi_netdev->rmnet_info.ifname[0], mhi_netdev->mpQmapNetDev[0]->name);
++		WRITE_ONCE(mhi_netdev->mpQmapNetDev[0], mhi_netdev->ndev);
++		strscpy(mhi_netdev->rmnet_info.ifname[0], mhi_netdev->ndev->name,
++			sizeof(mhi_netdev->rmnet_info.ifname[0]));
+ 		mhi_netdev->rmnet_info.mux_id[0] = QUECTEL_QMAP_MUX_ID;
+ #else
+ 		unsigned i;
+ 
+ 		for (i = 0; i < mhi_netdev->qmap_mode; i++) {
+ 			u8 mux_id = QUECTEL_QMAP_MUX_ID+i;
+-			mhi_netdev->mpQmapNetDev[i] = rmnet_vnd_register_device(mhi_netdev, i, mux_id);
+-			if (mhi_netdev->mpQmapNetDev[i]) {
+-				strcpy(mhi_netdev->rmnet_info.ifname[i], mhi_netdev->mpQmapNetDev[i]->name);
++			struct net_device *qmap_net = rmnet_vnd_register_device(mhi_netdev, i, mux_id);
++
++			WRITE_ONCE(mhi_netdev->mpQmapNetDev[i], qmap_net);
++			if (qmap_net) {
++				strscpy(mhi_netdev->rmnet_info.ifname[i], qmap_net->name,
++					sizeof(mhi_netdev->rmnet_info.ifname[i]));
+ 				mhi_netdev->rmnet_info.mux_id[i] = mux_id;
+ 			}
+ 		}
+-
+-		rtnl_lock();
+-		/* when open hyfi function, run cm will make system crash */
+-		//netdev_rx_handler_register(mhi_netdev->ndev, rmnet_rx_handler, mhi_netdev);
+-		netdev_rx_handler_register(mhi_netdev->ndev, rmnet_rx_handler, NULL);
+-		rtnl_unlock();
+ #endif
+ 	}
+ 

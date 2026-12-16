@@ -1,0 +1,165 @@
+diff -ruN a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c	2026-12-08 15:42:12.143072703 +0800
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c	2026-12-08 16:07:51.263553880 +0800
+@@ -1334,7 +1334,7 @@
+ 	HNAT_DPI_P2P = 3,
+ };
+ 
+-#define HNAT_DPI_CACHE_SIZE 512
++#define HNAT_DPI_CACHE_SIZE 4096
+ #define HNAT_EXT_DL_CACHE_SIZE 256
+ #define HNAT_CACHE_SIG_MASK (~0xffULL)
+ 
+@@ -1583,12 +1583,92 @@
+ 	return false;
+ }
+ 
++static bool hnat_dpi_match_tls_video_sni(const struct sk_buff *skb,
++					 unsigned int payload_off,
++					 u16 payload_len)
++{
++	u8 hdr[44], ext_hdr[4], sni_buf[192], lenbuf[2];
++	unsigned int avail, pos, exts_len, exts_end;
++	const u8 *p, *lp, *eh, *s;
++	int iter;
++
++	if (!skb || payload_len <= 44 || skb->len <= payload_off)
++		return false;
++
++	avail = min_t(unsigned int, payload_len, skb->len - payload_off);
++	if (avail <= 44)
++		return false;
++
++	p = skb_header_pointer(skb, payload_off, sizeof(hdr), hdr);
++	if (!p || p[0] != 0x16 || p[1] != 0x03 || p[5] != 0x01)
++		return false;
++
++	pos = 44U + p[43];
++	if (pos + 2U > avail)
++		return false;
++	lp = skb_header_pointer(skb, payload_off + pos, 2, lenbuf);
++	if (!lp)
++		return false;
++	pos += 2U + get_unaligned_be16(lp);
++
++	if (pos + 1U > avail)
++		return false;
++	lp = skb_header_pointer(skb, payload_off + pos, 1, lenbuf);
++	if (!lp)
++		return false;
++	pos += 1U + lp[0];
++
++	if (pos + 2U > avail)
++		return false;
++	lp = skb_header_pointer(skb, payload_off + pos, 2, lenbuf);
++	if (!lp)
++		return false;
++	exts_len = get_unaligned_be16(lp);
++	pos += 2U;
++
++	exts_end = min_t(unsigned int, avail, pos + exts_len);
++	exts_end = min_t(unsigned int, exts_end, 2048U);
++
++	for (iter = 0; iter < 64 && pos + 4U <= exts_end; iter++) {
++		u16 ext_type, ext_len;
++
++		eh = skb_header_pointer(skb, payload_off + pos,
++					sizeof(ext_hdr), ext_hdr);
++		if (!eh)
++			break;
++		ext_type = get_unaligned_be16(eh);
++		ext_len = get_unaligned_be16(eh + 2);
++		if (pos + 4U + ext_len > exts_end)
++			break;
++
++		if (ext_type == 0x0000) {
++			unsigned int sni_len =
++				min_t(unsigned int, ext_len, sizeof(sni_buf));
++			unsigned int name_len;
++
++			if (sni_len < 5U)
++				return false;
++			s = skb_header_pointer(skb, payload_off + pos + 4U,
++					       sni_len, sni_buf);
++			if (!s || s[2] != 0x00)
++				return false;
++			name_len = min_t(unsigned int,
++					 get_unaligned_be16(s + 3),
++					 sni_len - 5U);
++			return hnat_qos_match_video_sni(s + 5, (int)name_len);
++		}
++		pos += 4U + ext_len;
++	}
++
++	return false;
++}
++
+ static enum hnat_dpi_class hnat_dpi_inspect_l7_payload(
+ 	const struct sk_buff *skb, u8 l4_proto, unsigned int payload_off,
+ 	u16 payload_len, u16 sport_h, u16 dport_h, bool per_pkt,
+ 	bool tcp_ctrl_ack, u8 tos)
+ {
+-	u8 pbuf[192];
++	u8 pbuf[64];
+ 	int probe_len;
+ 
+ 	if (hnat_sqm_is_prio_dscp(tos))
+@@ -1624,9 +1704,12 @@
+ 				    (p[0] == 0xe3 || p[0] == 0xc5))
+ 					return HNAT_DPI_P2P;
+ 				if ((dport_h == 443 || sport_h == 443) &&
+-				    probe_len > 43 && p[0] == 0x16 &&
+-				    p[1] == 0x03 && p[5] == 0x01 &&
+-				    hnat_qos_match_video_sni(p, probe_len))
++				    payload_len > 44 && probe_len >= 6 &&
++				    p[0] == 0x16 && p[1] == 0x03 &&
++				    p[5] == 0x01 &&
++				    hnat_dpi_match_tls_video_sni(skb,
++								 payload_off,
++								 payload_len))
+ 					return HNAT_DPI_VIDEO;
+ 			}
+ 		}
+@@ -1672,7 +1755,9 @@
+ 					return HNAT_DPI_P2P;
+ 				if ((sport_h == 443 || dport_h == 443 ||
+ 				     sport_h == 8443 || dport_h == 8443) &&
+-				    payload_len >= 40 && (p[0] & 0x40))
++				    (p[0] & 0x40) &&
++				    (hnat_sqm_is_video_dscp(tos) ||
++				     payload_len >= 1100))
+ 					return HNAT_DPI_VIDEO;
+ 			}
+ 		}
+@@ -1893,6 +1978,9 @@
+ 		return;
+ 
+ 	ct = nf_ct_get(skb, &ctinfo);
++	if (hnat_dpi_cache_lookup(ct, proto, saddr, daddr, sport, dport,
++				  l4_proto, &cls))
++		return;
+ 	cls = hnat_dpi_inspect_l7_payload(skb, l4_proto, pay_off, pay_len,
+ 					  ntohs(sport), ntohs(dport), false,
+ 					  tcp_ctrl, tos);
+@@ -3070,10 +3158,6 @@
+ 	}
+ 
+ 	hnat_set_head_frags(state, skb, -1, hnat_set_iif);
+-	if (sqm_toggle && qos_dpi_toggle && !FROM_EXT(skb) &&
+-	    skb_hnat_reason(skb) != HIT_UNBIND_RATE_REACH &&
+-	    skb_hnat_reason(skb) != HIT_BIND_FORCE_TO_CPU)
+-		hnat_dpi_observe_skb(skb);
+ 
+ 	pre_routing_print(skb, state->in, state->out, __func__);
+ 
+@@ -3236,10 +3320,6 @@
+ 			return NF_STOLEN;
+ 		goto drop;
+ 	}
+-	if (sqm_toggle && qos_dpi_toggle && !FROM_EXT(skb) &&
+-	    skb_hnat_reason(skb) != HIT_UNBIND_RATE_REACH &&
+-	    skb_hnat_reason(skb) != HIT_BIND_FORCE_TO_CPU)
+-		hnat_dpi_observe_skb(skb);
+ 	if (xlat_toggle)
+ 		mtk_464xlat_pre_process(skb);
+ 

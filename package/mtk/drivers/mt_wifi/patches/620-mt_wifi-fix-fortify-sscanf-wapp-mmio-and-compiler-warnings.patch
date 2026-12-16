@@ -1,0 +1,547 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi: fix FORTIFY, sscanf, WAPP, MMIO, and compiler warnings
+
+Fix bounded sscanf stack/struct writes in Set_PS_Flush_Proc, drop invalid
+address-of operators in WAPP SR threshold handlers, update flexible-array and
+union copies for Linux 6.6 FORTIFY_SOURCE (including VarLen < 3 validation
+in SendWNMNotifyReq), use memcpy_toio for EMI __iomem loads, check
+copy_to_user return values and WNM enum states, remove duplicate conditional
+antenna reset in eeprom.c, fix mt7986_dbg array initializers and VLAs, align
+hdev_ctrl enum signatures, wrap kthread callbacks cleanly, and clean
+misleading indentation and unused iw_handler casts.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/mt_wifi/chips/mt7981_dbg.c
++++ b/mt_wifi/chips/mt7981_dbg.c
+@@ -331,13 +331,16 @@ static INT32 chip_dump_mib_info(struct h
+ 	UINT8 bss_nums = pChipCap->BssNums;
+ 	UINT32 mac_val0, mac_val, mac_val1, idx, band_idx = 0, band_offset = 0;
+ 	UINT32 msdr6, msdr7, msdr8, msdr9, msdr10, msdr16, msdr17, msdr18, msdr19, msdr20, msdr21;
+-	UINT32 mbxsdr[bss_nums][7];
+-	UINT32 mbtocr[16], mbtbcr[16], mbrocr[16], mbrbcr[16];
+-	UINT32 btocr[bss_nums], btbcr[bss_nums], brocr[bss_nums], brbcr[bss_nums], btdcr[bss_nums], brdcr[bss_nums];
++	UINT32 mbxsdr[16][7];
++	UINT32 mbtocr[16] = {0}, mbtbcr[16] = {0}, mbrocr[16] = {0}, mbrbcr[16] = {0};
++	UINT32 btocr[16], btbcr[16], brocr[16], brbcr[16], btdcr[16], brdcr[16];
+ 	UINT32 mu_cnt[5];
+ 	UINT32 ampdu_cnt[3];
+ 	ULONG per;
+ 
++	if (bss_nums > ARRAY_SIZE(btocr))
++		bss_nums = ARRAY_SIZE(btocr);
++
+ 	for (band_idx = 0; band_idx < pChipCap->band_cnt; band_idx++) {
+ #ifdef CONFIG_AP_SUPPORT
+ 		PBCN_CHECK_INFO_STRUC pBcnCheckInfo = &pAd->BcnCheckInfo[band_idx];
+--- a/mt_wifi/chips/mt7986_dbg.c
++++ b/mt_wifi/chips/mt7986_dbg.c
+@@ -359,13 +359,16 @@ static INT32 chip_dump_mib_info(struct h
+ 	UINT8 bss_nums = pChipCap->BssNums;
+ 	UINT32 mac_val0 = 0, mac_val = 0, mac_val1 = 0, idx, band_idx = 0, band_offset = 0;
+ 	UINT32 msdr6 = 0, msdr7 = 0, msdr8 = 0, msdr9 = 0, msdr10 = 0, msdr16 = 0, msdr17 = 0, msdr18 = 0, msdr19 = 0, msdr20 = 0, msdr21 = 0;
+-	UINT32 mbxsdr[bss_nums][7];
++	UINT32 mbxsdr[16][7];
+ 	UINT32 mbtocr[16] = {0}, mbtbcr[16] = {0}, mbrocr[16] = {0}, mbrbcr[16] = {0};
+-	UINT32 btocr[bss_nums], btbcr[bss_nums], brocr[bss_nums], brbcr[bss_nums], btdcr[bss_nums], brdcr[bss_nums];
++	UINT32 btocr[16], btbcr[16], brocr[16], brbcr[16], btdcr[16], brdcr[16];
+ 	UINT32 mu_cnt[5] = {0};
+ 	UINT32 ampdu_cnt[3] = {0};
+ 	ULONG per;
+ 
++	if (bss_nums > ARRAY_SIZE(btocr))
++		bss_nums = ARRAY_SIZE(btocr);
++
+ 	os_zero_mem(mbxsdr, sizeof(mbxsdr));
+ 	os_zero_mem(btocr, sizeof(btocr));
+ 	os_zero_mem(btdcr, sizeof(btdcr));
+@@ -4108,8 +4111,8 @@ static VOID ShowMsgWatch(RTMP_ADAPTER *p
+ 	UINT32 msg_info_addr[MAX_MSG_INFO_RANGE_NUM] = {0};
+ 	UCHAR *msg = NULL;
+ 	cos_internal_msgid ptr = NULL;
+-	UINT32 task_range_id[MAX_MSG_INFO_RANGE_NUM] = {1, 1, 2, 2};
+-	UINT32 task_range_base[MAX_MSG_INFO_RANGE_NUM] = {1, 100, 100, 138};
++	UINT32 task_range_id[MAX_MSG_INFO_RANGE_NUM] = {1};
++	UINT32 task_range_base[MAX_MSG_INFO_RANGE_NUM] = {1};
+ 
+ 	HW_IO_READ32(pAd->hdev_ctrl, 0x022051B4, &km_total_time);
+ 	if (km_total_time == 0) {
+--- a/mt_wifi/embedded/ap/ap_mlme.c
++++ b/mt_wifi/embedded/ap/ap_mlme.c
+@@ -361,7 +361,7 @@
+ 			for (IdBss = 0; IdBss < pAd->ApCfg.BssidNum; IdBss++) {
+ 				pMbss = &pAd->ApCfg.MBSSID[IdBss];
+ 
+-				if ((pMbss) && (&pMbss->wdev) && (pMbss->wdev.DevInfo.WdevActive)) {
++				if ((pMbss) && (pMbss->wdev.DevInfo.WdevActive)) {
+ 					ht_protect_en = wlan_config_get_ht_protect_en(&pMbss->wdev);
+ 					if (ht_protect_en) {
+ 						ApUpdateCapabilityAndErpIe(pAd, pMbss);
+--- a/mt_wifi/embedded/ap/ap_cfg.c
++++ b/mt_wifi/embedded/ap/ap_cfg.c
+@@ -26076,7 +26076,10 @@ INT wext_send_dpp_cached_frame(struct wi
+ 	event = (struct wapp_event *)dpp_frame->dpp_frame_event;
+ 	req_data = (struct wapp_dpp_action_frame *)&(event->data.frame);
+ 	wrq->u.data.length = sizeof(*req_data) + req_data->frm_len;
+-	copy_to_user(wrq->u.data.pointer, req_data, wrq->u.data.length);
++	if (copy_to_user(wrq->u.data.pointer, req_data, wrq->u.data.length) != 0) {
++		wrq->u.data.length = 0;
++		return false;
++	}
+ 	DlListDel(&dpp_frame->List);
+ 	MTWF_DBG(NULL, DBG_CAT_PROTO, DBG_SUBCAT_ALL, DBG_LVL_INFO,
+ 			"list size is now=%d\n", DlListLen(&wdev->dpp_frame_event_list));
+@@ -26434,7 +26437,7 @@ INT Send_WNM_Notify_Req(
+ 		}
+ 
+ 		NdisZeroMemory(WNMNotifyPeerEntry, sizeof(*WNMNotifyPeerEntry));
+-		WNMNotifyPeerEntry->CurrentState = WNM_NOTIFY_REQ;
++		WNMNotifyPeerEntry->CurrentState = WAIT_WNM_NOTIFY_REQ;
+ 		WNMNotifyPeerEntry->ControlIndex = APIndex;
+ 		NdisMoveMemory(WNMNotifyPeerEntry->PeerMACAddr, PeerMACAddr, MAC_ADDR_LEN);
+ 		WNMNotifyPeerEntry->DialogToken = 1;
+--- a/mt_wifi/embedded/common/cmm_cfg.c
++++ b/mt_wifi/embedded/common/cmm_cfg.c
+@@ -10818,6 +10818,10 @@ INT Set_PBC_Proc(RTMP_ADAPTER *pAd, RTMP
+ #ifdef PS_STA_FLUSH_SUPPORT
+ INT Set_PS_Flush_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg)
+ {
++	unsigned int flush_enable = 0;
++	unsigned int flush_total = 0;
++	unsigned int flush_per_sta = 0;
++
+ 	if (arg == NULL || strlen(arg) == 0)
+ 		goto error;
+ 
+@@ -10826,10 +10830,12 @@ INT Set_PS_Flush_Proc(RTMP_ADAPTER *pAd,
+ 		MTWF_PRINT("fPsSTAFlushManualMode=%s\n", pAd->MacTab.fPsSTAFlushManualMode ? "manual" : "dynamic");
+ 
+ 		return TRUE;
+-	} else if (sscanf(arg, "%d-%d-%d",
+-				&pAd->MacTab.fPsSTAFlushEnable,
+-				&pAd->MacTab.PsFlushThldTotalMsduNum,
+-				&pAd->MacTab.PsFlushPerStaMaxMsduNum) == 3) {
++	} else if (sscanf(arg, "%u-%u-%u",
++			  &flush_enable, &flush_total, &flush_per_sta) == 3 &&
++		   flush_total <= 0xFFFFU && flush_per_sta <= 0xFFFFU) {
++		pAd->MacTab.fPsSTAFlushEnable = flush_enable ? TRUE : FALSE;
++		pAd->MacTab.PsFlushThldTotalMsduNum = (UINT16)flush_total;
++		pAd->MacTab.PsFlushPerStaMaxMsduNum = (UINT16)flush_per_sta;
+ 		pAd->MacTab.fPsSTAFlushManualMode = TRUE;
+ 		MtCmdPsStaFlushCtrl(pAd);
+ 		MTWF_PRINT("fPsSTAFlushEnable=%d, PsFlushThldTotalMsduNum=%d, PsFlushPerStaMaxMsduNum=%d\n",
+--- a/mt_wifi/embedded/common/ee_flash.c
++++ b/mt_wifi/embedded/common/ee_flash.c
+@@ -44,8 +44,10 @@
+ 	/*load from request firmware*/
+ 	os_load_code_from_bin(ad, &buffer, name, &len);
+ 
+-	if (len > 0 && buffer != NULL) {
+-		os_move_mem(p, buffer + a, b);
++	if (buffer != NULL && a < len && b > 0) {
++		ULONG copy_len = (b <= len - a) ? b : (len - a);
++
++		os_move_mem(p, buffer + a, copy_len);
+ 	}
+ 
+ 	if (buffer != NULL) {
+--- a/mt_wifi/embedded/common/eeprom.c
++++ b/mt_wifi/embedded/common/eeprom.c
+@@ -710,13 +710,7 @@ INT NICReadEEPROMParameters(RTMP_ADAPTER
+ 	/* Therefore, we have to read TxAutoAgc control beforehand. */
+ 	/* Read Tx AGC control bit */
+ 	Antenna.word = pAd->EEPROMDefaultValue[EEPROM_NIC_CFG1_OFFSET];
+-
+-	/* TODO: shiang, why we only check oxff00?? */
+-	if (((Antenna.word & 0xFF00) == 0xFF00))
+-		/*	if (Antenna.word == 0xFFFF)*/
+-		RTMP_CHIP_ANTENNA_INFO_DEFAULT_RESET(pAd, &Antenna);
+-
+-		RTMP_CHIP_ANTENNA_INFO_DEFAULT_RESET(pAd, &Antenna);
++	RTMP_CHIP_ANTENNA_INFO_DEFAULT_RESET(pAd, &Antenna);
+ 
+ #ifdef WSC_INCLUDED
+ 
+@@ -2151,7 +2145,7 @@
+ 
+ #endif /* CAL_FREE_IC_SUPPORT */
+ 
+-	if ((pE2pCtrl->e2pSource & E2P_SRC_FROM_BIN) && pE2pCtrl->BinSource)
++	if ((pE2pCtrl->e2pSource & E2P_SRC_FROM_BIN) && pE2pCtrl->BinSource[0] != '\0')
+ 		MTWF_PRINT("Bin file Source: %s\n", pE2pCtrl->BinSource);
+ 
+ 	return TRUE;
+--- a/mt_wifi/embedded/common/gas.c
++++ b/mt_wifi/embedded/common/gas.c
+@@ -287,7 +287,7 @@ VOID SendGASRsp(
+ 		FrameLen += 2;
+ 		GASFrame->u.GAS_INIT_RSP.GASComebackDelay = Event->u.GAS_RSP_DATA.GASComebackDelay;
+ 		FrameLen += 2;
+-		Pos = GASFrame->u.GAS_INIT_RSP.Variable;
++		Pos = (UCHAR *)GASFrame + offsetof(GAS_FRAME, u.GAS_INIT_RSP.Variable);
+ 		*Pos++ = IE_ADVERTISEMENT_PROTO;
+ 		*Pos++ = 2; /* Length field */
+ 		*Pos++ = 0; /* Query response info field */
+@@ -316,7 +316,7 @@ VOID SendGASRsp(
+ 		FrameLen += 2;
+ 		GASFrame->u.GAS_INIT_RSP.GASComebackDelay = Event->u.GAS_RSP_MORE_DATA.GASComebackDelay;
+ 		FrameLen += 2;
+-		Pos = GASFrame->u.GAS_INIT_RSP.Variable;
++		Pos = (UCHAR *)GASFrame + offsetof(GAS_FRAME, u.GAS_INIT_RSP.Variable);
+ 		*Pos++ = IE_ADVERTISEMENT_PROTO;
+ 		*Pos++ = 2; /* Length field */
+ 		*Pos++ = 0; /* Query response info field */
+@@ -801,7 +801,7 @@ static VOID SendGASCBRsp(
+ 		FrameLen += 1;
+ 		GASFrame->u.GAS_CB_RSP.GASComebackDelay = 0;
+ 		FrameLen += 2;
+-		Pos = GASFrame->u.GAS_CB_RSP.Variable;
++		Pos = (UCHAR *)GASFrame + offsetof(GAS_FRAME, u.GAS_CB_RSP.Variable);
+ 		*Pos++ = IE_ADVERTISEMENT_PROTO;
+ 		*Pos++ = 2; /* Length field */
+ 		*Pos++ = 0; /* Query response info field */
+@@ -835,7 +835,7 @@ static VOID SendGASCBRsp(
+ 		FrameLen += 1;
+ 		GASFrame->u.GAS_CB_RSP.GASComebackDelay = 0;
+ 		FrameLen += 2;
+-		Pos = GASFrame->u.GAS_CB_RSP.Variable;
++		Pos = (UCHAR *)GASFrame + offsetof(GAS_FRAME, u.GAS_CB_RSP.Variable);
+ 		*Pos++ = IE_ADVERTISEMENT_PROTO;
+ 		*Pos++ = 2; /* Length field */
+ 		*Pos++ = 0; /* Query response info field */
+--- a/mt_wifi/embedded/common/qos.c
++++ b/mt_wifi/embedded/common/qos.c
+@@ -520,7 +520,7 @@ static INT wext_send_qos_action_frame(st
+ 	event = (struct wapp_event *)buf;
+ 	event->ifindex = RtmpOsGetNetIfIndex(wdev->if_dev);
+ 	event->event_id = WAPP_QOS_ACTION_FRAME_EVENT;
+-	req_data = (struct wapp_qos_action_frame *)&(event->data.qos_frm);
++	req_data = (struct wapp_qos_action_frame *)&event->data;
+ 
+ 	NdisCopyMemory(req_data->src, peer_mac_addr, 6);
+ 	req_data->frm_len = frm_len;
+@@ -560,7 +560,7 @@ static void wext_send_mscs_classifier_pa
+ 	event = (struct wapp_event *)buf;
+ 	event->ifindex = RtmpOsGetNetIfIndex(wdev->if_dev);
+ 	event->event_id = WAPP_MSCS_CLASSIFIER_PARAM_EVENT;
+-	req_data = (struct classifier_parameter *)&(event->data.qos_frm);
++	req_data = (struct classifier_parameter *)&event->data;
+ 
+ 	*req_data = *classifier_parameter_report;
+ 	RtmpOSWrielessEventSend(wdev->if_dev, RT_WLAN_EVENT_CUSTOM,
+@@ -1012,7 +1012,7 @@ void wext_send_vendor_spec_tclas_elment(
+ 	event = (struct wapp_event *)buf;
+ 	event->ifindex = RtmpOsGetNetIfIndex(wdev->if_dev);
+ 	event->event_id = WAPP_VEND_SPEC_UP_TUPLE_EVENT;
+-	req_data = (struct wapp_vend_spec_classifier_para_report *)&(event->data.qos_frm);
++	req_data = (struct wapp_vend_spec_classifier_para_report *)&event->data;
+ 	NdisCopyMemory(req_data, vend_spec_classifier_para_report, sizeof(*req_data));
+ 	RtmpOSWrielessEventSend(wdev->if_dev, RT_WLAN_EVENT_CUSTOM,
+ 		OID_WAPP_EVENT, NULL, (PUCHAR)buf, buflen);
+--- a/mt_wifi/embedded/common/wnm.c
++++ b/mt_wifi/embedded/common/wnm.c
+@@ -3747,21 +3747,29 @@ static VOID SendWNMNotifyReq(
+ 	} else if (Event->EventType == 1) { /* deauth imminent notice */
+ 		MAC_TABLE_ENTRY  *pEntry;
+ 		printk("deauth imminent: %d\n", Event->u.WNM_NOTIFY_REQ_DATA.WNMNotifyReqLen);
++		if (VarLen < 3) {
++			MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_WNM, DBG_LVL_ERROR,
++				"Invalid WNMNotifyReqLen(%u) for deauth imminent notice\n", VarLen);
++			os_free_mem(Buf);
++			return;
++		}
+ 		WNMFrame->u.WNM_NOTIFY_REQ.Variable[0] = 0xdd;
+ 		WNMFrame->u.WNM_NOTIFY_REQ.Variable[1] = 5 + Event->u.WNM_NOTIFY_REQ_DATA.WNMNotifyReqLen;
+ 		WNMFrame->u.WNM_NOTIFY_REQ.Variable[2] = 0x50;
+ 		WNMFrame->u.WNM_NOTIFY_REQ.Variable[3] = 0x6f;
+ 		WNMFrame->u.WNM_NOTIFY_REQ.Variable[4] = 0x9a;
+ 		WNMFrame->u.WNM_NOTIFY_REQ.Variable[5] = 0x01;
+-		NdisMoveMemory(&WNMFrame->u.WNM_NOTIFY_REQ.Variable[6], Event->u.WNM_NOTIFY_REQ_DATA.WNMNotifyReq,
+-					   3);
+-		WNMFrame->u.WNM_NOTIFY_REQ.Variable[9] = Event->u.WNM_NOTIFY_REQ_DATA.WNMNotifyReqLen - 3;
++		NdisMoveMemory((UCHAR *)WNMFrame + offsetof(WNM_FRAME, u.WNM_NOTIFY_REQ.Variable) + 6,
++			       (const UCHAR *)Event + offsetof(WNM_NOTIFY_EVENT_DATA, u.WNM_NOTIFY_REQ_DATA.WNMNotifyReq),
++			       3);
++		WNMFrame->u.WNM_NOTIFY_REQ.Variable[9] = VarLen - 3;
+ 		FrameLen += 10;
+ 
+ 		if (WNMFrame->u.WNM_NOTIFY_REQ.Variable[9] != 0) {
+-			NdisMoveMemory(&WNMFrame->u.WNM_NOTIFY_REQ.Variable[10], &Event->u.WNM_NOTIFY_REQ_DATA.WNMNotifyReq[3],
+-						   Event->u.WNM_NOTIFY_REQ_DATA.WNMNotifyReqLen - 3);
+-			FrameLen += (Event->u.WNM_NOTIFY_REQ_DATA.WNMNotifyReqLen - 3);
++			NdisMoveMemory((UCHAR *)WNMFrame + offsetof(WNM_FRAME, u.WNM_NOTIFY_REQ.Variable) + 10,
++				       (const UCHAR *)Event + offsetof(WNM_NOTIFY_EVENT_DATA, u.WNM_NOTIFY_REQ_DATA.WNMNotifyReq) + 3,
++				       VarLen - 3);
++			FrameLen += (VarLen - 3);
+ 		}
+ 
+ 		pEntry = MacTableLookup(pAd, Event->PeerMACAddr);
+--- a/mt_wifi/embedded/hw_ctrl/hdev_ctrl.c
++++ b/mt_wifi/embedded/hw_ctrl/hdev_ctrl.c
+@@ -2221,7 +2221,7 @@ UINT32 hc_get_asic_cap(void *hdev_ctrl)
+ /*
+ *
+ */
+-VOID hc_set_mac_cap(void *hdev_ctrl, UINT32 caps)
++VOID hc_set_mac_cap(void *hdev_ctrl, enum MAC_CAP caps)
+ {
+ 	struct hdev_ctrl *ctrl = hdev_ctrl;
+ 
+@@ -2231,7 +2231,7 @@ VOID hc_set_mac_cap(void *hdev_ctrl, UIN
+ /*
+ *
+ */
+-VOID hc_set_phy_cap(void *hdev_ctrl, UINT32 caps)
++VOID hc_set_phy_cap(void *hdev_ctrl, enum PHY_CAP caps)
+ {
+ 	struct hdev_ctrl *ctrl = hdev_ctrl;
+ 
+@@ -2871,7 +2871,7 @@ UINT8 hif_get_tx_res_num(VOID *hdev_ctrl
+ 	if (ops->get_tx_res_num)
+ 		return ops->get_tx_res_num(hc_get_hif_ctrl(hdev_ctrl));
+ 
+-		MTWF_DBG(NULL, DBG_CAT_HIF, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
++	MTWF_DBG(NULL, DBG_CAT_HIF, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
+ 		"not support !\n");
+ 	return 0;
+ }
+@@ -2886,7 +2886,7 @@ UINT8 hif_get_rx_res_num(VOID *hdev_ctrl
+ 	if (ops->get_rx_res_num)
+ 		return ops->get_rx_res_num(hc_get_hif_ctrl(hdev_ctrl));
+ 
+-		MTWF_DBG(NULL, DBG_CAT_HIF, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
++	MTWF_DBG(NULL, DBG_CAT_HIF, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
+ 		"not support !\n");
+ 	return 0;
+ }
+--- a/mt_wifi/embedded/include/rtmp_os.h
++++ b/mt_wifi/embedded/include/rtmp_os.h
+@@ -117,6 +117,8 @@ typedef struct _RTMP_OS_TASK_ {
+ 	struct task_struct *kthread_task;
+ 	wait_queue_head_t kthread_q;
+ 	BOOLEAN kthread_running;
++	INT (*kthread_fn)(ULONG);
++	ULONG kthread_arg;
+ #endif
+ } OS_TASK;
+ #endif /* RTMP_MODULE_OS || ! OS_ABL_FUNC_SUPPORT */
+--- a/mt_wifi/embedded/security/cmm_wpa.c
++++ b/mt_wifi/embedded/security/cmm_wpa.c
+@@ -27,6 +27,11 @@
+ */
+ #include "rt_config.h"
+ #include <linux/random.h>
++
++static inline UCHAR *eapol_key_mic_data(PEAPOL_PACKET pkt)
++{
++	return (UCHAR *)pkt + offsetof(EAPOL_PACKET, KeyDesc.KeyMicAndData);
++}
+ #ifdef IAPP_SUPPORT
+ extern BOOLEAN IAPP_L2_Update_Frame_Send(RTMP_ADAPTER *pAd, UINT8 *mac, INT wdev_idx);
+ #endif /* IAPP_SUPPORT */
+@@ -4245,9 +4250,9 @@ VOID WPAConstructEapolMsg(
+ #endif /* OCE_FILS_SUPPORT */
+ 	{
+ 		if (IS_AKM_SHA384(pSecPairwise->AKMMap) || (pSecPairwise->key_deri_alg == SEC_KEY_DERI_SHA384))
+-			NdisZeroMemory(pMsg->KeyDesc.KeyMicAndData, LEN_KEY_DESC_MIC_SHA384);
++			NdisZeroMemory(eapol_key_mic_data(pMsg), LEN_KEY_DESC_MIC_SHA384);
+ 		else
+-			NdisZeroMemory(pMsg->KeyDesc.KeyMicAndData, LEN_KEY_DESC_MIC);
++			NdisZeroMemory(eapol_key_mic_data(pMsg), LEN_KEY_DESC_MIC);
+ 	}
+ 	WPAConstructEapolKeyData(pEntry,
+ 							 MsgType,
+@@ -5330,7 +5335,7 @@ VOID WPABuildPairMsg1(
+ 
+ 		hex_dump("PMKID", pSecConfig->pmkid, LEN_PMKID);
+ 
+-		key_data_len_ptr = pEapolFrame->KeyDesc.KeyMicAndData + mic_len;
++		key_data_len_ptr = eapol_key_mic_data(pEapolFrame) + mic_len;
+ 		key_data_ptr = key_data_len_ptr + 2;
+ 		/* Fill in value for KDE */
+ 		key_data_ptr[0] = 0xDD;
+@@ -5363,7 +5368,7 @@ VOID WPABuildPairMsg1(
+ 			pmk_len = LEN_PMK_SHA384;
+ 		}
+ 
+-		key_data_len_ptr = pEapolFrame->KeyDesc.KeyMicAndData + mic_len;
++		key_data_len_ptr = eapol_key_mic_data(pEapolFrame) + mic_len;
+ 		key_data_ptr = key_data_len_ptr + 2;
+ 
+ 		key_data_ptr[0] = 0xDD;
+--- a/mt_wifi/embedded/sta/sta_cfg.c
++++ b/mt_wifi/embedded/sta/sta_cfg.c
+@@ -8454,17 +8454,17 @@ INT RtmpIoctl_rt_ioctl_siwencodeext(RTMP
+ 					else
+ 						fnSetCipherKey(pAd, keyIdx, CIPHER_TKIP, TRUE, pIoctlSec->pData, pIoctlSec->length, wdev);
+ 
+-						STA_PORT_SECURED_BY_WDEV(pAd, wdev);
++					STA_PORT_SECURED_BY_WDEV(pAd, wdev);
+ 				} else {
+ 					if (pIoctlSec->ext_flags & RT_CMD_STA_IOCTL_SECURTIY_EXT_SET_TX_KEY) {
+ 						fnSetCipherKey(pAd, keyIdx, CIPHER_TKIP, FALSE, pIoctlSec->pData, pIoctlSec->length, wdev);
+ 
+ 						if (IS_AKM_WPA2(wdev->SecConfig.AKMMap) || IS_AKM_WPA2PSK(wdev->SecConfig.AKMMap))
+-				    STA_PORT_SECURED_BY_WDEV(pAd, wdev);
++							STA_PORT_SECURED_BY_WDEV(pAd, wdev);
+ 					} else if (pIoctlSec->ext_flags & RT_CMD_STA_IOCTL_SECURTIY_EXT_GROUP_KEY) {
+ 						fnSetCipherKey(pAd, keyIdx, CIPHER_TKIP, TRUE, pIoctlSec->pData, pIoctlSec->length, wdev);
+ 						/* set 802.1x port control */
+-				STA_PORT_SECURED_BY_WDEV(pAd, wdev);
++						STA_PORT_SECURED_BY_WDEV(pAd, wdev);
+ 					}
+ 				}
+ 
+--- a/mt_wifi/embedded/sta/wpa.c
++++ b/mt_wifi/embedded/sta/wpa.c
+@@ -212,7 +212,8 @@ VOID WpaMicFailureReportFrame(
+ 		RT_HMAC_MD5(pStaCfg->PTK, LEN_PTK_KCK, pOutBuffer, FrameLen, Mic, MD5_DIGEST_SIZE);
+ 	}
+ 
+-	NdisMoveMemory(pPacket->KeyDesc.KeyMicAndData, Mic, LEN_KEY_DESC_MIC);
++	NdisMoveMemory((UCHAR *)pPacket + offsetof(EAPOL_PACKET, KeyDesc.KeyMicAndData),
++		Mic, LEN_KEY_DESC_MIC);
+ 	/* copy frame to Tx ring and send MIC failure report frame to authenticator */
+ 	datalen = CONV_ARRARY_TO_UINT16(pPacket->Body_Len);
+ 	if (datalen < 65535) {
+--- a/mt_wifi/embedded/wapp/wapp.c
++++ b/mt_wifi/embedded/wapp/wapp.c
+@@ -2512,7 +2512,7 @@ INT wapp_set_meshbhobsspdth(
+ 			if (wdev->if_dev && (RtmpOsGetNetIfIndex(wdev->if_dev) == req->data.ifindex)) {
+ 				MTWF_DBG(pAd, DBG_CAT_AP, DBG_SUBCAT_ALL, DBG_LVL_INFO,
+ 					"(%s) ifindex = %u\n", __func__, req->data.ifindex);
+-				SrBHDownMeshSRThreshold(pAd, (INT_8)&req->data.value);
++				SrBHDownMeshSRThreshold(pAd, (INT_8)req->data.value);
+ 			}
+ 		}
+ 	}
+@@ -2535,7 +2535,7 @@ INT wapp_set_meshfhobsspdth(
+ 			if (wdev->if_dev && (RtmpOsGetNetIfIndex(wdev->if_dev) == req->data.ifindex)) {
+ 				MTWF_DBG(pAd, DBG_CAT_AP, DBG_SUBCAT_ALL, DBG_LVL_INFO,
+ 					"(%s) ifindex = %u\n", __func__, req->data.ifindex);
+-				SrFHDownMeshSRThreshold(pAd, (INT_8)&req->data.value);
++				SrFHDownMeshSRThreshold(pAd, (INT_8)req->data.value);
+ 			}
+ 		}
+ 	}
+@@ -2558,7 +2558,7 @@ INT wapp_set_linkforbidsr(
+ 			if (wdev->if_dev && (RtmpOsGetNetIfIndex(wdev->if_dev) == req->data.ifindex)) {
+ 				MTWF_DBG(pAd, DBG_CAT_AP, DBG_SUBCAT_ALL, DBG_LVL_INFO,
+ 					"(%s) ifindex = %u\n", __func__, req->data.ifindex);
+-				SrMeshForbidSrBssid(pAd, (UINT_8)&req->data.value);
++				SrMeshForbidSrBssid(pAd, (UINT_8)req->data.value);
+ 			}
+ 		}
+ 	}
+--- a/mt_wifi/mcu/fwdl_mt.c
++++ b/mt_wifi/mcu/fwdl_mt.c
+@@ -799,7 +799,7 @@ static NDIS_STATUS load_emi_fw(struct _R
+ 
+ 				if ((emi_addr_offset + region->img_size) <= pChipCap->emi_phy_addr_size) {
+ 					target_vir_addr = vir_addr + emi_addr_offset;
+-					memmove(target_vir_addr, region->img_ptr, region->img_size);
++					memcpy_toio(target_vir_addr, region->img_ptr, region->img_size);
+ 					MTWF_DBG(pAd, DBG_CAT_FW, DBG_SUBCAT_ALL, DBG_LVL_INFO,
+ 							"emi_addr_offset = 0x%08x, img_dest_addr = 0x%08x, img_size = 0x%08x\n",
+ 							emi_addr_offset, region->img_dest_addr, region->img_size);
+--- a/mt_wifi/os/linux/rt_linux.c
++++ b/mt_wifi/os/linux/rt_linux.c
+@@ -1191,6 +1191,15 @@ static inline void __RtmpOSTaskCustomize
+ }
+ 
+ 
++#ifdef KTHREAD_SUPPORT
++static int RtmpOSTaskThread(void *data)
++{
++	OS_TASK *pTask = data;
++
++	return pTask->kthread_fn(pTask->kthread_arg);
++}
++#endif /* KTHREAD_SUPPORT */
++
+ static inline NDIS_STATUS __RtmpOSTaskAttach(
+ 	IN OS_TASK *pTask,
+ 	IN RTMP_OS_TASK_CALLBACK fn,
+@@ -1213,7 +1222,9 @@ static inline NDIS_STATUS __RtmpOSTaskAt
+ 	}
+ 
+ RETRY:
+-	pTask->kthread_task = kthread_run((cast_fn)fn, (void *)arg, pTask->taskName);
++	pTask->kthread_fn = fn;
++	pTask->kthread_arg = arg;
++	pTask->kthread_task = kthread_run(RtmpOSTaskThread, pTask, pTask->taskName);
+ 
+ 	if (IS_ERR(pTask->kthread_task)) {
+ 		MTWF_DBG(NULL, DBG_CAT_INIT, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
+--- a/mt_wifi/os/linux/sta_ioctl.c
++++ b/mt_wifi/os/linux/sta_ioctl.c
+@@ -2766,7 +2766,7 @@ static const iw_handler rt_handler[] = {
+ 	(iw_handler) rt_ioctl_giwpriv,		/* SIOCSIWPRIV  for Android */
+ 	(iw_handler) NULL /* kernel code */,    /* SIOCGIWPRIV   */
+ 	(iw_handler) NULL /* not used */,		/* SIOCSIWSTATS  */
+-	(iw_handler) rt28xx_get_wireless_stats /* kernel code */,    /* SIOCGIWSTATS  */
++	(iw_handler) NULL /* kernel code */,    /* SIOCGIWSTATS  */
+ 	(iw_handler) NULL,		                /* SIOCSIWSPY    */
+ 	(iw_handler) NULL,		                /* SIOCGIWSPY    */
+ 	(iw_handler) NULL,				        /* SIOCSIWTHRSPY */
+--- a/mt_wifi/txpwr/single_sku.c
++++ b/mt_wifi/txpwr/single_sku.c
+@@ -1076,17 +1076,17 @@
+ 						if ((u1Type == POWER_LIMIT_TABLE_TYPE_SKU) &&
+ 							(u1FillParamType == pChipCap->single_sku_tbl_type_ht40) &&
+ 							(u1RateIdx == (pChipCap->single_sku_fill_tbl_ht40 - 1))) {
+-							if (prPwrLimitTbl->pu1PwrLimit + u1ParamIdx2 + (pChipCap->single_sku_parse_tbl_htvht40 - 1))
++							if (prPwrLimitTbl->pu1PwrLimit)
+ 								*((INT8 *)pi1PwrLimitParam + u1ParamIdx + u1RateIdx) = *(prPwrLimitTbl->pu1PwrLimit + u1ParamIdx2 + (pChipCap->single_sku_parse_tbl_htvht40 - 1));
+ 							u1ParseParamType = u1ParseParamType - 2;
+ 						} else if ((u1Type == POWER_LIMIT_TABLE_TYPE_BACKOFF) &&
+ 							(u1FillParamType == pChipCap->backoff_tbl_bf_on_type_ht40) &&
+ 							(u1RateIdx == (pChipCap->backoff_tbl_bfon_ht40 - 1))) {
+-							if (prPwrLimitTbl->pu1PwrLimit + u1ParamIdx2 + u1RateIdx)
++							if (prPwrLimitTbl->pu1PwrLimit)
+ 								*((INT8 *)pi1PwrLimitParam + u1ParamIdx + u1RateIdx) = *(prPwrLimitTbl->pu1PwrLimit + u1ParamIdx2 + u1RateIdx);
+ 							u1ParseParamType = u1ParseParamType - 4;
+ 						} else {
+-							if (prPwrLimitTbl->pu1PwrLimit + u1ParamIdx2 + u1RateIdx)
++							if (prPwrLimitTbl->pu1PwrLimit)
+ 								*((INT8 *)pi1PwrLimitParam + u1ParamIdx + u1RateIdx) = *(prPwrLimitTbl->pu1PwrLimit + u1ParamIdx2 + u1RateIdx);
+ 						}
+ 					}
+--- a/wlan_service/glue/osal/include/sys_adaption.h
++++ b/wlan_service/glue/osal/include/sys_adaption.h
+@@ -83,6 +83,8 @@ typedef struct serv_os_task {
+ 	struct task_struct *kthread_task;
+ 	wait_queue_head_t kthread_q;
+ 	boolean kthread_running;
++	s_int32 (*kthread_fn)(u_long);
++	u_long kthread_arg;
+ } SERV_OS_TASK;
+ typedef s_int32(*SERV_OS_TASK_CALLBACK) (u_long);
+ 
+--- a/wlan_service/glue/osal/jedi/sys_adaption_jedi.c
++++ b/wlan_service/glue/osal/jedi/sys_adaption_jedi.c
+@@ -92,6 +92,13 @@ static inline s_int32 _sys_ad_kill_os_ta
+ 	return ret;
+ }
+ 
++static int _sys_ad_task_thread(void *data)
++{
++	struct serv_os_task *task = data;
++
++	return task->kthread_fn(task->kthread_arg);
++}
++
+ static inline s_int32 _sys_ad_attach_os_task(
+ 	IN struct serv_os_task *task, IN SERV_OS_TASK_CALLBACK fn,
+ 	IN u_long arg)
+@@ -108,7 +115,9 @@ static inline s_int32 _sys_ad_attach_os_
+ 		goto done;
+ 	}
+ 
+-	task->kthread_task = kthread_run((cast_fn) fn, (void *)arg,
++	task->kthread_fn = fn;
++	task->kthread_arg = arg;
++	task->kthread_task = kthread_run(_sys_ad_task_thread, task,
+ 					task->task_name);
+ 
+ 	if (IS_ERR(task->kthread_task)) {

@@ -1,0 +1,66 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi: guard zero-STA TxStat queries and fix bn_lib allocation checks
+
+1. Return early in HwCtrlGetTxStatistic() when pTxStat is NULL or
+   num == 0 instead of passing 0 to os_alloc_mem_suspend() (which yields
+   ZERO_SIZE_PTR), and invoke mt_cmd_get_sta_tx_statistic() only when
+   valid_num > 0 so blocked/unsecured associations do not trigger
+   zero-entry FW queries and extra kmalloc-8 allocations.
+2. In bn_lib.c bn_expand_internal(), check A == NULL before calling
+   memset() so OOM cannot dereference NULL.
+3. In bn_lib.c BN_MONT_CTX_set() (MONT_WORD), call bn_wexpand(Ri, 2)
+   instead of passing sizeof(BN_ULONG) * 2 (bytes vs. bits) to
+   bn_expand(), preventing an 8-byte write past a 1-word kmalloc-8
+   BIGNUM array when N mod word size == 1.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/mt_wifi/embedded/hw_ctrl/hw_ctrl.c
++++ b/mt_wifi/embedded/hw_ctrl/hw_ctrl.c
+@@ -1758,6 +1758,9 @@
+ 	UCHAR valid_num = 0;
+ 	TX_STAT_STRUC *p_temp = NULL, *pTxStat_cmd = NULL;
+ 
++	if (!pTxStat || num == 0)
++		return NDIS_STATUS_SUCCESS;
++
+ 	os_alloc_mem_suspend(pAd, (UCHAR **)&pTxStat_cmd, num * sizeof(TX_STAT_STRUC));
+ 
+ 	if (!pTxStat_cmd) {
+@@ -1798,7 +1801,8 @@
+ 		valid_num++;
+ 
+ 	}
+-	mt_cmd_get_sta_tx_statistic(pAd, pTxStat_cmd, valid_num);
++	if (valid_num > 0)
++		mt_cmd_get_sta_tx_statistic(pAd, pTxStat_cmd, valid_num);
+ 
+ 	if (pTxStat_cmd)
+ 		os_free_mem(pTxStat_cmd);
+--- a/mt_wifi/embedded/security/bn_lib.c
++++ b/mt_wifi/embedded/security/bn_lib.c
+@@ -278,13 +278,13 @@
+ 	}
+ 
+ 	os_alloc_mem(NULL, (UCHAR **)&A, sizeof(BN_ULONG)*words);
+-	memset(A, 0, sizeof(BN_ULONG)*words);
+-	a = A;
+ 
+ 	if (A == NULL) {
+ 		BNerr(BN_F_BN_EXPAND_INTERNAL, ERR_R_MALLOC_FAILURE);
+ 		return NULL;
+ 	}
++	memset(A, 0, sizeof(BN_ULONG)*words);
++	a = A;
+ 
+ 	B = b->d;
+ 
+@@ -2163,7 +2163,7 @@
+ 			if (!BN_sub_word(Ri, 1))
+ 				goto err;
+ 		} else {                /* if N mod word size == 1 */
+-			if (bn_expand(Ri, (int)sizeof(BN_ULONG) * 2) == NULL)
++			if (bn_wexpand(Ri, 2) == NULL)
+ 				goto err;
+ 
+ 			/* Ri-- (mod double word size) */

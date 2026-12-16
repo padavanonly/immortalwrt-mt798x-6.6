@@ -1,0 +1,333 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_hwifi: purge orphaned hw_sta on bss free and protect tx_status with RCU
+
+When a VAP interface reloads while an MLO peer is connected, a stale
+link STA entry can remain in uwtbl_mgmt/group_mgmt pointing to the
+freed mtk_mac_bss/hw_bss. Subsequent TX_FREE_DONE notifications from FW
+look up the orphaned hw_sta and dereference hw_sta->bss->hw_phy, triggering
+a kernel panic in connac_if_tx_status() via hw_sta_get_band_idx().
+
+Fix all four layers in wlan_hwifi:
+1. Protect mtk_hwifi_tx_status() lookup and delivery with rcu_read_lock().
+2. Use READ_ONCE() on sta->bss and bss->hw_phy in hw_sta_get_band_idx().
+3. Handle stale link replacement and unregistration in wsys MLD helpers
+   without leaking WCID entries or underflowing uwtbl_mgmt.cnt.
+4. Purge any remaining hw_sta referencing hw_bss (in both uwtbl_mgmt and
+   group_mgmt) before mtk_hwctrl_bss_free() tears down the BSS.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+
+--- a/wlan_hwifi/core.h
++++ b/wlan_hwifi/core.h
+@@ -499,9 +499,12 @@ hw_bss_get_band_idx(struct mtk_hw_bss *b
+ static inline u32
+ hw_sta_get_band_idx(struct mtk_hw_sta *sta)
+ {
+-	if (sta && sta->bss && sta->bss->hw_phy)
+-		return sta->bss->hw_phy->band_idx;
+-	else
+-		return MAX_BAND_NUM;
++	struct mtk_hw_bss *bss = sta ? READ_ONCE(sta->bss) : NULL;
++	struct mtk_hw_phy *phy = bss ? READ_ONCE(bss->hw_phy) : NULL;
++
++	if (phy)
++		return phy->band_idx;
++
++	return MAX_BAND_NUM;
+ }
+ #endif
+--- a/wlan_hwifi/hwres_mgmt.c
++++ b/wlan_hwifi/hwres_mgmt.c
+@@ -460,12 +460,14 @@ mtk_hwctrl_sta_free(struct mtk_hw_dev *d
+ 	case MTK_STA_TYPE_GROUP:
+ 		dev_info(dev->dev, "%s(G): mld_sta_idx=%d, wcid=%d, hw_sta=%p\n",
+ 			__func__, sta->mld_sta_idx, sta->link_wcid, sta);
+-		mtk_idr_unregister(&hw->group_mgmt, sta->link_wcid);
++		if (mtk_idr_entry_find(&hw->group_mgmt, sta->link_wcid) == sta)
++			mtk_idr_unregister(&hw->group_mgmt, sta->link_wcid);
+ 		break;
+ 	case MTK_STA_TYPE_NORMAL:
+ 		dev_info(dev->dev, "%s(N): mld_sta_idx=%d, wcid=%d, hw_sta=%p\n",
+ 			__func__, sta->mld_sta_idx, sta->link_wcid, sta);
+-		mtk_idr_unregister(&hw->uwtbl_mgmt, sta->link_wcid);
++		if (mtk_idr_entry_find(&hw->uwtbl_mgmt, sta->link_wcid) == sta)
++			mtk_idr_unregister(&hw->uwtbl_mgmt, sta->link_wcid);
+ 		break;
+ 	case MTK_STA_TYPE_MLD:
+ 		ret = mtk_wsys_unregister_mld_sta_entry(dev, sta);
+@@ -542,12 +544,68 @@ err_idr_reg:
+ 	return ret;
+ }
+ 
++static void
++mtk_hwctrl_bss_cleanup_idrm(struct mtk_hw_dev *dev, struct mtk_idr_mgmt *idrm,
++	struct mtk_hw_bss *hw_bss, bool is_uwtbl)
++{
++	struct mtk_hw_phy *phy = READ_ONCE(hw_bss->hw_phy);
++	u32 band_idx = phy ? phy->band_idx : MAX_BAND_NUM;
++	u32 limit = (idrm->high >= idrm->low) ? (u32)(idrm->high - idrm->low + 1) + 4 : 1024;
++	u32 iter;
++
++	for (iter = 0; iter < limit; iter++) {
++		struct mtk_hw_sta *found_sta = NULL;
++		struct mtk_hw_sta *sta;
++		u32 wcid = 0;
++		u32 sta_type = 0;
++		u32 mld_sta_idx = MLD_STA_NONE;
++		int id;
++
++		spin_lock_bh(&idrm->lock);
++		mtk_idr_for_each_entry(idrm, sta, id) {
++			if (sta && READ_ONCE(sta->bss) == hw_bss) {
++				found_sta = sta;
++				wcid = (u32)id;
++				sta_type = sta->sta_type;
++				mld_sta_idx = sta->mld_sta_idx;
++				mt_idr_remove(&idrm->id, id);
++				idrm->cnt--;
++				WRITE_ONCE(sta->bss, NULL);
++				break;
++			}
++		}
++		spin_unlock_bh(&idrm->lock);
++
++		if (!found_sta)
++			break;
++
++		dev_warn(dev->dev,
++			"%s(): purging orphaned hw_sta=%p wcid=%u type=%u mld=%u for hw_bss=%p\n",
++			__func__, found_sta, wcid, sta_type, mld_sta_idx, hw_bss);
++
++		if (is_uwtbl && sta_type == MTK_STA_TYPE_MLD)
++			mtk_wsys_unregister_mld_sta_entry_band(dev, found_sta,
++				wcid, mld_sta_idx, band_idx);
++	}
++}
++
++static void
++mtk_hwctrl_bss_cleanup_stale_stas(struct mtk_hw_dev *dev, struct mtk_hw_bss *hw_bss)
++{
++	struct mtk_hw_ctrl *hw = &dev->hw_ctrl;
++
++	mtk_hwctrl_bss_cleanup_idrm(dev, &hw->uwtbl_mgmt, hw_bss, true);
++	mtk_hwctrl_bss_cleanup_idrm(dev, &hw->group_mgmt, hw_bss, false);
++}
++
+ int
+ mtk_hwctrl_bss_free(struct mtk_hw_dev *dev, struct mtk_hw_bss *hw_bss)
+ {
+ 	struct mtk_hw_ctrl *hw = &dev->hw_ctrl;
+ 	int ret;
+ 
++	mtk_hwctrl_bss_cleanup_stale_stas(dev, hw_bss);
++
+ 	ret = mtk_hwctrl_mld_bss_free(dev, hw_bss);
+ 	if (ret)
+ 		goto err;
+--- a/wlan_hwifi/main.c
++++ b/wlan_hwifi/main.c
+@@ -221,9 +221,11 @@ mtk_hwifi_tx_status(struct mtk_hw_dev *d
+ 	struct mtk_hw_sta *hw_sta;
+ 	int ret = -EINVAL;
+ 
++	rcu_read_lock();
+ 	hw_sta = mtk_hwctrl_sta_entry_find(dev, wcid);
+ 	if (hw_sta)
+ 		ret = mtk_interface_tx_status(dev, hw_sta, tx_sts);
++	rcu_read_unlock();
+ 
+ 	return ret;
+ }
+--- a/wlan_hwifi/wsys.c
++++ b/wlan_hwifi/wsys.c
+@@ -787,7 +787,7 @@ mtk_wsys_mld_sta_entry_lock(u32 id)
+ 	struct mtk_wsys_mgmt *wsys = mtk_hwifi_get_wsys_mgmt();
+ 	struct mtk_wsys_mld_sta_mgmt *mld_sta_mgmt = &wsys->mld_sta_mgmt;
+ 
+-	if (mld_sta_mgmt)
++	if (mld_sta_mgmt && id < WSYS_MLD_STA_MAX)
+ 		return &mld_sta_mgmt->ctrl[id].lock;
+ 	else
+ 		return NULL;
+@@ -867,6 +867,9 @@ mtk_wsys_register_mld_sta_entry(struct m
+ 	struct mtk_mld_sta_entry *old_entry = NULL;
+ 	struct mtk_mld_sta_entry *new_entry = NULL;
+ 	struct mtk_hw_ctrl *hw = &dev->hw_ctrl;
++	struct mtk_hw_sta *old_sta = NULL;
++	u32 old_wcid = 0;
++	bool found_old = false;
+ 
+ 	if (!lock) {
+ 		ret = -EINVAL;
+@@ -891,6 +894,8 @@ mtk_wsys_register_mld_sta_entry(struct m
+ 		goto err1;
+ 	}
+ 
++	old_sta = new_entry->link_sta[band_idx];
++
+ 	ret = mtk_idr_register(&hw->uwtbl_mgmt, &sta->link_wcid, sta);
+ 	if (ret) {
+ 		mutex_unlock(lock);
+@@ -914,24 +919,55 @@ mtk_wsys_register_mld_sta_entry(struct m
+ 		new_entry->secondary = sta;
+ 		new_entry->setup_wcid = wcid;
+ 		new_entry->setup_band = band_idx;
++	} else if (old_sta) {
++		new_entry->links[band_idx] = wcid;
++		if (new_entry->primary == old_sta)
++			new_entry->primary = sta;
++		if (new_entry->secondary == old_sta)
++			new_entry->secondary = sta;
++		if (new_entry->setup_band == band_idx)
++			new_entry->setup_wcid = wcid;
++	} else if (new_entry->ref_cnt == 1) {
++		/* second connection is secondary */
++		new_entry->secondary = sta;
+ 	}
+ 
+-	/* second connection is secondary */
+-	if (new_entry->ref_cnt == 1)
+-		new_entry->secondary = sta;
+ 	new_entry->link_sta[band_idx] = sta;
+-	new_entry->ref_cnt++;
++	if (!old_sta)
++		new_entry->ref_cnt++;
+ 	rcu_assign_pointer(new_entry->sys_idx->data, new_entry);
+ 
+ 	ret = mtk_idr_replace(idrm,
+ 		mld_sta_idx, new_entry, (void **)&old_entry);
+ 	if (ret) {
+-		new_entry->ref_cnt--;
+-		new_entry->link_sta[band_idx] = NULL;
++		if (!old_sta)
++			new_entry->ref_cnt--;
++		new_entry->link_sta[band_idx] = old_sta;
+ 		mutex_unlock(lock);
+ 		goto err4;
+ 	}
+ 
++	if (old_sta && old_sta != sta) {
++		struct mtk_hw_sta *tmp;
++		int id;
++
++		spin_lock_bh(&hw->uwtbl_mgmt.lock);
++		mtk_idr_for_each_entry(&hw->uwtbl_mgmt, tmp, id) {
++			if (tmp == old_sta) {
++				old_wcid = (u32)id;
++				found_old = true;
++				break;
++			}
++		}
++		spin_unlock_bh(&hw->uwtbl_mgmt.lock);
++
++		dev_warn(dev->dev,
++			"%s(): replaced stale link_sta=%p on mld_sta_idx=%u band=%u with hw_sta=%p (wcid=%u)\n",
++			__func__, old_sta, mld_sta_idx, band_idx, sta, wcid);
++		if (found_old)
++			mtk_idr_unregister(&hw->uwtbl_mgmt, old_wcid);
++	}
++
+ 	dev_info(dev->dev, "%s(): mld_sta_idx=%d, band=%d, cnt=%d, wcid=%d, hw_sta=%p\n",
+ 		__func__, mld_sta_idx, band_idx, new_entry->ref_cnt, wcid, sta);
+ 
+@@ -959,23 +995,19 @@ err1:
+  *
+  */
+ int
+-mtk_wsys_unregister_mld_sta_entry(struct mtk_hw_dev *dev, struct mtk_hw_sta *sta)
++mtk_wsys_unregister_mld_sta_entry_band(struct mtk_hw_dev *dev, struct mtk_hw_sta *sta,
++	u32 wcid, u32 mld_sta_idx, u32 band_idx)
+ {
+ 	int ret = 0;
+-	u32 mld_sta_idx = sta->mld_sta_idx;
+-	u32 band_idx = hw_sta_get_band_idx(sta);
+ 	struct mtk_idr_mgmt *idrm = mtk_wsys_mld_sta_mgmt_idrm_get();
+ 	struct mutex *lock = mtk_wsys_mld_sta_entry_lock(mld_sta_idx);
+ 	struct mtk_mld_sta_entry *old_entry = NULL;
+ 	struct mtk_mld_sta_entry *new_entry = NULL;
+ 	struct mtk_hw_ctrl *hw = &dev->hw_ctrl;
+ 
+-	if (!lock) {
+-		ret = -EINVAL;
+-		goto err1;
+-	}
+-
+-	if (band_idx >= MAX_BAND_NUM) {
++	if (!lock || band_idx >= MAX_BAND_NUM) {
++		if (mtk_idr_entry_find(&hw->uwtbl_mgmt, wcid) == sta)
++			mtk_idr_unregister(&hw->uwtbl_mgmt, wcid);
+ 		ret = -EINVAL;
+ 		goto err1;
+ 	}
+@@ -985,6 +1017,8 @@ mtk_wsys_unregister_mld_sta_entry(struct
+ 	old_entry = mtk_wsys_mld_sta_entry_get(mld_sta_idx);
+ 	if (!old_entry) {
+ 		mutex_unlock(lock);
++		if (mtk_idr_entry_find(&hw->uwtbl_mgmt, wcid) == sta)
++			mtk_idr_unregister(&hw->uwtbl_mgmt, wcid);
+ 		ret = -ENODEV;
+ 		goto err1;
+ 	}
+@@ -993,11 +1027,14 @@ mtk_wsys_unregister_mld_sta_entry(struct
+ 		dev_err(dev->dev, "%s(): band=%d, expt=%p, real=%p\n",
+ 			__func__, band_idx, old_entry->link_sta[band_idx], sta);
+ 		mutex_unlock(lock);
++		if (mtk_idr_entry_find(&hw->uwtbl_mgmt, wcid) == sta)
++			mtk_idr_unregister(&hw->uwtbl_mgmt, wcid);
+ 		ret = -ENXIO;
+ 		goto err1;
+ 	}
+ 
+-	mtk_idr_unregister(&hw->uwtbl_mgmt, sta->link_wcid);
++	if (mtk_idr_entry_find(&hw->uwtbl_mgmt, wcid) == sta)
++		mtk_idr_unregister(&hw->uwtbl_mgmt, wcid);
+ 
+ 	if (old_entry->ref_cnt == 1) {
+ 		rcu_assign_pointer(old_entry->sys_idx->data, NULL);
+@@ -1009,7 +1046,7 @@ mtk_wsys_unregister_mld_sta_entry(struct
+ 		}
+ 
+ 		dev_info(dev->dev, "%s(): mld_sta_idx=%d, band=%d, cnt=%d, wcid=%d, hw_sta=%p\n",
+-			__func__, mld_sta_idx, band_idx, 0, sta->link_wcid, sta);
++			__func__, mld_sta_idx, band_idx, 0, wcid, sta);
+ 	} else {
+ 		ret = mtk_wsys_mld_sta_entry_alloc(dev, mld_sta_idx, &new_entry);
+ 		if (ret) {
+@@ -1029,7 +1066,7 @@ mtk_wsys_unregister_mld_sta_entry(struct
+ 		}
+ 
+ 		dev_info(dev->dev, "%s(): mld_sta_idx=%d, band=%d, cnt=%d, wcid=%d, hw_sta=%p\n",
+-			__func__, mld_sta_idx, band_idx, new_entry->ref_cnt, sta->link_wcid, sta);
++			__func__, mld_sta_idx, band_idx, new_entry->ref_cnt, wcid, sta);
+ 	}
+ 
+ 	mutex_unlock(lock);
+@@ -1047,6 +1084,16 @@ err1:
+ 	return ret;
+ }
+ 
++int
++mtk_wsys_unregister_mld_sta_entry(struct mtk_hw_dev *dev, struct mtk_hw_sta *sta)
++{
++	if (!sta)
++		return -EINVAL;
++
++	return mtk_wsys_unregister_mld_sta_entry_band(dev, sta,
++		sta->link_wcid, sta->mld_sta_idx, hw_sta_get_band_idx(sta));
++}
++
+ /*
+  *
+  */
+--- a/wlan_hwifi/wsys.h
++++ b/wlan_hwifi/wsys.h
+@@ -177,6 +177,8 @@ struct mtk_mld_sta_entry *mtk_wsys_mld_s
+ int mtk_wsys_mld_sta_entry_mld_id_get(struct mtk_hw_sta *hw_sta, u32 *pri_id, u32 *sec_id);
+ int mtk_wsys_mld_sta_entry_change_setup_link(struct mtk_hw_dev *dev, struct mtk_hw_sta *sta);
+ int mtk_wsys_register_mld_sta_entry(struct mtk_hw_dev *dev, struct mtk_hw_sta *sta);
++int mtk_wsys_unregister_mld_sta_entry_band(struct mtk_hw_dev *dev, struct mtk_hw_sta *sta,
++	u32 wcid, u32 mld_sta_idx, u32 band_idx);
+ int mtk_wsys_unregister_mld_sta_entry(struct mtk_hw_dev *dev, struct mtk_hw_sta *sta);
+ struct mtk_hw_bss *mtk_wsys_bss_get(struct mtk_hw_dev *dev, u8 bss_idx);
+ u32 mtk_wsys_free_uwtbl_num_get(struct mtk_hw_dev *dev);

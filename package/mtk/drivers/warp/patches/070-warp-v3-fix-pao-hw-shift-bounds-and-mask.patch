@@ -1,0 +1,51 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] warp-v3: fix PAO STA info double-shift, AMSDU cap, and mask clear
+
+Avoid right-shifting max_amsdu_len twice when read from PAO CR in
+256-byte units, treat max_amsdu_nums == WED_PAO_NUM_MAX_CAP as valid,
+and clear HDRT/RMVL bits before updating WED_PAO_STA_INFO_SET_OFFSET.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/regs/reg_v3/pao_hw.c
++++ b/regs/reg_v3/pao_hw.c
+@@ -152,21 +152,21 @@
+ 	/*PAO AMSDU NUMS/LEN*/
+ 	if (max_amsdu_nums == WED_PAO_NUM_LEN_SET_TO_DEFAULT ||
+ 		max_amsdu_len == WED_PAO_NUM_LEN_SET_TO_DEFAULT ||
+-		max_amsdu_nums >= WED_PAO_NUM_MAX_CAP ||
++		max_amsdu_nums > WED_PAO_NUM_MAX_CAP ||
+ 		max_amsdu_len > WED_PAO_LEN_MAX_CAP) {
+ 		max_amsdu_nums = hw->max_amsdu_nums;
+-		max_amsdu_len = hw->max_amsdu_len;
++		max_amsdu_len = hw->max_amsdu_len >> WED_PAO_LEN_SHIFT_256_bytes;
+ 	} else if (max_amsdu_nums == WED_PAO_NUM_LEN_SKIP &&
+ 				max_amsdu_len == WED_PAO_NUM_LEN_SKIP) {
+ 		/*DOUT[20:17]: AMSDU_NUM*/
+ 		max_amsdu_nums = (pao_info_cr & 0x001E0000) >> 17;
+ 		/*DOUT[16:11]: AMSDU_LEN*/
+ 		max_amsdu_len  = (pao_info_cr & 0x0001F800) >> 11;
+-	} else
++	} else {
+ 		warp_dbg(WARP_DBG_INF, "%s():set mas_amsdu_nums/len set= %d/%d\n", __func__,
+ 			max_amsdu_nums, max_amsdu_len);
+-
+-	max_amsdu_len >>= WED_PAO_LEN_SHIFT_256_bytes;
++		max_amsdu_len >>= WED_PAO_LEN_SHIFT_256_bytes;
++	}
+ 
+ 	/*PAO VLAN*/
+ 	if (remove_vlan <= WED_PAO_VLAN_SET_TO_DEFAULT)
+@@ -193,8 +193,10 @@
+ 	value |= (max_amsdu_nums << WED_PAO_STA_INFO_SET_MAX_AMSDU_NUM_SHFT);
+ 	value &= ~WED_PAO_STA_INFO_SET_MAX_AMSDU_LEN_MASK;
+ 	value |= (max_amsdu_len << WED_PAO_STA_INFO_SET_MAX_AMSDU_LEN_SHFT);
+-	value |= (hdrt_mode << WED_PAO_STA_INFO_INIT_CFG_WTBL_HDRT_MODE_SHFT);
+-	value |= (remove_vlan << WED_PAO_STA_INFO_INIT_RMVL_SHFT);
++	value &= ~WED_PAO_STA_INFO_SET_CFG_WTBL_HDRT_MODE_MASK;
++	value |= (!!hdrt_mode << WED_PAO_STA_INFO_SET_CFG_WTBL_HDRT_MODE_SHFT);
++	value &= ~WED_PAO_STA_INFO_SET_RMVL_MASK;
++	value |= (!!remove_vlan << WED_PAO_STA_INFO_SET_RMVL_SHFT);
+ 	warp_io_write32(wed, WED_PAO_STA_INFO_SET_OFFSET, value);
+ 
+ 	/* do set pao cr*/

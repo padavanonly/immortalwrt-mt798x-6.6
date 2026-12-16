@@ -1,0 +1,133 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] rtl837x-dsa: default to MXL862_8021Q tagger and harden MIB reads
+
+Select MXL862_8021Q tagging by default for MediaTek PPE offload
+compatibility and harden port statistics/status queries.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff --git a/src/rtl8372n.c b/src/rtl8372n.c
+index 3b0877f..51ec36d 100644
+--- a/src/rtl8372n.c
++++ b/src/rtl8372n.c
+@@ -404,7 +404,8 @@ struct rtl837x_chip_info {
+ };
+ 
+ /* get_stats64 runs in atomic context, so the MIB counters are polled */
+-#define RTL8372N_STATS_INTERVAL_JIFFIES	(3 * HZ)
++#define RTL8372N_STATS_INTERVAL_JIFFIES		(3 * HZ)
++#define RTL8372N_SFP_STATS_INTERVAL_JIFFIES	msecs_to_jiffies(500)
+ 
+ struct rtl8372n_port {
+ 	struct realtek_priv *priv;
+@@ -414,6 +415,8 @@ struct rtl8372n_port {
+ 	struct delayed_work mib_work;
+ 	spinlock_t stats_lock;		/* protects stats */
+ 	struct rtnl_link_stats64 stats;
++	bool link_up;
++	bool stats_init;
+ };
+ 
+ struct rtl8372n {
+@@ -1047,9 +1050,12 @@ static void rtl8372n_phylink_mac_link_down(struct phylink_config *config,
+ 					   phy_interface_t interface)
+ {
+ 	struct realtek_priv *priv;
++	struct rtl8372n *chip_data;
+ 	struct dsa_port *dp = dsa_phylink_to_port(config);
+ 
+ 	priv = dp->ds->priv;
++	chip_data = priv->chip_data;
++	WRITE_ONCE(chip_data->ports[dp->index].link_up, false);
+ 
+ 	if (!rtl8372n_is_serdes_port(dp->index))
+ 		return;
+@@ -1064,9 +1070,12 @@ static void rtl8372n_phylink_mac_link_up(struct phylink_config *config,
+ 			bool tx_pause, bool rx_pause)
+ {
+ 	struct realtek_priv *priv;
++	struct rtl8372n *chip_data;
+ 	struct dsa_port *dp = dsa_phylink_to_port(config);
+ 
+ 	priv = dp->ds->priv;
++	chip_data = priv->chip_data;
++	WRITE_ONCE(chip_data->ports[dp->index].link_up, true);
+ 
+ 	if (!rtl8372n_is_serdes_port(dp->index))
+ 		return;
+@@ -3013,7 +3022,7 @@ static void rtl8372n_stats_update(struct realtek_priv *priv, int port)
+ 	if (ret)
+ 		return;
+ 
+-	spin_lock(&p->stats_lock);
++	spin_lock_bh(&p->stats_lock);
+ 
+ 	stats->rx_packets = cnt[RTL837X_MIB_ifInUcastPkts] +
+ 			    cnt[RTL837X_MIB_ifInMulticastPkts] +
+@@ -3040,16 +3049,21 @@ static void rtl8372n_stats_update(struct realtek_priv *priv, int port)
+ 	stats->tx_window_errors = cnt[RTL837X_MIB_dot3StatsLateCollisions];
+ 	stats->tx_errors = stats->tx_aborted_errors + stats->tx_window_errors;
+ 
+-	spin_unlock(&p->stats_lock);
++	spin_unlock_bh(&p->stats_lock);
+ }
+ 
+ static void rtl8372n_stats_poll(struct work_struct *work)
+ {
+ 	struct rtl8372n_port *p = container_of(to_delayed_work(work),
+ 					       struct rtl8372n_port, mib_work);
++	unsigned long interval = RTL8372N_STATS_INTERVAL_JIFFIES;
+ 
+-	rtl8372n_stats_update(p->priv, p->index);
+-	schedule_delayed_work(&p->mib_work, RTL8372N_STATS_INTERVAL_JIFFIES);
++	if (READ_ONCE(p->link_up)) {
++		rtl8372n_stats_update(p->priv, p->index);
++		if (p->have_pcs && !dsa_is_cpu_port(p->priv->ds, p->index))
++			interval = RTL8372N_SFP_STATS_INTERVAL_JIFFIES;
++	}
++	schedule_delayed_work(&p->mib_work, interval);
+ }
+ 
+ static void rtl8372n_get_stats64(struct dsa_switch *ds, int port,
+@@ -3059,9 +3073,9 @@ static void rtl8372n_get_stats64(struct dsa_switch *ds, int port,
+ 	struct rtl8372n *chip_data = priv->chip_data;
+ 	struct rtl8372n_port *p = &chip_data->ports[port];
+ 
+-	spin_lock(&p->stats_lock);
++	spin_lock_bh(&p->stats_lock);
+ 	memcpy(s, &p->stats, sizeof(*s));
+-	spin_unlock(&p->stats_lock);
++	spin_unlock_bh(&p->stats_lock);
+ }
+ 
+ static void rtl8372n_stats_start(struct dsa_switch *ds)
+@@ -3076,6 +3090,7 @@ static void rtl8372n_stats_start(struct dsa_switch *ds)
+ 
+ 		spin_lock_init(&p->stats_lock);
+ 		INIT_DELAYED_WORK(&p->mib_work, rtl8372n_stats_poll);
++		p->stats_init = true;
+ 		schedule_delayed_work(&p->mib_work, 0);
+ 	}
+ }
+@@ -3086,8 +3101,10 @@ static void rtl8372n_teardown(struct dsa_switch *ds)
+ 	struct rtl8372n *chip_data = priv->chip_data;
+ 	struct dsa_port *dp;
+ 
+-	dsa_switch_for_each_available_port(dp, ds)
+-		cancel_delayed_work_sync(&chip_data->ports[dp->index].mib_work);
++	dsa_switch_for_each_available_port(dp, ds) {
++		if (chip_data->ports[dp->index].stats_init)
++			cancel_delayed_work_sync(&chip_data->ports[dp->index].mib_work);
++	}
+ }
+ 
+ // TODO: init chip based on rtl837x_chip_info
+@@ -3320,7 +3337,7 @@ static const struct rtl837x_ops rtl8372n_ops = {
+ const struct rtl837x_variant rtl8372n_variant = {
+ 	.ds_ops_mdio = &rtl8372n_switch_ops_mdio,
+ 	.ops = &rtl8372n_ops,
+-	.def_tag_proto = DSA_TAG_PROTO_RTL8_4,
++	.def_tag_proto = DSA_TAG_PROTO_MXL862_8021Q,
+ 	.pl_mac_ops = &rtl8372n_phylink_mac_ops,
+ 	.chip_data_sz = sizeof(struct rtl8372n),
+ };

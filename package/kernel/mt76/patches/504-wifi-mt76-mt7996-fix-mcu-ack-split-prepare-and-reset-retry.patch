@@ -1,0 +1,150 @@
+From: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
+Subject: [PATCH] wifi: mt76: mt7996: avoid ACK without wait_resp, split prepare/send, and retry on reset
+
+Absorbed from mtk-openwrt-feeds (f7eec2ff2e4,
+77fa6f88a72, eab1bdb0940):
+
+1. Coordinate mcu.c: pass wait_resp ? &seq : NULL to both mcu_skb_prepare_msg
+   and mcu_skb_send_msg, and only set MCU_CMD_ACK in mt7996_mcu_fill_message()
+   when wait_seq is non-NULL so fire-and-forget UNI commands (including SDO and
+   other wait_resp=false callers) do not enqueue orphan ACK events.
+2. Split mt7996 TXD construction into mt7996_mcu_fill_message() and register
+   both .mcu_skb_prepare_msg and .max_retry = 3 in mt7996_mcu_init() so retries
+   reuse the prepared skb without double skb_push (omitting absent MTK-only
+   l1_reset, trace_mt7996_mcu_cmd, and mt7996_packet_log_to_host hooks).
+3. Allow MCU command retry during MT76_MCU_RESET with usleep_range(200000,
+   500000) backoff instead of failing immediately.
+
+Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
+Signed-off-by: Peter Chiu <chui-hao.chiu@mediatek.com>
+Signed-off-by: Rex Lu <rex.lu@mediatek.com>
+---
+
+--- a/mcu.c	2025-11-06 19:34:56.000000000 +0800
++++ b/mcu.c	2026-12-06 22:53:26.555130470 +0800
+@@ -89,7 +89,8 @@
+ 
+ 	if (dev->mcu_ops->mcu_skb_prepare_msg) {
+ 		orig_skb = skb;
+-		ret = dev->mcu_ops->mcu_skb_prepare_msg(dev, skb, cmd, &seq);
++		ret = dev->mcu_ops->mcu_skb_prepare_msg(dev, skb, cmd,
++							wait_resp ? &seq : NULL);
+ 		if (ret < 0)
+ 			goto out;
+ 	}
+@@ -98,7 +99,8 @@
+ 	/* orig skb might be needed for retry, mcu_skb_send_msg consumes it */
+ 	if (orig_skb)
+ 		skb_get(orig_skb);
+-	ret = dev->mcu_ops->mcu_skb_send_msg(dev, skb, cmd, &seq);
++	ret = dev->mcu_ops->mcu_skb_send_msg(dev, skb, cmd,
++					     wait_resp ? &seq : NULL);
+ 	if (ret < 0)
+ 		goto out;
+ 
+@@ -111,8 +113,9 @@
+ 
+ 	do {
+ 		skb = mt76_mcu_get_response(dev, expires);
+-		if (!skb && !test_bit(MT76_MCU_RESET, &dev->phy.state) &&
+-		    orig_skb && retry++ < dev->mcu_ops->max_retry) {
++		if (!skb && orig_skb && retry++ < dev->mcu_ops->max_retry) {
++			if (test_bit(MT76_MCU_RESET, &dev->phy.state))
++				usleep_range(200000, 500000);
+ 			dev_err(dev->dev, "Retry message %08x (seq %d)\n",
+ 				cmd, seq);
+ 			skb = orig_skb;
+--- a/mt7996/mcu.c	2025-11-06 19:34:56.000000000 +0800
++++ b/mt7996/mcu.c	2026-12-06 22:53:26.556871510 +0800
+@@ -267,35 +267,26 @@
+ }
+ 
+ static int
+-mt7996_mcu_send_message(struct mt76_dev *mdev, struct sk_buff *skb,
++mt7996_mcu_fill_message(struct mt76_dev *mdev, struct sk_buff *skb,
+ 			int cmd, int *wait_seq)
+ {
+ 	struct mt7996_dev *dev = container_of(mdev, struct mt7996_dev, mt76);
+ 	int txd_len, mcu_cmd = FIELD_GET(__MCU_CMD_FIELD_ID, cmd);
+ 	struct mt76_connac2_mcu_uni_txd *uni_txd;
+ 	struct mt76_connac2_mcu_txd *mcu_txd;
+-	enum mt76_mcuq_id qid;
+ 	__le32 *txd;
+ 	u32 val;
+ 	u8 seq;
+ 
+-	mt7996_mcu_set_timeout(mdev, cmd);
+-
+ 	seq = ++dev->mt76.mcu.msg_seq & 0xf;
+ 	if (!seq)
+ 		seq = ++dev->mt76.mcu.msg_seq & 0xf;
+ 
+-	if (cmd == MCU_CMD(FW_SCATTER)) {
+-		qid = MT_MCUQ_FWDL;
++	if (cmd == MCU_CMD(FW_SCATTER))
+ 		goto exit;
+-	}
+ 
+ 	txd_len = cmd & __MCU_CMD_FIELD_UNI ? sizeof(*uni_txd) : sizeof(*mcu_txd);
+ 	txd = (__le32 *)skb_push(skb, txd_len);
+-	if (test_bit(MT76_STATE_MCU_RUNNING, &dev->mphy.state) && mt7996_has_wa(dev))
+-		qid = MT_MCUQ_WA;
+-	else
+-		qid = MT_MCUQ_WM;
+ 
+ 	val = FIELD_PREP(MT_TXD0_TX_BYTES, skb->len) |
+ 	      FIELD_PREP(MT_TXD0_PKT_FMT, MT_TX_TYPE_CMD) |
+@@ -313,13 +304,12 @@
+ 		uni_txd->pkt_type = MCU_PKT_ID;
+ 		uni_txd->seq = seq;
+ 
+-		if (cmd & __MCU_CMD_FIELD_QUERY)
+-			uni_txd->option = MCU_CMD_UNI_QUERY_ACK;
+-		else
+-			uni_txd->option = MCU_CMD_UNI_EXT_ACK;
++		uni_txd->option = MCU_CMD_UNI;
++		if (!(cmd & __MCU_CMD_FIELD_QUERY))
++			uni_txd->option |= MCU_CMD_SET;
+ 
+-		if (mcu_cmd == MCU_UNI_CMD_SDO)
+-			uni_txd->option &= ~MCU_CMD_ACK;
++		if (wait_seq)
++			uni_txd->option |= MCU_CMD_ACK;
+ 
+ 		if ((cmd & __MCU_CMD_FIELD_WA) && (cmd & __MCU_CMD_FIELD_WM))
+ 			uni_txd->s2d_index = MCU_S2D_H2CN;
+@@ -359,6 +349,24 @@
+ 	if (wait_seq)
+ 		*wait_seq = seq;
+ 
++	return 0;
++}
++
++static int
++mt7996_mcu_send_message(struct mt76_dev *mdev, struct sk_buff *skb,
++			int cmd, int *wait_seq)
++{
++	struct mt7996_dev *dev = container_of(mdev, struct mt7996_dev, mt76);
++	enum mt76_mcuq_id qid = MT_MCUQ_WM;
++
++	if (cmd == MCU_CMD(FW_SCATTER))
++		qid = MT_MCUQ_FWDL;
++	else if (test_bit(MT76_STATE_MCU_RUNNING, &dev->mphy.state) &&
++		 mt7996_has_wa(dev))
++		qid = MT_MCUQ_WA;
++
++	mt7996_mcu_set_timeout(mdev, cmd);
++
+ 	return mt76_tx_queue_skb_raw(dev, mdev->q_mcu[qid], skb, 0);
+ }
+ 
+@@ -3358,7 +3366,9 @@
+ int mt7996_mcu_init(struct mt7996_dev *dev)
+ {
+ 	static const struct mt76_mcu_ops mt7996_mcu_ops = {
++		.max_retry = 3,
+ 		.headroom = sizeof(struct mt76_connac2_mcu_txd), /* reuse */
++		.mcu_skb_prepare_msg = mt7996_mcu_fill_message,
+ 		.mcu_skb_send_msg = mt7996_mcu_send_message,
+ 		.mcu_parse_response = mt7996_mcu_parse_response,
+ 	};

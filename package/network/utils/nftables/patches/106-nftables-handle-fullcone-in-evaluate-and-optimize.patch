@@ -1,0 +1,46 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] nftables: handle NFT_NAT_FULLCONE in evaluate and optimize
+
+The fullcone statement support introduced NFT_NAT_FULLCONE in enum
+nft_nat_etypes, leaving stmt_name() in src/evaluate.c and the NAT merge
+switches in src/optimize.c without NFT_NAT_FULLCONE handling. That triggers a
+-Wswitch warning in evaluate.c and hits default: assert(0) in optimize.c
+when optimizing chains with fullcone statements.
+
+Handle NFT_NAT_FULLCONE alongside NFT_NAT_MASQ in stmt_name(),
+__stmt_type_eq(), and merge_stmt_type().
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+
+--- a/src/evaluate.c
++++ b/src/evaluate.c
+@@ -87,6 +87,8 @@ const char *stmt_name(const struct stmt
+ 			return "redirect";
+ 		case NFT_NAT_MASQ:
+ 			return "masquerade";
++		case NFT_NAT_FULLCONE:
++			return "fullcone";
+ 		}
+ 		break;
+ 	default:
+--- a/src/optimize.c
++++ b/src/optimize.c
+@@ -299,6 +299,7 @@ static bool __stmt_type_eq(const struct
+ 				return false;
+ 			break;
+ 		case NFT_NAT_MASQ:
++		case NFT_NAT_FULLCONE:
+ 			break;
+ 		case NFT_NAT_REDIR:
+ 			if ((stmt_a->nat.proto &&
+@@ -1208,7 +1209,8 @@ static uint32_t merge_stmt_type(const st
+ 			if (stmt->type == STMT_NAT) {
+ 				if ((stmt->nat.type == NFT_NAT_REDIR &&
+ 				     !stmt->nat.proto) ||
+-				    stmt->nat.type == NFT_NAT_MASQ)
++				    stmt->nat.type == NFT_NAT_MASQ ||
++				    stmt->nat.type == NFT_NAT_FULLCONE)
+ 					return MERGE_BY_NAT;
+ 
+ 				return MERGE_BY_NAT_MAP;

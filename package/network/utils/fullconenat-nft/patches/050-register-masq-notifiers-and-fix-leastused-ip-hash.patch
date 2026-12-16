@@ -1,0 +1,91 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] fullconenat-nft: register masquerade notifiers and fix find_leastused_ip{,6} hash range
+
+- Register/unregister nf_nat_masquerade_inet_notifiers() in module init/exit so
+  MASQUERADE ct invalidation runs on WAN link/address changes when using nft fullcone.
+- Use full 32-bit jhash2()/jhash_1word() output in find_leastused_ip{,6}() before
+  reciprocal_scale() instead of masking down to 10-bit bucket index.
+
+--- a/src/nft_ext_fullcone.c
++++ b/src/nft_ext_fullcone.c
+@@ -21,6 +21,9 @@
+ #include <linux/netfilter/nf_tables.h>
+ #include <net/netfilter/nf_tables.h>
+ #include <net/netfilter/nf_nat.h>
++#if IS_ENABLED(CONFIG_NF_NAT_MASQUERADE)
++#include <net/netfilter/nf_nat_masquerade.h>
++#endif
+ 
+ #include <linux/workqueue.h>
+ 
+@@ -503,8 +506,18 @@
+ 	if (ret < 0)
+ 		goto err_inet;
+ 
++#if IS_ENABLED(CONFIG_NF_NAT_MASQUERADE)
++	ret = nf_nat_masquerade_inet_register_notifiers();
++	if (ret < 0)
++		goto err_ipv4;
++#endif
++
+ 	return 0;
+ 
++#if IS_ENABLED(CONFIG_NF_NAT_MASQUERADE)
++err_ipv4:
++	nft_unregister_expr(&nft_fullcone_ipv4_type);
++#endif
+ err_inet:
+ 	nft_fullcone_module_exit_inet();
+ err_ipv6:
+@@ -521,6 +534,9 @@
+ 
+ static void __exit nft_fullcone_module_exit(void)
+ {
++#if IS_ENABLED(CONFIG_NF_NAT_MASQUERADE)
++	nf_nat_masquerade_inet_unregister_notifiers();
++#endif
+ 	nft_fullcone_module_exit_ipv6();
+ 	nft_fullcone_module_exit_inet();
+ 	nft_unregister_expr(&nft_fullcone_ipv4_type);
+--- a/src/nf_nat_fullcone.c
++++ b/src/nf_nat_fullcone.c
+@@ -1164,13 +1164,13 @@
+ #endif
+ 
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 3, 0)
+-	j = FULLCONE_HKEY(src, sizeof(union nf_inet_addr),
+-			  range->flags & NF_NAT_RANGE_PERSISTENT ? 0 : dst->all[3] ^ zone->id, HASHTABLE_BUCKET_BITS);
+-	//j = jhash2((u32 *) src, 4, range->flags & NF_NAT_RANGE_PERSISTENT ? 0 : dst->all[3] ^ zone->id);
++	j = jhash2((const u32 *)src, sizeof(union nf_inet_addr) / sizeof(u32),
++		   range->flags & NF_NAT_RANGE_PERSISTENT ? 0 :
++		   (__force u32)dst->all[3] ^ zone->id);
+ #else
+-	j = FULLCONE_HKEY(src, sizeof(union nf_inet_addr),
+-			  range->flags & NF_NAT_RANGE_PERSISTENT ? 0 : dst->all[3] ^ zone, HASHTABLE_BUCKET_BITS);
+-	//j = jhash2((u32 *) src, 4, range->flags & NF_NAT_RANGE_PERSISTENT ? 0 : dst->all[3] ^ zone);
++	j = jhash2((const u32 *)src, sizeof(union nf_inet_addr) / sizeof(u32),
++		   range->flags & NF_NAT_RANGE_PERSISTENT ? 0 :
++		   (__force u32)dst->all[3] ^ zone);
+ #endif
+ 
+ 	full_range = false;
+@@ -1223,13 +1223,13 @@
+ #endif
+ 
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 3, 0)
+-	j = FULLCONE_HKEY(&src, sizeof(__be32), range->flags & NF_NAT_RANGE_PERSISTENT ? 0 : dst ^ zone->id,
+-			  HASHTABLE_BUCKET_BITS);
+-	//j = jhash_1word((u32) src, range->flags & NF_NAT_RANGE_PERSISTENT ? 0 : dst ^ zone->id);
++	j = jhash_1word((__force u32)src,
++			range->flags & NF_NAT_RANGE_PERSISTENT ? 0 :
++			(__force u32)dst ^ zone->id);
+ #else
+-	j = FULLCONE_HKEY(&src, sizeof(__be32), range->flags & NF_NAT_RANGE_PERSISTENT ? 0 : dst ^ zone,
+-			  HASHTABLE_BUCKET_BITS);
+-	//j = jhash_1word((u32) src, range->flags & NF_NAT_RANGE_PERSISTENT ? 0 : dst ^ zone);
++	j = jhash_1word((__force u32)src,
++			range->flags & NF_NAT_RANGE_PERSISTENT ? 0 :
++			(__force u32)dst ^ zone);
+ #endif
+ 
+ 	minip = ntohl(range->min_addr.ip);

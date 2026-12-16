@@ -1,0 +1,135 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk_hnat: flush WED uplink entries by original SMAC
+
+Record the ingress STA source MAC in hnat_foe_nh_meta before PPPoE and
+NOARP/raw-IP early returns when packets arrive from WED or GE LAN, and
+match orig_smac in entry_delete_by_mac() and hnat_foe_flush_mac_chunked()
+so Wi-Fi station disconnect/roam invalidates NAT-rewritten uplink FOE entries.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+@@ -1159,6 +1159,14 @@
+ 	return ret;
+ }
+ 
++static bool hnat_entry_orig_smac_cmp(u32 ppe_id, u32 index, const u8 *mac)
++{
++	return hnat_priv->nh_meta[ppe_id] &&
++	       hnat_priv->nh_meta[ppe_id][index].orig_smac_valid &&
++	       ether_addr_equal(hnat_priv->nh_meta[ppe_id][index].orig_smac,
++				mac);
++}
++
+ int entry_delete_by_mac(u8 *mac)
+ {
+ 	struct foe_entry *entry = NULL;
+@@ -1183,14 +1191,16 @@
+ 			pre_filled = entry->bfib1.state == UNBIND &&
+ 				     is_hnat_pre_filled(entry);
+ 			if ((entry->bfib1.state != BIND && !pre_filled) ||
+-			    !entry_mac_cmp(entry, mac, ENTRY_CMP_BOTH))
++			    (!entry_mac_cmp(entry, mac, ENTRY_CMP_BOTH) &&
++			     !hnat_entry_orig_smac_cmp(i, index, mac)))
+ 				continue;
+ 
+ 			__entry_delete(entry);
+-			if (pre_filled) {
++			if (pre_filled)
+ 				foe_clear_pre_filled(entry);
+-				if (hnat_priv->nh_meta[i])
+-					hnat_priv->nh_meta[i][index].valid = 0;
++			if (hnat_priv->nh_meta[i]) {
++				hnat_priv->nh_meta[i][index].valid = 0;
++				hnat_priv->nh_meta[i][index].orig_smac_valid = 0;
+ 			}
+ 			if (debug_level >= 2)
+ 				pr_info("[%s]: delete entry idx = %d_%d\n",
+@@ -1427,6 +1437,10 @@
+ 			     hash_index++) {
+ 				struct foe_entry *entry =
+ 					hnat_priv->foe_table_cpu[i] + hash_index;
++				struct hnat_foe_nh_meta *meta =
++					hnat_priv->nh_meta[i] ?
++					&hnat_priv->nh_meta[i][hash_index] :
++					NULL;
+ 				bool pre_filled;
+ 
+ 				pre_filled = match_meta &&
+@@ -1435,24 +1449,27 @@
+ 				if (entry->bfib1.state != BIND && !pre_filled)
+ 					continue;
+ 
+-				if (!entry_mac_cmp(entry, mac, ENTRY_CMP_BOTH))
++				if (!entry_mac_cmp(entry, mac, ENTRY_CMP_BOTH) &&
++				    !hnat_entry_orig_smac_cmp(i, hash_index,
++							      mac))
+ 					continue;
+ 
+ 				if (match_meta) {
+-					struct hnat_foe_nh_meta *meta =
+-						hnat_priv->nh_meta[i] ?
+-						&hnat_priv->nh_meta[i][hash_index] :
+-						NULL;
+-
+ 					cr_set_field(hnat_priv->ppe_base[i] +
+ 						     PPE_TB_CFG,
+ 						     SMA, SMA_ONLY_FWD_CPU);
+ 					__entry_delete(entry);
+ 					foe_clear_pre_filled(entry);
+-					if (meta)
++					if (meta) {
+ 						meta->valid = 0;
++						meta->orig_smac_valid = 0;
++					}
+ 				} else {
+ 					__entry_delete(entry);
++					if (meta) {
++						meta->valid = 0;
++						meta->orig_smac_valid = 0;
++					}
+ 					if (debug_level >= 2)
+ 						pr_info("[%s]: delete entry idx = %u_%u\n",
+ 							__func__, i, hash_index);
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+@@ -947,8 +947,10 @@
+ 	u8 valid;
+ 	u8 pkt_type;
+ 	u8 nh_family;
++	u8 orig_smac_valid;
+ 	int out_ifindex;
+ 	u8 bound_dmac[ETH_ALEN];
++	u8 orig_smac[ETH_ALEN];
+ 	union {
+ 		__be32 v4;
+ 		struct in6_addr v6;
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -1072,6 +1072,13 @@
+ 	meta = &hnat_priv->nh_meta[ppe_id][entry_idx];
+ 	memset(meta, 0, sizeof(*meta));
+ 
++	if ((FROM_WED(skb) || FROM_GE_LAN_GRP(skb)) &&
++	    hnat_skb_has_eth_hdr(skb) &&
++	    is_valid_ether_addr(eth_hdr(skb)->h_source)) {
++		ether_addr_copy(meta->orig_smac, eth_hdr(skb)->h_source);
++		meta->orig_smac_valid = 1;
++	}
++
+ 	if (!hw_path || (hw_path->flags & BIT(DEV_PATH_PPPOE)))
+ 		return;
+ 
+@@ -1315,8 +1322,10 @@
+ 				     SMA, SMA_ONLY_FWD_CPU);
+ 			__entry_delete(entry);
+ 			foe_clear_pre_filled(entry);
+-			if (hnat_priv->nh_meta[i])
++			if (hnat_priv->nh_meta[i]) {
+ 				hnat_priv->nh_meta[i][hash_index].valid = 0;
++				hnat_priv->nh_meta[i][hash_index].orig_smac_valid = 0;
++			}
+ 			dirty_mask |= BIT(i);
+ 
+ 			if (debug_level >= 2)

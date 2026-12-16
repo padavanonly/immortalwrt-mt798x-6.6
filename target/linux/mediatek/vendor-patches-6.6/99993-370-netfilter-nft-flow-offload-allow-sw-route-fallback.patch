@@ -1,0 +1,35 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] netfilter: nft_flow_offload: allow SW route fallback when lower dev is not in flowtable
+
+When nft_flow_route_routing() falls back to software flowtable offload
+(hw offload disabled), allow a routed upper device already present in the
+flowtable (e.g. br-lan or pppoe-wan2) when nft_dev_forward_path() fails
+only because its underlying port/VLAN is outside the flowtable.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/net/netfilter/nft_flow_offload.c
++++ b/net/netfilter/nft_flow_offload.c
+@@ -376,8 +376,20 @@
+ 
+ 	if (route->tuple[dir].xmit_type	== FLOW_OFFLOAD_XMIT_NEIGH &&
+ 	    route->tuple[!dir].xmit_type == FLOW_OFFLOAD_XMIT_NEIGH) {
+-		if (nft_dev_forward_path(pkt, route, ct, dir, ft) ||
+-		    nft_dev_forward_path(pkt, route, ct, !dir, ft)) {
++		int err_dir, err_other;
++
++		/* Evaluate both directions without short-circuiting so one side
++		 * (e.g. pppoe-wan -> eth1) still resolves even when the other
++		 * side (e.g. br-lan -> eth2) falls back to its upper device.
++		 */
++		err_dir = nft_dev_forward_path(pkt, route, ct, dir, ft);
++		err_other = nft_dev_forward_path(pkt, route, ct, !dir, ft);
++		if (((err_dir || err_other) &&
++		     nf_flowtable_hw_offload(&ft->data)) ||
++		    (err_dir &&
++		     !nft_flowtable_find_dev(route->tuple[dir].dst->dev, ft)) ||
++		    (err_other &&
++		     !nft_flowtable_find_dev(route->tuple[!dir].dst->dev, ft))) {
+ 			dst_release(route->tuple[dir].dst);
+ 			dst_release(route->tuple[!dir].dst);
+ 			return -ENOENT;

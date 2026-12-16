@@ -1,0 +1,126 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi7: bound ATE/QA ioctls, guard ATE dispatch, and validate WDS frames
+
+Validate ATE/HQA ioctl user pointers and buffer sizes before copy_from_user
+and copy_to_user, guard RTPRIV_IOCTL_ATE and RTPRIV_IOCTL_TESTENGINE behind
+CONFIG_ATE and CONFIG_WLAN_SERVICE, and validate WDS lazy-learning frame
+headroom and UC action message lengths.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/mt_wifi/ap/ap_wds.c
++++ b/mt_wifi/ap/ap_wds.c
+@@ -666,9 +666,22 @@ MAC_TABLE_ENTRY *FindWdsEntry(
+ 
+ 		/*  Report to MLME, add WDS entry */
+ 		if ((pEntry == NULL) && (pAd->WdsTab.Mode >= WDS_LAZY_MODE)) {
+-			UCHAR *pTmpBuf = pRxBlk->pData - LENGTH_802_11;
++			UCHAR *pTmpBuf;
+ 			/*struct wifi_dev *wdev = wdev_search_by_address(pAd, pRxBlk->Addr1);*/
+-			struct wifi_dev *wdev = wdev_search_by_address_for_WDS(pAd, pRxBlk->Addr1);
++			struct wifi_dev *wdev;
++
++			if (!pRxBlk->pData || !pRxBlk->FC ||
++			    (pRxBlk->pData < pRxBlk->FC + LENGTH_802_11) ||
++			    (pRxBlk->pRxPacket && (!GET_OS_PKT_HEAD(pRxBlk->pRxPacket) ||
++			     ((pRxBlk->pData - LENGTH_802_11) < GET_OS_PKT_HEAD(pRxBlk->pRxPacket)))) ||
++			    ((ULONG)pRxBlk->DataSize + LENGTH_802_11 > MAX_LEN_OF_MLME_BUFFER)) {
++				MTWF_DBG(pAd, DBG_CAT_AP, CATAP_WDS, DBG_LVL_ERROR,
++					"Invalid WDS frame bounds (DataSize=%u)\n", pRxBlk->DataSize);
++				return NULL;
++			}
++
++			pTmpBuf = pRxBlk->pData - LENGTH_802_11;
++			wdev = wdev_search_by_address_for_WDS(pAd, pRxBlk->Addr1);
+ 
+ 			if (!wdev) {
+ 				MTWF_DBG(pAd, DBG_CAT_AP, CATAP_WDS, DBG_LVL_ERROR,
+@@ -1668,12 +1681,16 @@ VOID ap_wds_rcv_uc_data_action(
+ 	IN struct _RTMP_ADAPTER *pAd,
+ 	IN struct _MLME_QUEUE_ELEM *Elem)
+ {
+-	PFRAME_802_11 pFrame = (PFRAME_802_11)Elem->Msg;
++	PFRAME_802_11 pFrame;
+ 	MAC_TABLE_ENTRY *pEntry;
+ 	RT_802_11_WDS_ENTRY *wds_entry;
+ 	struct wifi_dev *main_wdev;
+ 
+ 	RETURN_IF_PAD_NULL(pAd);
++	if (!Elem || !Elem->wdev || Elem->MsgLen < LENGTH_802_11)
++		return;
++
++	pFrame = (PFRAME_802_11)Elem->Msg;
+ 
+ 	MTWF_DBG(pAd, DBG_CAT_AP, CATAP_WDS, DBG_LVL_DEBUG, "PhyMode = %d\n", Elem->RxPhyMode);
+ 
+--- a/mt_wifi/common/cmm_cfg.c
++++ b/mt_wifi/common/cmm_cfg.c
+@@ -1909,6 +1909,13 @@ INT RTMP_COM_IoctlHandle(
+ 	case (CMD_RTPRIV_IOCTL_COMMON)CMD_RTPRIV_IOCTL_ATE: {
+ 		struct hqa_frame *hqa_frame;
+ 		struct hqa_frame_ctrl local_hqa;
++		UINT out_len;
++
++		if (!wrq->u.data.pointer || wrq->u.data.length == 0 ||
++		    wrq->u.data.length > sizeof(*hqa_frame)) {
++			Status = -EINVAL;
++			break;
++		}
+ 
+ 		os_alloc_mem_suspend(pAd, (UCHAR **)&hqa_frame, sizeof(*hqa_frame));
+ 
+@@ -1935,9 +1942,14 @@ INT RTMP_COM_IoctlHandle(
+ 			Status = -EFAULT;
+ 			goto IOCTL_TEST_ERROR;
+ 		}
+-		wrq->u.data.length = sizeof((hqa_frame)->magic_no) + sizeof((hqa_frame)->type)
++		out_len = sizeof((hqa_frame)->magic_no) + sizeof((hqa_frame)->type)
+ 					+ sizeof((hqa_frame)->id) + sizeof((hqa_frame)->length)
+ 					+ sizeof((hqa_frame)->sequence) + OS_NTOHS((hqa_frame)->length);
++		if (out_len > sizeof(*hqa_frame)) {
++			Status = -EFAULT;
++			goto IOCTL_TEST_ERROR;
++		}
++		wrq->u.data.length = out_len;
+ 		MTWF_DBG(NULL, DBG_CAT_TEST, CATTEST_ATE, DBG_LVL_DEBUG,
+ 			"wrq->u.data.length=%d, usr_addr=%p, hqa_addr=%p\n",
+ 			wrq->u.data.length, wrq->u.data.pointer, hqa_frame);
+@@ -1959,6 +1971,12 @@ IOCTL_TEST_ERROR:
+ 	case (CMD_RTPRIV_IOCTL_COMMON)CMD_RTPRIV_IOCTL_ATE: {
+ 		struct _HQA_CMD_FRAME *HqaCmdFrame;
+ 
++		if (!wrq->u.data.pointer || wrq->u.data.length == 0 ||
++		    wrq->u.data.length > sizeof(*HqaCmdFrame)) {
++			Status = -EINVAL;
++			break;
++		}
++
+ 		os_alloc_mem_suspend(pAd, (UCHAR **)&HqaCmdFrame, sizeof(*HqaCmdFrame));
+ 
+ 		if (!HqaCmdFrame) {
+--- a/mt_wifi/os/linux/ap_ioctl.c
++++ b/mt_wifi/os/linux/ap_ioctl.c
+@@ -721,12 +721,15 @@ INT rt28xx_ap_ioctl(void *net_dev_obj, v
+ #ifdef WCX_SUPPORT
+ #else
+ 
++#ifdef CONFIG_ATE
+ 	case RTPRIV_IOCTL_ATE: {
+ 		if (!capable(CAP_NET_ADMIN))
+ 			return -EPERM;
+ 		RTMP_COM_IoctlHandle(pAd, wrq, CMD_RTPRIV_IOCTL_ATE, 0, wrqin->ifr_name, 0);
+ 	}
+ 	break;
++#endif /* CONFIG_ATE */
++#ifdef CONFIG_WLAN_SERVICE
+ 	case RTPRIV_IOCTL_TESTENGINE: {
+ 		if (!capable(CAP_NET_ADMIN))
+ 			return -EPERM;
+@@ -734,6 +737,7 @@ INT rt28xx_ap_ioctl(void *net_dev_obj, v
+ 	    wrqin->u.data.length = wrq->u.data.length;
+ 	}
+ 	break;
++#endif /* CONFIG_WLAN_SERVICE */
+ #endif
+ 
+ #ifdef HOSTAPD_11R_SUPPORT

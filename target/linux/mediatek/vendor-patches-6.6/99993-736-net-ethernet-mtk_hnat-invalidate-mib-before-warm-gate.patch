@@ -1,0 +1,84 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mtk_hnat: invalidate MIB tokens before warm-init gates
+
+MTK_FE_RESET_NAT_DONE follows the FE reset, but per-PPE provider validation
+can still abort warm initialization. Advance each MIB table epoch, stop new
+samples/binds, drain outstanding polls, and clear demotion tags before those
+gates so an early return cannot reuse pre-reset accounting on another PPE.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+@@ -2519,6 +2519,33 @@
+ 		return ret;
+ 	}
+ 
++	/* Invalidate every PPE identity before any later warm-init gate can fail. */
++	for (ppe_id = 0; ppe_id < CFG_PPE_NUM; ppe_id++) {
++		unsigned long flags;
++
++		spin_lock_irqsave(&hnat_priv->mib[ppe_id].lock, flags);
++		hnat_priv->mib[ppe_id].table_epoch++;
++		if (hnat_priv->data->per_flow_accounting)
++			hnat_priv->mib[ppe_id].stopping = true;
++		spin_unlock_irqrestore(&hnat_priv->mib[ppe_id].lock, flags);
++	}
++
++	if (hnat_priv->data->per_flow_accounting) {
++		for (ppe_id = 0; ppe_id < CFG_PPE_NUM; ppe_id++)
++			wait_event(hnat_priv->mib[ppe_id].idle,
++				   !READ_ONCE(hnat_priv->mib[ppe_id].pending.polling));
++	}
++
++	for (ppe_id = 0; ppe_id < CFG_PPE_NUM; ppe_id++) {
++		unsigned long flags;
++
++		spin_lock_irqsave(&hnat_priv->mib[ppe_id].lock, flags);
++		memset(&hnat_priv->mib[ppe_id].pending, 0,
++		       sizeof(hnat_priv->mib[ppe_id].pending));
++		spin_unlock_irqrestore(&hnat_priv->mib[ppe_id].lock, flags);
++		hnat_elephant_forget_ppe(hnat_priv, ppe_id);
++	}
++
+ 	ret = mtk_eth_can_warm_init_ppes_locked(&tx, ppe_mask);
+ 	if (ret) {
+ 		register_netevent_notifier(&nf_hnat_netevent_nb);
+@@ -2534,27 +2561,8 @@
+ 		}
+ 	}
+ 
+-	/* Drain the sampler before invalidating any live table identity. */
++	/* Drain the occupancy sampler before clearing the live tables. */
+ 	hnat_stop_ppe_occupancy(hnat_priv, false);
+-	for (ppe_id = 0; ppe_id < CFG_PPE_NUM; ppe_id++) {
+-		unsigned long flags;
+-
+-		spin_lock_irqsave(&hnat_priv->mib[ppe_id].lock, flags);
+-		hnat_priv->mib[ppe_id].table_epoch++;
+-		if (hnat_priv->data->per_flow_accounting)
+-			hnat_priv->mib[ppe_id].stopping = true;
+-		spin_unlock_irqrestore(&hnat_priv->mib[ppe_id].lock, flags);
+-	}
+-
+-	if (hnat_priv->data->per_flow_accounting) {
+-		for (ppe_id = 0; ppe_id < CFG_PPE_NUM; ppe_id++)
+-			wait_event(hnat_priv->mib[ppe_id].idle,
+-				   !READ_ONCE(hnat_priv->mib[ppe_id].pending.polling));
+-	}
+-
+-	for (ppe_id = 0; ppe_id < CFG_PPE_NUM; ppe_id++)
+-		hnat_elephant_forget_ppe(hnat_priv, ppe_id);
+-
+ 	for (ppe_id = 0; ppe_id < CFG_PPE_NUM; ppe_id++) {
+ 		foe_table_sz =
+ 			hnat_priv->foe_etry_num * sizeof(struct foe_entry);
+@@ -2569,8 +2577,6 @@
+ 			unsigned long flags;
+ 
+ 			spin_lock_irqsave(&hnat_priv->mib[ppe_id].lock, flags);
+-			memset(&hnat_priv->mib[ppe_id].pending, 0,
+-			       sizeof(hnat_priv->mib[ppe_id].pending));
+ 			if (hnat_priv->acct[ppe_id])
+ 				memset(hnat_priv->acct[ppe_id], 0,
+ 				       hnat_priv->foe_etry_num * sizeof(struct hnat_accounting));

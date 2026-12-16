@@ -1,0 +1,126 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] rtl837x-gsw: add targeted hardware VLAN readback
+
+Add a per-VLAN hardware getter for raw membership and untag state, with VID
+validation, plus a per-port getter for the actual ingress-filter state. Both
+read paths use the SDK getters and return errors on MDIO/DAL failures. Keep
+regular get_vlan_ports and vlan_summary behavior unchanged.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/src/rtl837x_swconfig.c
++++ b/src/rtl837x_swconfig.c
+@@ -3871,6 +3871,74 @@
+ 	return 0;
+ }
+ 
++static int rtl837x_sw_get_vlan_hw_ports(struct switch_dev *dev,
++		const struct switch_attr *attr, struct switch_val *val)
++{
++	struct rtk_gsw *gsw = container_of(dev, struct rtk_gsw, sw_dev);
++	rtk_vlan_entry_t vlan_cfg;
++	rtk_api_ret_t ret;
++	int vid = val->port_vlan;
++	int mlen = 0, ulen = 0, i;
++	char members[32], untagged[32];
++
++	(void)attr;
++	if (vid < 1 || vid > 4094)
++		return -EINVAL;
++
++	ret = rtk_vlan_get(vid, &vlan_cfg);
++	if (ret != RT_ERR_OK) {
++		dev_err(gsw->dev, "hardware VLAN read failed for VID %d: ret=%d\n",
++			vid, ret);
++		return -EIO;
++	}
++
++	for (i = 0; i < (int)gsw->num_ports; i++) {
++		rtk_port_t phy_port = PORT_MAPPED(i);
++
++		if (vlan_cfg.mbr.bits[0] & BIT(phy_port))
++			mlen += scnprintf(members + mlen, sizeof(members) - mlen,
++					  "%s%d", mlen ? "," : "", i);
++		if (vlan_cfg.untag.bits[0] & BIT(phy_port))
++			ulen += scnprintf(untagged + ulen, sizeof(untagged) - ulen,
++					  "%s%d", ulen ? "," : "", i);
++	}
++
++	if (!mlen)
++		strscpy(members, "none", sizeof(members));
++	if (!ulen)
++		strscpy(untagged, "none", sizeof(untagged));
++
++	val->value.s = gsw->buf;
++	val->len = scnprintf(gsw->buf, sizeof(gsw->buf),
++			     "vid=%d members=%s untagged=%s", vid, members, untagged);
++	return 0;
++}
++
++static int rtl837x_sw_get_port_igr_filter_hw(struct switch_dev *dev,
++		const struct switch_attr *attr, struct switch_val *val)
++{
++	struct rtk_gsw *gsw = container_of(dev, struct rtk_gsw, sw_dev);
++	rtk_enable_t filter = DISABLED;
++	rtk_api_ret_t ret;
++
++	(void)attr;
++	if (val->port_vlan >= gsw->num_ports)
++		return -EINVAL;
++
++	ret = rtk_vlan_portIgrFilterEnable_get(PORT_MAPPED(val->port_vlan), &filter);
++	if (ret != RT_ERR_OK) {
++		dev_err(gsw->dev,
++			"hardware VLAN ingress-filter read failed for port %u: ret=%d\n",
++			val->port_vlan, ret);
++		return -EIO;
++	}
++	if (filter != ENABLED && filter != DISABLED)
++		return -EIO;
++
++	val->value.i = (filter == ENABLED);
++	return 0;
++}
++
+ static int rtl837x_sw_set_led_mode(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
+ {
+ 	struct rtk_gsw *gsw = container_of(dev, struct rtk_gsw, sw_dev);
+@@ -4429,6 +4497,15 @@
+ 	}
+ };
+ 
++static struct switch_attr rtl837x_vlan[] = {
++	{
++		.type = SWITCH_TYPE_STRING,
++		.name = "hw_ports",
++		.description = "Read VLAN membership and untag state from hardware",
++		.get = rtl837x_sw_get_vlan_hw_ports,
++	},
++};
++
+ static struct switch_attr rtl837x_port[] = {
+ 	{
+ 		.type = SWITCH_TYPE_NOVAL,
+@@ -4473,6 +4550,13 @@
+ 		.get = rtl837x_sw_get_port_flowcontrol,
+ 		.max = 1,
+ 	},
++	{
++		.type = SWITCH_TYPE_INT,
++		.name = "vlan_igr_filter_hw",
++		.description = "Read actual hardware VLAN ingress-filter state (1:on, 0:off)",
++		.get = rtl837x_sw_get_port_igr_filter_hw,
++		.max = 1,
++	},
+ #ifdef RTL837x_GSW_PORT_MIB_FEATURE
+ 	{
+ 		.type = SWITCH_TYPE_STRING,
+@@ -4629,7 +4713,7 @@
+ static const struct switch_dev_ops rtl8372n_sw_ops = {
+ 	.attr_global = { .attr = rtl832n_globals, .n_attr = ARRAY_SIZE(rtl832n_globals)},
+ 	.attr_port = { .attr = rtl837x_port, .n_attr = ARRAY_SIZE(rtl837x_port) },
+-	.attr_vlan = { .attr = NULL, .n_attr = 0 },
++	.attr_vlan = { .attr = rtl837x_vlan, .n_attr = ARRAY_SIZE(rtl837x_vlan) },
+ 
+ 	.get_vlan_ports = rtl837x_sw_get_vlan_ports,
+ 	.set_vlan_ports = rtl837x_sw_set_vlan_ports,

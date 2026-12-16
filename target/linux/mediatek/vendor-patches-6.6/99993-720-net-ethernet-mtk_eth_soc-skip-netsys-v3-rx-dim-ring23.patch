@@ -1,0 +1,45 @@
+diff -ruN a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c	2026-12-08 15:40:30.231613639 +0800
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c	2026-12-08 15:40:51.543373302 +0800
+@@ -2956,6 +2956,11 @@
+ 	       reason <= MTK_PPE_CPU_REASON_EXCEED_MTU;
+ }
+ 
++static inline bool mtk_rx_ring_has_dim(const struct mtk_eth *eth, u8 ring_no)
++{
++	return eth->soc->rx.desc_size == sizeof(struct mtk_rx_dma) || ring_no < 2;
++}
++
+ static int mtk_poll_rx(struct napi_struct *napi, int budget,
+ 		       struct mtk_eth *eth)
+ {
+@@ -3375,9 +3380,11 @@
+ 
+ 	rx_napi->rx_packets += done;
+ 	rx_napi->rx_bytes += bytes;
+-	dim_update_sample(rx_napi->rx_events, rx_napi->rx_packets,
+-			  rx_napi->rx_bytes, &dim_sample);
+-	net_dim(&rx_napi->rx_dim, dim_sample);
++	if (mtk_rx_ring_has_dim(eth, rx_napi->ring_no)) {
++		dim_update_sample(rx_napi->rx_events, rx_napi->rx_packets,
++				  rx_napi->rx_bytes, &dim_sample);
++		net_dim(&rx_napi->rx_dim, dim_sample);
++	}
+ 
+ 	if (xdp_flush)
+ 		xdp_do_flush();
+@@ -7455,8 +7462,12 @@
+ 	/* set interrupt delays based on current Net DIM sample */
+ 	mtk_dim_rx(&eth->rx_napi[0].rx_dim.work);
+ 	if (MTK_HAS_CAPS(eth->soc->caps, MTK_RSS)) {
+-		for (i = 1; i < MTK_RX_RSS_NUM; i++)
+-			mtk_dim_rx(&eth->rx_napi[MTK_RSS_RING(i)].rx_dim.work);
++		for (i = 1; i < MTK_RX_RSS_NUM; i++) {
++			u8 ring_no = MTK_RSS_RING(i);
++
++			if (mtk_rx_ring_has_dim(eth, ring_no))
++				mtk_dim_rx(&eth->rx_napi[ring_no].rx_dim.work);
++		}
+ 	} else if (eth->hwlro &&
+ 		   eth->soc->rx.desc_size == sizeof(struct mtk_rx_dma)) {
+ 		for (i = 1; i <= 3; i++)

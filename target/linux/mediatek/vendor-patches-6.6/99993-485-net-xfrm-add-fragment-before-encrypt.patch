@@ -1,0 +1,49 @@
+From: developer <developer@mediatek.com>
+Subject: [PATCH] net: xfrm: add pre-encrypt IPv4 fragment and GSO reset for packet offload
+
+Backport mtk/main 999-crypto-05
+(ffe394ed581): clear GSO flags and fragment oversized IPv4
+XFRM packet-offload packets in xfrm_dev_offload_ok() via
+ip_do_fragment(..., xfrm4_output), and guard against missing dst/xfrm
+in xfrm_output_resume().
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/net/xfrm/xfrm_device.c
++++ b/net/xfrm/xfrm_device.c
+@@ -441,6 +441,13 @@
+ 			goto ok;
+ 	}
+ 
++	if (x->props.family == AF_INET && x->xso.type == XFRM_DEV_OFFLOAD_PACKET) {
++		skb_gso_reset(skb);
++		IPCB(skb)->frag_max_size = mtu;
++		if (!ip_do_fragment(dev_net(skb_dst(skb)->dev), skb->sk, skb, xfrm4_output))
++			return true;
++	}
++
+ 	return false;
+ 
+ ok:
+--- a/net/xfrm/xfrm_output.c
++++ b/net/xfrm/xfrm_output.c
+@@ -583,7 +583,18 @@
+ 
+ int xfrm_output_resume(struct sock *sk, struct sk_buff *skb, int err)
+ {
+-	struct net *net = xs_net(skb_dst(skb)->xfrm);
++	struct dst_entry *dst = skb_dst(skb);
++	struct net *net = NULL;
++
++	/* If an IPsec tunnel is HW offloaded, all packets should send to eip.
++	 * However, eip cannot fragment packets, so we perform ip_do_fragment()
++	 * in xfrm_dev_offload_ok(). If ip_do_fragment() failed, the original skb
++	 * will reach here and need to be returned.
++	 */
++	if (unlikely(!dst || !(dst->xfrm)))
++		return -EINVAL;
++
++	net = xs_net(dst->xfrm);
+ 
+ 	while (likely((err = xfrm_output_one(skb, err)) == 0)) {
+ 		nf_reset_ct(skb);

@@ -1,0 +1,138 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] rtl837x-dsa: serialize MDB read-modify-write register updates
+
+Add locking around multicast database read-modify-write sequences
+to prevent concurrent port-mask corruption.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff --git a/src/rtl8372n.c b/src/rtl8372n.c
+index be07fd0..0ea9371 100644
+--- a/src/rtl8372n.c
++++ b/src/rtl8372n.c
+@@ -427,6 +427,7 @@ struct rtl8372n {
+ 	const struct rtl837x_chip_info *chip_info;
+ 	/* MDIO bus address -> switch port, -1 if the address is unused */
+ 	signed char mdio_addr_port[PHY_MAX_ADDR];
++	struct mutex mdb_lock;		/* serializes MDB LUT RMW */
+ };
+ 
+ static const struct rtl837x_chip_info rtl837x_chip_infos[] = {
+@@ -2382,17 +2383,19 @@ rtl8372n_port_mdb_add(struct dsa_switch *ds, int port,
+ {
+ 	struct rtl837x_lut_entry entry = {0};
+ 	struct realtek_priv *priv = ds->priv;
++	struct rtl8372n *chip_data = priv->chip_data;
+ 	const u8 *addr = mdb->addr;
+ 	u16 vid = mdb->vid;
+ 	int ret;
+ 
++	mutex_lock(&chip_data->mdb_lock);
+ 	memcpy(entry.mc.key.mac_addr, addr, ETH_ALEN);
+ 	entry.type = RTL837X_LUT_TYPE_L2_MC;
+ 	entry.mc.key.vid_fid = vid;
+ 	entry.mc.key.ivl = true;
+ 	ret = rtl837x_lut_query(priv, RTL837X_LUT_METHOD_MAC, &entry);
+ 	if (ret != -ENOENT && ret != 0)
+-		return ret;
++		goto unlock;
+ 
+ 	if (ret == 0) {
+ 		dev_dbg(priv->dev,
+@@ -2402,7 +2405,8 @@ rtl8372n_port_mdb_add(struct dsa_switch *ds, int port,
+ 			dev_err(priv->dev,
+ 				"[%s]: got an unexpected entry from LUT table\n",
+ 				__func__);
+-			return -EINVAL;
++			ret = -EINVAL;
++			goto unlock;
+ 		}
+ 	}
+ 
+@@ -2412,10 +2416,13 @@ rtl8372n_port_mdb_add(struct dsa_switch *ds, int port,
+ 		dev_dbg(priv->dev,
+ 			"[%s]:addfailed mac:%pM port:%d vid:%04d\n",
+ 			__func__, addr, port, vid);
+-		return -ENOSPC;
++		ret = -ENOSPC;
++		goto unlock;
+ 	}
+ 	dev_dbg(priv->dev, "[%s]:addsucceed mac:%pM port:%d vid:%04d addr: %04d\n",
+ 		__func__, addr, port, vid, entry.addr);
++unlock:
++	mutex_unlock(&chip_data->mdb_lock);
+ 	return ret;
+ }
+ 
+@@ -2426,6 +2433,7 @@ rtl8372n_port_mdb_del(struct dsa_switch *ds, int port,
+ {
+ 	struct rtl837x_lut_entry entry = {0};
+ 	struct realtek_priv *priv = ds->priv;
++	struct rtl8372n *chip_data = priv->chip_data;
+ 	const u8 *addr = mdb->addr;
+ 	u16 vid = mdb->vid;
+ 	int ret;
+@@ -2433,13 +2441,16 @@ rtl8372n_port_mdb_del(struct dsa_switch *ds, int port,
+ 	dev_dbg(priv->dev, "[%s]:mac:%pM port:%d vid:%04d\n",
+ 		__func__, addr, port, vid);
+ 
++	mutex_lock(&chip_data->mdb_lock);
+ 	memcpy(entry.mc.key.mac_addr, addr, ETH_ALEN);
+ 	entry.type = RTL837X_LUT_TYPE_L2_MC;
+ 	entry.mc.key.vid_fid = vid;
+ 	entry.mc.key.ivl = true;
+ 	ret = rtl837x_lut_query(priv, RTL837X_LUT_METHOD_MAC, &entry);
+-	if (ret == -ENOENT)
+-		return 0;
++	if (ret == -ENOENT) {
++		ret = 0;
++		goto unlock;
++	}
+ 
+ 	if (ret == 0) {
+ 		dev_dbg(priv->dev,
+@@ -2449,25 +2460,31 @@ rtl8372n_port_mdb_del(struct dsa_switch *ds, int port,
+ 			dev_err(priv->dev,
+ 				"[%s]: got an unexpected entry from LUT table\n",
+ 				__func__);
+-			return -EINVAL;
++			ret = -EINVAL;
++			goto unlock;
+ 		}
+ 	} else {
+-		return ret;
++		goto unlock;
+ 	}
+ 
+ 	entry.mc.mbr &= ~BIT(port);
+-	if (!entry.mc.mbr)
+-		return rtl837x_lut_del(priv, entry.addr);
++	if (!entry.mc.mbr) {
++		ret = rtl837x_lut_del(priv, entry.addr);
++		goto unlock;
++	}
+ 
+ 	ret = rtl837x_lut_set(priv, &entry);
+ 	if (ret == -ENOENT) {
+ 		dev_dbg(priv->dev,
+ 			"[%s]:delfailed mac:%pM port:%d vid:%04d\n",
+ 			__func__, addr, port, vid);
+-		return -ENOSPC;
++		ret = -ENOSPC;
++		goto unlock;
+ 	}
+ 	dev_dbg(priv->dev, "[%s]:delsucceed mac:%pM port:%d vid:%04d addr: %04d\n",
+ 		__func__, addr, port, vid, entry.addr);
++unlock:
++	mutex_unlock(&chip_data->mdb_lock);
+ 	return ret;
+ }
+ 
+@@ -3118,6 +3135,7 @@ static int rtl8372n_setup(struct dsa_switch *ds)
+ 	int ret;
+ 
+ 	chip_data = priv->chip_data;
++	mutex_init(&chip_data->mdb_lock);
+ 
+ 	dsa_switch_for_each_port(dp, ds) {
+ 		if (dsa_port_is_dsa(dp)) {

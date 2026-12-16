@@ -1,0 +1,50 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+
+[ -x /etc/init.d/mtk_npu_sqm ] && {
+	/etc/init.d/mtk_npu_sqm disable >/dev/null 2>&1 || true
+	/etc/init.d/mtk_npu_sqm stop >/dev/null 2>&1 || true
+}
+rm -f /etc/rc.d/[SK]*mtk_npu_sqm
+
+if [ -f /etc/config/mtk_npu_sqm ]; then
+	if [ -f /etc/config/mtk_qos ]; then
+		old_dl="$(uci -q get mtk_npu_sqm.global.download)"
+		old_ul="$(uci -q get mtk_npu_sqm.global.upload)"
+		old_sch="$(uci -q get mtk_npu_sqm.global.scheduler)"
+		case "$old_dl" in
+			''|*[!0-9]*) ;;
+			*) [ "$old_dl" -gt 0 ] 2>/dev/null && uci -q set "mtk_qos.global.download_kbps=$old_dl" ;;
+		esac
+		case "$old_ul" in
+			''|*[!0-9]*) ;;
+			*) [ "$old_ul" -gt 0 ] 2>/dev/null && uci -q set "mtk_qos.global.upload_kbps=$old_ul" ;;
+		esac
+		case "$old_sch" in
+			wrr|sp) uci -q set "mtk_qos.global.scheduler=$old_sch" ;;
+		esac
+		uci -q commit mtk_qos
+	fi
+	rm -f /etc/config/mtk_npu_sqm
+fi
+
+if [ -f /etc/config/ucitrack ] && uci -q get ucitrack.@mtk_npu_sqm[0] >/dev/null 2>&1; then
+	while uci -q delete ucitrack.@mtk_npu_sqm[0] >/dev/null 2>&1; do :; done
+	uci -q commit ucitrack
+fi
+
+if [ "$(uci -q get firewall.eqos_include.path)" = "/usr/libexec/eqos/fw4-include.sh" ] && \
+   [ ! -e /usr/libexec/eqos/fw4-include.sh ]; then
+	uci -q delete firewall.eqos_include
+	uci -q commit firewall
+fi
+
+rm -rf /www/luci-static/resources/view/network/mtk-npu-sqm.js \
+       /usr/libexec/rpcd/luci.mtk_npu_sqm \
+       /usr/share/luci/menu.d/luci-app-mtk-npu-sqm.json \
+       /usr/share/rpcd/acl.d/luci-app-mtk-npu-sqm.json \
+       /usr/share/ucitrack/luci-app-mtk-npu-sqm.json \
+       /usr/sbin/mtk-npu-sqm \
+       /etc/init.d/mtk_npu_sqm \
+       /etc/hotplug.d/iface/95-mtk-npu-sqm
+exit 0

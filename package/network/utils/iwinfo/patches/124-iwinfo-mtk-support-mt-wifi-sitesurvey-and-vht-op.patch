@@ -1,0 +1,140 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] iwinfo: mtk: support mt_wifi SiteSurvey layout, modes, and VHT op
+
+1. Accept both mt_wifi7 (%-34s SSID, BSSID at offset 42) and mt_wifi
+   (%-33s SSID, BSSID at offset 41) SiteSurvey table headers in
+   mtk_scanlist_header_offsets().
+2. Add mt_wifi's "11"-prefixed wireless mode strings and "unknow"
+   fallback alongside existing mt_wifi7 unprefixed modes in
+   mtk_scanlist_row_offsets().
+3. Parse optional VHT_CW, CCFS0, and CCFS1 columns emitted after
+   SSID_Len on mt_wifi when present in the header and populate
+   entry->vht_chan_info without failing on rows or drivers without VHT.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/iwinfo_mtk.c
++++ b/iwinfo_mtk.c
+@@ -892,31 +892,46 @@
+ }
+ 
+ static int mtk_scanlist_header_offsets(const char *header, size_t header_len,
+-				       size_t offsets[SCAN_DATA_MAX])
+-{
+-	static const size_t expected_offsets[SCAN_DATA_MAX] = {
+-		4, 8, 42, 62, 85, 93, 102, 114, 121, 124
++				       size_t offsets[SCAN_DATA_MAX],
++				       int *has_vht_op)
++{
++	static const size_t layouts[2][SCAN_DATA_MAX] = {
++		/* mt_wifi7: %-34s SSID */
++		{ 4, 8, 42, 62, 85, 93, 102, 114, 121, 124 },
++		/* mt_wifi: %-33s SSID */
++		{ 4, 8, 41, 61, 84, 92, 101, 113, 120, 123 },
+ 	};
+ 	static const char * const columns[SCAN_DATA_MAX] = {
+ 		"Ch ", "SSID ", "BSSID ", "Security ", "Rssi", "Siganl",
+ 		"W-Mode", "ExtCH", "NT", "SSID_Len"
+ 	};
+-	int i;
++	size_t vht_hdr_off;
++	int l, i;
++
++	if (has_vht_op)
++		*has_vht_op = 0;
+ 
+ 	if (header_len < 4 || memcmp(header, "No  ", 4))
+ 		return -1;
+ 
+-	for (i = 0; i < SCAN_DATA_MAX; i++) {
+-		offsets[i] = expected_offsets[i];
+-		if (offsets[i] + strlen(columns[i]) > header_len)
+-			return -1;
+-		if (memcmp(header + offsets[i], columns[i], strlen(columns[i])))
+-			return -1;
+-	}
++	for (l = 0; l < 2; l++) {
++		for (i = 0; i < SCAN_DATA_MAX; i++) {
++			offsets[i] = layouts[l][i];
++			if (offsets[i] + strlen(columns[i]) > header_len ||
++			    memcmp(header + offsets[i], columns[i], strlen(columns[i])))
++				break;
++		}
++		if (i == SCAN_DATA_MAX)
++			break;
++	}
++
++	if (l == 2)
++		return -1;
+ 
+ 	if (offsets[SCAN_DATA_CH] != 4 ||
+ 	    offsets[SCAN_DATA_SSID] - offsets[SCAN_DATA_CH] != 4 ||
+-	    offsets[SCAN_DATA_BSSID] - offsets[SCAN_DATA_SSID] != 34 ||
++	    (offsets[SCAN_DATA_BSSID] - offsets[SCAN_DATA_SSID] != 34 &&
++	     offsets[SCAN_DATA_BSSID] - offsets[SCAN_DATA_SSID] != 33) ||
+ 	    offsets[SCAN_DATA_SECURITY] - offsets[SCAN_DATA_BSSID] != 20 ||
+ 	    offsets[SCAN_DATA_RSSI] - offsets[SCAN_DATA_SECURITY] != 23 ||
+ 	    offsets[SCAN_DATA_SIG] - offsets[SCAN_DATA_RSSI] != 8 ||
+@@ -926,6 +941,12 @@
+ 	    offsets[SCAN_DATA_SSID_LEN] - offsets[SCAN_DATA_NT] != 3)
+ 		return -1;
+ 
++	vht_hdr_off = offsets[SCAN_DATA_SSID_LEN] + 8;
++	if (has_vht_op &&
++	    mtk_scanlist_field_fits(header_len, vht_hdr_off, 19) &&
++	    !memcmp(header + vht_hdr_off, " VHT_CWCCFS0 CCFS1 ", 19))
++		*has_vht_op = 1;
++
+ 	return 0;
+ }
+ 
+@@ -952,7 +973,9 @@
+ {
+ 	static const char * const wireless_modes[] = {
+ 		"b", "a", "a/n", "a/n/ac", "b/g", "b/g/n", "b/g/n/ax",
+-		"a/n/ac/ax", "b/g/n/ax/be", "a/n/ac/ax/be", "unknown"
++		"a/n/ac/ax", "b/g/n/ax/be", "a/n/ac/ax/be", "unknown",
++		"11b", "11a", "11a/n", "11a/n/ac", "11b/g", "11b/g/n",
++		"11b/g/n/ax", "11a/n/ac/ax", "unknow"
+ 	};
+ 	static const char * const ext_channels[] = {
+ 		" ABOVE", " BELOW", " NONE"
+@@ -1266,6 +1289,7 @@
+ 	int total;
+ 	int is_infrastructure;
+ 	int saw_any_row = 0;
++	int has_vht_op = 0;
+ 
+ 	if (data_len < 2 || data[0] != '\n' || data[data_len - 1] != '\n')
+ 		return -1;
+@@ -1300,7 +1324,7 @@
+ 		return -1;
+ 	header_len = (size_t)(line_end - header);
+ 	*line_end = '\0';
+-	if (mtk_scanlist_header_offsets(header, header_len, offsets))
++	if (mtk_scanlist_header_offsets(header, header_len, offsets, &has_vht_op))
+ 		return -1;
+ 
+ 	row = line_end + 1;
+@@ -1411,6 +1435,21 @@
+ 			mtk_scanlist_fill_ht_info(row, row_offsets,
+ 						  (uint8_t)channel,
+ 						  &entry->ht_chan_info);
++			if (has_vht_op) {
++				size_t vht_off = row_offsets[SCAN_DATA_SSID_LEN] + 8;
++				unsigned long vht_cw = 0, ccfs0 = 0, ccfs1 = 0;
++
++				if (mtk_scanlist_field_fits(row_len, vht_off, 19) &&
++				    row[vht_off] == ' ' &&
++				    !mtk_scanlist_parse_uint(row + vht_off + 1, 6, 3, &vht_cw) &&
++				    !mtk_scanlist_parse_uint(row + vht_off + 7, 6, UINT8_MAX, &ccfs0) &&
++				    !mtk_scanlist_parse_uint(row + vht_off + 13, 6, UINT8_MAX, &ccfs1) &&
++				    (vht_cw > 0 || ccfs0 > 0 || ccfs1 > 0)) {
++					entry->vht_chan_info.chan_width = (uint8_t)vht_cw;
++					entry->vht_chan_info.center_chan_1 = (uint8_t)ccfs0;
++					entry->vht_chan_info.center_chan_2 = (uint8_t)ccfs1;
++				}
++			}
+ 			mtk_scanlist_parse_crypto(security, &entry->crypto);
+ 
+ 			memcpy(entry->ssid, row + offsets[SCAN_DATA_SSID], ssid_len);

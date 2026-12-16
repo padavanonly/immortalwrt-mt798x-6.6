@@ -1,0 +1,90 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi: enforce WCID check for non-GAS/non-DPP public action frames
+
+Prevent GasEnable() or bDppEnable from bypassing VALID_UCAST_ENTRY_WCID()
+for non-GAS/non-DPP/non-TDLS public action frames in PeerPublicAction(),
+and guard Action/DPP OUI reads against short frames.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/mt_wifi/embedded/common/action.c
++++ b/mt_wifi/embedded/common/action.c
+@@ -901,7 +901,8 @@
+ 
+ VOID PeerPublicAction(RTMP_ADAPTER *pAd, MLME_QUEUE_ELEM *Elem)
+ {
+-	UCHAR Action = Elem->Msg[LENGTH_802_11 + 1];
++	UCHAR Action;
++	BOOLEAN allow_unauth_public = FALSE;
+ #ifdef CONFIG_STA_SUPPORT
+ 	PSTA_ADMIN_CONFIG pStaCfg = GetStaCfgByWdev(pAd, Elem->wdev);
+ #endif
+@@ -910,21 +911,51 @@
+ 	struct _RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
+ #endif /* RACTRL_FW_OFFLOAD_SUPPORT */
+ #endif /* CONFIG_AP_SUPPORT */
++
++	if (Elem->MsgLen < LENGTH_802_11 + 2)
++		return;
++
++	Action = Elem->Msg[LENGTH_802_11 + 1];
++
++	if (!VALID_UCAST_ENTRY_WCID(pAd, Elem->Wcid)) {
++		switch (Action) {
+ #if defined(WAPP_SUPPORT) && defined(CONFIG_AP_SUPPORT)
++		case ACTION_GAS_INIT_REQ:
++		case ACTION_GAS_INIT_RSP:
++		case ACTION_GAS_CB_REQ:
++		case ACTION_GAS_CB_RSP:
++			if (GasEnable(pAd, Elem)
+ #ifdef DPP_SUPPORT
+-	if (!pAd->bDppEnable)
++			    || pAd->bDppEnable
+ #endif /* DPP_SUPPORT */
+-		if (!GasEnable(pAd, Elem))
++			   )
++				allow_unauth_public = TRUE;
++			break;
+ #endif
++		case ACTION_WIFI_DIRECT:
++#ifdef DPP_SUPPORT
++			if (pAd->bDppEnable &&
++			    Elem->MsgLen >= LENGTH_802_11 + 6 &&
++			    NdisEqualMemory(&(Elem->Msg[LENGTH_802_11 + 2]), DPP_OUI, OUI_LEN) &&
++			    Elem->Msg[LENGTH_802_11 + 5] == WFA_DPP_SUBTYPE)
++				allow_unauth_public = TRUE;
++#endif /* DPP_SUPPORT */
+ #ifdef P2P_SUPPORT
+-		if (!P2P_INF_ON(pAd))
++			if (P2P_INF_ON(pAd))
++				allow_unauth_public = TRUE;
+ #endif /* P2P_SUPPORT */
+-			if ((!VALID_UCAST_ENTRY_WCID(pAd, Elem->Wcid))
++			break;
+ #ifdef DOT11Z_TDLS_SUPPORT
+-				&& (Action != ACTION_TDLS_DISCOVERY_RSP)
++		case ACTION_TDLS_DISCOVERY_RSP:
++			allow_unauth_public = TRUE;
++			break;
+ #endif /* DOT11Z_TDLS_SUPPORT // */
+-			   )
+-				return;
++		default:
++			break;
++		}
++		if (!allow_unauth_public)
++			return;
++	}
+ 
+ 	switch (Action) {
+ #ifdef DOT11_N_SUPPORT
+@@ -1188,7 +1219,8 @@
+ 
+ 	case ACTION_WIFI_DIRECT:
+ #ifdef DPP_SUPPORT
+-		if (NdisEqualMemory(&(Elem->Msg[LENGTH_802_11 + 2]), DPP_OUI, OUI_LEN) &&
++		if (Elem->MsgLen >= LENGTH_802_11 + 6 &&
++		    NdisEqualMemory(&(Elem->Msg[LENGTH_802_11 + 2]), DPP_OUI, OUI_LEN) &&
+ 			Elem->Msg[LENGTH_802_11 + 5] == WFA_DPP_SUBTYPE) {
+ 			if (pAd->bDppEnable) {
+ 				wext_send_dpp_action_frame(pAd, Elem->wdev, &Elem->Msg[10], Elem->Channel,

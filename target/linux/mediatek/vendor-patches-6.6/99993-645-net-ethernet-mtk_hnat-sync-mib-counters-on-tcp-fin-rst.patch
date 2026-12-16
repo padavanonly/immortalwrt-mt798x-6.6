@@ -1,0 +1,72 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk_hnat: sync MIB counters on TCP FIN/RST
+
+Enable BIT_ALERT_TCP_FIN_RST_SYN in hnat_hw_init() and clear it on
+teardown in hnat_quiesce_ppe_locked() so the PPE emits FIN/RST alerts
+for all packet types (not only plain IPv4 HNAPT).
+
+In mtk_hnat_nf_post_routing(), handle TCP_FIN_SYN_RST alerts when the
+FOE entry has transitioned to FIN state by harvesting its final hardware
+MIB delta before FIN_AGE reclaims the slot: use mtk_hnat_nf_update()
+(via hnat_get_ct_delta()) when conntrack accounting is active so both
+h->acct and nf_conn_acct receive the final delta without double-counting,
+or fall back to hnat_get_count(..., NULL) otherwise. Omit upstream
+hnat_fin_callback hooks which are not present in this tree.
+
+Origin: mtk-openwrt-feeds:22213a321b6
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+@@ -756,7 +756,8 @@
+ 		    BIT_IPV4_NAT_EN | BIT_IPV4_NAPT_EN |
+ 		    BIT_IPV4_NAT_FRAG_EN | BIT_IPV4_HASH_GREK |
+ 		    BIT_IPV4_DSL_EN | BIT_IPV6_6RD_EN |
+-		    BIT_IPV6_3T_ROUTE_EN | BIT_IPV6_5T_ROUTE_EN);
++		    BIT_IPV6_3T_ROUTE_EN | BIT_IPV6_5T_ROUTE_EN |
++		    BIT_ALERT_TCP_FIN_RST_SYN);
+ 
+ 	if (hnat_priv->data->version == MTK_HNAT_V2 ||
+ 	    hnat_priv->data->version == MTK_HNAT_V3)
+@@ -1386,7 +1387,8 @@
+ 		    BIT_IPV4_NAPT_EN | BIT_IPV4_NAT_EN | BIT_IPV4_NAT_FRAG_EN |
+ 		    BIT_IPV6_HASH_GREK | BIT_IPV4_DSL_EN |
+ 		    BIT_IPV6_6RD_EN | BIT_IPV6_3T_ROUTE_EN |
+-		    BIT_IPV6_5T_ROUTE_EN | BIT_MD_TOAP_BYP_CRSN1 | BIT_MD_TOAP_BYP_CRSN0);
++		    BIT_IPV6_5T_ROUTE_EN | BIT_MD_TOAP_BYP_CRSN1 |
++		    BIT_MD_TOAP_BYP_CRSN0 | BIT_ALERT_TCP_FIN_RST_SYN);
+ 
+ 	if (h->data->version == MTK_HNAT_V2 ||
+ 	    h->data->version == MTK_HNAT_V3)
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -6450,6 +6450,29 @@
+ 		hnat_dpi_observe_skb(skb);
+ 
+ 	switch (skb_hnat_reason(skb)) {
++	case TCP_FIN_SYN_RST:
++		/* only FIN/RST alerts matter */
++		if (entry_hnat_state(entry) != FIN)
++			break;
++
++		/* Harvest the last MIB delta before FIN_AGE reclaims the entry. */
++		if (hnat_priv->data->per_flow_accounting) {
++			enum ip_conntrack_info ctinfo;
++			struct nf_conn *ct = NULL;
++
++			if (hnat_priv->nf_stat_en &&
++			    skb_mac_header_was_set(skb) &&
++			    (skb->protocol != htons(ETH_P_IPV6) ||
++			     hnat_priv->ipv6_en))
++				ct = nf_ct_get(skb, &ctinfo);
++
++			if (ct && nf_conn_acct_find(ct))
++				mtk_hnat_nf_update(skb);
++			else
++				hnat_get_count(hnat_priv, skb_hnat_ppe(skb),
++					       skb_hnat_entry(skb), NULL);
++		}
++		break;
+ 	case HIT_UNBIND:
+ 		if (!skb_hnat_reason_ready_bind(skb))
+ 			break;

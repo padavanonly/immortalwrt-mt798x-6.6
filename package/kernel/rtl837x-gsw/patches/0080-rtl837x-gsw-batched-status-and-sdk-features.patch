@@ -1,0 +1,752 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] rtl837x-gsw: add batched status_all telemetry and PORT_MAPPED vlan_summary
+
+Provide a single-call batched switch/port status dump for rpcd/LuCI and
+map logical switch ports through PORT_MAPPED() in vlan_summary.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/src/rtl837x_common.h
++++ b/src/rtl837x_common.h
+@@ -35,6 +35,8 @@
+ #include "./rtk-api/dal/rtl8373/dal_rtl8373_switch.h"
+ #include "./rtk-api/storm.h"
+ #include "./rtk-api/l2.h"
++#include "./rtk-api/rldp.h"
++#include "./rtk-api/led.h"
+ #include "./rtk-api/mirror.h"
+ #include "./rtk-api/rate.h"
+ #include "./rtk-api/sharemeter.h"
+@@ -143,6 +145,9 @@
+ 	uint16_t mirror_rx_mask;
+ 	uint16_t mirror_tx_mask;
+ 	bool mirror_iso;
++	uint8_t led_mode;
++	bool led_io_saved;
++	uint32_t led_io_orig;
+ 
+ 	int default_work_delay_ms;
+ 	struct delayed_work status_check_work;
+--- a/src/rtl837x_swconfig.c
++++ b/src/rtl837x_swconfig.c
+@@ -2697,21 +2697,34 @@
+ 	return 0;
+ }
+ 
+-static int rtl837x_sw_get_port_ext_status(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
++struct rtl837x_port_ext_info {
++	int admin;
++	const char *speed_mode;
++	unsigned int igr_rate;
++	unsigned int igr_fc;
++	unsigned int egr_rate;
++	char sb[32];
++	char sm[32];
++	char su[32];
++	char sum[32];
++	bool is_copper;
++	char adv[64];
++	char lpadv[64];
++	char eadv[32];
++	char elp[32];
++	unsigned int eee_active;
++};
++
++static void rtl837x_read_port_ext_info(struct rtk_gsw *gsw, int port,
++				       struct rtl837x_port_ext_info *info)
+ {
+-	struct rtk_gsw *gsw = container_of(dev, struct rtk_gsw, sw_dev);
+-	int port = val->port_vlan;
+-	rtk_uint32 phy;
++	rtk_uint32 phy = PORT_MAPPED(port);
+ 	rtk_enable_t igr_en = DISABLED, igr_fc = DISABLED, egr_en = DISABLED, egr_ipg = DISABLED;
+ 	rtk_rate_t igr_rate = 0, egr_rate = 0;
+-	char sb[32], sm[32], su[32], sum[32];
+ 	uint8_t mode;
+-	int len = 0;
+ 
+-	if (port < 0 || port >= (int)gsw->num_ports)
+-		return -EINVAL;
++	memset(info, 0, sizeof(*info));
+ 
+-	phy = PORT_MAPPED(port);
+ 	if (phy <= INBW_CTRL_MAX_PORT_ID) {
+ 		if (rtk_rate_igrBwCtrlPortEn_get(phy, &igr_en) != RT_ERR_OK || igr_en != ENABLED)
+ 			igr_rate = 0;
+@@ -2725,96 +2738,569 @@
+ 			rtk_rate_egrBandwidthCtrlRate_get(phy, &egr_rate, &egr_ipg);
+ 	}
+ 
+-	rtl837x_format_storm_group(phy, STORM_GROUP_BROADCAST, sb, sizeof(sb));
+-	rtl837x_format_storm_group(phy, STORM_GROUP_MULTICAST, sm, sizeof(sm));
+-	rtl837x_format_storm_group(phy, STORM_GROUP_UNKNOWN_UNICAST, su, sizeof(su));
+-	rtl837x_format_storm_group(phy, STORM_GROUP_UNKNOWN_MULTICAST, sum, sizeof(sum));
++	rtl837x_format_storm_group(phy, STORM_GROUP_BROADCAST, info->sb, sizeof(info->sb));
++	rtl837x_format_storm_group(phy, STORM_GROUP_MULTICAST, info->sm, sizeof(info->sm));
++	rtl837x_format_storm_group(phy, STORM_GROUP_UNKNOWN_UNICAST, info->su, sizeof(info->su));
++	rtl837x_format_storm_group(phy, STORM_GROUP_UNKNOWN_MULTICAST, info->sum, sizeof(info->sum));
+ 
+ 	mode = gsw->port_speed_mode[port];
+ 	if (mode >= RTL837X_SPD_MAX)
+ 		mode = RTL837X_SPD_AUTO;
+ 
+-	len += scnprintf(gsw->buf + len, sizeof(gsw->buf) - len,
+-			 "admin=%d\n"
+-			 "speed_mode=%s\n"
+-			 "igr_rate=%u\n"
+-			 "igr_fc=%u\n"
+-			 "egr_rate=%u\n"
+-			 "storm_bcast=%s\n"
+-			 "storm_mcast=%s\n"
+-			 "storm_ucast=%s\n"
+-			 "storm_umcast=%s\n",
+-			 rtl837x_is_copper_phy(phy) ? (gsw->port_admin_down[port] ? 0 : 1) : 1,
+-			 rtl837x_is_copper_phy(phy) ? rtl837x_speed_mode_names[mode] : "serdes",
+-			 (unsigned int)igr_rate,
+-			 (igr_fc == ENABLED) ? 1U : 0U,
+-			 (unsigned int)egr_rate,
+-			 sb, sm, su, sum);
++	info->is_copper = rtl837x_is_copper_phy(phy);
++	info->admin = info->is_copper ? (gsw->port_admin_down[port] ? 0 : 1) : 1;
++	info->speed_mode = info->is_copper ? rtl837x_speed_mode_names[mode] : "serdes";
++	info->igr_rate = (unsigned int)igr_rate;
++	info->igr_fc = (igr_fc == ENABLED) ? 1U : 0U;
++	info->egr_rate = (unsigned int)egr_rate;
+ 
+-	if (rtl837x_is_copper_phy(phy)) {
++	if (info->is_copper) {
+ 		rtk_port_status_t pst;
+ 		rtk_uint32 an16 = 0, an32 = 0, a412 = 0, an19 = 0, an33 = 0, a414 = 0;
+ 		rtk_uint32 eee1 = 0, eee2 = 0, elp1 = 0, elp2 = 0, eee_act = 0;
+-		char adv[64], lpadv[64], eadv[32], elp[32];
+ 		int ap = 0, lp = 0, eap = 0, elpp = 0;
+ 		bool link_up = (rtk_port_macStatus_get(phy, &pst) == RT_ERR_OK && pst.link != 0);
+ 
+ 		rtk_port_phyReg_get(phy, PHY_MMD_AN, 16, &an16);
+ 		rtk_port_phyReg_get(phy, PHY_MMD_AN, 32, &an32);
+ 		rtk_port_phyReg_get(phy, PHY_MMD_VEND2, 0xA412, &a412);
+-		adv[0] = '\0';
+-		if (an32 & BIT(7)) ap += scnprintf(adv + ap, sizeof(adv) - ap, "%s2.5G", ap ? " " : "");
+-		if (a412 & BIT(9)) ap += scnprintf(adv + ap, sizeof(adv) - ap, "%s1G", ap ? " " : "");
+-		if (an16 & BIT(8)) ap += scnprintf(adv + ap, sizeof(adv) - ap, "%s100M-FD", ap ? " " : "");
+-		if (an16 & BIT(7)) ap += scnprintf(adv + ap, sizeof(adv) - ap, "%s100M-HD", ap ? " " : "");
+-		if (an16 & BIT(6)) ap += scnprintf(adv + ap, sizeof(adv) - ap, "%s10M-FD", ap ? " " : "");
+-		if (an16 & BIT(5)) ap += scnprintf(adv + ap, sizeof(adv) - ap, "%s10M-HD", ap ? " " : "");
+-		if (!adv[0]) strscpy(adv, "none", sizeof(adv));
++		if (an32 & BIT(7)) ap += scnprintf(info->adv + ap, sizeof(info->adv) - ap, "%s2.5G", ap ? " " : "");
++		if (a412 & BIT(9)) ap += scnprintf(info->adv + ap, sizeof(info->adv) - ap, "%s1G", ap ? " " : "");
++		if (an16 & BIT(8)) ap += scnprintf(info->adv + ap, sizeof(info->adv) - ap, "%s100M-FD", ap ? " " : "");
++		if (an16 & BIT(7)) ap += scnprintf(info->adv + ap, sizeof(info->adv) - ap, "%s100M-HD", ap ? " " : "");
++		if (an16 & BIT(6)) ap += scnprintf(info->adv + ap, sizeof(info->adv) - ap, "%s10M-FD", ap ? " " : "");
++		if (an16 & BIT(5)) ap += scnprintf(info->adv + ap, sizeof(info->adv) - ap, "%s10M-HD", ap ? " " : "");
++		if (!info->adv[0]) strscpy(info->adv, "none", sizeof(info->adv));
+ 
+-		lpadv[0] = '\0';
+ 		if (link_up) {
+ 			rtk_port_phyReg_get(phy, PHY_MMD_AN, 19, &an19);
+ 			rtk_port_phyReg_get(phy, PHY_MMD_AN, MDIO_AN_10GBT_STAT, &an33);
+ 			rtk_port_phyReg_get(phy, PHY_MMD_VEND2, 0xA414, &a414);
+-			if (an33 & MDIO_AN_10GBT_STAT_LP2_5G) lp += scnprintf(lpadv + lp, sizeof(lpadv) - lp, "%s2.5G", lp ? " " : "");
+-			if (a414 & BIT(11)) lp += scnprintf(lpadv + lp, sizeof(lpadv) - lp, "%s1G", lp ? " " : "");
+-			if (a414 & BIT(10)) lp += scnprintf(lpadv + lp, sizeof(lpadv) - lp, "%s1G-HD", lp ? " " : "");
+-			if (an19 & BIT(8)) lp += scnprintf(lpadv + lp, sizeof(lpadv) - lp, "%s100M-FD", lp ? " " : "");
+-			if (an19 & BIT(7)) lp += scnprintf(lpadv + lp, sizeof(lpadv) - lp, "%s100M-HD", lp ? " " : "");
+-			if (an19 & BIT(6)) lp += scnprintf(lpadv + lp, sizeof(lpadv) - lp, "%s10M-FD", lp ? " " : "");
+-			if (an19 & BIT(5)) lp += scnprintf(lpadv + lp, sizeof(lpadv) - lp, "%s10M-HD", lp ? " " : "");
++			if (an33 & MDIO_AN_10GBT_STAT_LP2_5G) lp += scnprintf(info->lpadv + lp, sizeof(info->lpadv) - lp, "%s2.5G", lp ? " " : "");
++			if (a414 & BIT(11)) lp += scnprintf(info->lpadv + lp, sizeof(info->lpadv) - lp, "%s1G", lp ? " " : "");
++			if (a414 & BIT(10)) lp += scnprintf(info->lpadv + lp, sizeof(info->lpadv) - lp, "%s1G-HD", lp ? " " : "");
++			if (an19 & BIT(8)) lp += scnprintf(info->lpadv + lp, sizeof(info->lpadv) - lp, "%s100M-FD", lp ? " " : "");
++			if (an19 & BIT(7)) lp += scnprintf(info->lpadv + lp, sizeof(info->lpadv) - lp, "%s100M-HD", lp ? " " : "");
++			if (an19 & BIT(6)) lp += scnprintf(info->lpadv + lp, sizeof(info->lpadv) - lp, "%s10M-FD", lp ? " " : "");
++			if (an19 & BIT(5)) lp += scnprintf(info->lpadv + lp, sizeof(info->lpadv) - lp, "%s10M-HD", lp ? " " : "");
+ 		}
+-		if (!lpadv[0]) strscpy(lpadv, "none", sizeof(lpadv));
++		if (!info->lpadv[0]) strscpy(info->lpadv, "none", sizeof(info->lpadv));
+ 
+ 		rtk_port_phyReg_get(phy, PHY_MMD_AN, MDIO_AN_EEE_ADV, &eee1);
+ 		rtk_port_phyReg_get(phy, PHY_MMD_AN, MDIO_AN_EEE_ADV2, &eee2);
+-		eadv[0] = '\0';
+-		if (eee2 & MDIO_EEE_2_5GT) eap += scnprintf(eadv + eap, sizeof(eadv) - eap, "%s2.5G", eap ? " " : "");
+-		if (eee1 & MDIO_EEE_1000T) eap += scnprintf(eadv + eap, sizeof(eadv) - eap, "%s1G", eap ? " " : "");
+-		if (eee1 & MDIO_EEE_100TX) eap += scnprintf(eadv + eap, sizeof(eadv) - eap, "%s100M", eap ? " " : "");
+-		if (!eadv[0]) strscpy(eadv, "none", sizeof(eadv));
++		if (eee2 & MDIO_EEE_2_5GT) eap += scnprintf(info->eadv + eap, sizeof(info->eadv) - eap, "%s2.5G", eap ? " " : "");
++		if (eee1 & MDIO_EEE_1000T) eap += scnprintf(info->eadv + eap, sizeof(info->eadv) - eap, "%s1G", eap ? " " : "");
++		if (eee1 & MDIO_EEE_100TX) eap += scnprintf(info->eadv + eap, sizeof(info->eadv) - eap, "%s100M", eap ? " " : "");
++		if (!info->eadv[0]) strscpy(info->eadv, "none", sizeof(info->eadv));
+ 
+-		elp[0] = '\0';
+ 		if (link_up) {
+ 			rtk_port_phyReg_get(phy, PHY_MMD_AN, MDIO_AN_EEE_LPABLE, &elp1);
+ 			rtk_port_phyReg_get(phy, PHY_MMD_AN, MDIO_AN_EEE_LPABLE2, &elp2);
+-			if (elp2 & MDIO_EEE_2_5GT) elpp += scnprintf(elp + elpp, sizeof(elp) - elpp, "%s2.5G", elpp ? " " : "");
+-			if (elp1 & MDIO_EEE_1000T) elpp += scnprintf(elp + elpp, sizeof(elp) - elpp, "%s1G", elpp ? " " : "");
+-			if (elp1 & MDIO_EEE_100TX) elpp += scnprintf(elp + elpp, sizeof(elp) - elpp, "%s100M", elpp ? " " : "");
++			if (elp2 & MDIO_EEE_2_5GT) elpp += scnprintf(info->elp + elpp, sizeof(info->elp) - elpp, "%s2.5G", elpp ? " " : "");
++			if (elp1 & MDIO_EEE_1000T) elpp += scnprintf(info->elp + elpp, sizeof(info->elp) - elpp, "%s1G", elpp ? " " : "");
++			if (elp1 & MDIO_EEE_100TX) elpp += scnprintf(info->elp + elpp, sizeof(info->elp) - elpp, "%s100M", elpp ? " " : "");
+ 		}
+-		if (!elp[0]) strscpy(elp, "none", sizeof(elp));
++		if (!info->elp[0]) strscpy(info->elp, "none", sizeof(info->elp));
+ 
+ 		if (rtl8373_getAsicReg(RTL8373_PHY_EEE_ABLTY_ADDR, &eee_act) != RT_ERR_OK)
+ 			eee_act = 0;
+ 
++		info->eee_active = (link_up && ((eee_act >> phy) & 1U)) ? 1U : 0U;
++	}
++}
++
++static int rtl837x_sw_get_port_ext_status(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
++{
++	struct rtk_gsw *gsw = container_of(dev, struct rtk_gsw, sw_dev);
++	int port = val->port_vlan;
++	struct rtl837x_port_ext_info info;
++	int len = 0;
++
++	if (port < 0 || port >= (int)gsw->num_ports)
++		return -EINVAL;
++
++	rtl837x_read_port_ext_info(gsw, port, &info);
++
++	len += scnprintf(gsw->buf + len, sizeof(gsw->buf) - len,
++			 "admin=%d\n"
++			 "speed_mode=%s\n"
++			 "igr_rate=%u\n"
++			 "igr_fc=%u\n"
++			 "egr_rate=%u\n"
++			 "storm_bcast=%s\n"
++			 "storm_mcast=%s\n"
++			 "storm_ucast=%s\n"
++			 "storm_umcast=%s\n",
++			 info.admin, info.speed_mode, info.igr_rate, info.igr_fc,
++			 info.egr_rate, info.sb, info.sm, info.su, info.sum);
++
++	if (info.is_copper) {
+ 		len += scnprintf(gsw->buf + len, sizeof(gsw->buf) - len,
+ 				 "adv=%s\n"
+ 				 "lp_adv=%s\n"
+ 				 "eee_adv=%s\n"
+ 				 "eee_lp=%s\n"
+ 				 "eee_active=%u\n",
+-				 adv, lpadv, eadv, elp,
+-				 (link_up && ((eee_act >> phy) & 1U)) ? 1U : 0U);
++				 info.adv, info.lpadv, info.eadv, info.elp, info.eee_active);
++	}
++
++	val->value.s = gsw->buf;
++	val->len = len;
++	return 0;
++}
++
++static int rtl837x_sw_set_rldp_enable(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
++{
++	struct rtk_gsw *gsw = container_of(dev, struct rtk_gsw, sw_dev);
++	rtk_rldp_config_t cfg;
++	rtk_rldp_portConfig_t pcfg;
++	bool magic_zero = true;
++	int i;
++
++	if (val->value.i < 0 || val->value.i > 1)
++		return -EINVAL;
++
++	memset(&cfg, 0, sizeof(cfg));
++	if (rtk_rldp_config_get(&cfg) != RT_ERR_OK)
++		memset(&cfg, 0, sizeof(cfg));
++
++	if (cfg.trigger_mode >= RTK_RLDP_TRIGGER_END)
++		cfg.trigger_mode = RTK_RLDP_TRIGGER_PERIOD;
++	if (cfg.compare_type >= RTK_RLDP_CMPTYPE_END)
++		cfg.compare_type = RTK_RLDP_CMPTYPE_MAGIC_ID;
++	if (cfg.interval_check == 0 || cfg.interval_check >= RTK_RLDP_INTERVAL_MAX)
++		cfg.interval_check = 2000;
++	if (cfg.num_check == 0 || cfg.num_check >= RTK_RLDP_NUM_MAX)
++		cfg.num_check = 4;
++	if (cfg.interval_loop == 0 || cfg.interval_loop >= RTK_RLDP_INTERVAL_MAX)
++		cfg.interval_loop = 2000;
++	if (cfg.num_loop == 0 || cfg.num_loop >= RTK_RLDP_NUM_MAX)
++		cfg.num_loop = 4;
++
++	for (i = 0; i < 6; i++) {
++		if (cfg.magic.octet[i] != 0) {
++			magic_zero = false;
++			break;
++		}
++	}
++	if (magic_zero) {
++		cfg.magic.octet[0] = 0x02;
++		cfg.magic.octet[1] = 0x83;
++		cfg.magic.octet[2] = 0x73;
++		cfg.magic.octet[5] = 0x01;
++	}
++
++	cfg.rldp_enable = val->value.i ? ENABLED : DISABLED;
++	if (rtk_rldp_config_set(&cfg) != RT_ERR_OK)
++		return -EIO;
++
++	for (i = 0; i < (int)gsw->num_ports; i++) {
++		if (i == (int)gsw->cpu_port)
++			continue;
++		memset(&pcfg, 0, sizeof(pcfg));
++		pcfg.tx_enable = cfg.rldp_enable;
++		if (rtk_rldp_portConfig_set(PORT_MAPPED(i), &pcfg) != RT_ERR_OK)
++			return -EIO;
++	}
++
++	return 0;
++}
++
++static int rtl837x_sw_get_rldp_enable(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
++{
++	rtk_rldp_config_t cfg;
++
++	(void)dev;
++	(void)attr;
++	memset(&cfg, 0, sizeof(cfg));
++	if (rtk_rldp_config_get(&cfg) != RT_ERR_OK)
++		return -EIO;
++	val->value.i = (cfg.rldp_enable == ENABLED) ? 1 : 0;
++	return 0;
++}
++
++static int rtl837x_format_rldp_status(struct rtk_gsw *gsw, char *dst, size_t sz, u16 *loop_mask_out)
++{
++	rtk_rldp_config_t cfg;
++	rtk_rldp_portStatus_t pst;
++	rtk_portmask_t pmsk;
++	u16 loop_mask = 0;
++	int i, len, loop_pos = 0;
++	char looped[128] = "";
++
++	memset(&cfg, 0, sizeof(cfg));
++	if (rtk_rldp_config_get(&cfg) != RT_ERR_OK)
++		cfg.rldp_enable = DISABLED;
++
++	for (i = 0; i < (int)gsw->num_ports; i++) {
++		if (i == (int)gsw->cpu_port)
++			continue;
++		memset(&pst, 0, sizeof(pst));
++		if (rtk_rldp_portStatus_get(PORT_MAPPED(i), &pst) != RT_ERR_OK)
++			continue;
++		if (pst.loop_status == RTK_RLDP_LOOPSTS_LOOPING ||
++		    pst.loop_enter == RTK_RLDP_LOOPSTS_LOOPING) {
++			int pair_lp = -1, p;
++
++			loop_mask |= BIT(i);
++			memset(&pmsk, 0, sizeof(pmsk));
++			if (rtk_rldp_portLoopPair_get(PORT_MAPPED(i), &pmsk) == RT_ERR_OK &&
++			    pmsk.bits[0]) {
++				for (p = 0; p < (int)gsw->num_ports; p++) {
++					if (pmsk.bits[0] & BIT(PORT_MAPPED(p))) {
++						pair_lp = p;
++						break;
++					}
++				}
++			}
++			if (pair_lp >= 0)
++				loop_pos += scnprintf(looped + loop_pos, sizeof(looped) - loop_pos,
++						      "%sP%d(pair:P%d)", loop_pos ? "," : "", i, pair_lp);
++			else
++				loop_pos += scnprintf(looped + loop_pos, sizeof(looped) - loop_pos,
++						      "%sP%d", loop_pos ? "," : "", i);
++		}
++	}
++
++	if (loop_mask_out)
++		*loop_mask_out = loop_mask;
++	if (!looped[0])
++		strscpy(looped, "none", sizeof(looped));
++
++	len = scnprintf(dst, sz, "enabled=%d looped=%s",
++			(cfg.rldp_enable == ENABLED) ? 1 : 0, looped);
++	return len;
++}
++
++static int rtl837x_sw_get_rldp_status(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
++{
++	struct rtk_gsw *gsw = container_of(dev, struct rtk_gsw, sw_dev);
++
++	(void)attr;
++	val->len = rtl837x_format_rldp_status(gsw, gsw->buf, sizeof(gsw->buf), NULL);
++	val->value.s = gsw->buf;
++	return 0;
++}
++
++static int rtl837x_sw_set_rldp_clear(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
++{
++	rtk_rldp_config_t cfg;
++	bool was_en = false;
++	rtk_api_ret_t ret;
++
++	(void)dev;
++	(void)attr;
++	(void)val;
++
++	memset(&cfg, 0, sizeof(cfg));
++	if (rtk_rldp_config_get(&cfg) == RT_ERR_OK && cfg.rldp_enable == ENABLED)
++		was_en = true;
++
++	if (was_en) {
++		ret = rtl8373_setAsicRegBit(RTL8373_RLDP_RLPP_CTRL_ADDR,
++					    RTL8373_RLDP_RLPP_CTRL_RLDP_EN_OFFSET, 0);
++		if (ret != RT_ERR_OK)
++			return -EIO;
++	}
++
++	ret = rtl8373_setAsicReg(RTL8373_LOOPED_STATE_ADDR(0), 0x3ffU);
++	if (ret == RT_ERR_OK)
++		ret = rtl8373_setAsicReg(RTL8373_LEAVE_LOOP_STATE_ADDR(0), 0x3ffU);
++
++	if (was_en && ret == RT_ERR_OK)
++		ret = rtl8373_setAsicRegBit(RTL8373_RLDP_RLPP_CTRL_ADDR,
++					    RTL8373_RLDP_RLPP_CTRL_RLDP_EN_OFFSET, 1);
++
++	return (ret == RT_ERR_OK) ? 0 : -EIO;
++}
++
++static int rtl837x_format_vlan_summary(struct rtk_gsw *gsw, char *dst, size_t sz)
++{
++	int vid, len = 0, count = 0;
++
++	dst[0] = '\0';
++	for (vid = 1; vid < 4096 && len < (int)sz - 40; vid++) {
++		char mbr[32], untag[32];
++		int mp = 0, up = 0, i;
++
++		if (!gsw->vlan_table[vid].valid)
++			continue;
++
++		mbr[0] = '\0';
++		untag[0] = '\0';
++		for (i = 0; i < (int)gsw->num_ports; i++) {
++			if (gsw->vlan_table[vid].mbr & BIT(PORT_MAPPED(i)))
++				mp += scnprintf(mbr + mp, sizeof(mbr) - mp, "%s%d", mp ? "," : "", i);
++			if (gsw->vlan_table[vid].untag & BIT(PORT_MAPPED(i)))
++				up += scnprintf(untag + up, sizeof(untag) - up, "%s%d", up ? "," : "", i);
++		}
++		if (!mbr[0])
++			strscpy(mbr, "-", sizeof(mbr));
++		if (!untag[0])
++			strscpy(untag, "-", sizeof(untag));
++
++		len += scnprintf(dst + len, sz - len, "%s%u:%s:%s",
++				 count ? "; " : "", (unsigned int)vid, mbr, untag);
++		count++;
++	}
++
++	if (!count)
++		len = scnprintf(dst, sz, "none");
++
++	return len;
++}
++
++static int rtl837x_sw_get_vlan_summary(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
++{
++	struct rtk_gsw *gsw = container_of(dev, struct rtk_gsw, sw_dev);
++
++	(void)attr;
++	val->len = rtl837x_format_vlan_summary(gsw, gsw->buf, sizeof(gsw->buf));
++	val->value.s = gsw->buf;
++	return 0;
++}
++
++static int rtl837x_sw_set_led_mode(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
++{
++	struct rtk_gsw *gsw = container_of(dev, struct rtk_gsw, sw_dev);
++	rtk_uint32 io_cur = 0;
++	rtk_api_ret_t ret;
++
++	(void)attr;
++	if (val->value.i < 0 || val->value.i > 3)
++		return -EINVAL;
++
++	if (!gsw->led_io_saved) {
++		if (rtl8373_getAsicReg(RTL8373_LED_GLB_IO_EN_ADDR, &io_cur) != RT_ERR_OK)
++			return -EIO;
++		gsw->led_io_orig = io_cur;
++		gsw->led_io_saved = true;
++	}
++
++	switch (val->value.i) {
++	case 1:
++		ret = rtl8373_setAsicReg(RTL8373_LED_GLB_IO_EN_ADDR, 0);
++		if (ret == RT_ERR_OK)
++			ret = rtl8373_setAsicRegBit(RTL8373_LED_GLB_CTRL_ADDR,
++						    RTL8373_LED_GLB_CTRL_SYS_LED_EN_OFFSET, 0);
++		break;
++	case 2:
++		ret = rtl8373_setAsicReg(RTL8373_LED_GLB_IO_EN_ADDR, gsw->led_io_orig);
++		if (ret == RT_ERR_OK)
++			ret = rtl8373_setAsicRegBit(RTL8373_LED_GLB_CTRL_ADDR,
++						    RTL8373_LED_GLB_CTRL_SYS_LED_EN_OFFSET, 1);
++		if (ret == RT_ERR_OK)
++			ret = rtk_led_blinkRate_set(LED_BLINKRATE_512MS);
++		break;
++	case 3:
++		ret = rtl8373_setAsicReg(RTL8373_LED_GLB_IO_EN_ADDR, gsw->led_io_orig);
++		if (ret == RT_ERR_OK)
++			ret = rtl8373_setAsicRegBit(RTL8373_LED_GLB_CTRL_ADDR,
++						    RTL8373_LED_GLB_CTRL_SYS_LED_EN_OFFSET, 1);
++		if (ret == RT_ERR_OK)
++			ret = rtk_led_blinkRate_set(LED_BLINKRATE_32MS);
++		break;
++	case 0:
++	default:
++		ret = rtl8373_setAsicReg(RTL8373_LED_GLB_IO_EN_ADDR, gsw->led_io_orig);
++		if (ret == RT_ERR_OK)
++			ret = rtl8373_setAsicRegBit(RTL8373_LED_GLB_CTRL_ADDR,
++						    RTL8373_LED_GLB_CTRL_SYS_LED_EN_OFFSET, 1);
++		if (ret == RT_ERR_OK)
++			ret = rtk_led_blinkRate_set(LED_BLINKRATE_64MS);
++		break;
++	}
++
++	if (ret != RT_ERR_OK)
++		return -EIO;
++
++	gsw->led_mode = (uint8_t)val->value.i;
++	return 0;
++}
++
++static int rtl837x_sw_get_led_mode(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
++{
++	struct rtk_gsw *gsw = container_of(dev, struct rtk_gsw, sw_dev);
++
++	(void)attr;
++	val->value.i = (int)gsw->led_mode;
++	return 0;
++}
++
++static u32 rtl837x_read_port_mac_limit_val(struct rtk_gsw *gsw, int port)
++{
++	rtk_mac_cnt_t cnt = 0;
++	u32 max_lut = rtk_switch_maxLutAddrNumber_get();
++
++	if (!max_lut)
++		max_lut = 4160;
++	if (rtk_l2_limitLearningCnt_get(PORT_MAPPED(port), &cnt) != RT_ERR_OK)
++		return 0;
++	return (cnt >= max_lut) ? 0U : (u32)cnt;
++}
++
++static int rtl837x_sw_set_port_mac_limit(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
++{
++	struct rtk_gsw *gsw = container_of(dev, struct rtk_gsw, sw_dev);
++	u32 max_lut = rtk_switch_maxLutAddrNumber_get();
++	rtk_mac_cnt_t target;
++
++	(void)attr;
++	if (!max_lut)
++		max_lut = 4160;
++	if (val->port_vlan < 0 || val->port_vlan >= (int)gsw->num_ports)
++		return -EINVAL;
++	if (val->port_vlan == (int)gsw->cpu_port && val->value.i > 0)
++		return -EINVAL;
++	if (val->value.i < 0 || (u32)val->value.i > max_lut)
++		return -EINVAL;
++
++	/* Hardware value 0 disables learning completely; 0 in UI/UCI means unlimited (max_lut). */
++	target = (val->value.i == 0) ? (rtk_mac_cnt_t)max_lut : (rtk_mac_cnt_t)val->value.i;
++	return (rtk_l2_limitLearningCnt_set(PORT_MAPPED(val->port_vlan), target) == RT_ERR_OK) ? 0 : -EIO;
++}
++
++static int rtl837x_sw_get_port_mac_limit(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
++{
++	struct rtk_gsw *gsw = container_of(dev, struct rtk_gsw, sw_dev);
++
++	(void)attr;
++	if (val->port_vlan < 0 || val->port_vlan >= (int)gsw->num_ports)
++		return -EINVAL;
++
++	val->value.i = (int)rtl837x_read_port_mac_limit_val(gsw, val->port_vlan);
++	return 0;
++}
++
++static void rtl837x_format_portmask_buf(struct rtk_gsw *gsw, u32 pmask, char *dst, size_t sz)
++{
++	u16 lmask = 0;
++	int i, len;
++
++	for (i = 0; i < (int)gsw->num_ports; i++) {
++		if (pmask & BIT(PORT_MAPPED(i)))
++			lmask |= BIT(i);
++	}
++	len = rtl837x_format_port_list_mask(gsw, lmask, dst, sz);
++	if (len <= 0 || len >= (int)sz)
++		dst[0] = '\0';
++}
++
++static int rtl837x_sw_get_status_all(struct switch_dev *dev, const struct switch_attr *attr, struct switch_val *val)
++{
++	struct rtk_gsw *gsw = container_of(dev, struct rtk_gsw, sw_dev);
++	struct switch_val v;
++	rtk_portmask_t igmp_rtr, trk0, trk1;
++	char irp[64] = "", t0[64] = "", t1[64] = "", mrx[64] = "", mtx[64] = "";
++	char sds_str[64] = "", rldp_str[192] = "", vlan_str[512] = "";
++	int igmp_en = 0, mld_en = 0, fast_leave = 0, trk_hash = 0;
++	int l2_aging = 300, dos = 0, rldp_en = 0;
++	u16 loop_mask = 0;
++	int len = 0, p;
++
++	(void)attr;
++
++	memset(&v, 0, sizeof(v));
++	if (rtl837x_sw_get_igmp_snooping(dev, NULL, &v) == 0) igmp_en = v.value.i;
++	if (rtl837x_sw_get_mld_snooping(dev, NULL, &v) == 0) mld_en = v.value.i;
++	if (rtl837x_sw_get_igmp_fast_leave(dev, NULL, &v) == 0) fast_leave = v.value.i;
++	if (rtl837x_sw_get_trunk_hash(dev, NULL, &v) == 0) trk_hash = v.value.i;
++	if (rtl837x_sw_get_l2_aging(dev, NULL, &v) == 0) l2_aging = v.value.i;
++	if (rtl837x_sw_get_dos_protect(dev, NULL, &v) == 0) dos = v.value.i;
++	if (rtl837x_sw_get_rldp_enable(dev, NULL, &v) == 0) rldp_en = v.value.i;
++
++	memset(&igmp_rtr, 0, sizeof(igmp_rtr));
++	if (rtk_igmp_static_router_port_get(&igmp_rtr) == RT_ERR_OK)
++		rtl837x_format_portmask_buf(gsw, igmp_rtr.bits[0], irp, sizeof(irp));
++
++	memset(&trk0, 0, sizeof(trk0));
++	if (rtk_trunk_port_get(0, &trk0) == RT_ERR_OK)
++		rtl837x_format_portmask_buf(gsw, trk0.bits[0], t0, sizeof(t0));
++
++	memset(&trk1, 0, sizeof(trk1));
++	if (rtk_trunk_port_get(1, &trk1) == RT_ERR_OK)
++		rtl837x_format_portmask_buf(gsw, trk1.bits[0], t1, sizeof(t1));
++
++	rtl837x_format_port_list_mask(gsw, gsw->mirror_rx_mask, mrx, sizeof(mrx));
++	rtl837x_format_port_list_mask(gsw, gsw->mirror_tx_mask, mtx, sizeof(mtx));
++
++	scnprintf(sds_str, sizeof(sds_str), "Serdes0: 0x%x Serdes1: 0x%x",
++		  gsw->sds0mode, gsw->sds1mode);
++	rtl837x_format_rldp_status(gsw, rldp_str, sizeof(rldp_str), &loop_mask);
++	rtl837x_format_vlan_summary(gsw, vlan_str, sizeof(vlan_str));
++
++	len += scnprintf(gsw->buf + len, sizeof(gsw->buf) - len,
++			 "G\tigmp_snooping\t%d\n"
++			 "G\tmld_snooping\t%d\n"
++			 "G\tigmp_fast_leave\t%d\n"
++			 "G\tigmp_router_ports\t%s\n"
++			 "G\ttrunk0_ports\t%s\n"
++			 "G\ttrunk1_ports\t%s\n"
++			 "G\ttrunk_hash_mode\t%d\n"
++			 "G\tserdes_mode\t%s\n"
++			 "G\tl2_aging\t%d\n"
++			 "G\tdos_protect\t%d\n"
++			 "G\tmirror_enable\t%d\n"
++			 "G\tmirror_dest\t%u\n"
++			 "G\tmirror_rx_ports\t%s\n"
++			 "G\tmirror_tx_ports\t%s\n"
++			 "G\tmirror_iso\t%d\n"
++			 "G\trldp_enable\t%d\n"
++			 "G\trldp_status\t%s\n"
++			 "G\tled_mode\t%u\n"
++			 "G\tvlan_summary\t%s\n",
++			 igmp_en, mld_en, fast_leave, irp, t0, t1, trk_hash,
++			 sds_str, l2_aging, dos,
++			 gsw->mirror_enable ? 1 : 0, (unsigned int)gsw->mirror_dest,
++			 mrx, mtx, gsw->mirror_iso ? 1 : 0,
++			 rldp_en, rldp_str, (unsigned int)gsw->led_mode, vlan_str);
++
++	for (p = 0; p < (int)gsw->num_ports && len < (int)sizeof(gsw->buf) - 256; p++) {
++		struct switch_port_link lnk;
++		struct rtl837x_port_ext_info ext;
++		const char *spd = "";
++		const char *dup = "";
++		int eee = 0, fc = 0, stp = 3, sb_en = 0, iso = 0, mtu = 1518;
++		u32 mac_limit;
++
++		memset(&lnk, 0, sizeof(lnk));
++		if (rtl837x_sw_get_port_link_status(dev, p, &lnk) == 0 && lnk.link) {
++			switch (lnk.speed) {
++			case SWITCH_PORT_SPEED_10000: spd = "10000"; break;
++			case SWITCH_PORT_SPEED_5000:  spd = "5000"; break;
++			case SWITCH_PORT_SPEED_2500:  spd = "2500"; break;
++			case SWITCH_PORT_SPEED_1000:  spd = "1000"; break;
++			case SWITCH_PORT_SPEED_100:   spd = "100"; break;
++			case SWITCH_PORT_SPEED_10:    spd = "10"; break;
++			default:                      spd = ""; break;
++			}
++			dup = lnk.duplex ? "full" : "half";
++		}
++
++		rtl837x_read_port_ext_info(gsw, p, &ext);
++
++		memset(&v, 0, sizeof(v)); v.port_vlan = p;
++		if (rtl837x_sw_get_port_eee(dev, NULL, &v) == 0) eee = v.value.i;
++		memset(&v, 0, sizeof(v)); v.port_vlan = p;
++		if (rtl837x_sw_get_port_flowcontrol(dev, NULL, &v) == 0) fc = v.value.i;
++		memset(&v, 0, sizeof(v)); v.port_vlan = p;
++		if (rtl837x_sw_get_port_stp(dev, NULL, &v) == 0) stp = v.value.i;
++		memset(&v, 0, sizeof(v)); v.port_vlan = p;
++		if (rtl837x_sw_get_port_storm_bcast(dev, NULL, &v) == 0) sb_en = v.value.i;
++		memset(&v, 0, sizeof(v)); v.port_vlan = p;
++		if (rtl837x_sw_get_port_isolation(dev, NULL, &v) == 0) iso = v.value.i;
++		memset(&v, 0, sizeof(v)); v.port_vlan = p;
++		if (rtl837x_sw_get_port_max_frame_size(dev, NULL, &v) == 0) mtu = v.value.i;
++		mac_limit = rtl837x_read_port_mac_limit_val(gsw, p);
++
++		len += scnprintf(gsw->buf + len, sizeof(gsw->buf) - len,
++				 "P\t%d\t%s\t%s\t%s\t%d\t%s\t%d\t%u\t%s\t%s\t%s\t%s\t%d\t%d\t%u\t%u\t%u\t%d\t%s\t%s\t%s\t%s\t%d\t%d\t%u\t%d\n",
++				 p, lnk.link ? "up" : "down", spd, dup,
++				 ext.admin, ext.speed_mode, eee, ext.eee_active,
++				 ext.eadv, ext.elp, ext.adv, ext.lpadv,
++				 fc, stp, ext.igr_rate, ext.igr_fc, ext.egr_rate,
++				 sb_en, ext.sb, ext.sm, ext.su, ext.sum,
++				 iso, mtu, mac_limit, (loop_mask & BIT(p)) ? 1 : 0);
+ 	}
+ 
+ 	val->value.s = gsw->buf;
+@@ -2985,6 +3471,40 @@
+ 		.set = rtl837x_sw_set_dos_protect,
+ 		.get = rtl837x_sw_get_dos_protect,
+ 		.max = 2047,
++	}, {
++		.type = SWITCH_TYPE_INT,
++		.name = "rldp_enable",
++		.description = "Enable hardware loop detection (RLDP, 1:on, 0:off)",
++		.set = rtl837x_sw_set_rldp_enable,
++		.get = rtl837x_sw_get_rldp_enable,
++		.max = 1,
++	}, {
++		.type = SWITCH_TYPE_STRING,
++		.name = "rldp_status",
++		.description = "Show RLDP loop detection state and loop pairs",
++		.get = rtl837x_sw_get_rldp_status,
++	}, {
++		.type = SWITCH_TYPE_NOVAL,
++		.name = "rldp_clear",
++		.description = "Clear latched RLDP loop status flags",
++		.set = rtl837x_sw_set_rldp_clear,
++	}, {
++		.type = SWITCH_TYPE_STRING,
++		.name = "vlan_summary",
++		.description = "Show summary of configured switch VLANs",
++		.get = rtl837x_sw_get_vlan_summary,
++	}, {
++		.type = SWITCH_TYPE_INT,
++		.name = "led_mode",
++		.description = "Switch LED mode (0:normal, 1:off, 2:slow blink, 3:fast blink)",
++		.set = rtl837x_sw_set_led_mode,
++		.get = rtl837x_sw_get_led_mode,
++		.max = 3,
++	}, {
++		.type = SWITCH_TYPE_STRING,
++		.name = "status_all",
++		.description = "Batched global and per-port switch status table",
++		.get = rtl837x_sw_get_status_all,
+ 	}
+ };
+ 
+@@ -3148,6 +3668,14 @@
+ 		.description = "Show last cached cable diagnostics result (RTCT)",
+ 		.get = rtl837x_sw_get_port_cable_diag,
+ 	},
++	{
++		.type = SWITCH_TYPE_INT,
++		.name = "mac_limit",
++		.description = "Per-port MAC learning limit (0:unlimited, 1-4160)",
++		.set = rtl837x_sw_set_port_mac_limit,
++		.get = rtl837x_sw_get_port_mac_limit,
++		.max = 4160,
++	},
+ };
+ 
+ static const struct switch_dev_ops rtl8372n_sw_ops = {

@@ -1,0 +1,964 @@
+--- a/Makefile	2026-11-26 22:04:55.137721837 +0800
++++ b/Makefile	2026-11-27 03:15:52.945378779 +0800
+@@ -28,7 +28,8 @@
+ ccflags-y += -DCONFIG_WARP_WO_EMBEDDED_LOAD
+ endif
+ 
+-ccflags-y += -DCONFIG_WARP_HW_DDR_PROF
++# Disabled in production builds to avoid TX/RX profiling overhead
++# ccflags-y += -DCONFIG_WARP_HW_DDR_PROF
+ ccflags-y += -DWARP_CHIP_SET="\"$(CONFIG_WARP_CHIPSET)\""
+ 
+ ccflags-y += -I$(srctree)/drivers/misc/mediatek/include/
+--- a/mcu/warp_ccif.c	2026-11-27 03:15:52.915066946 +0800
++++ b/mcu/warp_ccif.c	2026-11-27 03:15:52.945963452 +0800
+@@ -64,7 +64,7 @@
+ {
+ 	struct device_node *node = NULL;
+ 	struct ccif_entry *ccif = NULL;
+-	warp_os_alloc_mem((unsigned char **)&ccif, sizeof(struct ccif_entry), GFP_ATOMIC);
++	warp_os_alloc_mem((unsigned char **)&ccif, sizeof(struct ccif_entry), GFP_KERNEL);
+ 
+ 	if (ccif == NULL) {
+ 		warp_dbg(WARP_DBG_ERR, "%s(): allocate ccif entry fail!\n", __func__);
+--- a/mcu/warp_wo.c	2026-11-27 03:15:52.916366962 +0800
++++ b/mcu/warp_wo.c	2026-11-27 03:15:52.946268473 +0800
+@@ -88,9 +88,9 @@
+ 	dma_cb->pkt_size = bus->tx_ring.pkt_len;
+ 
+ #if (KERNEL_VERSION(4, 10, 0) <= LINUX_VERSION_CODE)
+-	dma_cb->pkt = (struct sk_buff *) page_frag_alloc(&bus->woif_tx_page, dma_cb->pkt_size, GFP_ATOMIC);
++	dma_cb->pkt = (struct sk_buff *) page_frag_alloc(&bus->woif_tx_page, dma_cb->pkt_size, GFP_KERNEL);
+ #else
+-	dma_cb->pkt = (struct sk_buff *) __alloc_page_frag(&bus->woif_tx_page, dma_cb->pkt_size, GFP_ATOMIC);
++	dma_cb->pkt = (struct sk_buff *) __alloc_page_frag(&bus->woif_tx_page, dma_cb->pkt_size, GFP_KERNEL);
+ #endif
+ 	if (unlikely(!dma_cb->pkt)) {
+ 		warp_dbg(WARP_DBG_ERR, "%s(): allocate bus pkt\n", __func__);
+@@ -205,9 +205,9 @@
+ 
+ #if CCIF_PAGE_ALLOC
+ #if (KERNEL_VERSION(4, 10, 0) <= LINUX_VERSION_CODE)
+-	dma_cb->pkt = (struct sk_buff *) page_frag_alloc(&bus->woif_rx_page, dma_cb->pkt_size, GFP_ATOMIC);
++	dma_cb->pkt = (struct sk_buff *) page_frag_alloc(&bus->woif_rx_page, dma_cb->pkt_size, GFP_KERNEL);
+ #else
+-	dma_cb->pkt = (struct sk_buff *) __alloc_page_frag(&bus->woif_rx_page, dma_cb->pkt_size, GFP_ATOMIC);
++	dma_cb->pkt = (struct sk_buff *) __alloc_page_frag(&bus->woif_rx_page, dma_cb->pkt_size, GFP_KERNEL);
+ #endif
+ 
+ 	if (unlikely(!dma_cb->pkt)) {
+@@ -739,7 +739,7 @@
+ 
+ 	//init dma buffer
+ 	exp_ctrl->log_size = (32*1024*sizeof(char));
+-	warp_os_alloc_mem((unsigned char **)&exp_ctrl->log , exp_ctrl->log_size, GFP_ATOMIC);
++	warp_os_alloc_mem((unsigned char **)&exp_ctrl->log , exp_ctrl->log_size, GFP_KERNEL);
+ 
+ 	if (unlikely(!exp_ctrl->log)){
+ 		warp_dbg(WARP_DBG_OFF, "%s(): alloc exp_ctrl->log error\n", __func__);
+--- a/warp_bm_v2.c
++++ b/warp_bm_v2.c
+@@ -36,6 +36,13 @@
+ 	struct list_head *grp_cur = NULL, *pkt_cur = NULL;
+ 
+ 	spin_lock_bh(&res->bm_lock);
++	if (res->packed_mode) {
++		warp_dbg(WARP_DBG_OFF, "packed_mode\t: enabled (pages=%u, pkts=%u, fd_len=%u, pkt_len=%u)\n",
++			 res->tx_page_num, res->pkt_num, res->fd_len, res->pkt_len);
++		spin_unlock_bh(&res->bm_lock);
++		return;
++	}
++
+ 	list_for_each(grp_cur, &res->grp_head) {
+ 		grp = list_entry(grp_cur, struct wed_bm_group_info, list);
+ 
+@@ -173,7 +180,8 @@
+ 	struct wed_buf_res *res,
+ 	u32 start,
+ 	u32 size,
+-	struct list_head *head)
++	struct list_head *head,
++	gfp_t gfp)
+ {
+ 	u32 i;
+ 	u32 end = start + size;
+@@ -183,7 +191,7 @@
+ 	/*prepare info and add to list */
+ 	for (i = start; i < end; i++) {
+ 		/*allocate token info*/
+-		warp_os_alloc_mem((unsigned char **)&info, sizeof(struct wed_pkt_info), GFP_ATOMIC);
++		warp_os_alloc_mem((unsigned char **)&info, sizeof(struct wed_pkt_info), gfp);
+ 
+ 		if (info == NULL) {
+ 			warp_dbg(WARP_DBG_ERR, "%s(): allocate token %d info fail!\n", __func__, i);
+@@ -195,9 +203,9 @@
+ 		/*allocate skb*/
+ 
+ #if (KERNEL_VERSION(4, 10, 0) <= LINUX_VERSION_CODE)
+-		info->pkt = (struct sk_buff *) page_frag_alloc(&res->tx_page, info->len, GFP_ATOMIC);
++		info->pkt = (struct sk_buff *) page_frag_alloc(&res->tx_page, info->len, gfp);
+ #else
+-		info->pkt = (struct sk_buff *) __alloc_page_frag(&res->tx_page, info->len, GFP_ATOMIC);
++		info->pkt = (struct sk_buff *) __alloc_page_frag(&res->tx_page, info->len, gfp);
+ #endif
+ 		if (unlikely(!info->pkt)) {
+ 			warp_dbg(WARP_DBG_ERR, "%s(): allocate pkt for token %d fail!\n", __func__, i);
+@@ -261,6 +269,28 @@
+ 	if (!res->des_buf.alloc_va)
+ 		return;
+ 
++	if (res->packed_mode) {
++		u32 i;
++
++		if (res->tx_pages) {
++			for (i = 0; i < res->tx_page_num; i++) {
++				if (!res->tx_pages[i].page)
++					continue;
++				if (res->tx_pages[i].dma_addr &&
++				    !dma_mapping_error(&pdev->dev, res->tx_pages[i].dma_addr))
++					dma_unmap_page(&pdev->dev, res->tx_pages[i].dma_addr,
++						       PAGE_SIZE, DMA_BIDIRECTIONAL);
++				__free_page(res->tx_pages[i].page);
++			}
++			kvfree(res->tx_pages);
++			res->tx_pages = NULL;
++		}
++		res->tx_page_num = 0;
++		res->packed_mode = false;
++		warp_dma_buf_free(pdev, &res->des_buf);
++		return;
++	}
++
+ #ifdef WED_DYNAMIC_TXBM_SUPPORT
+ 	(void)sw_conf;
+ 	if (IS_WED_HW_CAP(wed, WED_HW_CAP_DYN_TXBM))
+@@ -306,6 +336,8 @@
+ {
+ 	u32 len = 0, i = 0;
+ 	struct list_head *cur = NULL, *next = NULL;
++	struct warp_entry *warp = (struct warp_entry *)wed->warp;
++	struct wifi_entry *wifi = warp ? &warp->wifi : NULL;
+ 
+ 	/*allocate wed dmad descript buffer for H/W capability*/
+ 	len = res->dmad_len * (res->bm_max_grp * res->bm_grp_sz);
+@@ -313,12 +345,78 @@
+ 	/*initial list */
+ 	INIT_LIST_HEAD(&res->grp_head);
+ 	INIT_LIST_HEAD(&res->budget_head);
++	res->packed_mode = false;
++	res->tx_pages = NULL;
++	res->tx_page_num = 0;
+ 
+ 	if (warp_dma_buf_alloc(wed->pdev, &res->des_buf, len) < 0) {
+ 		warp_dbg(WARP_DBG_ERR, "%s(): allocate txd buffer fail!\n", __func__);
+ 		goto err;
+ 	}
+ 
++	if (!IS_WED_HW_CAP(wed, WED_HW_CAP_DYN_TXBM) &&
++	    wifi && wifi->ops && wifi->ops->fbuf_init &&
++	    res->pkt_num && res->dmad_len && res->fd_len && res->pkt_len &&
++	    PAGE_SIZE >= 4096 && (res->fd_len + res->pkt_len) <= (PAGE_SIZE / 2)) {
++		u32 slot_sz = PAGE_SIZE / 2;
++		u32 page_cnt = DIV_ROUND_UP(res->pkt_num, 2);
++		u32 p;
++
++		res->tx_pages = kvcalloc(page_cnt, sizeof(*res->tx_pages), GFP_KERNEL);
++		if (res->tx_pages) {
++			res->packed_mode = true;
++			res->tx_page_num = page_cnt;
++			for (p = 0; p < page_cnt; p++) {
++				struct page *page;
++				dma_addr_t page_pa;
++				void *page_va;
++				u32 s;
++
++				page = alloc_page(GFP_KERNEL | GFP_DMA32 | __GFP_ZERO);
++				if (!page) {
++					warp_dbg(WARP_DBG_ERR, "%s(): alloc packed page %u fail\n", __func__, p);
++					goto err;
++				}
++				page_pa = dma_map_page(&wed->pdev->dev, page, 0, PAGE_SIZE, DMA_BIDIRECTIONAL);
++				if (dma_mapping_error(&wed->pdev->dev, page_pa) ||
++				    (u64)page_pa + PAGE_SIZE - 1 > U32_MAX) {
++					if (!dma_mapping_error(&wed->pdev->dev, page_pa))
++						dma_unmap_page(&wed->pdev->dev, page_pa, PAGE_SIZE, DMA_BIDIRECTIONAL);
++					__free_page(page);
++					warp_dbg(WARP_DBG_ERR, "%s(): dma_map_page %u invalid/32bit overflow\n", __func__, p);
++					goto err;
++				}
++				res->tx_pages[p].page = page;
++				res->tx_pages[p].dma_addr = page_pa;
++				page_va = page_address(page);
++
++				for (s = 0; s < 2 && (p * 2 + s) < res->pkt_num; s++) {
++					u32 idx = p * 2 + s;
++					void *slot_va = page_va + (s * slot_sz);
++					dma_addr_t slot_pa = page_pa + (s * slot_sz);
++					dma_addr_t pkt_pa = slot_pa + res->fd_len;
++					struct warp_txdmad *txdma = (struct warp_txdmad *)(res->des_buf.alloc_va + (idx * res->dmad_len));
++					u32 ctrl;
++
++					ctrl = (res->fd_len << WED_CTL_SD_LEN0_SHIFT) & WED_CTL_SD_LEN0;
++					ctrl |= res->pkt_len & WED_CTL_SD_LEN1;
++					ctrl |= WED_CTL_LAST_SEC0;
++
++					WRITE_ONCE(txdma->ctrl, cpu_to_le32(ctrl));
++					WRITE_ONCE(txdma->sdp0, cpu_to_le32((u32)slot_pa));
++					WRITE_ONCE(txdma->sdp1, cpu_to_le32((u32)pkt_pa));
++					WRITE_ONCE(txdma->info, 0);
++					wifi->ops->fbuf_init((unsigned char *)slot_va, (u32)pkt_pa, 0);
++				}
++				dma_sync_single_for_device(&wed->pdev->dev, page_pa, PAGE_SIZE, DMA_BIDIRECTIONAL);
++			}
++			dma_wmb();
++			warp_dbg(WARP_DBG_INF, "%s(): packed TXBM ready (%u pkts across %u pages)\n",
++				 __func__, res->pkt_num, page_cnt);
++			return 0;
++		}
++	}
++
+ 	/*allocate wed txd + txp buffer for H/W capability*/
+ 	len = res->fd_len * (res->bm_max_grp * res->bm_grp_sz);
+ 
+@@ -331,7 +429,7 @@
+ 	for (i = 0 ; i < res->bm_vld_grp ; i++) {
+ 		struct wed_bm_group_info *grp_info = NULL;
+ 
+-		warp_os_alloc_mem((unsigned char **)&grp_info, sizeof(struct wed_bm_group_info), GFP_ATOMIC);
++		warp_os_alloc_mem((unsigned char **)&grp_info, sizeof(struct wed_bm_group_info), GFP_KERNEL);
+ 
+ 		if (grp_info == NULL) {
+ 			warp_dbg(WARP_DBG_ERR, "%s(): allocate group %d info fail!\n", __func__, i);
+@@ -341,7 +439,7 @@
+ 		grp_info->skb_id_start = i*res->bm_grp_sz;
+ 		INIT_LIST_HEAD(&grp_info->pkt_head);
+ 
+-		if (grp_info_alloc(wed, res, grp_info->skb_id_start, res->bm_grp_sz, &grp_info->pkt_head) < 0) {
++		if (grp_info_alloc(wed, res, grp_info->skb_id_start, res->bm_grp_sz, &grp_info->pkt_head, GFP_KERNEL) < 0) {
+ 			warp_os_free_mem(grp_info);
+ 			goto err;
+ 		}
+@@ -361,7 +459,7 @@
+ 		for (; i < res->bm_vld_grp + wed->sw_conf->txbm.budget_limit; i++) {
+ 			struct wed_bm_group_info *grp_info = NULL;
+ 
+-			warp_os_alloc_mem((unsigned char **)&grp_info, sizeof(struct wed_bm_group_info), GFP_ATOMIC);
++			warp_os_alloc_mem((unsigned char **)&grp_info, sizeof(struct wed_bm_group_info), GFP_KERNEL);
+ 
+ 			if (grp_info == NULL) {
+ 				warp_dbg(WARP_DBG_ERR, "%s(): allocate group %d info fail!\n", __func__, i);
+@@ -371,7 +469,7 @@
+ 			grp_info->skb_id_start = i*res->bm_grp_sz;
+ 			INIT_LIST_HEAD(&grp_info->pkt_head);
+ 
+-			if (grp_info_alloc(wed, res, grp_info->skb_id_start, res->bm_grp_sz, &grp_info->pkt_head) < 0) {
++			if (grp_info_alloc(wed, res, grp_info->skb_id_start, res->bm_grp_sz, &grp_info->pkt_head, GFP_KERNEL) < 0) {
+ 				warp_os_free_mem(grp_info);
+ 				goto err;
+ 			}
+@@ -430,7 +528,7 @@
+ 			grp_info->skb_id_start = i*res->bm_grp_sz;
+ 			INIT_LIST_HEAD(&grp_info->pkt_head);
+ 
+-			if (grp_info_alloc(wed, res, grp_info->skb_id_start, res->bm_grp_sz, &grp_info->pkt_head) < 0) {
++			if (grp_info_alloc(wed, res, grp_info->skb_id_start, res->bm_grp_sz, &grp_info->pkt_head, GFP_ATOMIC) < 0) {
+ 				warp_os_free_mem(grp_info);
+ 				res->dybm_stat.budget_refill_failed++;
+ 				warp_dbg(WARP_DBG_ERR, "%s(): allocate packet %d info fail!\n", __func__, i);
+@@ -926,6 +1024,11 @@
+ 		}
+ 	}
+ 
++	if (res->bm_vld_grp > res->bm_max_grp)
++		res->bm_vld_grp = res->bm_max_grp;
++	if (res->bm_rsv_grp > res->bm_vld_grp)
++		res->bm_rsv_grp = res->bm_vld_grp;
++
+ 	if (wed->ver >= 2)
+ 		res->pkt_num = res->bm_vld_grp * res->bm_grp_sz;
+ 	else
+@@ -1033,7 +1136,7 @@
+ 		}
+ 	}
+ 
+-	vfree(ring->cell);
++	kvfree(ring->cell);
+ 	ring->cell = NULL;
+ 	warp_dma_buf_free(wed->pdev, desc);
+ }
+@@ -1043,7 +1146,8 @@
+ 		      struct wed_rx_bm_res *res,
+ 		      struct warp_dma_buf *desc,
+ 		      u32 idx,
+-		      struct warp_dma_cb *dma_cb)
++		      struct warp_dma_cb *dma_cb,
++		      gfp_t gfp)
+ {
+ 	int ret = -1;
+ 	struct warp_bm_rxdmad *rxd;
+@@ -1072,11 +1176,11 @@
+ #if (KERNEL_VERSION(4, 10, 0) <= LINUX_VERSION_CODE)
+ 			pkt = page_frag_alloc(&res->rx_page[i],
+ 						SKB_DATA_ALIGN(SKB_BUF_HEADROOM_RSV + dma_cb->pkt_size)
+-						+ SKB_DATA_ALIGN(SKB_BUF_TAILROOM_RSV), GFP_ATOMIC);
++						+ SKB_DATA_ALIGN(SKB_BUF_TAILROOM_RSV), gfp);
+ #else
+ 			pkt = __alloc_page_frag(&res->rx_page[i],
+ 						SKB_DATA_ALIGN(SKB_BUF_HEADROOM_RSV + dma_cb->pkt_size)
+-						+ SKB_DATA_ALIGN(SKB_BUF_TAILROOM_RSV), GFP_ATOMIC);
++						+ SKB_DATA_ALIGN(SKB_BUF_TAILROOM_RSV), gfp);
+ #endif
+ 			if (!pkt) {
+ 				warp_dbg(WARP_DBG_ERR, "%s(): allocate rx pkt frag failed!\n", __func__);
+@@ -1130,8 +1234,7 @@
+ 		return -1;
+ 	}
+ 
+-	len =  sizeof(struct warp_dma_cb) * res->ring_len;
+-	ring->cell = (struct warp_dma_cb *)vzalloc(len);
++	ring->cell = kvcalloc(res->ring_len, sizeof(struct warp_dma_cb), GFP_KERNEL);
+ 
+ 	if (!ring->cell) {
+ 		warp_dbg(WARP_DBG_ERR, "%s(): allocate ring->cell faild\n", __func__);
+@@ -1140,7 +1243,7 @@
+ 	}
+ 
+ 	for (i = 0; i < res->ring_len; i++) {
+-		if (wed_rx_bm_dma_cb_init(wed->pdev, res, desc, i, &ring->cell[i]) < 0) {
++		if (wed_rx_bm_dma_cb_init(wed->pdev, res, desc, i, &ring->cell[i], GFP_KERNEL) < 0) {
+ 			wed_rx_bm_ring_exit(wed, ring, res->ring_len, desc);
+ 			return -1;
+ 		}
+@@ -1248,7 +1351,7 @@
+ 	if (ring->cell) {
+ 		for (i = 0; i < ring_len; i++)
+ 			wed_rx_bm_dma_cb_exit(wed, &ring->cell[i]);
+-		warp_os_free_mem(ring->cell);
++		kvfree(ring->cell);
+ 	}
+ 	memset(ring, 0, sizeof(*ring));
+ 
+@@ -1264,16 +1367,17 @@
+ wed_rx_budget_ring_init(
+ 	struct wed_entry *wed,
+ 	u8 idx,
+-	struct wed_rx_bm_res *res)
++	struct wed_rx_bm_res *res,
++	gfp_t gfp)
+ {
+ 	int ret = -1;
+-	u32 i = 0, len = 0;
++	u32 i = 0;
+ 	struct warp_rx_ring *ring = &res->ring[idx];
+ 	struct warp_dma_buf *desc = &res->desc[idx];
+ 
+ 	desc->alloc_size = res->rxd_len * res->ring_len;
+ 
+-	if (warp_os_alloc_mem((u8 **)&res->desc[idx].alloc_va, desc->alloc_size, GFP_ATOMIC) ||
++	if (warp_os_alloc_mem((u8 **)&res->desc[idx].alloc_va, desc->alloc_size, gfp) ||
+ 	    !res->desc[idx].alloc_va) {
+ 		warp_dbg(WARP_DBG_ERR, "%s(): allocate desc fail, len=%ld\n", __func__, desc->alloc_size);
+ 		ret = -1;
+@@ -1281,17 +1385,15 @@
+ 	}
+ 	memset((u8 *)desc->alloc_va, 0, desc->alloc_size);
+ 
+-	len =  sizeof(struct warp_dma_cb) * res->ring_len;
+-	if (warp_os_alloc_mem((unsigned char **)&ring->cell, len, GFP_ATOMIC) ||
+-	    !ring->cell) {
++	ring->cell = kvcalloc(res->ring_len, sizeof(struct warp_dma_cb), gfp);
++	if (!ring->cell) {
+ 		warp_dbg(WARP_DBG_ERR, "%s(): allocate ring->cell faild\n", __func__);
+ 		ret = -1;
+ 		goto err_free_desc;
+ 	}
+-	memset(ring->cell, 0, len);
+ 
+ 	for (i = 0; i < res->ring_len; i++) {
+-		if (wed_rx_bm_dma_cb_init(wed->pdev, res, desc, i, &ring->cell[i]) < 0) {
++		if (wed_rx_bm_dma_cb_init(wed->pdev, res, desc, i, &ring->cell[i], gfp) < 0) {
+ 			ret = -1;
+ 			goto err_free_cell;
+ 		}
+@@ -1325,7 +1427,7 @@
+ err_free_cell:
+ 	for (i = 0; i < res->ring_len; i++)
+ 		wed_rx_bm_dma_cb_exit(wed, &ring->cell[i]);
+-	warp_os_free_mem(ring->cell);
++	kvfree(ring->cell);
+ 	ring->cell = NULL;
+ err_free_desc:
+ 	warp_os_free_mem(res->desc[idx].alloc_va);
+@@ -1383,7 +1485,7 @@
+ 	quota /= sw_conf->alt_quota;	/* each budget entry include wed->sw_conf->rxbm.alt_quota groups */
+ 
+ 	for (i = 0 ; i < quota && (wed->res_ctrl.rx_ctrl.budget_tail_idx < extra_res->ring_num); i++) {
+-		if (wed_rx_budget_ring_init(wed, wed->res_ctrl.rx_ctrl.budget_tail_idx, extra_res) < 0) {
++		if (wed_rx_budget_ring_init(wed, wed->res_ctrl.rx_ctrl.budget_tail_idx, extra_res, GFP_ATOMIC) < 0) {
+ 			warp_dbg(WARP_DBG_ERR, "%s(): init rx extra bm rx ring faild\n", __func__);
+ 			goto err;
+ 		}
+@@ -1975,7 +2077,7 @@
+ 
+ 		/*allocate wed rx descript for original chip ring*/
+ 		len = sizeof(struct warp_dma_buf) * res->ring_num;
+-		if (warp_os_alloc_mem((unsigned char **)&res->desc, len, GFP_ATOMIC) ||
++		if (warp_os_alloc_mem((unsigned char **)&res->desc, len, GFP_KERNEL) ||
+ 		    !res->desc) {
+ 			warp_dbg(WARP_DBG_ERR, "%s(): allocate rx bm desc faild\n", __func__);
+ 			goto err;
+@@ -1984,7 +2086,7 @@
+ 
+ 		/*allocate wed rx ring, assign initial value */
+ 		len = sizeof(struct warp_rx_ring) * res->ring_num;
+-		if (warp_os_alloc_mem((unsigned char **)&res->ring, len, GFP_ATOMIC) ||
++		if (warp_os_alloc_mem((unsigned char **)&res->ring, len, GFP_KERNEL) ||
+ 		    !res->ring) {
+ 			warp_dbg(WARP_DBG_ERR, "%s(): allocate rx bm rx ring faild\n", __func__);
+ 			goto err;
+@@ -2015,7 +2117,7 @@
+ 			/*allocate wed rx descript for extended chip ring*/
+ 			len = sizeof(struct warp_dma_buf) * extra_res->ring_num;
+ 
+-			if (len && (warp_os_alloc_mem((unsigned char **)&extra_res->desc, len, GFP_ATOMIC) || !extra_res->desc)) {
++			if (len && (warp_os_alloc_mem((unsigned char **)&extra_res->desc, len, GFP_KERNEL) || !extra_res->desc)) {
+ 				warp_dbg(WARP_DBG_ERR, "%s(): allocate rx extra bm desc faild\n", __func__);
+ 				goto err;
+ 			}
+@@ -2025,7 +2127,7 @@
+ 			/*allocate wed rx ring, assign initial value */
+ 			len = sizeof(struct warp_rx_ring) * extra_res->ring_num;
+ 
+-			if (len && (warp_os_alloc_mem((unsigned char **)&extra_res->ring, len, GFP_ATOMIC) || !extra_res->ring)) {
++			if (len && (warp_os_alloc_mem((unsigned char **)&extra_res->ring, len, GFP_KERNEL) || !extra_res->ring)) {
+ 				warp_dbg(WARP_DBG_ERR, "%s(): allocate rx extra bm rx ring faild\n", __func__);
+ 				goto err;
+ 			}
+@@ -2037,7 +2139,7 @@
+ 			res->budget_grp = prealloc_rings * sw_conf->alt_quota;
+ 
+ 			for (budget_idx = 0 ; budget_idx < prealloc_rings ; budget_idx++) {
+-				if (wed_rx_budget_ring_init(wed, budget_idx, extra_res) < 0) {
++				if (wed_rx_budget_ring_init(wed, budget_idx, extra_res, GFP_KERNEL) < 0) {
+ 					warp_dbg(WARP_DBG_ERR, "%s(): init rx extra bm rx ring faild\n", __func__);
+ 					goto err;
+ 				}
+--- a/warp_bus.c	2026-11-27 03:15:52.880135089 +0800
++++ b/warp_bus.c	2026-11-27 03:15:52.945919961 +0800
+@@ -122,22 +122,22 @@
+ 
+ 	/* allocate memory according to warp number */
+ 	size = sizeof(u32) * bus->warp_num;
+-	if (warp_os_alloc_mem((unsigned char **)&bus->pcie_base, size, GFP_ATOMIC) || !bus->pcie_base)
++	if (warp_os_alloc_mem((unsigned char **)&bus->pcie_base, size, GFP_KERNEL) || !bus->pcie_base)
+ 		goto err;
+ 	memset(bus->pcie_base, 0, size);
+-	if (warp_os_alloc_mem((unsigned char **)&bus->pcie_ints, size, GFP_ATOMIC) || !bus->pcie_ints)
++	if (warp_os_alloc_mem((unsigned char **)&bus->pcie_ints, size, GFP_KERNEL) || !bus->pcie_ints)
+ 		goto err;
+ 	memset(bus->pcie_ints, 0, size);
+-	if (warp_os_alloc_mem((unsigned char **)&bus->pcie_intm, size, GFP_ATOMIC) || !bus->pcie_intm)
++	if (warp_os_alloc_mem((unsigned char **)&bus->pcie_intm, size, GFP_KERNEL) || !bus->pcie_intm)
+ 		goto err;
+ 	memset(bus->pcie_intm, 0, size);
+-	if (warp_os_alloc_mem((unsigned char **)&bus->pcie_msis, size, GFP_ATOMIC) || !bus->pcie_msis)
++	if (warp_os_alloc_mem((unsigned char **)&bus->pcie_msis, size, GFP_KERNEL) || !bus->pcie_msis)
+ 		goto err;
+ 	memset(bus->pcie_msis, 0, size);
+-	if (warp_os_alloc_mem((unsigned char **)&bus->pcie_msim, size, GFP_ATOMIC) || !bus->pcie_msim)
++	if (warp_os_alloc_mem((unsigned char **)&bus->pcie_msim, size, GFP_KERNEL) || !bus->pcie_msim)
+ 		goto err;
+ 	memset(bus->pcie_msim, 0, size);
+-	if (warp_os_alloc_mem((unsigned char **)&bus->wpdma_base, size, GFP_ATOMIC) || !bus->wpdma_base)
++	if (warp_os_alloc_mem((unsigned char **)&bus->wpdma_base, size, GFP_KERNEL) || !bus->wpdma_base)
+ 		goto err;
+ 	memset(bus->wpdma_base, 0, size);
+ 
+--- a/warp_main.c	2026-11-27 03:15:52.882738091 +0800
++++ b/warp_main.c	2026-11-27 03:15:52.945851601 +0800
+@@ -776,7 +776,7 @@
+ 
+ 	warp_ctrl->warp_driver_idx = 0;
+ 	size = sizeof(struct warp_entry) * warp_ctrl->warp_num;
+-	warp_os_alloc_mem((unsigned char **)&warp_ctrl->entry, size, GFP_ATOMIC);
++	warp_os_alloc_mem((unsigned char **)&warp_ctrl->entry, size, GFP_KERNEL);
+ 
+ 	if (!warp_ctrl->entry) {
+ 		warp_dbg(WARP_DBG_ERR, "%s(): allocate warp control entry faild!\n", __func__);
+@@ -789,7 +789,7 @@
+ 	spin_unlock(&warp_ctrl->warp_lock);
+ 
+ 	size = sizeof(struct sw_conf_t) * warp_ctrl->warp_num;
+-	if (warp_os_alloc_mem((unsigned char **)&warp_ctrl->sw_conf, size, GFP_ATOMIC) ||
++	if (warp_os_alloc_mem((unsigned char **)&warp_ctrl->sw_conf, size, GFP_KERNEL) ||
+ 	    !warp_ctrl->sw_conf) {
+ 		warp_os_free_mem(warp_ctrl->entry);
+ 		warp_ctrl->entry = NULL;
+--- a/warp_proc.c	2026-11-27 03:15:52.920524142 +0800
++++ b/warp_proc.c	2026-11-27 03:15:52.946026912 +0800
+@@ -1058,7 +1058,7 @@
+ 	if (!usr_buff || !len1 || len1 > 256)
+ 		return -EINVAL;
+ 
+-	if (warp_os_alloc_mem((unsigned char **)&buffer, len1 + 1, GFP_ATOMIC) || !buffer) {
++	if (warp_os_alloc_mem((unsigned char **)&buffer, len1 + 1, GFP_KERNEL) || !buffer) {
+ 		warp_dbg(WARP_DBG_OFF, "(%s) buffer allocated failed!\n", __func__);
+ 		return -ENOMEM;
+ 	}
+--- a/warp_utility.c	2026-11-26 22:04:55.142820416 +0800
++++ b/warp_utility.c	2026-11-27 03:15:52.945616460 +0800
+@@ -20,7 +20,7 @@
+ #include "warp.h"
+ 
+ 
+-static char warp_log_level = WARP_DBG_ERR;
++char warp_log_level = WARP_DBG_ERR;
+ MEM_INFO_LIST MemInfoList;
+ MEM_INFO_LIST PktInfoList;
+ 
+@@ -30,7 +30,7 @@
+ char
+ warp_log_get(void)
+ {
+-	return warp_log_level;
++	return READ_ONCE(warp_log_level);
+ }
+ 
+ /*
+@@ -39,7 +39,7 @@
+ void
+ warp_log_set(char log)
+ {
+-	warp_log_level = log;
++	WRITE_ONCE(warp_log_level, log);
+ }
+ 
+ /*
+@@ -162,6 +162,13 @@
+ 	if (pkt) {
+ 		*vaddr = (void *) pkt->data;
+ 		*paddr = dma_map_single(&pdev->dev, *vaddr, len, DMA_TO_DEVICE);
++		if (unlikely(dma_mapping_error(&pdev->dev, *paddr))) {
++			warp_dbg(WARP_DBG_ERR, "%s(): dma map tx pkt fail!\n", __func__);
++			dev_kfree_skb_any(pkt);
++			pkt = NULL;
++			*vaddr = NULL;
++			*paddr = 0;
++		}
+ 	} else {
+ 		*vaddr = (void *) NULL;
+ 		*paddr = (dma_addr_t) 0;
+--- a/warp_utility.h	2026-11-26 22:04:55.142904917 +0800
++++ b/warp_utility.h	2026-11-27 03:15:52.945483709 +0800
+@@ -72,9 +72,11 @@
+ 
+ 
+ /*debug macro*/
++extern char warp_log_level;
++
+ #ifdef CONFIG_WARP_DBG_SUPPORT
+ #define warp_dbg(lev, fmt, args...) \
+-	do {	if (lev <= warp_log_get())	pr_info(fmt, ## args); } while(0)
++	do { if (unlikely((lev) <= READ_ONCE(warp_log_level))) pr_info(fmt, ## args); } while (0)
+ #else
+ #define warp_dbg(lev, fmt, args...)
+ #endif
+@@ -102,7 +104,7 @@
+ 
+ #define WED_TX_RING_SIZE 4096
+ struct warp_ring {
+-	struct warp_dma_cb cell[WED_TX_RING_SIZE];
++	struct warp_dma_cb *cell;
+ 	struct warp_dma_buf desc;
+ 	u32 hw_desc_base;
+ 	u32 hw_cidx_addr;
+--- a/warp_wifi.c	2026-11-26 22:40:56.052165168 +0800
++++ b/warp_wifi.c	2026-11-27 03:15:52.945665670 +0800
+@@ -143,49 +143,42 @@
+ int
+ wifi_tx_tuple_add(struct wifi_entry *wifi, u8 idx, u8 *tx_info, u32 wdma_rx_port)
+ {
+-	struct wlan_tx_info t, *info =  &t;
++	int (*hook_tx)(struct sk_buff *, int) = READ_ONCE(ra_sw_nat_hook_tx);
++	struct wlan_tx_info t, *info = &t;
++	struct sk_buff *skb;
+ 
+-	memset(info, 0, sizeof(*info));
+-	wifi->ops->txinfo_wrapper(tx_info, info);
+-
+-	{
+-		int (*hook_tx)(struct sk_buff *, int) = READ_ONCE(ra_sw_nat_hook_tx);
++	if (!hook_tx)
++		return 0;
+ 
+-		if (hook_tx) {
+-			struct sk_buff *skb = (struct sk_buff *)info->pkt;
++	wifi->ops->txinfo_wrapper(tx_info, info);
++	skb = (struct sk_buff *)info->pkt;
++	if (!skb) {
++		warp_dbg(WARP_DBG_ERR, "%s():info->pkt is NULL!!!!\n", __func__);
++		return -EFAULT;
++	}
++	if (!skb->head) {
++		warp_dbg(WARP_DBG_ERR, "%s():skb->head is NULL!!!!\n", __func__);
++		return -EFAULT;
++	}
+ 
+-			if (!info->pkt) {
+-				warp_dbg(WARP_DBG_ERR, "%s():info->pkt is NULL!!!!\n", __func__);
+-				return -EFAULT;
+-			}
+-			if (!skb->head) {
+-				warp_dbg(WARP_DBG_ERR, "%s():skb->head is NULL!!!!\n", __func__);
+-				return -EFAULT;
+-			}
+-			if (IS_SPACE_AVAILABLE_HEAD(skb) &&
+-			    FOE_TAG_PROTECT(skb) == TAG_PROTECT &&
+-			    (FOE_AI(skb) == HIT_UNBIND_RATE_REACH)) {
+-				/*WDMA idx*/
+-				FOE_WDMA_ID(skb) = idx;
+-				/*Ring idx*/
+-				FOE_RX_ID(skb) = info->ringidx;
+-				/*wtable Idx*/
+-				FOE_WC_ID(skb) = info->wcid;
+-				/*Bssidx*/
+-				FOE_BSS_ID(skb) = info->bssidx;
+-				warp_dbg(WARP_DBG_INF, "%s(): WDMAID: %d,RingID: %d, Wcid: %d, Bssid: %d\n",
+-					 __func__,
+-					 FOE_WDMA_ID(skb), FOE_RX_ID(skb), FOE_WC_ID(skb), FOE_BSS_ID(skb));
+-			}
+-			/*use port for specify which hw_nat architecture*/
+-			if (hook_tx(skb, wdma_rx_port) != 1)
+-				wifi->ops->txinfo_set_drop(tx_info);
++	if (likely(IS_SPACE_AVAILABLE_HEAD(skb)) &&
++	    FOE_TAG_PROTECT(skb) == TAG_PROTECT &&
++	    !FOE_ALG(skb) &&
++	    FOE_AI(skb) == HIT_UNBIND_RATE_REACH) {
++		FOE_WDMA_ID(skb) = idx;
++		FOE_RX_ID(skb) = info->ringidx;
++		FOE_WC_ID(skb) = info->wcid;
++		FOE_BSS_ID(skb) = info->bssidx;
++		warp_dbg(WARP_DBG_INF, "%s(): WDMAID: %d,RingID: %d, Wcid: %d, Bssid: %d\n",
++			 __func__,
++			 FOE_WDMA_ID(skb), FOE_RX_ID(skb), FOE_WC_ID(skb), FOE_BSS_ID(skb));
++		if (hook_tx(skb, wdma_rx_port) != 1)
++			wifi->ops->txinfo_set_drop(tx_info);
++	}
+ #ifdef CONFIG_WARP_DBG_SUPPORT
+-			if (WARP_DBG_INF <= warp_log_get())
+-				wifi_dump_skb(idx, info, skb);
++	if (unlikely(WARP_DBG_INF <= READ_ONCE(warp_log_level)))
++		wifi_dump_skb(idx, info, skb);
+ #endif /*CONFIG_WARP_DBG_SUPPORT*/
+-		}
+-	}
+ 	return 0;
+ }
+ #endif	/* CONFIG_HW_NAT || CONFIG_RA_NAT_HW || CONFIG_NET_MEDIATEK_HNAT || CONFIG_NET_MEDIATEK_HNAT_MODULE */
+--- a/wdma.c	2026-11-26 22:40:56.051871637 +0800
++++ b/wdma.c	2026-11-27 03:15:52.947423099 +0800
+@@ -17,6 +17,7 @@
+ #include "wdma.h"
+ #include "warp_hw.h"
+ #include "warp_meminfo_list.h"
++#include <linux/mm.h>
+ 
+ 
+ /*global definition*/
+@@ -68,6 +69,10 @@
+ 	/*WDMA Tx Ring content*/
+ 	warp_dbg(WARP_DBG_OFF, "==========WDMA RX RING RAW (%d/0x%x)==========\n",
+ 		 ring_id, idx);
++	if (!ring->cell) {
++		warp_dbg(WARP_DBG_OFF, "ring->cell is NULL\n");
++		return;
++	}
+ 	warp_dump_dmacb(&ring->cell[idx]);
+ 	addr = (u8 *) ring->cell[idx].alloc_va;
+ 	size = ring->cell[idx].alloc_size;
+@@ -104,7 +109,12 @@
+ 	     struct wdma_rx_ring_ctrl *ring_ctrl)
+ {
+ 	struct warp_dma_buf *desc = &ring_ctrl->desc[idx];
++	struct warp_ring *ring = ring_ctrl->ring ? &ring_ctrl->ring[idx] : NULL;
+ 
++	if (ring && ring->cell) {
++		kvfree(ring->cell);
++		ring->cell = NULL;
++	}
+ 	warp_dma_buf_free(entry->pdev, desc);
+ }
+ 
+@@ -121,9 +131,16 @@
+ 	struct warp_ring *ring = &ring_ctrl->ring[idx];
+ 
+ 	len = ring_ctrl->rxd_len * ring_ctrl->ring_len;
++	ring->cell = kvcalloc(ring_ctrl->ring_len, sizeof(struct warp_dma_cb), GFP_KERNEL);
++	if (!ring->cell) {
++		warp_dbg(WARP_DBG_ERR, "%s(): allocate rx ring cell fail!\n", __func__);
++		return -1;
++	}
+ 	warp_wdma_rx_ring_get_hw(ring, idx);
+ 	if (warp_dma_buf_alloc(entry->pdev, desc, len) < 0) {
+ 		warp_dbg(WARP_DBG_ERR, "%s(): allocate rx ring fail!\n", __func__);
++		kvfree(ring->cell);
++		ring->cell = NULL;
+ 		return -1;
+ 	}
+ 
+@@ -163,14 +180,14 @@
+ 	int i;
+ 
+ 	len = sizeof(struct warp_dma_buf) * ring_ctrl->ring_num;
+-	if (warp_os_alloc_mem((unsigned char **)&ring_ctrl->desc, len, GFP_ATOMIC) ||
++	if (warp_os_alloc_mem((unsigned char **)&ring_ctrl->desc, len, GFP_KERNEL) ||
+ 	    !ring_ctrl->desc)
+ 		goto err;
+ 
+ 	memset(ring_ctrl->desc, 0, len);
+ 
+ 	len = sizeof(struct warp_ring) * ring_ctrl->ring_num;
+-	if (warp_os_alloc_mem((unsigned char **)&ring_ctrl->ring, len, GFP_ATOMIC) ||
++	if (warp_os_alloc_mem((unsigned char **)&ring_ctrl->ring, len, GFP_KERNEL) ||
+ 	    !ring_ctrl->ring)
+ 		goto err;
+ 
+@@ -207,6 +224,10 @@
+ 	/*WDMA Tx Ring content*/
+ 	warp_dbg(WARP_DBG_OFF, "==========WDMA TX RING RAW (%d/0x%x)==========\n",
+ 		 ring_id, idx);
++	if (!ring->cell) {
++		warp_dbg(WARP_DBG_OFF, "ring->cell is NULL\n");
++		return;
++	}
+ 	warp_dump_dmacb(&ring->cell[idx]);
+ 	addr = (u8 *) ring->cell[idx].alloc_va;
+ 	size = ring->cell[idx].alloc_size;
+@@ -245,7 +266,12 @@
+ 	     struct wdma_tx_ring_ctrl *ring_ctrl)
+ {
+ 	struct warp_dma_buf *desc = &ring_ctrl->desc[idx];
++	struct warp_ring *ring = ring_ctrl->ring ? &ring_ctrl->ring[idx] : NULL;
+ 
++	if (ring && ring->cell) {
++		kvfree(ring->cell);
++		ring->cell = NULL;
++	}
+ 	warp_dma_buf_free(entry->pdev, desc);
+ 
+ }
+@@ -260,9 +286,16 @@
+ 	struct warp_ring *ring = &ring_ctrl->ring[idx];
+ 
+ 	len = ring_ctrl->txd_len * ring_ctrl->ring_len;
++	ring->cell = kvcalloc(ring_ctrl->ring_len, sizeof(struct warp_dma_cb), GFP_KERNEL);
++	if (!ring->cell) {
++		warp_dbg(WARP_DBG_ERR, "%s(): allocate tx ring cell fail!\n", __func__);
++		return -1;
++	}
+ 	warp_wdma_tx_ring_get_hw(ring, idx);
+ 	if (warp_dma_buf_alloc(entry->pdev, desc, len) < 0) {
+ 		warp_dbg(WARP_DBG_ERR, "%s(): allocate rx ring fail!\n", __func__);
++		kvfree(ring->cell);
++		ring->cell = NULL;
+ 		return -1;
+ 	}
+ 
+@@ -280,6 +313,9 @@
+ 	struct warp_dma_buf *desc = &ring_ctrl->desc[idx];
+ 	struct warp_ring *ring = &ring_ctrl->ring[idx];
+ 
++	if (!ring->cell)
++		return -1;
++
+ 	for (i = 0; i < ring_ctrl->ring_len; i++)
+ 		tx_dma_cb_init(entry, desc, i, &ring->cell[i]);
+ 
+@@ -324,14 +360,14 @@
+ 	int i;
+ 
+ 	len = sizeof(struct warp_dma_buf) * ring_ctrl->ring_num;
+-	if (warp_os_alloc_mem((unsigned char **)&ring_ctrl->desc, len, GFP_ATOMIC) ||
++	if (warp_os_alloc_mem((unsigned char **)&ring_ctrl->desc, len, GFP_KERNEL) ||
+ 	    !ring_ctrl->desc)
+ 		goto err;
+ 
+ 	memset(ring_ctrl->desc, 0, len);
+ 
+ 	len = sizeof(struct warp_ring) * ring_ctrl->ring_num;
+-	if (warp_os_alloc_mem((unsigned char **)&ring_ctrl->ring, len, GFP_ATOMIC) ||
++	if (warp_os_alloc_mem((unsigned char **)&ring_ctrl->ring, len, GFP_KERNEL) ||
+ 	    !ring_ctrl->ring)
+ 		goto err;
+ 
+--- a/wed.c	2026-11-27 03:15:52.879882168 +0800
++++ b/wed.c	2026-11-27 03:15:52.946978386 +0800
+@@ -18,6 +18,7 @@
+ #include "warp_bm.h"
+ #include "warp_hw.h"
+ #include "warp_utility.h"
++#include <linux/mm.h>
+ 
+ /*global definition*/
+ #define WED_DEV_NODE "mediatek,wed"
+@@ -59,6 +60,8 @@
+ 	warp_dbg(WARP_DBG_OFF, "dma_len\t: %d\n", res->dmad_len);
+ 	warp_dbg(WARP_DBG_OFF, "fbuf\n");
+ 	warp_dump_dmabuf(&res->fbuf);
++	warp_dbg(WARP_DBG_OFF, "packed\t: %u (pages=%u)\n",
++		 res->packed_mode ? 1U : 0U, res->tx_page_num);
+ 	warp_dbg(WARP_DBG_OFF, "buf_len\t: %d\n", res->fd_len);
+ 	warp_dbg(WARP_DBG_OFF, "pkt_len\t: %d\n", res->pkt_len);
+ }
+@@ -158,12 +161,17 @@
+ tx_ring_exit(
+ 	struct wed_entry *entry,
+ 	struct warp_ring *ring,
++	u32 ring_len,
+ 	struct warp_dma_buf *desc)
+ {
+ 	u32 i;
+ 
+-	for (i = 0; i < WED_TX_RING_SIZE; i++)
+-		tx_dma_cb_exit(entry, &ring->cell[i]);
++	if (ring->cell) {
++		for (i = 0; i < ring_len; i++)
++			tx_dma_cb_exit(entry, &ring->cell[i]);
++		kvfree(ring->cell);
++		ring->cell = NULL;
++	}
+ 
+ 	warp_dma_buf_free(entry->pdev, desc);
+ }
+@@ -185,8 +193,17 @@
+ 
+ 	len = ring_ctrl->txd_len * ring_ctrl->ring_len;
+ 
++	ring->cell = kvcalloc(ring_ctrl->ring_len, sizeof(struct warp_dma_cb), GFP_KERNEL);
++	if (!ring->cell) {
++		warp_dbg(WARP_DBG_ERR, "%s(): allocate tx ring cell fail, len=%u\n",
++			 __func__, ring_ctrl->ring_len);
++		return -1;
++	}
++
+ 	if (warp_dma_buf_alloc(entry->pdev, desc, len) < 0) {
+ 		warp_dbg(WARP_DBG_ERR, "%s(): allocate desc fail, len=%d\n", __func__, len);
++		kvfree(ring->cell);
++		ring->cell = NULL;
+ 		return -1;
+ 	}
+ 
+@@ -214,6 +231,9 @@
+ 	struct warp_dma_buf *desc = &ring_ctrl->desc[idx];
+ 	struct warp_dma_cb *dma_cb;
+ 
++	if (!ring->cell)
++		return -1;
++
+ 	for (i = 0; i < ring_ctrl->ring_len; i++) {
+ 		dma_cb = &ring->cell[i];
+ 
+@@ -237,7 +257,7 @@
+ 	if (ring_ctrl->ring && ring_ctrl->desc) {
+ 		/*free skb in ring*/
+ 		for (i = 0; i < ring_ctrl->ring_num; i++)
+-			tx_ring_exit(entry, &ring_ctrl->ring[i], &ring_ctrl->desc[i]);
++			tx_ring_exit(entry, &ring_ctrl->ring[i], ring_ctrl->ring_len, &ring_ctrl->desc[i]);
+ 	}
+ 
+ 	/*free wed tx ring*/
+@@ -271,7 +291,7 @@
+ 	ring_ctrl->txd_len = hw->txd_size;
+ 	/* allocate wed tx descript for original chip ring */
+ 	len = sizeof(struct warp_dma_buf) * ring_ctrl->ring_num;
+-	if (warp_os_alloc_mem((unsigned char **)&ring_ctrl->desc, len, GFP_ATOMIC))
++	if (warp_os_alloc_mem((unsigned char **)&ring_ctrl->desc, len, GFP_KERNEL))
+ 		ring_ctrl->desc = NULL;
+ 
+ 	if (!ring_ctrl->desc) {
+@@ -282,7 +302,7 @@
+ 
+ 	/*allocate wed tx ring, assign initial value */
+ 	len = sizeof(struct warp_ring) * ring_ctrl->ring_num;
+-	if (warp_os_alloc_mem((unsigned char **)&ring_ctrl->ring, len, GFP_ATOMIC))
++	if (warp_os_alloc_mem((unsigned char **)&ring_ctrl->ring, len, GFP_KERNEL))
+ 		ring_ctrl->ring = NULL;
+ 
+ 	if (!ring_ctrl->ring) {
+@@ -365,7 +385,7 @@
+ 		for (i = 0; i < ring_len; i++)
+ 			rx_dma_cb_exit(entry, &ring->cell[i]);
+ 
+-		warp_os_free_mem(ring->cell);
++		kvfree(ring->cell);
+ 		ring->cell = NULL;
+ 	}
+ 	warp_dma_buf_free(entry->pdev, desc);
+@@ -400,12 +420,9 @@
+ 		/*should find wifi cr & control it*/
+ 		warp_rx_data_ring_get_hw(warp, ring, idx);
+ 
+-		len =  sizeof(struct warp_dma_cb) * ring_ctrl->ring_len;
+-		if (warp_os_alloc_mem((unsigned char **)&ring->cell, len, GFP_ATOMIC))
+-			ring->cell = NULL;
++		ring->cell = kvcalloc(ring_ctrl->ring_len, sizeof(struct warp_dma_cb), GFP_KERNEL);
+ 
+ 		if (ring->cell) {
+-			memset(ring->cell, 0, len);
+ 			for (i = 0; i < ring_ctrl->ring_len; i++)
+ 				rx_dma_cb_init(&warp->wifi, desc, i, &ring->cell[i]);
+ 		} else {
+@@ -433,6 +450,9 @@
+ 	struct warp_dma_buf *desc = &ring_ctrl->desc[idx];
+ 	struct warp_dma_cb *dma_cb;
+ 
++	if (!ring->cell)
++		return -1;
++
+ 	for (i = 0; i < ring_ctrl->ring_len; i++) {
+ 		dma_cb = &ring->cell[i];
+ 
+@@ -484,7 +504,7 @@
+ 
+ 	/* allocate wed rx descriptor for chip ring */
+ 	len = sizeof(struct warp_dma_buf) * ring_ctrl->ring_num;
+-	if (warp_os_alloc_mem((unsigned char **)&ring_ctrl->desc, len, GFP_ATOMIC))
++	if (warp_os_alloc_mem((unsigned char **)&ring_ctrl->desc, len, GFP_KERNEL))
+ 		ring_ctrl->desc = NULL;
+ 
+ 	if (!ring_ctrl->desc) {
+@@ -495,7 +515,7 @@
+ 
+ 	/*allocate wed rx ring, assign initial value */
+ 	len = sizeof(struct warp_rx_ring) * ring_ctrl->ring_num;
+-	if (warp_os_alloc_mem((unsigned char **)&ring_ctrl->ring, len, GFP_ATOMIC))
++	if (warp_os_alloc_mem((unsigned char **)&ring_ctrl->ring, len, GFP_KERNEL))
+ 		ring_ctrl->ring = NULL;
+ 
+ 	if (!ring_ctrl->ring) {
+@@ -906,6 +926,10 @@
+ 	/*WED_WPDMA Tx Ring content*/
+ 	warp_dbg(WARP_DBG_OFF, "==========WPDAM TX RING RAW (%d/0x%x)==========\n",
+ 		 ring_id, idx);
++	if (!ring->cell) {
++		warp_dbg(WARP_DBG_OFF, "ring->cell is NULL\n");
++		return;
++	}
+ 	warp_dump_dmacb(&ring->cell[idx]);
+ 	addr = (unsigned char *) ring->cell[idx].alloc_va;
+ 	size = ring->cell[idx].alloc_size;
+--- a/wed.h	2026-11-26 22:40:56.050968473 +0800
++++ b/wed.h	2026-11-27 03:15:52.946347403 +0800
+@@ -145,6 +145,12 @@
+ 	u32 recycle_grp_idx;
+ 
+ 	struct page_frag_cache tx_page;
++	bool packed_mode;
++	struct warp_tx_bm_page {
++		struct page *page;
++		dma_addr_t dma_addr;
++	} *tx_pages;
++	u32 tx_page_num;
+ 	spinlock_t bm_lock;
+ 	/* TX_BM_HTH delay interrupt by timer */
+ 	struct timer_list bm2high_monitor;

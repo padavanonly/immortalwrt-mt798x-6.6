@@ -26,6 +26,9 @@
 #include <linux/ethtool.h>
 #include <linux/phy.h>
 #include <linux/delay.h>
+#ifdef CONFIG_DEBUG_FS
+#include <linux/debugfs.h>
+#endif
 
 #include <linux/uaccess.h>
 #include <linux/version.h>
@@ -55,6 +58,9 @@ struct en8801s_priv {
 	bool first_init;
 	u16 count;
 	u16 pro_version;
+#ifdef CONFIG_DEBUG_FS
+	struct dentry *debugfs_root;
+#endif
 };
 
 /*
@@ -87,11 +93,29 @@ static const u16 led_dur = UNIT_LED_BLINK_DURATION << AIR_LED_BLK_DUR_64M;
 #endif
 
 /* User-defined.E */
+#ifdef CONFIG_DEBUG_FS
+#define EN8801S_DEBUGFS_PBUS_HELP_STRING \
+	"\nUsage: echo w [pbus_addr] [pbus_reg] [value] > /sys/" \
+	"kernel/debug/mdio-bus':[phy_addr]/pbus_op" \
+	"\n       echo r [pbus_addr] [pbus_reg] > /sys/" \
+	"kernel/debug/mdio-bus':[phy_addr]/pbus_op" \
+	"\nRead example: PBUS addr 0x19, Register 0x19a4" \
+	"\necho r 0x19 0x19a4 > /sys/" \
+	"kernel/debug/mdio-bus':[phy_addr]/pbus_op" \
+	"\nWrite example: PBUS addr 0x19, Register 0xcf8 0x1a01503" \
+	"\necho w 0x19 0xcf8 0x1a01503 > /sys/" \
+	"kernel/debug/mdio-bus':[phy_addr]/pbus_op" \
+	"\n"
+#endif
 
 /************************************************************************
 *                  F U N C T I O N S
 ************************************************************************/
 static int en8801s_phase2_init(struct phy_device *phydev);
+#ifdef CONFIG_DEBUG_FS
+static void air_debugfs_remove(struct phy_device *phydev);
+static int en8801s_debugfs_init(struct phy_device *phydev);
+#endif
 
 static int __airoha_cl45_write(struct mii_bus *bus, int port,
 			u32 devad, u32 reg, u16 val)
@@ -1003,6 +1027,280 @@ static int en8801s_read_status(struct phy_device *phydev)
 	return ret;
 }
 
+#ifdef CONFIG_DEBUG_FS
+static const char * const tx_rx_string[4] = {
+	"Tx Normal, Rx Reverse",
+	"Tx Reverse, Rx Reverse",
+	"Tx Normal, Rx Normal",
+	"Tx Reverse, Rx Normal",
+};
+
+static int en8801s_counter_show(struct seq_file *seq, void *v)
+{
+	struct phy_device *phydev = seq->private;
+	struct mii_bus *mbus = phydev_mdio_bus(phydev);
+	int ret = 0;
+	u32 pkt_cnt = 0;
+	int pbus_addr = phydev_pbus_addr(phydev);
+
+	seq_puts(seq, "==========AIR PHY COUNTER==========\n");
+	seq_puts(seq, "|\t<<FCM COUNTER>>\n");
+	seq_puts(seq, "| Rx from Line side_S        :");
+	pkt_cnt = airoha_pbus_read(mbus, pbus_addr, 0x1490);
+	seq_printf(seq, "%010u |\n", pkt_cnt);
+	seq_puts(seq, "| Rx from Line side_T        :");
+	pkt_cnt = airoha_pbus_read(mbus, pbus_addr, 0x1494);
+	seq_printf(seq, "%010u |\n", pkt_cnt);
+	seq_puts(seq, "| Tx to System side_S        :");
+	pkt_cnt = airoha_pbus_read(mbus, pbus_addr, 0x149c);
+	seq_printf(seq, "%010u |\n", pkt_cnt);
+	seq_puts(seq, "| Tx to System side_T        :");
+	pkt_cnt = airoha_pbus_read(mbus, pbus_addr, 0x14a0);
+	seq_printf(seq, "%010u |\n", pkt_cnt);
+	seq_puts(seq, "| Rx from System side_S      :");
+	pkt_cnt = airoha_pbus_read(mbus, pbus_addr, 0x1478);
+	seq_printf(seq, "%010u |\n", pkt_cnt);
+	seq_puts(seq, "| Rx from System side_T      :");
+	pkt_cnt = airoha_pbus_read(mbus, pbus_addr, 0x147c);
+	seq_printf(seq, "%010u |\n", pkt_cnt);
+	seq_puts(seq, "| Tx to Line side_S          :");
+	pkt_cnt = airoha_pbus_read(mbus, pbus_addr, 0x1484);
+	seq_printf(seq, "%010u |\n", pkt_cnt);
+	seq_puts(seq, "| Tx to Line side_T          :");
+	pkt_cnt = airoha_pbus_read(mbus, pbus_addr, 0x1488);
+	seq_printf(seq, "%010u |\n", pkt_cnt);
+	seq_puts(seq, "| Rx from Line side_PAUSE    :");
+	pkt_cnt = airoha_pbus_read(mbus, pbus_addr, 0x1498);
+	seq_printf(seq, "%010u |\n", pkt_cnt);
+	seq_puts(seq, "| Tx to System side_PAUSE    :");
+	pkt_cnt = airoha_pbus_read(mbus, pbus_addr, 0x14a4);
+	seq_printf(seq, "%010u |\n", pkt_cnt);
+	seq_puts(seq, "| Rx from System side_PAUSE  :");
+	pkt_cnt = airoha_pbus_read(mbus, pbus_addr, 0x1480);
+	seq_printf(seq, "%010u |\n", pkt_cnt);
+	seq_puts(seq, "| Tx to Line side_PAUSE      :");
+	pkt_cnt = airoha_pbus_read(mbus, pbus_addr, 0x148c);
+	seq_printf(seq, "%010u |\n", pkt_cnt);
+
+	ret = airoha_pbus_write(mbus, pbus_addr, 0x1474, 0x3);
+	if (ret < 0)
+		seq_puts(seq, "\nClear Counter fail\n");
+	else
+		seq_puts(seq, "\nClear Counter!!\n");
+
+	return ret;
+}
+
+static int en8801s_counter_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, en8801s_counter_show, inode->i_private);
+}
+
+static int en8801s_info_show(struct seq_file *seq, void *v)
+{
+	struct phy_device *phydev = seq->private;
+	struct mii_bus *mbus = phydev_mdio_bus(phydev);
+	int pbus_addr = phydev_pbus_addr(phydev);
+	unsigned int tx_rx =
+		(unsigned int)(airoha_pbus_read(mbus, pbus_addr, EN8801S_RG_LTR_CTL) & 0x3);
+	unsigned long pbus_data = 0;
+
+	seq_puts(seq, "<<AIR EN8801S Driver Info>>\n");
+	pbus_data = airoha_pbus_read(mbus, pbus_addr, EN8801S_RG_PROD_VER);
+	pbus_data &= 0xf;
+	seq_printf(seq, "| Product Version : E%lu\n", pbus_data);
+	seq_printf(seq, "| Driver Version  : %s\n", EN8801S_DRIVER_VERSION);
+	pbus_data = airoha_pbus_read(mbus, pbus_addr, 0xb04);
+	seq_printf(seq, "| Serdes Status   : Rx_Sync(%01lu), AN_Done(%01lu)\n",
+		   GET_BIT(pbus_data, 4), GET_BIT(pbus_data, 0));
+	seq_printf(seq, "| Tx, Rx Polarity : %s(%02u)\n",
+		   tx_rx < ARRAY_SIZE(tx_rx_string) ? tx_rx_string[tx_rx] : "Unknown",
+		   tx_rx);
+
+	seq_puts(seq, "\n");
+
+	return 0;
+}
+
+static int en8801s_info_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, en8801s_info_show, inode->i_private);
+}
+
+static int en8801s_debugfs_pbus_help(void)
+{
+	pr_notice("%s", EN8801S_DEBUGFS_PBUS_HELP_STRING);
+	return 0;
+}
+
+static ssize_t en8801s_debugfs_pbus(struct file *file,
+		const char __user *buffer, size_t count,
+		loff_t *data)
+{
+	struct phy_device *phydev = file->private_data;
+	struct mii_bus *mbus = phydev_mdio_bus(phydev);
+	char buf[64];
+	int ret = 0;
+	unsigned int reg, addr;
+	unsigned long val;
+
+	if (count == 0 || count >= sizeof(buf))
+		return -EINVAL;
+
+	if (copy_from_user(buf, buffer, count))
+		return -EFAULT;
+	buf[count] = '\0';
+
+	if (buf[0] == 'w') {
+		if (sscanf(buf, "w %x %x %lx", &addr, &reg, &val) != 3)
+			return -EINVAL;
+		if (addr > 0 && addr < 32) {
+			pr_notice("\nphy=0x%x, reg=0x%x, val=0x%lx\n",
+				addr, reg, val);
+
+			ret = airoha_pbus_write(mbus, addr, reg, val);
+			if (ret < 0)
+				return ret;
+			pr_notice("\nphy=%u, reg=0x%x, val=0x%lx confirm..\n",
+				addr, reg,
+				airoha_pbus_read(mbus, addr, reg));
+		} else {
+			pr_notice("addr is out of range(1~32)\n");
+		}
+	} else if (buf[0] == 'r') {
+		if (sscanf(buf, "r %x %x", &addr, &reg) != 2)
+			return -EINVAL;
+		if (addr > 0 && addr < 32) {
+			pr_notice("\nphy=0x%x, reg=0x%x, val=0x%lx\n",
+				addr, reg,
+				airoha_pbus_read(mbus, addr, reg));
+		} else {
+			pr_notice("addr is out of range(1~32)\n");
+		}
+	} else if (buf[0] == 'h') {
+		en8801s_debugfs_pbus_help();
+	}
+
+	return count;
+}
+
+static int dbg_regs_show(struct seq_file *seq, void *v)
+{
+	struct phy_device *phydev = seq->private;
+	struct mii_bus *mbus = phydev_mdio_bus(phydev);
+	int pbus_addr = phydev_pbus_addr(phydev), reg;
+
+	seq_puts(seq, "\t<<DEBUG REG DUMP>>\n");
+	for (reg = MII_BMCR; reg <= MII_STAT1000; reg++) {
+		if ((reg <= MII_LPA) || (reg >= MII_CTRL1000))
+			seq_printf(seq, "| RG_MII 0x%02x   : 0x%08x\n",
+				reg, (unsigned int)phy_read(phydev, reg));
+	}
+	seq_printf(seq, "| RG_SERDES_1    : 0x%08lx |\n",
+		   airoha_pbus_read(mbus, pbus_addr, 0x600));
+	seq_printf(seq, "| RG_SERDES_2    : 0x%08lx |\n",
+		   airoha_pbus_read(mbus, pbus_addr, 0x10));
+	seq_printf(seq, "| RG_SERDES_3    : 0x%08lx |\n",
+		   airoha_pbus_read(mbus, pbus_addr, 0x0));
+	seq_printf(seq, "| RG_SERDES_4    : 0x%08lx |\n",
+		   airoha_pbus_read(mbus, pbus_addr, 0xa14));
+	seq_printf(seq, "| RG_SERDES_5    : 0x%08lx |\n",
+		   airoha_pbus_read(mbus, pbus_addr, 0x1404));
+	seq_printf(seq, "| RG_SERDES_6    : 0x%08lx |\n",
+		   airoha_pbus_read(mbus, pbus_addr, 0x140c));
+	seq_printf(seq, "| RG_SERDES_7    : 0x%08lx |\n",
+		   airoha_pbus_read(mbus, pbus_addr, 0x1694));
+	return 0;
+}
+
+static int airphy_dbg_regs_show_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, dbg_regs_show, inode->i_private);
+}
+
+static const struct file_operations airphy_dbg_reg_show_fops = {
+	.owner = THIS_MODULE,
+	.open = airphy_dbg_regs_show_open,
+	.read = seq_read,
+	.llseek = noop_llseek,
+	.release = single_release,
+};
+
+static const struct file_operations en8801s_debugfs_pbus_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = en8801s_debugfs_pbus,
+	.llseek = noop_llseek,
+};
+
+static const struct file_operations en8801s_info_fops = {
+	.owner = THIS_MODULE,
+	.open = en8801s_info_open,
+	.read = seq_read,
+	.llseek = noop_llseek,
+	.release = single_release,
+};
+
+static const struct file_operations en8801s_counter_fops = {
+	.owner = THIS_MODULE,
+	.open = en8801s_counter_open,
+	.read = seq_read,
+	.llseek = noop_llseek,
+	.release = single_release,
+};
+
+static int en8801s_debugfs_init(struct phy_device *phydev)
+{
+	struct en8801s_priv *priv = phydev->priv;
+
+	dev_info(phydev_dev(phydev), "Debugfs init start\n");
+	priv->debugfs_root =
+		debugfs_create_dir(dev_name(phydev_dev(phydev)), NULL);
+	if (IS_ERR_OR_NULL(priv->debugfs_root)) {
+		dev_warn(phydev_dev(phydev), "Debugfs init err\n");
+		priv->debugfs_root = NULL;
+		return 0;
+	}
+	debugfs_create_file(DEBUGFS_DRIVER_INFO, 0444,
+			    priv->debugfs_root, phydev,
+			    &en8801s_info_fops);
+	debugfs_create_file(DEBUGFS_COUNTER, 0444,
+			    priv->debugfs_root, phydev,
+			    &en8801s_counter_fops);
+	debugfs_create_file(DEBUGFS_PBUS_OP, 0200,
+			    priv->debugfs_root, phydev,
+			    &en8801s_debugfs_pbus_fops);
+	debugfs_create_file(DEBUGFS_DBG_REG_SHOW, 0444,
+			    priv->debugfs_root, phydev,
+			    &airphy_dbg_reg_show_fops);
+	return 0;
+}
+
+static void air_debugfs_remove(struct phy_device *phydev)
+{
+	struct en8801s_priv *priv = phydev->priv;
+
+	if (!IS_ERR_OR_NULL(priv->debugfs_root)) {
+		debugfs_remove_recursive(priv->debugfs_root);
+		priv->debugfs_root = NULL;
+	}
+}
+#endif
+
+static void en8801s_phy_remove(struct phy_device *phydev)
+{
+	struct en8801s_priv *priv = phydev->priv;
+
+	if (priv) {
+#ifdef CONFIG_DEBUG_FS
+		air_debugfs_remove(phydev);
+#endif
+		kfree(priv);
+		phydev->priv = NULL;
+		dev_info(phydev_dev(phydev), "EN8801S remove OK!\n");
+	}
+}
+
 static int en8801s_probe(struct phy_device *phydev)
 {
 	struct en8801s_priv *priv;
@@ -1015,6 +1313,11 @@ static int en8801s_probe(struct phy_device *phydev)
 
 	priv->count = 0;
 	priv->first_init = true;
+	phydev->priv = priv;
+
+#ifdef CONFIG_DEBUG_FS
+	en8801s_debugfs_init(phydev);
+#endif
 
 	if (mdiodev->reset_gpio) {
 		dev_dbg(phydev_dev(phydev),
@@ -1022,8 +1325,6 @@ static int en8801s_probe(struct phy_device *phydev)
 				phy_addr);
 		phy_device_reset(phydev, 1);
 	}
-
-	phydev->priv = priv;
 
 	return 0;
 }
@@ -1097,6 +1398,7 @@ static struct phy_driver Airoha_driver[] = {
 		.phy_id_mask    = 0x0ffffff0,
 		.features       = PHY_GBIT_FEATURES,
 		.probe          = en8801s_probe,
+		.remove         = en8801s_phy_remove,
 		.config_init    = en8801s_phase1_init,
 		.config_aneg    = genphy_config_aneg,
 		.read_status    = en8801s_read_status,

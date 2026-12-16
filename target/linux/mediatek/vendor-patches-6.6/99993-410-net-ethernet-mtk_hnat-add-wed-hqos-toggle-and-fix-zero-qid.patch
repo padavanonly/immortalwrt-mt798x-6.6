@@ -1,0 +1,155 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk_hnat: add wed_hqos_toggle and skip TXQ0 detour when wed_qid is zero
+
+1. Expose /sys/kernel/debug/hnat/wed_hqos_toggle (default 1) to allow
+   runtime control of NETSYS v3 WED downlink HQoS (tport_id=1, fqos=1)
+   and flush bound FOE entries when toggled.
+2. Fix unmarked WED downlink flows (when IS_HQOS_DL_MODE && !sqm_toggle)
+   being detoured into QDMA TXQ0 with iblk2.qid=0 solely due to
+   hnat_qos_is_wan_ingress(skb); gate use_wed_hqos on a non-zero
+   wed_qid (or prefilled DSCP QID when hnat_priv->dscp_en is enabled).
+3. Guard NETSYS v3 WED HQoS paths under CONFIG_MEDIATEK_NETSYS_V3 for
+   NETSYS v2 builds.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -4854,7 +4854,9 @@
+ 
+ 	{
+ 		u32 wed_qid = IS_HQOS_MODE ? mtk_qos_extract_mark_qid(skb->mark) : 0;
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
+ 		bool use_wed_hqos = false;
++#endif
+ 
+ 		if (wed_qid >= 33 && wed_qid <= 47)
+ 			atomic64_inc(&hnat_qos_eqos_flows);
+@@ -4865,12 +4867,25 @@
+ 		if (FROM_EXT(skb)) {
+ 			if (IS_HQOS_DL_MODE && wed_qid >= 33 && wed_qid <= 63)
+ 				hnat_ext_dl_qid_record_entry(&entry, wed_qid);
+-			use_wed_hqos = false;
+-		} else {
+-			use_wed_hqos = IS_HQOS_DL_MODE &&
+-				       (wed_qid != 0 || hnat_qos_is_wan_ingress(skb)) &&
++		}
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++		else {
++			u32 prefilled_qid;
++
++			if (IS_IPV4_GRP(&entry))
++				prefilled_qid = entry.ipv4_hnapt.iblk2.qid;
++			else if (IS_IPV6_HNAPT(&entry) || IS_IPV6_HNAT(&entry))
++				prefilled_qid = entry.ipv6_hnapt.iblk2.qid;
++			else
++				prefilled_qid = entry.ipv6_5t_route.iblk2.qid;
++
++			use_wed_hqos = READ_ONCE(wed_hqos_toggle) &&
++				       IS_HQOS_DL_MODE &&
++				       (wed_qid != 0 ||
++					(hnat_priv->dscp_en && prefilled_qid != 0)) &&
+ 				       skb_hnat_sport(skb) != NR_QDMA_PORT;
+ 		}
++#endif
+ 
+ 		/* MT7622 wifi hw_nat not support QoS */
+ 		if (IS_IPV4_GRP(&entry)) {
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
+@@ -34,6 +34,9 @@
+ int xlat_toggle;
+ int tnl_toggle = 1;
+ int sqm_toggle;
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++int wed_hqos_toggle = 1;
++#endif
+ int qos_dpi_toggle = 1;
+ bool qos_ack_prio = true;
+ struct hnat_desc headroom[DEF_ETRY_NUM];
+@@ -3094,6 +3097,62 @@
+ 	.release = single_release,
+ };
+ 
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++static int hnat_wed_hqos_toggle_read(struct seq_file *m, void *private)
++{
++	seq_printf(m, "value=%d, wed_hqos is %s now!\n",
++		   READ_ONCE(wed_hqos_toggle),
++		   READ_ONCE(wed_hqos_toggle) ? "enabled" : "disabled");
++	return 0;
++}
++
++static int hnat_wed_hqos_toggle_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, hnat_wed_hqos_toggle_read, file->private_data);
++}
++
++static ssize_t hnat_wed_hqos_toggle_write(struct file *file,
++					  const char __user *buffer,
++					  size_t count, loff_t *data)
++{
++	char buf[16] = { 0 };
++	char *val_str;
++	ssize_t len = count;
++	int next_val;
++
++	if (len <= 0 || len >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, buffer, len))
++		return -EFAULT;
++	buf[len] = '\0';
++
++	val_str = strim(buf);
++	if (!strcmp(val_str, "0"))
++		next_val = 0;
++	else if (!strcmp(val_str, "1"))
++		next_val = 1;
++	else
++		return -EINVAL;
++
++	if (READ_ONCE(wed_hqos_toggle) != next_val) {
++		WRITE_ONCE(wed_hqos_toggle, next_val);
++		if (hook_toggle)
++			foe_clear_all_bind_entries();
++		pr_info("hnat wed_hqos_toggle=%d\n", next_val);
++	}
++
++	return len;
++}
++
++static const struct file_operations hnat_wed_hqos_toggle_fops = {
++	.open = hnat_wed_hqos_toggle_open,
++	.read = seq_read,
++	.llseek = seq_lseek,
++	.write = hnat_wed_hqos_toggle_write,
++	.release = single_release,
++};
++#endif
++
+ static int hnat_qos_dpi_read(struct seq_file *m, void *private)
+ {
+ 	u64 rt = 0, fair = 0, video = 0, p2p = 0, eqos = 0;
+@@ -3638,6 +3697,10 @@
+ 			    &hnat_qos_toggle_fops);
+ 	debugfs_create_file("sqm_toggle", 0644, root, h,
+ 			    &hnat_sqm_toggle_fops);
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++	debugfs_create_file("wed_hqos_toggle", 0644, root, h,
++			    &hnat_wed_hqos_toggle_fops);
++#endif
+ 	debugfs_create_file("qos_dpi", 0644, root, h,
+ 			    &hnat_qos_dpi_fops);
+ 	debugfs_create_bool("qos_ack_prio", 0644, root, &qos_ack_prio);
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+@@ -1458,6 +1458,9 @@
+ extern int qos_toggle;
+ extern int tnl_toggle;
+ extern int sqm_toggle;
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++extern int wed_hqos_toggle;
++#endif
+ extern int qos_dpi_toggle;
+ extern bool qos_ack_prio;
+ extern bool (*mtk_crypto_offloadable)(struct sk_buff *skb);

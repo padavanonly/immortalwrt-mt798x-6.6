@@ -1,0 +1,147 @@
+diff -ruN a/npu-mcast/mcast.c b/npu-mcast/mcast.c
+--- a/npu-mcast/mcast.c	2026-12-08 16:17:24.040982275 +0800
++++ b/npu-mcast/mcast.c	2026-12-08 16:20:13.604832142 +0800
+@@ -21,6 +21,7 @@
+ #include <net/ipv6.h>
+ 
+ #include <mtk_hnat/hnat_mcast.h>
++#include <net/mtk_hnat_mcast_wifi.h>
+ 
+ #include "npu/netsys.h"
+ #include "npu/mbox.h"
+@@ -2251,6 +2252,113 @@
+ 	.pre_leave = mcast_mcu_init_pre_leave,
+ };
+ 
++static int mtk_npu_mcast_wifi_convert(const struct hnat_wifi_mcast_client *wc,
++					struct npu_mcast_client_params *c,
++					struct npu_mcast_addr *src,
++					struct npu_mcast_addr *dst,
++					enum npu_mcast_addr_type *type)
++{
++	if (!wc || wc->wcid > NPU_MCAST_WCID_UC_MAX ||
++	    wc->bssid >= NPU_MCAST_BSSID_MAX || wc->tid > NPU_MCAST_TID_MAX ||
++	    wc->pqid >= 14)
++		return -EINVAL;
++
++	if (is_zero_ether_addr(wc->daddr) ||
++	    (wc->m2u_en && is_multicast_ether_addr(wc->daddr)))
++		return -EINVAL;
++
++	memset(c, 0, sizeof(*c));
++	memset(src, 0, sizeof(*src));
++	memset(dst, 0, sizeof(*dst));
++
++	if (wc->is_ipv6) {
++		if (ipv6_addr_any(&wc->dst.ipv6) ||
++		    !ipv6_addr_is_multicast(&wc->dst.ipv6))
++			return -EINVAL;
++		*type = NPU_MCAST_ADDR_TYPE_IPV6;
++		memcpy(&dst->ipv6_addr, &wc->dst.ipv6, sizeof(struct in6_addr));
++	} else {
++		if (wc->dst.ip == 0 || !ipv4_is_multicast(wc->dst.ip))
++			return -EINVAL;
++		*type = NPU_MCAST_ADDR_TYPE_IP;
++		dst->ip_addr = wc->dst.ip;
++	}
++
++	memcpy(c->daddr, wc->daddr, ETH_ALEN);
++	c->dest = NPU_MCAST_DEST_WIFI;
++	c->wifi.bssid = wc->bssid;
++	c->wifi.amsdu_en = wc->amsdu_en ? 1 : 0;
++	c->wifi.wcid = wc->wcid;
++	c->wifi.tid = wc->tid;
++	c->pqid = wc->pqid;
++	c->m2u_en = wc->m2u_en ? 1 : 0;
++
++	return 0;
++}
++
++static int mtk_npu_mcast_wifi_client_insert(struct hnat_wifi_mcast_client *wc)
++{
++	struct npu_mcast_client_params c;
++	enum npu_mcast_addr_type type;
++	struct npu_mcast_addr src;
++	struct npu_mcast_addr dst;
++	int ret;
++
++	ret = mtk_npu_mcast_wifi_convert(wc, &c, &src, &dst, &type);
++	if (ret)
++		return ret;
++
++	ret = mtk_npu_mcast_client_insert(&src, &dst, type, &c);
++	if (!ret)
++		wc->npu_grp_idx = c.grp_idx;
++
++	return ret;
++}
++
++static int mtk_npu_mcast_wifi_client_delete(const struct hnat_wifi_mcast_client *wc)
++{
++	struct npu_mcast_client_params c;
++	enum npu_mcast_addr_type type;
++	struct npu_mcast_addr src;
++	struct npu_mcast_addr dst;
++	int ret;
++
++	ret = mtk_npu_mcast_wifi_convert(wc, &c, &src, &dst, &type);
++	if (ret)
++		return ret;
++
++	return mtk_npu_mcast_client_delete(&src, &dst, type, &c);
++}
++
++static int mtk_npu_mcast_wifi_bss_set(u8 bssid, bool enable)
++{
++	struct npu_mcast_bss_params nbss = {
++		.bssid = bssid,
++		.flag = NPU_MCAST_BSS_EN,
++		.vlan = {
++			.policy = NPU_MCAST_VLAN_KEEP,
++		},
++	};
++	int ret;
++
++	if (bssid >= NPU_MCAST_BSSID_MAX)
++		return -EINVAL;
++
++	if (enable) {
++		ret = mtk_npu_mcast_bss_params_insert(&nbss);
++		return ret == -EEXIST ? 0 : ret;
++	}
++
++	ret = mtk_npu_mcast_bss_params_delete(&nbss);
++	return ret == -ENOENT ? 0 : ret;
++}
++
++static const struct hnat_npu_wifi_mcast_bridge_ops npu_wifi_mcast_bridge_ops = {
++	.client_insert = mtk_npu_mcast_wifi_client_insert,
++	.client_delete = mtk_npu_mcast_wifi_client_delete,
++	.bss_set = mtk_npu_mcast_wifi_bss_set,
++};
++
+ static struct npu_hnat_mcast_ops hnat_mcast_ops = {
+ 	.npu_mcast_client_insert = mtk_npu_mcast_client_insert_hnat,
+ 	.npu_mcast_client_delete = mtk_npu_mcast_client_delete_hnat,
+@@ -2311,6 +2419,13 @@
+ 		goto err_disable_mcast;
+ 	}
+ 
++	ret = hnat_wifi_mcast_bridge_register(&npu_wifi_mcast_bridge_ops);
++	if (ret) {
++		NPU_NOTICE("failed to register wifi mcast bridge: %d\n", ret);
++		mtk_npu_hnat_mcast_ops_unregister();
++		goto err_disable_mcast;
++	}
++
+ 	return 0;
+ 
+ err_disable_mcast:
+@@ -2332,6 +2447,7 @@
+ 	unsigned long flags;
+ 	u32 i;
+ 
++	hnat_wifi_mcast_bridge_unregister(&npu_wifi_mcast_bridge_ops);
+ 	mtk_npu_hnat_mcast_ops_unregister();
+ 
+ 	mtk_npu_mcu_state_notifier_unregister(MCU_STATE_TYPE_INIT,

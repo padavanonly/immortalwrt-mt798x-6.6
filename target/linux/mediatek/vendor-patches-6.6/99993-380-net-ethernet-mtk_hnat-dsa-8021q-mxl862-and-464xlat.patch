@@ -1,0 +1,138 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk_hnat: support MXL862_8021Q stag and unify 464XLAT DSA tag fill
+
+Extend 802.1Q SVLAN DSA offload/flush handling in mtk_hnat and mtk_ppe_offload
+to cover DSA_TAG_PROTO_MXL862_8021Q alongside DSA_TAG_PROTO_RTL837X_8021Q,
+and delegate mtk_464xlat_fill_l2() DSA port tagging to hnat_dsa_fill_stag().
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_stag.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_stag.c
+@@ -104,7 +104,8 @@
+ 		return port_index;
+ 
+ 	if (dp->cpu_dp && dp->cpu_dp->tag_ops) {
+-		if (dp->cpu_dp->tag_ops->proto == DSA_TAG_PROTO_RTL837X_8021Q) {
++		if (dp->cpu_dp->tag_ops->proto == DSA_TAG_PROTO_RTL837X_8021Q ||
++		    dp->cpu_dp->tag_ops->proto == DSA_TAG_PROTO_MXL862_8021Q) {
+ 			u16 svid = dsa_tag_8021q_standalone_vid(dp);
+ 
+ 			if (entry->bfib1.vlan_layer >= 2)
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -374,7 +374,8 @@
+ 			return;
+ #if defined(CONFIG_NET_DSA)
+ 		if (dp->cpu_dp && dp->cpu_dp->tag_ops &&
+-		    dp->cpu_dp->tag_ops->proto == DSA_TAG_PROTO_RTL837X_8021Q) {
++		    (dp->cpu_dp->tag_ops->proto == DSA_TAG_PROTO_RTL837X_8021Q ||
++		     dp->cpu_dp->tag_ops->proto == DSA_TAG_PROTO_MXL862_8021Q)) {
+ 			use_svid = true;
+ 			dsa_tag = dsa_tag_8021q_standalone_vid(dp);
+ 		} else {
+@@ -3588,7 +3589,12 @@
+ 		return 0;
+ 
+ 	if (dev->netdev_ops && dev->netdev_ops->ndo_flow_offload_check) {
+-		dev->netdev_ops->ndo_flow_offload_check(&hw_path);
++		int path_ret = dev->netdev_ops->ndo_flow_offload_check(&hw_path);
++
++		if (path_ret == -EEXIST ||
++		    ((hw_path.flags & BIT(DEV_PATH_VLAN)) &&
++		     hw_path.vlan_proto != htons(ETH_P_8021Q)))
++			return -1;
+ 		dev = (IS_GMAC1_MODE) ? hw_path.virt_dev : hw_path.dev;
+ 		if (!dev)
+ 			return -1;
+@@ -5684,30 +5690,35 @@
+ int mtk_464xlat_fill_l2(struct foe_entry *entry, struct sk_buff *skb,
+ 			const struct net_device *dev, bool l2w)
+ {
+-	const unsigned int *port_reg;
+-	int port_index;
+-	u16 sp_tag;
++	const struct dsa_port *dp;
++	struct flow_offload_hw_path hw_path = {
++		.dev = (struct net_device *)dev,
++	};
+ 
+ 	if (!dev || (!IS_EXT(dev) && dev->addr_len < ETH_ALEN))
+ 		return -1;
+ 
+-	if (l2w)
+-		entry->ipv4_dslite.etype = htons(ETH_P_IP);
+-	else {
+-		if (IS_DSA_LAN(dev)) {
+-			port_reg = of_get_property(dev->dev.of_node,
+-						   "reg", NULL);
+-			if (unlikely(!port_reg))
+-				return -1;
++	if (is_vlan_dev(dev))
++		return -1;
+ 
+-			port_index = be32_to_cpup(port_reg);
+-			sp_tag = BIT(port_index);
++	dp = hnat_dsa_resolve_dp(dev, &hw_path, NULL);
+ 
+-			entry->bfib1.vlan_layer = 1;
+-			entry->bfib1.vpm = 0;
+-			entry->ipv6_6rd.etype = sp_tag;
+-		} else
++	if (l2w) {
++		if (!IS_ERR(dp)) {
++			if (hnat_dsa_fill_stag(dev, entry, &hw_path,
++					       htons(ETH_P_IP), 0) < 0)
++				return -1;
++		} else {
++			entry->ipv4_dslite.etype = htons(ETH_P_IP);
++		}
++	} else {
++		if (!IS_ERR(dp)) {
++			if (hnat_dsa_fill_stag(dev, entry, &hw_path,
++					       htons(ETH_P_IPV6), 0) < 0)
++				return -1;
++		} else {
+ 			entry->ipv6_6rd.etype = htons(ETH_P_IPV6);
++		}
+ 	}
+ 
+ 	if (mtk_464xlat_fill_mac(entry, skb, dev, l2w))
+@@ -5839,7 +5850,14 @@
+ 		return 0;
+ 
+ 	if (out->netdev_ops && out->netdev_ops->ndo_flow_offload_check) {
+-		out->netdev_ops->ndo_flow_offload_check(&hw_path);
++		int path_ret = out->netdev_ops->ndo_flow_offload_check(&hw_path);
++
++		if (path_ret == -EEXIST ||
++		    ((hw_path.flags & BIT(DEV_PATH_VLAN)) &&
++		     hw_path.vlan_proto != htons(ETH_P_8021Q))) {
++			hnat_multitier_on_post_routing_skip(skb);
++			return 0;
++		}
+ 		out = (IS_GMAC1_MODE) ? hw_path.virt_dev : hw_path.dev;
+ 	}
+ 
+--- a/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
+@@ -205,7 +205,8 @@
+ 		*proto = tag_proto;
+ 
+ 	if (tag_vid) {
+-		if (tag_proto == DSA_TAG_PROTO_RTL837X_8021Q)
++		if (tag_proto == DSA_TAG_PROTO_RTL837X_8021Q ||
++		    tag_proto == DSA_TAG_PROTO_MXL862_8021Q)
+ 			*tag_vid = dsa_tag_8021q_standalone_vid(dp);
+ 		else
+ 			*tag_vid = 0;
+@@ -385,7 +386,8 @@
+ 		return -EOPNOTSUPP;
+ 
+ 	if (dsa_port >= 0) {
+-		if (dsa_proto == DSA_TAG_PROTO_RTL837X_8021Q)
++		if (dsa_proto == DSA_TAG_PROTO_RTL837X_8021Q ||
++		    dsa_proto == DSA_TAG_PROTO_MXL862_8021Q)
+ 			err = mtk_foe_entry_set_vlan(eth, foe, dsa_tag_vid);
+ 		else
+ 			err = mtk_foe_entry_set_dsa(eth, foe, dsa_proto, dsa_port);

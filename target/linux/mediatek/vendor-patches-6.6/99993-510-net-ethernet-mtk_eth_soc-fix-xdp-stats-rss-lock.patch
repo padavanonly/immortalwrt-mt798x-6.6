@@ -1,0 +1,54 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk_eth_soc: lock XDP stats updates and use _bh in stats_update
+
+Backport XDP seqcount serialization (mtk/main 19c458b512b)
+with mandatory softirq deadlock protection:
+- Wrap u64_stats_update_{begin,end}(&hw_stats->syncp) in mtk_xdp_run()
+  (NAPI softirq) and mtk_xdp_xmit() (ndo_xdp_xmit, may run in process or
+  softirq context, using spin_lock_bh/spin_unlock_bh) with stats_lock.
+- Convert mtk_stats_update() from bare spin_trylock()/spin_unlock() to
+  spin_trylock_bh()/spin_unlock_bh(), preventing same-CPU softirq self-deadlock
+  when mtk_hw_reset_monitor_work() (process context) holds stats_lock and
+  NAPI softirq preempts it to run mtk_xdp_run() or mtk_xdp_xmit().
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -1607,9 +1607,9 @@
+ 	for (i = 0; i < MTK_MAX_DEVS; i++) {
+ 		if (!eth->mac[i] || !eth->mac[i]->hw_stats)
+ 			continue;
+-		if (spin_trylock(&eth->mac[i]->hw_stats->stats_lock)) {
++		if (spin_trylock_bh(&eth->mac[i]->hw_stats->stats_lock)) {
+ 			mtk_stats_update_mac(eth->mac[i]);
+-			spin_unlock(&eth->mac[i]->hw_stats->stats_lock);
++			spin_unlock_bh(&eth->mac[i]->hw_stats->stats_lock);
+ 		}
+ 	}
+ }
+@@ -2718,10 +2718,12 @@
+ 		nxmit++;
+ 	}
+ 
++	spin_lock_bh(&hw_stats->stats_lock);
+ 	u64_stats_update_begin(&hw_stats->syncp);
+ 	hw_stats->xdp_stats.tx_xdp_xmit += nxmit;
+ 	hw_stats->xdp_stats.tx_xdp_xmit_errors += num_frame - nxmit;
+ 	u64_stats_update_end(&hw_stats->syncp);
++	spin_unlock_bh(&hw_stats->stats_lock);
+ 
+ 	return nxmit;
+ }
+@@ -2780,9 +2782,11 @@
+ 				virt_to_head_page(xdp->data), true);
+ 
+ update_stats:
++	spin_lock(&hw_stats->stats_lock);
+ 	u64_stats_update_begin(&hw_stats->syncp);
+ 	*count = *count + 1;
+ 	u64_stats_update_end(&hw_stats->syncp);
++	spin_unlock(&hw_stats->stats_lock);
+ out:
+ 	rcu_read_unlock();
+ 

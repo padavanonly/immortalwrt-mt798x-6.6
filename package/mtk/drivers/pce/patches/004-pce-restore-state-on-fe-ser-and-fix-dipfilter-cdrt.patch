@@ -1,0 +1,606 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] pce: restore PCE/tport_map/cls/dipfilter/cdrt state on FE SER and fix bugs
+
+Register an MTK_FE_RESET_NAT_DONE (0x4001) netdevice notifier to restore
+tport_map (via shadow cache), cls (including debugfs cdesc), dipfilter,
+cdrt, and GLO_MEM_CFG after FE SER resets, and fix bounds, refcount,
+locking, and bitmap cleanup bugs in dipfilter.c and cdrt.c.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/inc/pce/netsys.h
++++ b/inc/pce/netsys.h
+@@ -83,4 +83,5 @@
+ 
+ int mtk_pce_netsys_init(struct platform_device *pdev);
+ void mtk_pce_netsys_deinit(struct platform_device *pdev);
++void mtk_pce_netsys_restore(void);
+ #endif /* _PCE_NETSYS_H_ */
+--- a/inc/pce/tport_map.h
++++ b/inc/pce/tport_map.h
+@@ -37,4 +37,5 @@
+ int mtk_pce_tport_map_pse_port_update(enum pse_port pse_port,
+ 				      u32 tport_idx,
+ 				      enum pse_port target);
++int mtk_pce_tport_map_restore(void);
+ #endif /* _PCE_TPORT_MAP_H_ */
+--- a/inc/pce/cls.h
++++ b/inc/pce/cls.h
+@@ -40,6 +40,7 @@
+ 
+ int mtk_pce_cls_init(struct platform_device *pdev);
+ void mtk_pce_cls_deinit(struct platform_device *pdev);
++int mtk_pce_cls_restore(void);
+ 
+ int mtk_pce_cls_desc_read(struct cls_desc *cdesc, u32 idx);
+ int mtk_pce_cls_desc_write(struct cls_desc *cdesc, u32 idx);
+--- a/inc/pce/dipfilter.h
++++ b/inc/pce/dipfilter.h
+@@ -22,4 +22,5 @@
+ 
+ int mtk_pce_dipfilter_init(struct platform_device *pdev);
+ void mtk_pce_dipfilter_deinit(struct platform_device *pdev);
++int mtk_pce_dipfilter_restore(void);
+ #endif /* _PCE_DIPFILTER_H_ */
+--- a/inc/pce/cdrt.h
++++ b/inc/pce/cdrt.h
+@@ -41,4 +41,5 @@
+ 
+ int mtk_pce_cdrt_init(struct platform_device *pdev);
+ void mtk_pce_cdrt_deinit(struct platform_device *pdev);
++int mtk_pce_cdrt_restore(void);
+ #endif /* _PCE_CDRT_H_ */
+--- a/netsys.c
++++ b/netsys.c
+@@ -37,6 +37,8 @@
+ 	},
+ };
+ 
++static bool pce_enabled;
++
+ void mtk_pce_ppe_rmw(enum pse_port ppe, u32 reg, u32 mask, u32 val)
+ {
+ 	if (ppe == PSE_PORT_PPE0)
+@@ -298,12 +300,16 @@
+ 	if (mtk_pce_has_cdrt())
+ 		mtk_pce_cdrt_enable();
+ 
++	WRITE_ONCE(pce_enabled, true);
++
+ 	return 0;
+ }
+ EXPORT_SYMBOL(mtk_pce_enable);
+ 
+ void mtk_pce_disable(void)
+ {
++	WRITE_ONCE(pce_enabled, false);
++
+ 	if (mtk_pce_has_cdrt())
+ 		mtk_pce_cdrt_disable();
+ 
+@@ -312,3 +318,9 @@
+ 	mtk_pce_cls_disable();
+ }
+ EXPORT_SYMBOL(mtk_pce_disable);
++
++void mtk_pce_netsys_restore(void)
++{
++	if (READ_ONCE(pce_enabled))
++		mtk_pce_enable();
++}
+--- a/tport_map.c
++++ b/tport_map.c
+@@ -7,12 +7,24 @@
+ 
+ #include <linux/device.h>
+ #include <linux/err.h>
++#include <linux/lockdep.h>
+ #include <linux/of.h>
+ #include <linux/of_platform.h>
++#include <linux/spinlock.h>
+ 
+ #include "pce/internal.h"
+ #include "pce/tport_map.h"
+ 
++struct ts_config_shadow {
++	bool valid;
++	struct tsc_desc cfg;
++};
++
++static DEFINE_SPINLOCK(tport_lock);
++static struct ts_config_shadow ts_shadow[FE_MEM_TS_CONFIG_MAX_INDEX];
++static u16 ppe_tport_valid[3];
++static u8 ppe_tport_target[3][TPORT_IDX_MAX];
++
+ bool mtk_pce_has_ppe_port(enum pse_port ppe)
+ {
+ 	if (ppe == PSE_PORT_PPE2 && of_machine_is_compatible("mediatek,mt7987"))
+@@ -64,19 +76,13 @@
+ 	return ret;
+ }
+ 
+-int mtk_pce_tport_map_ts_config_write(enum ts_config_entry entry,
+-				    struct tsc_desc *ts_cfg)
++static int __mtk_pce_tport_map_ts_config_write(enum ts_config_entry entry,
++					      struct tsc_desc *ts_cfg)
+ {
+ 	struct fe_mem_msg msg;
+ 	int ret = 0;
+ 
+-	if (!ts_cfg)
+-		return -EINVAL;
+-
+-	if (!mtk_pce_has_ts_port((enum pse_port)entry)) {
+-		PCE_NOTICE("invalid ts config entry: %u\n", entry);
+-		return -EPERM;
+-	}
++	lockdep_assert_held(&tport_lock);
+ 
+ 	mtk_pce_fe_mem_msg_config(&msg, FE_MEM_CMD_WRITE, FE_MEM_TYPE_TS_CONFIG, entry);
+ 	memset(&msg.raw, 0, sizeof(msg.raw));
+@@ -88,6 +94,32 @@
+ 		return ret;
+ 	}
+ 
++	if (entry < FE_MEM_TS_CONFIG_MAX_INDEX) {
++		ts_shadow[entry].valid = true;
++		ts_shadow[entry].cfg = *ts_cfg;
++	}
++
++	return 0;
++}
++
++int mtk_pce_tport_map_ts_config_write(enum ts_config_entry entry,
++				    struct tsc_desc *ts_cfg)
++{
++	unsigned long flags;
++	int ret;
++
++	if (!ts_cfg)
++		return -EINVAL;
++
++	if (!mtk_pce_has_ts_port((enum pse_port)entry)) {
++		PCE_NOTICE("invalid ts config entry: %u\n", entry);
++		return -EPERM;
++	}
++
++	spin_lock_irqsave(&tport_lock, flags);
++	ret = __mtk_pce_tport_map_ts_config_write(entry, ts_cfg);
++	spin_unlock_irqrestore(&tport_lock, flags);
++
+ 	return ret;
+ }
+ 
+@@ -118,11 +150,13 @@
+ 	u32 val = (target & PSE_PER_PORT_MASK) << shift;
+ 	u32 mask = PSE_PER_PORT_MASK << shift;
+ 	struct tsc_desc ts_cfg;
++	unsigned long flags;
+ 	int ret = 0;
+ 
++	spin_lock_irqsave(&tport_lock, flags);
+ 	ret = mtk_pce_tport_map_ts_config_read(entry, &ts_cfg);
+ 	if (ret)
+-		return ret;
++		goto unlock;
+ 
+ 	if (tport_idx < TPORT_IDX_MAX / 2) {
+ 		ts_cfg.tport_map_lower &= ~mask;
+@@ -132,16 +166,27 @@
+ 		ts_cfg.tport_map_upper |= val;
+ 	}
+ 
+-	ret = mtk_pce_tport_map_ts_config_write(entry, &ts_cfg);
+-	if (ret)
+-		return ret;
++	ret = __mtk_pce_tport_map_ts_config_write(entry, &ts_cfg);
++unlock:
++	spin_unlock_irqrestore(&tport_lock, flags);
+ 
+ 	return ret;
+ }
+ 
+-static int mtk_pce_tport_map_update_ppe(enum pse_port ppe,
+-					u32 tport_idx,
+-					enum pse_port target)
++static int ppe_port_to_shadow_idx(enum pse_port ppe)
++{
++	if (ppe == PSE_PORT_PPE0)
++		return 0;
++	if (ppe == PSE_PORT_PPE1)
++		return 1;
++	if (ppe == PSE_PORT_PPE2)
++		return 2;
++	return -1;
++}
++
++static void __mtk_pce_tport_map_write_ppe_hw(enum pse_port ppe,
++					     u32 tport_idx,
++					     enum pse_port target)
+ {
+ 	u32 shift = (tport_idx % TPORT_IDX_PER_REG) * PSE_PER_PORT_BITS;
+ 	u32 val = (target & PSE_PER_PORT_MASK) << shift;
+@@ -151,10 +196,67 @@
+ 		mtk_pce_ppe_rmw(ppe, PPE_TPORT_TBL_0, mask, val);
+ 	else
+ 		mtk_pce_ppe_rmw(ppe, PPE_TPORT_TBL_1, mask, val);
++}
++
++static int mtk_pce_tport_map_update_ppe(enum pse_port ppe,
++					u32 tport_idx,
++					enum pse_port target)
++{
++	int ppe_idx = ppe_port_to_shadow_idx(ppe);
++	unsigned long flags;
++
++	spin_lock_irqsave(&tport_lock, flags);
++	__mtk_pce_tport_map_write_ppe_hw(ppe, tport_idx, target);
++	if (ppe_idx >= 0 && tport_idx < TPORT_IDX_MAX) {
++		ppe_tport_valid[ppe_idx] |= BIT(tport_idx);
++		ppe_tport_target[ppe_idx][tport_idx] = (u8)target;
++	}
++	spin_unlock_irqrestore(&tport_lock, flags);
+ 
+ 	return 0;
+ }
+ 
++int mtk_pce_tport_map_restore(void)
++{
++	static const enum pse_port ppe_ports[3] = {
++		PSE_PORT_PPE0, PSE_PORT_PPE1, PSE_PORT_PPE2,
++	};
++	unsigned long flags;
++	int ret = 0, err;
++	u32 i, p, idx;
++
++	spin_lock_irqsave(&tport_lock, flags);
++
++	for (i = 0; i < FE_MEM_TS_CONFIG_MAX_INDEX; i++) {
++		if (!ts_shadow[i].valid ||
++		    !mtk_pce_has_ts_port((enum pse_port)i))
++			continue;
++
++		err = __mtk_pce_tport_map_ts_config_write((enum ts_config_entry)i,
++							  &ts_shadow[i].cfg);
++		if (err && !ret)
++			ret = err;
++	}
++
++	for (p = 0; p < ARRAY_SIZE(ppe_ports); p++) {
++		if (!mtk_pce_has_ppe_port(ppe_ports[p]))
++			continue;
++
++		for (idx = 0; idx < TPORT_IDX_MAX; idx++) {
++			if (!(ppe_tport_valid[p] & BIT(idx)))
++				continue;
++
++			__mtk_pce_tport_map_write_ppe_hw(
++				ppe_ports[p], idx,
++				(enum pse_port)ppe_tport_target[p][idx]);
++		}
++	}
++
++	spin_unlock_irqrestore(&tport_lock, flags);
++
++	return ret;
++}
++
+ /*
+  * update tport idx mapping
+  * pse_port: the pse port idx that is going to be modified
+--- a/cls.c
++++ b/cls.c
+@@ -170,9 +170,11 @@
+ 	ret = mtk_pce_cls_desc_write(cdesc, idx);
+ 	if (!ret) {
+ 		if (is_empty) {
++			memset(&cls_hw.cls_tbl[slot].cdesc, 0, sizeof(*cdesc));
+ 			clear_bit(slot, cls_hw.cls_used);
+ 			clear_bit(slot, cls_hw.cls_dbg_used);
+ 		} else {
++			memcpy(&cls_hw.cls_tbl[slot].cdesc, cdesc, sizeof(*cdesc));
+ 			set_bit(slot, cls_hw.cls_used);
+ 			set_bit(slot, cls_hw.cls_dbg_used);
+ 		}
+@@ -232,6 +234,31 @@
+ 	spin_lock_irqsave(&cls_hw.lock, flag);
+ 	clear_bit(cls->idx - 1, cls_hw.cls_used);
+ 	clear_bit(cls->idx - 1, cls_hw.cls_dbg_used);
++	memset(&cls->cdesc, 0, sizeof(cls->cdesc));
+ 	spin_unlock_irqrestore(&cls_hw.lock, flag);
+ }
+ EXPORT_SYMBOL(mtk_pce_cls_entry_free);
++
++int mtk_pce_cls_restore(void)
++{
++	unsigned long flag;
++	int ret = 0, err;
++	u32 slot;
++
++	spin_lock_irqsave(&cls_hw.lock, flag);
++
++	for_each_set_bit(slot, cls_hw.cls_used, FE_MEM_CLS_MAX_INDEX - 1) {
++		if (!memchr_inv(&cls_hw.cls_tbl[slot].cdesc, 0,
++				sizeof(cls_hw.cls_tbl[slot].cdesc)))
++			continue;
++
++		err = mtk_pce_cls_desc_write(&cls_hw.cls_tbl[slot].cdesc,
++					     cls_hw.cls_tbl[slot].idx);
++		if (err && !ret)
++			ret = err;
++	}
++
++	spin_unlock_irqrestore(&cls_hw.lock, flag);
++
++	return ret;
++}
+--- a/dipfilter.c
++++ b/dipfilter.c
+@@ -85,7 +85,7 @@
+ 	unsigned long flag;
+ 	int ret;
+ 
+-	if (!ddesc || idx > FE_MEM_DIPFILTER_MAX_IDX)
++	if (!ddesc || idx >= FE_MEM_DIPFILTER_MAX_IDX)
+ 		return -EINVAL;
+ 
+ 	mtk_pce_fe_mem_msg_config(&msg, FE_MEM_CMD_READ, FE_MEM_TYPE_DIPFILTER, idx);
+@@ -136,6 +136,7 @@
+ 
+ 	/* record installed dipfilter data */
+ 	dip_entry = &dip_hw.dip_entries[idx];
++	dip_entry->index = idx;
+ 	memcpy(&dip_entry->ddesc, ddesc, sizeof(struct dip_desc));
+ 
+ 	refcount_set(&dip_entry->refcnt, 1);
+@@ -197,6 +198,7 @@
+ 
+ 	ret = mtk_pce_fe_mem_msg_send(&fmsg);
+ 	if (ret) {
++		refcount_set(&dip_entry->refcnt, 1);
+ 		PCE_NOTICE("fe_mem send dipfilter desc failed\n");
+ 		goto unlock;
+ 	}
+@@ -225,15 +227,16 @@
+ 
+ 	spin_lock_irqsave(&dip_hw.lock, flag);
+ 
+-	/* clear all dipfilter desc on init */
++	/* clear all dipfilter desc on init/deinit */
+ 	for (i = 0; i < FE_MEM_DIPFILTER_MAX_IDX; i++) {
++		dip_hw.dip_entries[i].index = i;
++		memset(&dip_hw.dip_entries[i].ddesc, 0, sizeof(struct dip_desc));
+ 		fmsg.index = i;
+ 		ret = mtk_pce_fe_mem_msg_send(&fmsg);
+ 		if (ret)
+ 			goto unlock;
+-
+-		dip_hw.dip_entries[i].index = i;
+ 	}
++	bitmap_zero(dip_hw.dip_tbl, FE_MEM_DIPFILTER_MAX_IDX);
+ 
+ unlock:
+ 	spin_unlock_irqrestore(&dip_hw.lock, flag);
+@@ -243,7 +246,11 @@
+ 
+ int mtk_pce_dipfilter_init(struct platform_device *pdev)
+ {
++	u32 i;
++
+ 	spin_lock_init(&dip_hw.lock);
++	for (i = 0; i < FE_MEM_DIPFILTER_MAX_IDX; i++)
++		dip_hw.dip_entries[i].index = i;
+ 
+ 	return mtk_pce_dipfilter_clean_up();
+ }
+@@ -252,3 +259,29 @@
+ {
+ 	mtk_pce_dipfilter_clean_up();
+ }
++
++int mtk_pce_dipfilter_restore(void)
++{
++	struct fe_mem_msg fmsg;
++	unsigned long flag;
++	int ret = 0, err;
++	u32 idx;
++
++	spin_lock_irqsave(&dip_hw.lock, flag);
++
++	for_each_set_bit(idx, dip_hw.dip_tbl, FE_MEM_DIPFILTER_MAX_IDX) {
++		mtk_pce_fe_mem_msg_config(&fmsg, FE_MEM_CMD_WRITE,
++					  FE_MEM_TYPE_DIPFILTER, idx);
++		memset(&fmsg.raw, 0, sizeof(fmsg.raw));
++		memcpy(&fmsg.raw, &dip_hw.dip_entries[idx].ddesc,
++		       sizeof(struct dip_desc));
++
++		err = mtk_pce_fe_mem_msg_send(&fmsg);
++		if (err && !ret)
++			ret = err;
++	}
++
++	spin_unlock_irqrestore(&dip_hw.lock, flag);
++
++	return ret;
++}
+--- a/cdrt.c
++++ b/cdrt.c
+@@ -31,14 +31,11 @@
+ 
+ struct cdrt_hardware cdrt_hw;
+ 
+-int mtk_pce_cdrt_desc_write(struct cdrt_desc *desc, u32 idx)
++static int __mtk_pce_cdrt_desc_write_hw(struct cdrt_desc *desc, u32 idx)
+ {
+ 	struct fe_mem_msg msg;
+ 	int ret;
+ 
+-	if (!mtk_pce_has_cdrt())
+-		return -ENODEV;
+-
+ 	if (unlikely(!desc || idx >= FE_MEM_CDRT_MAX_INDEX / 3))
+ 		return -EINVAL;
+ 
+@@ -72,6 +69,14 @@
+ 	return ret;
+ }
+ 
++int mtk_pce_cdrt_desc_write(struct cdrt_desc *desc, u32 idx)
++{
++	if (!mtk_pce_has_cdrt())
++		return -ENODEV;
++
++	return __mtk_pce_cdrt_desc_write_hw(desc, idx);
++}
++
+ int mtk_pce_cdrt_desc_read(struct cdrt_desc *desc, u32 idx)
+ {
+ 	struct fe_mem_msg msg;
+@@ -206,20 +211,21 @@
+ {
+ 	unsigned long flag;
+ 
+-	if (!cdrt)
++	if (IS_ERR_OR_NULL(cdrt))
+ 		return;
+ 
+-	cdrt->cls = NULL;
+-
+-	memset(&cdrt->desc.raw1, 0, sizeof(cdrt->desc.raw1));
+-	memset(&cdrt->desc.raw2, 0, sizeof(cdrt->desc.raw2));
+-	memset(&cdrt->desc.raw3, 0, sizeof(cdrt->desc.raw3));
+-
+ 	spin_lock_irqsave(&cdrt_hw.lock, flag);
+ 
+-	if (cdrt->type == CDRT_ENCRYPT)
++	cdrt->cls = NULL;
++	memset(&cdrt->desc, 0, sizeof(cdrt->desc));
++
++	if (cdrt->type == CDRT_ENCRYPT &&
++	    cdrt->idx >= CDRT_ENC_IDX_OFS &&
++	    cdrt->idx < CDRT_ENC_IDX_OFS + CDRT_ENC_MAX_ENTRY)
+ 		clear_bit(cdrt->idx - CDRT_ENC_IDX_OFS, cdrt_hw.enc_used);
+-	else
++	else if (cdrt->type == CDRT_DECRYPT &&
++		 cdrt->idx >= CDRT_DEC_IDX_OFS &&
++		 cdrt->idx < CDRT_DEC_IDX_OFS + CDRT_DEC_MAX_ENTRY)
+ 		clear_bit(cdrt->idx - CDRT_DEC_IDX_OFS, cdrt_hw.dec_used);
+ 
+ 	spin_unlock_irqrestore(&cdrt_hw.lock, flag);
+@@ -249,10 +255,11 @@
+ 		ret = mtk_pce_fe_mem_msg_send(&msg);
+ 		if (ret)
+ 			break;
+-
+-		/* TODO: clean up bit map? */
+ 	}
+ 
++	bitmap_zero(cdrt_hw.enc_used, CDRT_ENC_MAX_ENTRY);
++	bitmap_zero(cdrt_hw.dec_used, CDRT_DEC_MAX_ENTRY);
++
+ 	spin_unlock_irqrestore(&cdrt_hw.lock, flag);
+ }
+ 
+@@ -299,3 +306,33 @@
+ {
+ 	mtk_pce_cdrt_clean_up();
+ }
++
++int mtk_pce_cdrt_restore(void)
++{
++	unsigned long flag;
++	int ret = 0, err;
++	u32 idx;
++
++	if (!mtk_pce_has_cdrt())
++		return 0;
++
++	spin_lock_irqsave(&cdrt_hw.lock, flag);
++
++	for_each_set_bit(idx, cdrt_hw.dec_used, CDRT_DEC_MAX_ENTRY) {
++		err = __mtk_pce_cdrt_desc_write_hw(&cdrt_hw.dec_tbl[idx].desc,
++						   cdrt_hw.dec_tbl[idx].idx);
++		if (err && !ret)
++			ret = err;
++	}
++
++	for_each_set_bit(idx, cdrt_hw.enc_used, CDRT_ENC_MAX_ENTRY) {
++		err = __mtk_pce_cdrt_desc_write_hw(&cdrt_hw.enc_tbl[idx].desc,
++						   cdrt_hw.enc_tbl[idx].idx);
++		if (err && !ret)
++			ret = err;
++	}
++
++	spin_unlock_irqrestore(&cdrt_hw.lock, flag);
++
++	return ret;
++}
+--- a/init.c
++++ b/init.c
+@@ -8,6 +8,8 @@
+ #include <linux/device.h>
+ #include <linux/err.h>
+ #include <linux/module.h>
++#include <linux/netdevice.h>
++#include <linux/notifier.h>
+ #include <linux/of.h>
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+@@ -20,10 +22,32 @@
+ #include "pce/internal.h"
+ #include "pce/netsys.h"
+ #include "pce/pce.h"
++#include "pce/tport_map.h"
++
++#define MTK_FE_RESET_NAT_DONE		0x4001
+ 
+ struct device *pce_dev;
+ static struct platform_device *pce_fallback_pdev;
+ 
++static int mtk_pce_fe_event(struct notifier_block *nb, unsigned long event,
++			    void *ptr)
++{
++	if (event != MTK_FE_RESET_NAT_DONE || !pce_dev)
++		return NOTIFY_DONE;
++
++	mtk_pce_tport_map_restore();
++	mtk_pce_cls_restore();
++	mtk_pce_dipfilter_restore();
++	mtk_pce_cdrt_restore();
++	mtk_pce_netsys_restore();
++
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block pce_fe_nb = {
++	.notifier_call = mtk_pce_fe_event,
++};
++
+ static int mtk_pce_probe(struct platform_device *pdev)
+ {
+ 	int ret = 0;
+@@ -54,8 +78,15 @@
+ 	if (ret)
+ 		goto debugfs_deinit;
+ 
++	ret = register_netdevice_notifier(&pce_fe_nb);
++	if (ret)
++		goto pce_disable;
++
+ 	return ret;
+ 
++pce_disable:
++	mtk_pce_disable();
++
+ debugfs_deinit:
+ 	mtk_pce_debugfs_deinit(pdev);
+ 
+@@ -78,6 +109,8 @@
+ 
+ static void mtk_pce_remove_new(struct platform_device *pdev)
+ {
++	unregister_netdevice_notifier(&pce_fe_nb);
++
+ 	mtk_pce_disable();
+ 
+ 	mtk_pce_debugfs_deinit(pdev);

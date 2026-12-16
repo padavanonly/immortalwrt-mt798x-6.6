@@ -56,7 +56,7 @@ proto_464xlat_setup() {
 	[ -n "$zone" ] && json_add_string zone "$zone"
 
 	json_add_array firewall
-		[ -z "$zone" ] && zone=$(fw3 -q network $iface 2>/dev/null)
+		[ -z "$zone" ] && zone=$(fw3 -q network $cfg 2>/dev/null)
 
 		json_add_object ""
 			json_add_string type nat

@@ -1,0 +1,85 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mii_mgr: autodetect default ethernet interface when -i is omitted
+
+Port dynamic /sys/class/net/eth* interface autodetection from
+mtk-openwrt-feeds (aa19d56009b / d370c53105c) on top of 010 hardening:
+- Scan /sys/class/net for base eth* interfaces (skipping VLAN subinterfaces)
+  and pick the lexicographically first interface, falling back to eth0.
+- Use snprintf instead of strncpy to stay clean under -Werror=stringop-truncation.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/mii_mgr.c
++++ b/mii_mgr.c
+@@ -7,6 +7,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <unistd.h>
++#include <dirent.h>
+ 
+ #include <sys/ioctl.h>
+ #include <net/if.h>
+@@ -29,13 +30,48 @@
+ 	}				\
+ } while (0)
+ 
++static const char *get_first_eth_interface(void)
++{
++	static char eth_if[IFNAMSIZ];
++	DIR *dir;
++	struct dirent *entry;
++	bool found = false;
++
++	/* If already detected, return cached result */
++	if (eth_if[0] != '\0')
++		return eth_if;
++
++	/* Default fallback */
++	snprintf(eth_if, sizeof(eth_if), "%s", "eth0");
++
++	dir = opendir("/sys/class/net");
++	if (!dir)
++		return eth_if;
++
++	/* Look for the first base ethernet interface (skip VLANs) */
++	while ((entry = readdir(dir)) != NULL) {
++		if (strncmp(entry->d_name, "eth", 3) != 0 ||
++		    strchr(entry->d_name, '.') ||
++		    strlen(entry->d_name) >= sizeof(eth_if))
++			continue;
++		if (!found || strcmp(entry->d_name, eth_if) < 0) {
++			snprintf(eth_if, sizeof(eth_if), "%.*s",
++				 (int)(sizeof(eth_if) - 1), entry->d_name);
++			found = true;
++		}
++	}
++
++	closedir(dir);
++	return eth_if;
++}
++
+ void show_usage(void)
+ {
+ 	INFO("mii_mgr -g -i [ifname] -p [phy number] -r [register number]\n"
+ 	     "  Get: mii_mgr -g -p 3 -r 4\n\n"
+ 	     "mii_mgr -s -p [phy number] -r [register number] -v [0xvalue]\n"
+ 	     "  Set: mii_mgr -s -p 4 -r 1 -v 0xff11\n"
+-	     "#NOTE: Without -i , eth0 is default ifname!\n"
++	     "#NOTE: Without -i , first available ethernet interface is auto-detected!\n"
+ 	     " -z: silent mode\n"
+ 	     "----------------------------------------------------------------------------------------\n"
+ 	     "Get: mii_mgr_cl45 -g -p [port number] -d [dev number] -r [register number]\n"
+@@ -110,10 +144,12 @@
+ 	int is_write = 0,is_cl45 = 0;
+ 	int is_priv = 1;
+ 	unsigned int port=0, dev=0,reg_num=0,val=0;
+-	char ifname[IFNAMSIZ] = "eth0";
++	char ifname[IFNAMSIZ];
+ 	uint16_t phy_id=0;
+ 	uint16_t cmd;
+ 
++	snprintf(ifname, sizeof(ifname), "%s", get_first_eth_interface());
++
+ 	if (argc < 6) {
+ 		show_usage();
+ 		return 0;

@@ -1,0 +1,210 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: phy: air_en8811h: fix double-free, atomic sleep, LED rule clear, CRC32, and fixed-link 0x1e0228
+
+Fix five upstream bugs introduced in the EN8811H v2.0.8/v2.0.9 patchset:
+1. Remove kfree(priv) from en8811h_remove() because priv is devm_kzalloc()'d,
+   and defer airphy_debugfs_init() to the end of en8811h_probe() so earlier
+   probe failures cannot leave dangling debugfs entries.
+2. Switch en8811h_clk_ops from .enable/.disable/.is_enabled (atomic spinlock
+   context) to .prepare/.unprepare/.is_prepared so MDIO buckpbus accesses only
+   run under prepare_lock mutex; initialize cko_is_enabled during clock setup
+   and save/restore only priv->hw instead of calling global clk_restore_context().
+3. Restore OpenWrt 798-v6.10-03 behavior clearing priv->led[index].rules on
+   LED_OFF in air_hw_led_on_set().
+4. Constrain AIR_EN8811H_PHY_DEBUGFS with && DEBUG_FS and select CRC32.
+5. Restore 0x1e0228=0xf on the fixed-link path in en8811h_probe() when
+   "airoha,phy-handle" is absent so .config_init() skipping does not leave 0xf0.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff --git a/drivers/net/phy/Kconfig b/drivers/net/phy/Kconfig
+index c9fa9c9..c62a020 100644
+--- a/drivers/net/phy/Kconfig
++++ b/drivers/net/phy/Kconfig
+@@ -166,7 +166,8 @@ config AIR_EN8811H_PHY
+ 
+ config AIR_EN8811H_PHY_DEBUGFS
+ 	bool "EN8811H debugfs support"
+-	depends on AIR_EN8811H_PHY
++	depends on AIR_EN8811H_PHY && DEBUG_FS
++	select CRC32
+ 	help
+ 	  Enable creation of debugfs files for the EN8811H drivers.
+ 
+diff --git a/drivers/net/phy/air_en8811h.c b/drivers/net/phy/air_en8811h.c
+index f06c86c..b72ad91 100644
+--- a/drivers/net/phy/air_en8811h.c
++++ b/drivers/net/phy/air_en8811h.c
+@@ -609,6 +609,10 @@ static int air_hw_led_on_set(struct phy_device *phydev, u8 index, bool on)
+ 
+ 	changed |= (priv->led[index].rules != 0);
+ 
++	/* clear netdev trigger rules in case LED_OFF has been set */
++	if (!on)
++		priv->led[index].rules = 0;
++
+ 	if (changed)
+ 		return phy_modify_mmd(phydev, MDIO_MMD_VEND2,
+ 				      AIR_PHY_LED_ON(index),
+@@ -881,7 +885,7 @@ static unsigned long en8811h_clk_recalc_rate(struct clk_hw *hw, unsigned long pa
+ 	return (pbus_value & EN8811H_HWTRAP1_CKO) ? 50000000 : 25000000;
+ }
+ 
+-static int en8811h_clk_enable(struct clk_hw *hw)
++static int en8811h_clk_prepare(struct clk_hw *hw)
+ {
+ 	struct en8811h_priv *priv = clk_hw_to_en8811h_priv(hw);
+ 	struct phy_device *phydev = priv->phydev;
+@@ -890,7 +894,7 @@ static int en8811h_clk_enable(struct clk_hw *hw)
+ 				EN8811H_CLK_CGM_CKO, EN8811H_CLK_CGM_CKO);
+ }
+ 
+-static void en8811h_clk_disable(struct clk_hw *hw)
++static void en8811h_clk_unprepare(struct clk_hw *hw)
+ {
+ 	struct en8811h_priv *priv = clk_hw_to_en8811h_priv(hw);
+ 	struct phy_device *phydev = priv->phydev;
+@@ -899,7 +903,7 @@ static void en8811h_clk_disable(struct clk_hw *hw)
+ 				EN8811H_CLK_CGM_CKO, 0);
+ }
+ 
+-static int en8811h_clk_is_enabled(struct clk_hw *hw)
++static int en8811h_clk_is_prepared(struct clk_hw *hw)
+ {
+ 	struct en8811h_priv *priv = clk_hw_to_en8811h_priv(hw);
+ 	struct phy_device *phydev = priv->phydev;
+@@ -910,14 +914,19 @@ static int en8811h_clk_is_enabled(struct clk_hw *hw)
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	return (pbus_value & EN8811H_CLK_CGM_CKO);
++	return !!(pbus_value & EN8811H_CLK_CGM_CKO);
+ }
+ 
+ static int en8811h_clk_save_context(struct clk_hw *hw)
+ {
+ 	struct en8811h_priv *priv = clk_hw_to_en8811h_priv(hw);
++	int ret;
++
++	ret = en8811h_clk_is_prepared(hw);
++	if (ret < 0)
++		return ret;
+ 
+-	priv->cko_is_enabled = en8811h_clk_is_enabled(hw);
++	priv->cko_is_enabled = ret;
+ 
+ 	return 0;
+ }
+@@ -927,14 +936,14 @@ static void en8811h_clk_restore_context(struct clk_hw *hw)
+ 	struct en8811h_priv *priv = clk_hw_to_en8811h_priv(hw);
+ 
+ 	if (!priv->cko_is_enabled)
+-		en8811h_clk_disable(hw);
++		en8811h_clk_unprepare(hw);
+ }
+ 
+ static const struct clk_ops en8811h_clk_ops = {
+ 	.recalc_rate		= en8811h_clk_recalc_rate,
+-	.enable			= en8811h_clk_enable,
+-	.disable		= en8811h_clk_disable,
+-	.is_enabled		= en8811h_clk_is_enabled,
++	.prepare		= en8811h_clk_prepare,
++	.unprepare		= en8811h_clk_unprepare,
++	.is_prepared		= en8811h_clk_is_prepared,
+ 	.save_context		= en8811h_clk_save_context,
+ 	.restore_context	= en8811h_clk_restore_context,
+ };
+@@ -961,7 +970,11 @@ static int en8811h_clk_provider_setup(struct device *dev, struct clk_hw *hw)
+ 	if (ret)
+ 		return ret;
+ 
+-	return devm_of_clk_add_hw_provider(dev, of_clk_hw_simple_get, hw);
++	ret = devm_of_clk_add_hw_provider(dev, of_clk_hw_simple_get, hw);
++	if (ret)
++		return ret;
++
++	return en8811h_clk_save_context(hw);
+ }
+ 
+ static int en8811h_probe(struct phy_device *phydev)
+@@ -996,14 +1009,6 @@ static int en8811h_probe(struct phy_device *phydev)
+ 
+ 	/* MDIO_DEVS1/2 empty, so set mmds_present bits here */
+ 	phydev->c45_ids.mmds_present |= MDIO_DEVS_PMAPMD | MDIO_DEVS_AN;
+-#ifdef CONFIG_AIR_EN8811H_PHY_DEBUGFS
+-	ret = airphy_debugfs_init(phydev);
+-	if (ret < 0) {
+-		phydev_err(phydev, "air_debug_procfs_init fail. (ret=%d)\n", ret);
+-		airphy_debugfs_remove(phydev);
+-	}
+-#endif /* CONFIG_AIR_EN8811H_PHY_DEBUGFS */
+-
+ 	ret = air_leds_init(phydev, EN8811H_LED_COUNT, AIR_PHY_LED_DUR,
+ 			    AIR_LED_MODE_DISABLE);
+ 	if (ret < 0) {
+@@ -1058,12 +1063,24 @@ static int en8811h_probe(struct phy_device *phydev)
+ 		if (ret < 0)
+ 			return ret;
+ 
++		ret = air_buckpbus_reg_write(phydev, 0x1e0228, 0xf);
++		if (ret < 0)
++			return ret;
++
+ 		phydev_info(phydev, "EN8811H initialize OK! (%s)\n",
+ 			    EN8811H_DRIVER_VERSION);
+ 	} else
+ 		phydev_info(phydev, "EN8811H probe OK! (%s)\n",
+ 			    EN8811H_DRIVER_VERSION);
+ 
++#ifdef CONFIG_AIR_EN8811H_PHY_DEBUGFS
++	ret = airphy_debugfs_init(phydev);
++	if (ret < 0) {
++		phydev_err(phydev, "air_debug_procfs_init fail. (ret=%d)\n", ret);
++		airphy_debugfs_remove(phydev);
++	}
++#endif /* CONFIG_AIR_EN8811H_PHY_DEBUGFS */
++
+ 	return 0;
+ }
+ 
+@@ -1297,9 +1314,22 @@ static irqreturn_t en8811h_handle_interrupt(struct phy_device *phydev)
+ 	return IRQ_HANDLED;
+ }
+ 
++static int air_phy_suspend(struct phy_device *phydev)
++{
++	struct en8811h_priv *priv = phydev->priv;
++
++	if (IS_ENABLED(CONFIG_COMMON_CLK) && priv)
++		en8811h_clk_save_context(&priv->hw);
++
++	return genphy_suspend(phydev);
++}
++
+ static int air_phy_resume(struct phy_device *phydev)
+ {
+-	clk_restore_context();
++	struct en8811h_priv *priv = phydev->priv;
++
++	if (IS_ENABLED(CONFIG_COMMON_CLK) && priv)
++		en8811h_clk_restore_context(&priv->hw);
+ 
+ 	return genphy_resume(phydev);
+ }
+@@ -1312,7 +1342,6 @@ static void en8811h_remove(struct phy_device *phydev)
+ 	if (priv) {
+ 		phydev_info(phydev, "%s: airphy_debugfs_remove\n", __func__);
+ 		airphy_debugfs_remove(phydev);
+-		kfree(priv);
+ 	}
+ }
+ #endif
+@@ -1340,7 +1369,7 @@ static struct phy_driver en8811h_driver[] = {
+ 	.led_hw_control_set	= air_led_hw_control_set,
+ 	.led_hw_control_get	= air_led_hw_control_get,
+ 	.resume			= air_phy_resume,
+-	.suspend		= genphy_suspend,
++	.suspend		= air_phy_suspend,
+ } };
+ 
+ module_phy_driver(en8811h_driver);

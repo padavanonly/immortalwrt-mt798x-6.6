@@ -86,13 +86,14 @@ ppp_generic_init_config() {
 	proto_config_add_boolean sourcefilter
 	proto_config_add_boolean delegate
 	proto_config_add_boolean norelease
+	proto_config_add_string iface_464xlat
 }
 
 ppp_generic_setup() {
 	local config="$1"; shift
 	local localip
 
-	json_get_vars ip6table demand keepalive keepalive_adaptive username password pppd_options pppname unnumbered reqprefix persist maxfail holdoff peerdns sourcefilter delegate norelease
+	json_get_vars ip6table demand keepalive keepalive_adaptive username password pppd_options pppname unnumbered reqprefix persist maxfail holdoff peerdns sourcefilter delegate norelease iface_464xlat
 
 	[ ! -e /proc/sys/net/ipv6 ] && ipv6=0 || json_get_var ipv6 ipv6
 
@@ -106,6 +107,7 @@ ppp_generic_setup() {
 	if [ "$autoipv6" != 1 ]; then
 		reqprefix=""
 		norelease=""
+		iface_464xlat=""
 	fi
 
 	if [ "${demand:-0}" -gt 0 ]; then
@@ -145,6 +147,9 @@ ppp_generic_setup() {
 	[ "$sourcefilter" = "0" ] || sourcefilter=""
 	[ "$delegate" != "0" ] && delegate=""
 	[ "$norelease" = "1" ] || norelease=""
+	case "$iface_464xlat" in
+		""|0|*[!A-Za-z0-9_.-]*) iface_464xlat="" ;;
+	esac
 
 	proto_run_command "$config" /usr/sbin/pppd \
 		nodetach ipparam "$config" \
@@ -155,6 +160,7 @@ ppp_generic_setup() {
 		${autoipv6:+set AUTOIPV6=1} \
 		${reqprefix:+set REQPREFIX=$reqprefix} \
 		${norelease:+set NORELEASE=1} \
+		${iface_464xlat:+set IFACE_464XLAT=$iface_464xlat} \
 		${ip6table:+set IP6TABLE=$ip6table} \
 		${peerdns:+set PEERDNS=$peerdns} \
 		${sourcefilter:+set NOSOURCEFILTER=1} \
@@ -251,7 +257,7 @@ proto_pppoe_setup() {
 
 #By 蝈蝈：并发拨号同步的前期准备
 	syncppp_option=""
-	[ "$(uci get syncdial.config.enabled)" -eq "1" ] && {
+	[ "$(uci -q get syncdial.config.enabled)" = "1" ] && {
 		ppp_if_cnt=$(uci show network | grep -c "\.proto=\'pppoe\'$")
 		syncppp_option="syncppp $ppp_if_cnt"
 		shellsync $ppp_if_cnt 10

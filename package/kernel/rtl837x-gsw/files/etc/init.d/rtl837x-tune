@@ -1,0 +1,333 @@
+#!/bin/sh /etc/rc.common
+
+START=45
+USE_PROCD=1
+
+find_rtl837x_switch() {
+	local dev
+	for dev in $(swconfig list 2>/dev/null | awk -F'[: -]+' '{print $2}'); do
+		if [ -n "$dev" ] && swconfig dev "$dev" help 2>&1 | grep -qi "RTL837"; then
+			echo "$dev"
+			return 0
+		fi
+	done
+	for dev in switch0 RTL8372n switch1; do
+		if swconfig dev "$dev" help 2>&1 | grep -qi "RTL837"; then
+			echo "$dev"
+			return 0
+		fi
+	done
+	return 1
+}
+
+apply_port_config() {
+	local cfg="$1"
+	local dev="$2"
+	local num_ports="$3"
+	local port admin_enable speed_mode sfp_mode sfp_nway eee max_frame_size isolation stp_state flowcontrol
+	local igr_rate igr_fc egr_rate storm_bcast storm_bcast_rate storm_mcast_rate storm_ucast_rate storm_umcast_rate
+	local unkn_v4mc_action
+
+	config_get port "$cfg" port
+	[ -z "$port" ] && return 0
+
+	# Copper PHY ports 1-4 only: admin down & advertised speed mode
+	case "$port" in
+	1|2|3|4)
+		config_get speed_mode "$cfg" speed_mode
+		if [ -n "$speed_mode" ]; then
+			swconfig dev "$dev" port "$port" set speed_mode "$speed_mode" 2>/dev/null || err=1
+		fi
+
+		config_get admin_enable "$cfg" admin_enable
+		if [ -n "$admin_enable" ]; then
+			swconfig dev "$dev" port "$port" set admin_enable "$admin_enable" 2>/dev/null || err=1
+		fi
+		;;
+	esac
+
+	# SFP+ SerDes1 port (P5 on 6-port RTL8372N, P8 on 9-port RTL8373N)
+	# Apply sfp_nway before sfp_mode so changing both triggers at most one SerDes switch.
+	if { [ "$num_ports" = "6" ] && [ "$port" = "5" ]; } || { [ "$num_ports" = "9" ] && [ "$port" = "8" ]; }; then
+		config_get sfp_nway "$cfg" sfp_nway "default"
+		swconfig dev "$dev" port "$port" set sfp_nway "$sfp_nway" 2>/dev/null || err=1
+
+		config_get sfp_mode "$cfg" sfp_mode "auto"
+		swconfig dev "$dev" port "$port" set sfp_mode "$sfp_mode" 2>/dev/null || err=1
+	fi
+
+	config_get eee "$cfg" eee
+	if [ -n "$eee" ]; then
+		swconfig dev "$dev" port "$port" set eee "$eee" 2>/dev/null || err=1
+	fi
+
+	config_get max_frame_size "$cfg" max_frame_size
+	if [ -n "$max_frame_size" ]; then
+		swconfig dev "$dev" port "$port" set max_frame_size "$max_frame_size" 2>/dev/null || err=1
+	fi
+
+	config_get isolation "$cfg" isolation
+	if [ -n "$isolation" ]; then
+		swconfig dev "$dev" port "$port" set isolation "$isolation" 2>/dev/null || err=1
+	fi
+
+	if [ "$port" != "0" ]; then
+		local mac_limit
+		config_get mac_limit "$cfg" mac_limit
+		if [ -n "$mac_limit" ]; then
+			swconfig dev "$dev" port "$port" set mac_limit "$mac_limit" 2>/dev/null || err=1
+		fi
+	fi
+
+	config_get stp_state "$cfg" stp_state
+	if [ -n "$stp_state" ]; then
+		swconfig dev "$dev" port "$port" set stp_state "$stp_state" 2>/dev/null || err=1
+	fi
+
+	config_get flowcontrol "$cfg" flowcontrol
+	if [ -n "$flowcontrol" ]; then
+		swconfig dev "$dev" port "$port" set flowcontrol "$flowcontrol" 2>/dev/null || err=1
+	fi
+
+	# Bandwidth limits are not permitted on CPU port 0
+	if [ "$port" != "0" ]; then
+		config_get igr_rate "$cfg" igr_rate
+		if [ -n "$igr_rate" ]; then
+			swconfig dev "$dev" port "$port" set igr_rate "$igr_rate" 2>/dev/null || err=1
+		fi
+
+		config_get igr_fc "$cfg" igr_fc
+		if [ -n "$igr_fc" ]; then
+			swconfig dev "$dev" port "$port" set igr_fc "$igr_fc" 2>/dev/null || err=1
+		fi
+
+		config_get egr_rate "$cfg" egr_rate
+		if [ -n "$egr_rate" ]; then
+			swconfig dev "$dev" port "$port" set egr_rate "$egr_rate" 2>/dev/null || err=1
+		fi
+	fi
+
+	config_get storm_bcast_rate "$cfg" storm_bcast_rate
+	if [ -n "$storm_bcast_rate" ]; then
+		swconfig dev "$dev" port "$port" set storm_bcast_rate "$storm_bcast_rate" 2>/dev/null || err=1
+	else
+		config_get storm_bcast "$cfg" storm_bcast
+		if [ -n "$storm_bcast" ]; then
+			swconfig dev "$dev" port "$port" set storm_bcast "$storm_bcast" 2>/dev/null || err=1
+		fi
+	fi
+
+	config_get storm_mcast_rate "$cfg" storm_mcast_rate
+	if [ -n "$storm_mcast_rate" ]; then
+		swconfig dev "$dev" port "$port" set storm_mcast_rate "$storm_mcast_rate" 2>/dev/null || err=1
+	fi
+
+	config_get storm_ucast_rate "$cfg" storm_ucast_rate
+	if [ -n "$storm_ucast_rate" ]; then
+		swconfig dev "$dev" port "$port" set storm_ucast_rate "$storm_ucast_rate" 2>/dev/null || err=1
+	fi
+
+	config_get storm_umcast_rate "$cfg" storm_umcast_rate
+	if [ -n "$storm_umcast_rate" ]; then
+		swconfig dev "$dev" port "$port" set storm_umcast_rate "$storm_umcast_rate" 2>/dev/null || err=1
+	fi
+
+	config_get unkn_v4mc_action "$cfg" unkn_v4mc_action
+	if [ -n "$unkn_v4mc_action" ] && [ "$unkn_v4mc_action" != "default" ]; then
+		swconfig dev "$dev" port "$port" set unkn_v4mc_action "$unkn_v4mc_action" 2>/dev/null || err=1
+	fi
+}
+
+collect_static_mac_key() {
+	local cfg="$1"
+	local enabled mac vid
+	config_get enabled "$cfg" enabled "1"
+	[ "$enabled" = "0" ] && return 0
+	config_get mac "$cfg" mac
+	config_get vid "$cfg" vid "0"
+	[ -z "$mac" ] && return 0
+	mac=$(printf '%s' "$mac" | tr 'A-F' 'a-f')
+	desired_static_keys="$desired_static_keys ${mac}:${vid:-0}"
+}
+
+apply_static_mac() {
+	local cfg="$1"
+	local dev="$2"
+	local enabled mac vid port
+	config_get enabled "$cfg" enabled "1"
+	[ "$enabled" = "0" ] && return 0
+	config_get mac "$cfg" mac
+	config_get vid "$cfg" vid "0"
+	config_get port "$cfg" port
+	[ -z "$mac" ] || [ -z "$port" ] && return 0
+	swconfig dev "$dev" set l2_static_add "$mac ${vid:-0} $port" 2>/dev/null || err=1
+}
+
+sync_static_macs() {
+	local dev="$1"
+	local desired_static_keys=""
+	local line hw_mac hw_vid key found
+
+	config_foreach collect_static_mac_key static_mac
+
+	# Remove previously installed static entries no longer active in UCI
+	swconfig dev "$dev" get l2_table 2>/dev/null | grep "static=1" | while IFS= read -r line; do
+		hw_mac=$(printf '%s\n' "$line" | awk '{print tolower($1)}')
+		hw_vid=$(printf '%s\n' "$line" | awk '{for(i=2;i<=NF;i++){if(index($i,"vid=")==1){sub("vid=","",$i);print $i}}}')
+		[ -z "$hw_mac" ] || [ -z "$hw_vid" ] && continue
+		found=0
+		for key in $desired_static_keys; do
+			if [ "$key" = "${hw_mac}:${hw_vid}" ]; then
+				found=1
+				break
+			fi
+		done
+		if [ "$found" -eq 0 ]; then
+			swconfig dev "$dev" set l2_static_del "$hw_mac $hw_vid" 2>/dev/null || true
+		fi
+	done
+
+	config_foreach apply_static_mac static_mac "$dev"
+}
+
+start_service() {
+	local dev
+	local err=0
+	dev=$(find_rtl837x_switch)
+	if [ -z "$dev" ]; then
+		logger -t rtl837x-tune "No RTL837x switch device found in swconfig"
+		return 1
+	fi
+
+	if [ ! -f /etc/config/rtl837x ]; then
+		logger -t rtl837x-tune "/etc/config/rtl837x not found, skipping hardware tuning"
+		return 0
+	fi
+
+	config_load rtl837x
+
+	# Global switch attributes
+	local igmp_snooping mld_snooping igmp_fast_leave igmp_router_ports
+	local igmp_bypass_local igmp_unknown_v4_action igmp_dyn_router_ports
+	local igmp_report_fwd igmp_v3_action mld_v2_action
+	local trunk_hash_mode trunk0_ports trunk1_ports
+	local l2_aging dos_protect
+	local mirror_enable mirror_dest mirror_rx_ports mirror_tx_ports mirror_iso
+	local rldp_enable led_mode
+
+	config_get rldp_enable global rldp_enable
+	if [ -n "$rldp_enable" ]; then
+		swconfig dev "$dev" set rldp_enable "$rldp_enable" 2>/dev/null || err=1
+	fi
+
+	config_get led_mode global led_mode
+	if [ -n "$led_mode" ]; then
+		swconfig dev "$dev" set led_mode "$led_mode" 2>/dev/null || err=1
+	fi
+
+	config_get igmp_bypass_local global igmp_bypass_local "1"
+	swconfig dev "$dev" set igmp_bypass_local "$igmp_bypass_local" 2>/dev/null || err=1
+
+	config_get igmp_v3_action global igmp_v3_action "flood"
+	swconfig dev "$dev" set igmp_v3_action "$igmp_v3_action" 2>/dev/null || err=1
+
+	config_get mld_v2_action global mld_v2_action "flood"
+	swconfig dev "$dev" set mld_v2_action "$mld_v2_action" 2>/dev/null || err=1
+
+	config_get igmp_report_fwd global igmp_report_fwd "router"
+	swconfig dev "$dev" set igmp_report_fwd "$igmp_report_fwd" 2>/dev/null || err=1
+
+	config_get igmp_snooping global igmp_snooping
+	if [ -n "$igmp_snooping" ]; then
+		swconfig dev "$dev" set igmp_snooping "$igmp_snooping" 2>/dev/null || err=1
+	fi
+
+	config_get mld_snooping global mld_snooping
+	if [ -n "$mld_snooping" ]; then
+		swconfig dev "$dev" set mld_snooping "$mld_snooping" 2>/dev/null || err=1
+	fi
+
+	config_get igmp_fast_leave global igmp_fast_leave
+	if [ -n "$igmp_fast_leave" ]; then
+		swconfig dev "$dev" set igmp_fast_leave "$igmp_fast_leave" 2>/dev/null || err=1
+	fi
+
+	config_get igmp_unknown_v4_action global igmp_unknown_v4_action "flood"
+	swconfig dev "$dev" set igmp_unknown_v4_action "$igmp_unknown_v4_action" 2>/dev/null || err=1
+
+	config_get igmp_dyn_router_ports global igmp_dyn_router_ports "all"
+	[ -z "$igmp_dyn_router_ports" ] && igmp_dyn_router_ports="all"
+	swconfig dev "$dev" set igmp_dyn_router_ports "$igmp_dyn_router_ports" 2>/dev/null || err=1
+
+	config_get igmp_router_ports global igmp_router_ports ""
+	swconfig dev "$dev" set igmp_router_ports "$igmp_router_ports" 2>/dev/null || err=1
+
+	config_get trunk_hash_mode global trunk_hash_mode
+	if [ -n "$trunk_hash_mode" ]; then
+		swconfig dev "$dev" set trunk_hash_mode "$trunk_hash_mode" 2>/dev/null || err=1
+	fi
+
+	config_get trunk0_ports global trunk0_ports ""
+	swconfig dev "$dev" set trunk0_ports "$trunk0_ports" 2>/dev/null || err=1
+
+	config_get trunk1_ports global trunk1_ports ""
+	swconfig dev "$dev" set trunk1_ports "$trunk1_ports" 2>/dev/null || err=1
+
+	config_get l2_aging global l2_aging
+	if [ -n "$l2_aging" ]; then
+		swconfig dev "$dev" set l2_aging "$l2_aging" 2>/dev/null || err=1
+	fi
+
+	config_get dos_protect global dos_protect
+	if [ -n "$dos_protect" ]; then
+		swconfig dev "$dev" set dos_protect "$dos_protect" 2>/dev/null || err=1
+	fi
+
+	config_get mirror_enable global mirror_enable
+	config_get mirror_dest global mirror_dest
+	config_get mirror_rx_ports global mirror_rx_ports ""
+	config_get mirror_tx_ports global mirror_tx_ports ""
+	config_get mirror_iso global mirror_iso
+	if [ -n "$mirror_enable" ] || [ -n "$mirror_dest" ]; then
+		[ "$mirror_enable" != "1" ] && swconfig dev "$dev" set mirror_enable 0 2>/dev/null || true
+		[ "$mirror_iso" != "1" ] && swconfig dev "$dev" set mirror_iso 0 2>/dev/null || true
+		if [ -n "$mirror_dest" ]; then
+			swconfig dev "$dev" set mirror_dest "$mirror_dest" 2>/dev/null || err=1
+		fi
+		swconfig dev "$dev" set mirror_rx_ports "$mirror_rx_ports" 2>/dev/null || err=1
+		swconfig dev "$dev" set mirror_tx_ports "$mirror_tx_ports" 2>/dev/null || err=1
+		if [ "$mirror_iso" = "1" ] && [ "${mirror_dest:-1}" != "0" ]; then
+			swconfig dev "$dev" set mirror_iso 1 2>/dev/null || err=1
+		fi
+		if [ "$mirror_enable" = "1" ]; then
+			swconfig dev "$dev" set mirror_enable 1 2>/dev/null || err=1
+		fi
+	fi
+
+	# Port specific configurations
+	local num_ports
+	num_ports=$(swconfig dev "$dev" help 2>&1 | grep -o 'ports: [0-9]*' | head -n 1 | awk '{print $2}')
+	case "$num_ports" in
+		''|*[!0-9]*) num_ports=6 ;;
+	esac
+	config_foreach apply_port_config port "$dev" "$num_ports"
+
+	# Static MAC bindings
+	sync_static_macs "$dev"
+
+	if [ "$err" -ne 0 ]; then
+		logger -t rtl837x-tune "ERROR: failed to apply one or more RTL837x switch settings on $dev"
+		return 1
+	fi
+
+	logger -t rtl837x-tune "RTL837x switch ($dev) hardware tuning configuration applied successfully"
+	return 0
+}
+
+service_triggers() {
+	procd_add_reload_trigger "rtl837x"
+}
+
+reload_service() {
+	start_service
+}

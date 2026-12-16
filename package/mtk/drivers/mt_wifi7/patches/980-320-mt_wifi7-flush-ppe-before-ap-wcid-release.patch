@@ -1,0 +1,62 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi7: flush PPE flows before releasing AP station WCID
+
+Normal AP station deletion clears the software MAC-table entry and releases
+the hardware WCID, but does not flush Wi-Fi HNAT flows for the station. A
+stale FOE entry can therefore outlive that WCID and be reused after
+disassociation or deauthentication.
+
+Copy the validated station MAC while the matched entry is still protected by
+MacTabLock, then use the existing PPE deletion callback after unlocking and
+before HcReleaseUcastWcid(). Keep the existing immediate cross-BSS roam cleanup
+and leave A4 and MLO teardown to their specialized paths.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/mt_wifi/common/mgmt/mgmt_entrytb.c
++++ b/mt_wifi/common/mgmt/mgmt_entrytb.c
+@@ -1640,6 +1640,8 @@ uint8_t _MacTableDeleteEntry(struct _RTMP_ADAPTER *pAd, USHORT wcid, UCHAR *pAddr)
+ 	struct wifi_dev *wdev = NULL;
+ 	ADD_HT_INFO_IE *addht;
+ 	UCHAR i;
++	UCHAR ppe_mac[MAC_ADDR_LEN] = {0};
++	BOOLEAN del_ppe = FALSE;
+ #ifdef CONFIG_AP_SUPPORT
+ #if defined(RT_CFG80211_SUPPORT) || defined(MBO_SUPPORT) || defined(WAPP_SUPPORT)
+ 	UCHAR TmpAddrForIndicate[MAC_ADDR_LEN] = {0};
+@@ -1747,6 +1749,24 @@ uint8_t _MacTableDeleteEntry(struct _RTMP_ADAPTER *pAd, USHORT wcid, UCHAR *pAddr)
+ 		if (MAC_ADDR_EQUAL(pEntry->Addr, pAddr)) {
+ 
++#ifdef CONFIG_AP_SUPPORT
++			if (IS_ENTRY_CLIENT(pEntry) &&
++			    pEntry->wdev &&
++			    pEntry->wdev->wdev_type == WDEV_TYPE_AP &&
++			    !MAC_ADDR_EQUAL(pEntry->Addr, ZERO_MAC_ADDR)
++#ifdef DOT11_EHT_BE
++			    && !pEntry->mlo.mlo_en
++#endif /* DOT11_EHT_BE */
++#ifdef A4_CONN
++			    && !IS_ENTRY_A4(pEntry)
++			    && !pEntry->roaming_entry
++#endif /* A4_CONN */
++			   ) {
++				COPY_MAC_ADDR(ppe_mac, pEntry->Addr);
++				del_ppe = TRUE;
++			}
++#endif /* CONFIG_AP_SUPPORT */
++
+ #if defined(CONFIG_AP_SUPPORT) && (defined(CONFIG_DOT11V_WNM) || defined(CONFIG_PROXY_ARP))
+ 
+ 			if (pAd->ApCfg.MBSSID[pEntry->func_tb_idx].WNMCtrl.ProxyARPEnable) {
+ 				RemoveIPv4ProxyARPEntry(pAd, mbss, pEntry->Addr, 0);
+@@ -2000,6 +2020,9 @@ uint8_t _MacTableDeleteEntry(struct _RTMP_ADAPTER *pAd, USHORT wcid, UCHAR *pAddr)
+ 	/* release ucast wcid, avoid doing in spinlock section */
+-	if (bDeleteEntry)
++	if (bDeleteEntry) {
++		if (del_ppe)
++			entry_del_hw_ppe_entry(pAd, ppe_mac);
+ 		HcReleaseUcastWcid(pAd, pEntry->wdev, wcid);
++	}
+ 
+ 	MTWF_DBG(pAd, DBG_CAT_MLME, CATMLME_WTBL, DBG_LVL_NOTICE,
+ 		"Del Sta:"MACSTR", Wcid %d del=%d\n", MAC2STR(pAddr), wcid, bDeleteEntry);

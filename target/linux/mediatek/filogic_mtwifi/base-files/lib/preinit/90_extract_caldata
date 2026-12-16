@@ -1,0 +1,104 @@
+command -v find_mmc_part >/dev/null 2>&1 || . /lib/functions.sh
+command -v get_mac_binary >/dev/null 2>&1 || . /lib/functions/system.sh
+
+caldata_validate_file() {
+	local path="$1"
+	local expected_chip="$2"
+	local chip mac
+
+	[ -r "$path" ] || return 1
+	chip="$(hexdump -v -n 2 -e '2/1 "%02x"' "$path" 2>/dev/null)"
+	[ "$chip" = "$expected_chip" ] || return 1
+
+	mac="$(get_mac_binary "$path" 4 2>/dev/null)"
+	case "$mac" in
+	""|\
+	00:00:00:00:00:00|\
+	ff:ff:ff:ff:ff:ff|\
+	00:0c:*|\
+	34:ca:81:7d:eb:7b|\
+	dc:8e:8d:cd:9d:ed)
+		return 1
+		;;
+	esac
+
+	return 0
+}
+
+caldata_sync_emmc() {
+	local expected_chip="$1"
+	local mirror_fw="$2"
+	local fw_dir="${CALDATA_FW_DIR:-/lib/firmware}"
+	local e2p_dst="$fw_dir/e2p"
+	local mirror_dst="$fw_dir/$mirror_fw"
+	local mmc_part tmp_probe tmp_out extract_len chip dst
+
+	if caldata_validate_file "$e2p_dst" "$expected_chip" && \
+	   caldata_validate_file "$mirror_dst" "$expected_chip"; then
+		return 0
+	fi
+
+	mmc_part="$(find_mmc_part "factory" 2>/dev/null)"
+	if [ -z "$mmc_part" ] || [ ! -e "$mmc_part" ]; then
+		echo "caldata: no mmc partition found for factory" >&2
+		return 0
+	fi
+
+	mkdir -p "$fw_dir" || return 0
+	tmp_probe="$(mktemp)" || return 0
+	if dd if="$mmc_part" of="$tmp_probe" bs=20480 count=1 2>/dev/null && \
+	   [ "$(wc -c < "$tmp_probe" 2>/dev/null || echo 0)" -eq 20480 ]; then
+		extract_len=20480
+	elif dd if="$mmc_part" of="$tmp_probe" bs=4096 count=1 2>/dev/null && \
+	     [ "$(wc -c < "$tmp_probe" 2>/dev/null || echo 0)" -eq 4096 ]; then
+		extract_len=4096
+	else
+		rm -f "$tmp_probe"
+		echo "caldata: failed to read factory partition $mmc_part" >&2
+		return 0
+	fi
+
+	chip="$(hexdump -v -n 2 -e '2/1 "%02x"' "$tmp_probe" 2>/dev/null)"
+	if [ "$chip" != "$expected_chip" ]; then
+		rm -f "$tmp_probe"
+		echo "caldata: unexpected eeprom chip id '${chip:-none}' (expected $expected_chip)" >&2
+		return 0
+	fi
+
+	for dst in "$e2p_dst" "$mirror_dst"; do
+		tmp_out="$(mktemp "$fw_dir/.caldata.XXXXXX" 2>/dev/null)" || continue
+		if [ -f "$dst" ]; then
+			if ! cp "$dst" "$tmp_out" 2>/dev/null || \
+			   ! dd if="$tmp_probe" of="$tmp_out" bs="$extract_len" count=1 conv=notrunc 2>/dev/null; then
+				rm -f "$tmp_out"
+				continue
+			fi
+		else
+			if ! cp "$tmp_probe" "$tmp_out" 2>/dev/null; then
+				rm -f "$tmp_out"
+				continue
+			fi
+		fi
+		chmod 0644 "$tmp_out" 2>/dev/null || true
+		mv -f "$tmp_out" "$dst" || rm -f "$tmp_out"
+	done
+
+	rm -f "$tmp_probe"
+	return 0
+}
+
+do_extract_caldata() {
+	case "$(board_name)" in
+	cmcc,xr30-emmc|\
+	cmcc,rax3000m-emmc-mtk)
+		caldata_sync_emmc "8179" "MT7981_iPAiLNA_EEPROM.bin"
+		;;
+	glinet,gl-mt6000|\
+	jdcloud,re-cp-03)
+		caldata_sync_emmc "8679" "MT7986_ePAeLNA_EEPROM_AX6000.bin"
+		;;
+	esac
+	return 0
+}
+
+boot_hook_add preinit_main do_extract_caldata

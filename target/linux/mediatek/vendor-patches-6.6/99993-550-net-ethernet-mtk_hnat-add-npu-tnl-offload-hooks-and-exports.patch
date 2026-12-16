@@ -1,0 +1,493 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 23:30:00 +0800
+Subject: [PATCH] net: ethernet: mtk_hnat: add NPU tunnel offload hooks, exports, and QID 14/15 split
+
+Add mtk_hnat hooks and symbol exports required by MT7988 NPU (TOPS) tunnel offload
+(2ca498c795e, cf9e9f21975 is_pppoe,
+NPU-BUILD-PATCHES M3/M4/M5, NPU-PROFILE-A-FIXES QID 14/15 alignment):
+- nf_hnat_mtk.h: split resv3 into is_pppoe : 1 + resv3 : 2, add
+  skb_hnat_is_pppoe / skb_hnat_set_is_pppoe (with do { } while (0) fallback),
+  and add MODEM_TO_CPU (0x0) and PKT_FWD_WITHOUT_PPE (0x1E) CPU reasons.
+- hnat.c / hnat.h: export mtk_tnl_encap_offload, mtk_tnl_decap_offload,
+  mtk_tnl_decap_offloadable, and bounds-checked hnat_get_foe_entry().
+- hnat_nf_hook.c: add mtk_tnl_foe_valid(), hnat_offload_engine_done(), and
+  hnat_tnl_skb_expand_head(); gate VXLAN overlay bypass on active NPU
+  tunnel offload; wire decap/encap hooks with READ_ONCE(); clear is_pppoe
+  on WED RX; cap ul_eqos DPI/flow accounting to Q1..13 (Q14/15 reserved).
+- hnat_debugfs.c: report ul_eqos=1..13 in sqm_toggle.
+
+---
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+@@ -79,6 +79,12 @@
+ 
+ int (*hnat_set_wdma_pse_port_state)(u32 wdma_idx, bool up) = NULL;
+ EXPORT_SYMBOL(hnat_set_wdma_pse_port_state);
++int (*mtk_tnl_encap_offload)(struct sk_buff *skb, struct ethhdr *eth) = NULL;
++EXPORT_SYMBOL(mtk_tnl_encap_offload);
++int (*mtk_tnl_decap_offload)(struct sk_buff *skb) = NULL;
++EXPORT_SYMBOL(mtk_tnl_decap_offload);
++bool (*mtk_tnl_decap_offloadable)(struct sk_buff *skb) = NULL;
++EXPORT_SYMBOL(mtk_tnl_decap_offloadable);
+ bool (*mtk_crypto_offloadable)(struct sk_buff *skb) = NULL;
+ EXPORT_SYMBOL(mtk_crypto_offloadable);
+ 
+@@ -94,6 +100,18 @@
+ 			     SMA, SMA_FWD_CPU_BUILD_ENTRY);
+ }
+ 
++struct foe_entry *hnat_get_foe_entry(u32 ppe_id, u32 index)
++{
++	if (!hnat_priv || index == 0x7fff ||
++	    index >= hnat_priv->foe_etry_num ||
++	    ppe_id >= CFG_PPE_NUM ||
++	    !hnat_priv->foe_table_cpu[ppe_id])
++		return ERR_PTR(-EINVAL);
++
++	return &hnat_priv->foe_table_cpu[ppe_id][index];
++}
++EXPORT_SYMBOL(hnat_get_foe_entry);
++
+ static int is_cah_ctrl_request_done(u32 ppe_id)
+ {
+ 	int count = 1000;
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+@@ -1472,6 +1472,10 @@
+ #endif
+ extern int qos_dpi_toggle;
+ extern bool qos_ack_prio;
++extern int (*mtk_tnl_encap_offload)(struct sk_buff *skb, struct ethhdr *eth);
++extern int (*mtk_tnl_decap_offload)(struct sk_buff *skb);
++extern bool (*mtk_tnl_decap_offloadable)(struct sk_buff *skb);
++struct foe_entry *hnat_get_foe_entry(u32 ppe_id, u32 index);
+ extern bool (*mtk_crypto_offloadable)(struct sk_buff *skb);
+ extern int hnat_bind_crypto_entry(struct sk_buff *skb,
+ 				  const struct net_device *dev,
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
+@@ -3057,7 +3057,7 @@
+ static int hnat_sqm_toggle_read(struct seq_file *m, void *private)
+ {
+ 	seq_printf(m,
+-		   "enabled=%d dpi=%d ul_eqos=1..15 ul_sqm=16..31 dl_eqos=33..47 dl_sqm=48..63 qos_toggle=%d ul=%d dl=%d\n",
++		   "enabled=%d dpi=%d ul_eqos=1..13 ul_sqm=16..31 dl_eqos=33..47 dl_sqm=48..63 qos_toggle=%d ul=%d dl=%d\n",
+ 		   sqm_toggle, qos_dpi_toggle, qos_toggle,
+ 		   qos_ul_toggle, qos_dl_toggle);
+ 	return 0;
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -511,7 +511,13 @@
+ 		return false;
+ 
+ 	kind = dev->rtnl_link_ops->kind;
+-	return !strcmp(kind, "vxlan") || !strcmp(kind, "wireguard");
++	if (!strcmp(kind, "wireguard"))
++		return true;
++	if (!strcmp(kind, "vxlan"))
++		return !READ_ONCE(mtk_tnl_encap_offload) &&
++		       !READ_ONCE(mtk_tnl_decap_offload);
++
++	return false;
+ }
+ 
+ static bool hnat_is_up_wired_ppd_candidate(const struct net_device *dev)
+@@ -2496,6 +2502,17 @@
+ 	case ETH_P_IP:
+ 		iph = ip_hdr(skb);
+ 
++		{
++			bool (*decap_chk)(struct sk_buff *skb) =
++				READ_ONCE(mtk_tnl_decap_offloadable);
++
++			if (decap_chk && decap_chk(skb)) {
++				/* tunnel protocol is offloadable */
++				skb_hnat_set_is_decap(skb, 1);
++				return 1;
++			}
++		}
++
+ 		/* do not accelerate non tcp/udp traffic */
+ 		if ((iph->protocol == IPPROTO_TCP) ||
+ 		    (iph->protocol == IPPROTO_UDP) ||
+@@ -2806,11 +2823,51 @@
+ 	return NF_DROP;
+ }
+ 
++static inline bool mtk_tnl_foe_valid(struct sk_buff *skb)
++{
++	struct foe_entry entry = { 0 };
++	struct tcpudphdr *pptr, _ports;
++	struct iphdr *iph;
++	u32 ppe_id, foe_idx;
++
++	if (!hnat_priv || !skb_hnat_is_hashed(skb))
++		return false;
++
++	ppe_id = skb_hnat_ppe(skb);
++	foe_idx = skb_hnat_entry(skb);
++	if (ppe_id >= CFG_PPE_NUM || foe_idx >= hnat_priv->foe_etry_num ||
++	    !hnat_priv->foe_table_cpu[ppe_id])
++		return false;
++
++	iph = ip_hdr(skb);
++	if (iph->version != IPVERSION_V4 ||
++	    (iph->protocol != IPPROTO_UDP &&
++	     iph->protocol != IPPROTO_TCP))
++		return false;
++
++	memcpy(&entry, &hnat_priv->foe_table_cpu[ppe_id][foe_idx],
++	       sizeof(entry));
++
++	if (!IS_IPV4_HNAPT(&entry) || entry.bfib1.state != UNBIND)
++		return false;
++
++	pptr = skb_header_pointer(skb, iph->ihl * 4, sizeof(_ports), &_ports);
++	if (unlikely(!pptr))
++		return false;
++
++	return entry.ipv4_hnapt.sip == ntohl(iph->saddr) &&
++	       entry.ipv4_hnapt.dip == ntohl(iph->daddr) &&
++	       entry.ipv4_hnapt.sport == ntohs(pptr->src) &&
++	       entry.ipv4_hnapt.dport == ntohs(pptr->dst) &&
++	       entry.bfib1.udp == (iph->protocol == IPPROTO_UDP);
++}
++
+ static unsigned int
+ mtk_hnat_ipv4_nf_pre_routing(void *priv, struct sk_buff *skb,
+ 			     const struct nf_hook_state *state)
+ {
+ 	struct flow_offload_hw_path hw_path = {};
++	int (*decap_fn)(struct sk_buff *skb) = READ_ONCE(mtk_tnl_decap_offload);
+ 
+ 	if (!skb)
+ 		goto drop;
+@@ -2834,13 +2891,25 @@
+ 	hw_path.dev = skb->dev;
+ 	hw_path.virt_dev = skb->dev;
+ 
++	if (skb_hnat_tops(skb) &&
++	    skb_hnat_is_decap(skb) &&
++	    is_magic_tag_valid(skb) &&
++	    skb_hnat_iface(skb) == FOE_MAGIC_GE_VIRTUAL &&
++	    decap_fn &&
++	    !decap_fn(skb) &&
++	    !mtk_tnl_foe_valid(skb)) {
++		hnat_set_head_frags(state, skb, 1, hnat_set_alg);
++		return NF_ACCEPT;
++	}
++
+ 	/*
+ 	 * Avoid mistakenly binding of outer IP, ports in SW L2TP decap flow.
+ 	 * In pre-routing, if dev is virtual iface, TOPS module is not loaded,
+ 	 * and it's L2TP flow, then do not bind.
+ 	 */
+-	if (skb_hnat_iface(skb) == FOE_MAGIC_GE_VIRTUAL
+-	    && skb->dev->netdev_ops->ndo_flow_offload_check) {
++	if (skb_hnat_iface(skb) == FOE_MAGIC_GE_VIRTUAL &&
++	    skb->dev->netdev_ops->ndo_flow_offload_check &&
++	    !decap_fn) {
+ 		skb->dev->netdev_ops->ndo_flow_offload_check(&hw_path);
+ 
+ 		if (hw_path.flags & BIT(DEV_PATH_TNL))
+@@ -2919,6 +2988,22 @@
+ 
+ 	hnat_set_head_frags(state, skb, -1, hnat_set_iif);
+ 
++	{
++		int (*decap_fn)(struct sk_buff *skb) =
++			READ_ONCE(mtk_tnl_decap_offload);
++
++		if (skb_hnat_tops(skb) &&
++		    skb_hnat_is_decap(skb) &&
++		    is_magic_tag_valid(skb) &&
++		    skb_hnat_iface(skb) == FOE_MAGIC_GE_VIRTUAL &&
++		    decap_fn &&
++		    !decap_fn(skb) &&
++		    !mtk_tnl_foe_valid(skb)) {
++			hnat_set_head_frags(state, skb, 1, hnat_set_alg);
++			return NF_ACCEPT;
++		}
++	}
++
+ 	pre_routing_print(skb, state->in, state->out, __func__);
+ 
+ 	if (unlikely(debug_level >= 7)) {
+@@ -3469,6 +3554,30 @@
+ }
+ #endif /* defined(CONFIG_MEDIATEK_NETSYS_V3) */
+ 
++static inline int hnat_offload_engine_done(struct sk_buff *skb,
++					   struct flow_offload_hw_path *hw_path)
++{
++	struct dst_entry *dst = skb_dst(skb);
++
++	if (skb_hnat_tops(skb) && !(hw_path->flags & BIT(DEV_PATH_TNL))) {
++		if (!tnl_toggle)
++			return -1;
++
++		if (dst && dst_xfrm(dst))
++			return -1;
++
++		return 1;
++	}
++
++	return 0;
++}
++
++static inline void hnat_tnl_skb_expand_head(struct sk_buff *skb, u32 tnl_type)
++{
++	if (tnl_type == FLOW_OFFLOAD_TNL_VXLAN)
++		pskb_expand_head(skb, sizeof(struct hnat_desc), 0, GFP_ATOMIC);
++}
++
+ static inline void hnat_get_filled_unbind_entry(struct sk_buff *skb,
+ 						struct foe_entry *entry)
+ {
+@@ -3626,6 +3735,14 @@
+ 		memcpy(hw_path.eth_src, eth_hdr_ptr->h_source, ETH_ALEN);
+ 	}
+ 
++	if (skb_hnat_tops(skb)) {
++		int (*encap_fn)(struct sk_buff *skb, struct ethhdr *eth) =
++			READ_ONCE(mtk_tnl_encap_offload);
++
++		if (encap_fn)
++			encap_fn(skb, eth_hdr_ptr);
++	}
++
+ 	if (!fill_inner_info)
+ 		goto hnat_skip_fill_inner;
+ 
+@@ -3923,7 +4040,8 @@
+ 	    !hnat_skb_has_eth_hdr(skb)) {
+ 		__be16 proto = hnat_skb_l3_proto(skb);
+ 
+-		if (!proto || is_zero_ether_addr(hw_path->eth_dest))
++		if (!proto || (is_zero_ether_addr(hw_path->eth_dest) &&
++			       !(hw_path->flags & BIT(DEV_PATH_TNL))))
+ 			return 0;
+ 
+ 		memset(&_rawip_eth, 0, sizeof(_rawip_eth));
+@@ -3971,6 +4089,29 @@
+ 	if (whnat && is_hnat_pre_filled(foe))
+ 		return 0;
+ 
++	{
++		int eng_ret = hnat_offload_engine_done(skb, hw_path);
++
++		if (eng_ret == 1) {
++			hnat_get_filled_unbind_entry(skb, &entry);
++			if (hw_path->flags & BIT(DEV_PATH_PPPOE)) {
++				if (IS_IPV4_GRP(&entry))
++					entry.ipv4_hnapt.pppoe_id = hw_path->pppoe_sid;
++				else
++					entry.ipv6_5t_route.pppoe_id = hw_path->pppoe_sid;
++			}
++			if (hw_path->flags & BIT(DEV_PATH_VLAN)) {
++				if (IS_IPV4_GRP(&entry))
++					entry.ipv4_hnapt.vlan1 = hw_path->vlan_id;
++				else
++					entry.ipv6_5t_route.vlan1 = hw_path->vlan_id;
++			}
++			goto hnat_entry_bind;
++		} else if (eng_ret < 0) {
++			return 0;
++		}
++	}
++
+ 	entry.bfib1.pkt_type = foe->udib1.pkt_type; /* Get packte type state*/
+ 	entry.bfib1.state = foe->udib1.state;
+ 
+@@ -4470,6 +4611,7 @@
+ 		return 0;
+ 	}
+ 
++hnat_entry_bind:
+ 	/* Fill Info Blk*/
+ 	ppe_fill_info_blk(eth, &entry, hw_path);
+ 
+@@ -4547,7 +4689,7 @@
+ 
+ 		if (IS_HQOS_MODE && mark_qid) {
+ 			qid = mark_qid;
+-			if ((mark_qid >= 1 && mark_qid <= 15) ||
++			if ((mark_qid >= 1 && mark_qid <= 13) ||
+ 			    (mark_qid >= 33 && mark_qid <= 47))
+ 				atomic64_inc(&hnat_qos_eqos_flows);
+ 		} else if (mark_qid >= MAX_PPPQ_PORT_NUM) {
+@@ -4855,6 +4997,8 @@
+ 	switch ((int)entry.bfib1.pkt_type) {
+ 	case IPV4_HNAPT:
+ 	case IPV4_HNAT:
++		if (skb_hnat_tops(skb) && skb_hnat_is_encap(skb))
++			break;
+ 		entry.ipv4_hnapt.smac_hi = swab32(*((u32 *)eth->h_source));
+ 		entry.ipv4_hnapt.smac_lo = swab16(*((u16 *)&eth->h_source[4]));
+ 		break;
+@@ -5193,6 +5337,7 @@
+ 	skb_hnat_alg(skb) = 0;
+ 	skb_hnat_set_tops(skb, 0);
+ 	skb_hnat_set_cdrt(skb, 0);
++	skb_hnat_set_is_pppoe(skb, 0);
+ 	skb_hnat_set_is_decrypt(skb, 0);
+ 	skb_hnat_magic_tag(skb) = HNAT_MAGIC_TAG;
+ 
+@@ -5868,6 +6013,7 @@
+ 						.virt_dev = (struct net_device*)out,
+ 						.skb_hash = skb_hnat_entry(skb) };
+ 	const struct net_device *arp_dev = out;
++	bool is_virt_dev = false;
+ 
+ 	if (!out || hnat_dev_is_overlay_virtual(out)) {
+ 		hnat_multitier_on_post_routing_skip(skb);
+@@ -5890,7 +6036,7 @@
+ 		return 0;
+ 
+ 	if (unlikely(!skb_mac_header_was_set(skb) &&
+-		     !(is_from_extge(skb) ||
++		     !(is_from_extge(skb) || skb_hnat_tops(skb) ||
+ 		       (out && IS_EXT(out) && hnat_dev_is_rawip_ext(out)))))
+ 		return 0;
+ 
+@@ -5910,6 +6056,18 @@
+ 			return 0;
+ 		}
+ 		out = (IS_GMAC1_MODE) ? hw_path.virt_dev : hw_path.dev;
++		if ((hw_path.flags & BIT(DEV_PATH_TNL)) &&
++		    READ_ONCE(mtk_tnl_encap_offload)) {
++			if (ntohs(skb->protocol) == ETH_P_IP &&
++			    (ip_hdr(skb)->protocol == IPPROTO_TCP ||
++			     ip_hdr(skb)->protocol == IPPROTO_UDP)) {
++				skb_hnat_set_tops(skb, hw_path.tnl_type + 1);
++				hnat_tnl_skb_expand_head(skb, hw_path.tnl_type);
++			} else {
++				skb_hnat_alg(skb) = 1;
++				return 0;
++			}
++		}
+ 	}
+ 
+ 	if (!out || IS_BOND(out) || hnat_dev_is_overlay_virtual(out)) {
+@@ -5917,7 +6075,12 @@
+ 		return 0;
+ 	}
+ 
+-	if (!IS_LAN_GRP(out) && !IS_WAN(out) && !IS_EXT(out)) {
++	if (!IS_LAN_GRP(out) && !IS_WAN(out) && !IS_EXT(out))
++		is_virt_dev = true;
++
++	if (is_virt_dev &&
++	    !(skb_hnat_tops(skb) && skb_hnat_is_encap(skb) &&
++	      (hw_path.flags & BIT(DEV_PATH_TNL)))) {
+ 		hnat_multitier_on_post_routing_skip(skb);
+ 		return 0;
+ 	}
+@@ -5985,11 +6148,43 @@
+ 			break;
+ 		}
+ 
+-		if (fn && fn(skb, arp_dev, &hw_path)) {
++		if (!fn) {
++			if (hnat_skb_has_eth_hdr(skb)) {
++				memcpy(hw_path.eth_dest, eth_hdr(skb)->h_dest,
++				       ETH_ALEN);
++				memcpy(hw_path.eth_src, eth_hdr(skb)->h_source,
++				       ETH_ALEN);
++			}
++		} else if (is_virt_dev && (hw_path.flags & BIT(DEV_PATH_TNL))) {
++			memset(hw_path.eth_dest, 0, ETH_ALEN);
++			memset(hw_path.eth_src, 0, ETH_ALEN);
++		} else if (fn(skb, arp_dev, &hw_path)) {
+ 			hnat_multitier_on_post_routing_skip(skb);
+ 			break;
+ 		}
+ 
++		/* skb_hnat_tops(skb) is updated in mtk_tnl_encap_offload() */
++		if (skb_hnat_tops(skb)) {
++			struct ethhdr eth = { 0 };
++			int (*encap_fn)(struct sk_buff *skb, struct ethhdr *eth);
++
++			memcpy(eth.h_dest, hw_path.eth_dest, ETH_ALEN);
++			memcpy(eth.h_source, hw_path.eth_src, ETH_ALEN);
++			if (ip_hdr(skb)->version == IPVERSION_V4)
++				eth.h_proto = htons(ETH_P_IP);
++			else if (ip_hdr(skb)->version == IPVERSION_V6)
++				eth.h_proto = htons(ETH_P_IPV6);
++
++			encap_fn = READ_ONCE(mtk_tnl_encap_offload);
++			if (skb_hnat_is_encap(skb) && !is_virt_dev &&
++			    encap_fn && encap_fn(skb, &eth)) {
++				hnat_multitier_on_post_routing_skip(skb);
++				break;
++			}
++			if (skb_hnat_is_decap(skb))
++				break;
++		}
++
+ 		{
+ 			unsigned int bind_ret;
+ 			bool bound_now, pre_filled_now;
+@@ -5998,8 +6193,10 @@
+ 			bind_ret = skb_to_hnat_info(skb, out, entry, &hw_path);
+ 			bound_now = entry_hnat_is_bound(entry);
+ 			pre_filled_now = (!bound_now && !bind_ret &&
+-					  IS_WHNAT(out) &&
+-					  is_hnat_pre_filled(entry));
++					  ((IS_WHNAT(out) &&
++					    is_hnat_pre_filled(entry)) ||
++					   (is_virt_dev && skb_hnat_tops(skb) &&
++					    (hw_path.flags & BIT(DEV_PATH_TNL)))));
+ 			spin_unlock_bh(&hnat_priv->entry_lock);
+ 
+ 			if (bound_now) {
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/nf_hnat_mtk.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/nf_hnat_mtk.h
+@@ -50,7 +50,8 @@
+ 	u32 is_decap : 1;
+ 	u32 cdrt : 8;
+ 	u32 is_decrypt : 1;
+-	u32 resv3 : 3;
++	u32 is_pppoe : 1;
++	u32 resv3 : 2;
+ 	u32 magic_tag_protect : 16;
+ } __packed;
+ #elif defined(CONFIG_MEDIATEK_NETSYS_RX_V2)
+@@ -114,8 +115,10 @@
+ #define skb_hnat_cdrt(skb) (((struct hnat_desc *)((skb)->head))->cdrt)
+ #define skb_hnat_is_decrypt(skb) (((struct hnat_desc *)((skb)->head))->is_decrypt)
+ #define skb_hnat_is_encrypt(skb) (!skb_hnat_is_decrypt(skb))
++#define skb_hnat_is_pppoe(skb) (((struct hnat_desc *)((skb)->head))->is_pppoe)
+ #define skb_hnat_set_cdrt(skb, cdrt) ((skb_hnat_cdrt(skb)) = (cdrt))
+ #define skb_hnat_set_is_decrypt(skb, is_dec) ((skb_hnat_is_decrypt(skb)) = (is_dec))
++#define skb_hnat_set_is_pppoe(skb, is_pppoe) ((skb_hnat_is_pppoe(skb)) = (is_pppoe))
+ #else /* !defined(CONFIG_MEDIATEK_NETSYS_V3) */
+ #define skb_hnat_tops(skb) (0)
+ #define skb_hnat_is_decap(skb) (0)
+@@ -125,8 +128,10 @@
+ #define skb_hnat_cdrt(skb) (0)
+ #define skb_hnat_is_decrypt(skb) (0)
+ #define skb_hnat_is_encrypt(skb) (0)
++#define skb_hnat_is_pppoe(skb) (0)
+ #define skb_hnat_set_cdrt(skb, cdrt) do { } while (0)
+ #define skb_hnat_set_is_decrypt(skb, is_dec) do { } while (0)
++#define skb_hnat_set_is_pppoe(skb, is_pppoe) do { } while (0)
+ #endif /* defined(CONFIG_MEDIATEK_NETSYS_V3) */
+ #define skb_hnat_magic(skb) (((struct hnat_desc *)(skb->head))->magic)
+ #define skb_hnat_reason(skb) (((struct hnat_desc *)(skb->head))->crsn)
+@@ -174,6 +179,7 @@
+ #define is_unreserved_port(hdr)						       \
+ 	((ntohs(hdr->source) > 1023) && (ntohs(hdr->dest) > 1023))
+ 
++#define MODEM_TO_CPU 0x0
+ #define TTL_0 0x02
+ #define HAS_OPTION_HEADER 0x03
+ #define NO_FLOW_IS_ASSIGNED 0x07
+@@ -199,6 +205,7 @@
+ #define HIT_PRE_BIND 0x1A
+ #define HIT_BIND_PACKET_SAMPLING 0x1B
+ #define HIT_BIND_EXCEED_MTU 0x1C
++#define PKT_FWD_WITHOUT_PPE 0x1E
+ #define IPVERSION_V4 0x04
+ #define IPVERSION_V6 0x06
+ #define TPORT_ID(x) ((x) & GENMASK(3, 0))

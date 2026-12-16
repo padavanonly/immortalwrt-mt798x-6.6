@@ -3,6 +3,67 @@
 . /lib/functions.sh
 . /lib/netifd/netifd-proto.sh
 
+clear_extendprefix_kernel_route () {
+	local device="$1"
+	local addr="$2"
+	local kroute
+
+	[ -n "$device" -a -n "$addr" ] || return 0
+	for kroute in $(ip -6 route show dev "$device" proto kernel 2>/dev/null | awk -v target="$addr" '
+		function hexval(h,    i, c, v, n) {
+			if (h == "" || length(h) > 4) return -1
+			h = tolower(h); v = 0; n = length(h)
+			for (i = 1; i <= n; i++) {
+				c = index("0123456789abcdef", substr(h, i, 1)) - 1
+				if (c < 0) return -1
+				v = v * 16 + c
+			}
+			return v
+		}
+		function expand6(s, out,    p, lr1, lr2, l, r, nl, nr, i, k, fill, v) {
+			sub(/\/.*$/, "", s)
+			p = index(s, "::")
+			if (p > 0) {
+				lr1 = substr(s, 1, p - 1)
+				lr2 = substr(s, p + 2)
+				if (index(lr2, "::") > 0) return 0
+				nl = (lr1 != "") ? split(lr1, l, ":") : 0
+				nr = (lr2 != "") ? split(lr2, r, ":") : 0
+				fill = 8 - nl - nr
+				if (fill < 1) return 0
+				k = 0
+				for (i = 1; i <= nl; i++) {
+					v = hexval(l[i]); if (v < 0) return 0
+					out[++k] = v
+				}
+				for (i = 1; i <= fill; i++) out[++k] = 0
+				for (i = 1; i <= nr; i++) {
+					v = hexval(r[i]); if (v < 0) return 0
+					out[++k] = v
+				}
+			} else {
+				if (split(s, l, ":") != 8) return 0
+				for (i = 1; i <= 8; i++) {
+					v = hexval(l[i]); if (v < 0) return 0
+					out[i] = v
+				}
+			}
+			return 1
+		}
+		BEGIN {
+			if (!expand6(target, t6)) exit
+		}
+		$1 ~ /\/64$/ {
+			if (expand6($1, r6) &&
+			    r6[1] == t6[1] && r6[2] == t6[2] && r6[3] == t6[3] && r6[4] == t6[4]) {
+				print $1
+			}
+		}
+	'); do
+		ip -6 route del "$kroute" dev "$device" proto kernel 2>/dev/null || true
+	done
+}
+
 setup_interface () {
 	local device="$1"
 	local prefsig=""
@@ -90,6 +151,7 @@ setup_interface () {
 
 		# RFC 7278
 		if [ "$mask" -eq 64 -a -z "$PREFIXES" -a -n "$EXTENDPREFIX" ]; then
+			clear_extendprefix_kernel_route "$device" "$addr"
 			proto_add_ipv6_prefix "$addr/$mask,$preferred,$valid"
 
 			local raroutes=""
@@ -143,12 +205,16 @@ setup_interface () {
 	done
 
 	proto_add_data
-	[ -n "$CER" ] && json_add_string cer "$CER"
 	[ -n "$PASSTHRU" ] && json_add_string passthru "$PASSTHRU"
 	[ -n "$ZONE" ] && json_add_string zone "$ZONE"
 	proto_close_data
 
 	proto_send_update "$INTERFACE"
+
+	# If the flag '$DYNAMIC' is set to '0' (default=1), then the dynamic
+	# interfaces for the proto 'map', 'dslite' or '464xlat' are not
+	# created, even if the requirements are met.
+	[ "$DYNAMIC" = 0 ] && return
 
 	MAPTYPE=""
 	MAPRULE=""
@@ -166,7 +232,7 @@ setup_interface () {
 
 	[ -n "$ZONE" ] || ZONE=$(fw3 -q network $INTERFACE 2>/dev/null)
 
-	if [ "$IFACE_MAP" != 0 -a -n "$MAPTYPE" -a -n "$MAPRULE" ]; then
+	if [ "$IFACE_MAP" != 0 ] && [ -n "$MAPTYPE" ] && [ -n "$MAPRULE" ]; then
 		[ -z "$IFACE_MAP" -o "$IFACE_MAP" = 1 ] && IFACE_MAP=${INTERFACE}_4
 		json_init
 		json_add_string name "$IFACE_MAP"
@@ -183,7 +249,7 @@ setup_interface () {
 		[ -n "$IFACE_MAP_DELEGATE" ] && json_add_boolean delegate "$IFACE_MAP_DELEGATE"
 		json_close_object
 		ubus call network add_dynamic "$(json_dump)"
-	elif [ -n "$AFTR" -a "$IFACE_DSLITE" != 0 -a -f /lib/netifd/proto/dslite.sh ]; then
+	elif [ -n "$AFTR" ] && [ "$IFACE_DSLITE" != 0 ] && [ -f /lib/netifd/proto/dslite.sh ]; then
 		[ -z "$IFACE_DSLITE" -o "$IFACE_DSLITE" = 1 ] && IFACE_DSLITE=${INTERFACE}_4
 		json_init
 		json_add_string name "$IFACE_DSLITE"
@@ -193,11 +259,12 @@ setup_interface () {
 		json_add_string tunlink "$INTERFACE"
 		[ -n "$ZONE_DSLITE" ] || ZONE_DSLITE=$ZONE
 		[ -n "$ZONE_DSLITE" ] && json_add_string zone "$ZONE_DSLITE"
+		[ -n "$MTU_DSLITE" ] && json_add_string mtu "$MTU_DSLITE"
 		[ -n "$ENCAPLIMIT_DSLITE" ] && json_add_string encaplimit "$ENCAPLIMIT_DSLITE"
 		[ -n "$IFACE_DSLITE_DELEGATE" ] && json_add_boolean delegate "$IFACE_DSLITE_DELEGATE"
 		json_close_object
 		ubus call network add_dynamic "$(json_dump)"
-	elif [ "$IFACE_464XLAT" != 0 -a -f /lib/netifd/proto/464xlat.sh ]; then
+	elif [ -n "$IFACE_464XLAT" ] && [ "$IFACE_464XLAT" != 0 ] && [ -f /lib/netifd/proto/464xlat.sh ]; then
 		[ -z "$IFACE_464XLAT" -o "$IFACE_464XLAT" = 1 ] && IFACE_464XLAT=${INTERFACE}_4
 		json_init
 		json_add_string name "$IFACE_464XLAT"

@@ -1,0 +1,292 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk: fix dual-DSA PPPQ qid collision, dbg label, and hnat_mcast bugs
+
+- Mark high-priority TCP ACK PPPQ queues with "(ack)" in qdma_pppq debugfs.
+- Remove "lan5" exclusion in IS_DSA_1G_LAN(), allow all valid dsa_user_idx
+  indices in mtk_ppe_check_pppq_path(), and map DSA PPPQ queues in
+  skb_to_hnat_info() via MTK_MAX_DEVS + eth->pppq_ofs[mac->id] +
+  mac->dsa_user_idx[port_id] (plus eth->pppq_ofs[MTK_MAX_DEVS] for ACKs) so
+  dual-DSA ports never collide or enter ul_sqm range.
+- Fix PPE_MCAST_L_10 value write, logical || -> bitwise | mc_port mask,
+  dev refcounting outside RCU, and u8 underflow in hnat_mcast.c.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_eth_dbg.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_dbg.c
+@@ -70,6 +70,7 @@
+ {
+ 	struct mtk_eth *eth = m->private;
+ 	struct net_device *pppq_map[MTK_QDMA_NUM_QUEUES] = { NULL };
++	bool pppq_is_ack[MTK_QDMA_NUM_QUEUES] = { false };
+ 	struct net_device *ndev;
+ 	struct mtk_mac *mac;
+ 	int i;
+@@ -109,9 +110,11 @@
+ 
+ 				qid = MTK_MAX_DEVS + pppq_ofs + mac->dsa_user_idx[dp->index];
+ 				pppq_map[qid % MTK_QDMA_NUM_QUEUES] = dp->slave;
++				pppq_is_ack[qid % MTK_QDMA_NUM_QUEUES] = false;
+ 				/* TCP ACK use high priority queue in HNAT */
+ 				qid += eth->pppq_ofs[MTK_MAX_DEVS];
+ 				pppq_map[qid % MTK_QDMA_NUM_QUEUES] = dp->slave;
++				pppq_is_ack[qid % MTK_QDMA_NUM_QUEUES] = true;
+ 			}
+ 		}
+ 	}
+@@ -119,8 +122,10 @@
+ 	seq_puts(m, "Usage of the QDMA PPPQ for the HW path:\n");
+ 	for (i = 0; i < MTK_QDMA_NUM_QUEUES; i++) {
+ 		if (pppq_map[i])
+-			seq_printf(m, "qdma_txq%d:	%8s	%5d Mbps %8d refcnt\n",
+-				   i, pppq_map[i]->name, eth->qdma_shaper.speed[i],
++			seq_printf(m, "qdma_txq%d:\t%8s%s\t%5d Mbps %8d refcnt\n",
++				   i, pppq_map[i]->name,
++				   pppq_is_ack[i] ? " (ack)" : "",
++				   eth->qdma_shaper.speed[i],
+ 				   atomic_read(&eth->qdma_shaper.refcnt[i]));
+ 	}
+ 
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -2020,8 +2020,7 @@
+ {
+ 	bool wifi_rx = mtk_dev_is_wireless(idev);
+ 
+-	if ((dsa_port >= 0 && dsa_port <= 4) ||
+-	    (dsa_port == 5 && wifi_rx))
++	if (mac && dsa_port >= 0 && dsa_port < ARRAY_SIZE(mac->dsa_user_idx))
+ 		return 1;
+ 
+ 	if (mtk_is_netsys_v3_or_greater(mac->hw)) {
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+@@ -1329,8 +1329,7 @@
+ 	})
+ 
+ #define IS_DSA_LAN(dev) (!strncmp(dev->name, "lan", 3))
+-#define IS_DSA_1G_LAN(dev) (!strncmp(dev->name, "lan", 3) &&		       \
+-			    strcmp(dev->name, "lan5"))
++#define IS_DSA_1G_LAN(dev) (!strncmp(dev->name, "lan", 3))
+ #define IS_DSA_WAN(dev) (!strncmp(dev->name, "wan", 3))
+ #define NONE_DSA_PORT 0xff
+ #define MAX_CRSN_NUM 32
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -3837,6 +3837,49 @@
+ }
+ EXPORT_SYMBOL(hnat_bind_crypto_entry);
+ 
++static bool hnat_skb_is_tcp_ack(const struct sk_buff *skb,
++				const struct ethhdr *eth)
++{
++	struct tcphdr _th, *th;
++
++	if (ntohs(eth->h_proto) == ETH_P_IP) {
++		struct iphdr _iph, *iph;
++		unsigned int ip_hlen;
++
++		iph = skb_header_pointer(skb, skb_network_offset(skb),
++					 sizeof(_iph), &_iph);
++		if (!iph || iph->ihl < 5 || iph->protocol != IPPROTO_TCP)
++			return false;
++
++		ip_hlen = iph->ihl * 4;
++		th = skb_header_pointer(skb, skb_network_offset(skb) + ip_hlen,
++					sizeof(_th), &_th);
++		if (!th || th->doff < 5)
++			return false;
++
++		return be16_to_cpu(iph->tot_len) == ip_hlen + th->doff * 4;
++	}
++
++	if (ntohs(eth->h_proto) == ETH_P_IPV6) {
++		struct ipv6hdr _ip6h, *ip6h;
++
++		ip6h = skb_header_pointer(skb, skb_network_offset(skb),
++					  sizeof(_ip6h), &_ip6h);
++		if (!ip6h || ip6h->nexthdr != NEXTHDR_TCP)
++			return false;
++
++		th = skb_header_pointer(skb,
++					skb_network_offset(skb) + sizeof(*ip6h),
++					sizeof(_th), &_th);
++		if (!th || th->doff < 5)
++			return false;
++
++		return be16_to_cpu(ip6h->payload_len) == th->doff * 4;
++	}
++
++	return false;
++}
++
+ static unsigned int skb_to_hnat_info(struct sk_buff *skb,
+ 				     const struct net_device *dev,
+ 				     struct foe_entry *foe,
+@@ -3845,8 +3888,9 @@
+ 	struct net_device *master_dev = (struct net_device *)dev;
+ 	struct foe_entry entry = { 0 };
+ 	struct hnat_mib_bind_guard guard = { 0 };
+-	struct mtk_mac *mac;
++	struct mtk_mac *mac = NULL;
+ 	int whnat = IS_WHNAT(dev);
++	bool is_dsa_pppq = false;
+ 	struct ethhdr _rawip_eth;
+ 	struct ethhdr *eth;
+ 	struct iphdr *iph;
+@@ -3860,7 +3904,6 @@
+ 	int udp = 0;
+ 	u32 qid = 0;
+ 	int port_id = 0;
+-	u32 payload_len = 0;
+ 	int mape = 0;
+ 	u8  dscp = 0;
+ 
+@@ -4501,7 +4544,18 @@
+ 		} else if (mark_qid >= MAX_PPPQ_PORT_NUM) {
+ 			qid = mark_qid;
+ 		} else if (IS_PPPQ_MODE && IS_PPPQ_PATH(dev, skb)) {
+-			qid = port_id & MTK_QDMA_TX_MASK;
++			if (mac && mac->hw && mac->id < MTK_MAX_DEVS &&
++			    port_id >= 0 &&
++			    port_id < ARRAY_SIZE(mac->dsa_user_idx) &&
++			    mac->hw->pppq_ofs[MTK_MAX_DEVS]) {
++				qid = (MTK_MAX_DEVS +
++				       mac->hw->pppq_ofs[mac->id] +
++				       mac->dsa_user_idx[port_id]) &
++				      MTK_QDMA_TX_MASK;
++				is_dsa_pppq = true;
++			} else {
++				qid = port_id & MTK_QDMA_TX_MASK;
++			}
+ 		} else if (sqm_toggle && IS_HQOS_MODE) {
+ 			if (IS_HQOS_UL_MODE && hnat_qos_is_wan_egress_path(dev, hw_path))
+ 				qid = hnat_qos_classify_skb(skb, false, false,
+@@ -4526,47 +4580,17 @@
+ 	      qid == 0 && gmac == NR_PDMA_PORT && IS_EXT(dev) &&
+ 	      !whnat &&
+ 	      !IS_PPPQ_PATH(dev, skb))) {
+-		qid+= gmac;
+-		if (gmac == 0) qid+= 12;
+-		if (ntohs(eth->h_proto) == ETH_P_IP) {
+-			struct iphdr _iph;
+-
+-			iph = skb_header_pointer(skb, skb_network_offset(skb),
+-						 sizeof(_iph), &_iph);
+-			if (iph && iph->ihl >= 5 && iph->protocol == IPPROTO_TCP) {
+-				struct tcphdr _th, *th;
+-				unsigned int ip_hlen = iph->ihl * 4;
+-
+-				th = skb_header_pointer(skb,
+-							skb_network_offset(skb) + ip_hlen,
+-							sizeof(_th), &_th);
+-				if (th && th->doff >= 5) {
+-					payload_len = be16_to_cpu(iph->tot_len) -
+-						      ip_hlen - th->doff * 4;
+-					/* Dispatch ACK packets to high priority queue */
+-					if (payload_len == 0)
+-						qid += 6;
+-				}
+-			}
+-		} else if (ntohs(eth->h_proto) == ETH_P_IPV6) {
+-			struct ipv6hdr _ip6h;
+-
+-			ip6h = skb_header_pointer(skb, skb_network_offset(skb),
+-						  sizeof(_ip6h), &_ip6h);
+-			if (ip6h && ip6h->nexthdr == NEXTHDR_TCP) {
+-				struct tcphdr _th, *th;
+-
+-				th = skb_header_pointer(skb,
+-							skb_network_offset(skb) + sizeof(*ip6h),
+-							sizeof(_th), &_th);
+-				if (th && th->doff >= 5) {
+-					payload_len = be16_to_cpu(ip6h->payload_len) -
+-						      th->doff * 4;
+-					/* Dispatch ACK packets to high priority queue */
+-					if (payload_len == 0)
+-						qid += 6;
+-				}
+-			}
++		if (!is_dsa_pppq) {
++			qid += gmac;
++			if (gmac == 0)
++				qid += 12;
++		}
++		if (hnat_skb_is_tcp_ack(skb, eth)) {
++			if (is_dsa_pppq)
++				qid = (qid + mac->hw->pppq_ofs[MTK_MAX_DEVS]) &
++				      MTK_QDMA_TX_MASK;
++			else
++				qid += MAX_PPPQ_PORT_NUM;
+ 		}
+ 	}
+ 
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_mcast.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_mcast.c
+@@ -102,7 +102,7 @@
+ 		reg = hnat_priv->fe_base + PPE_MCAST_H_10 + ((index) * 8);
+ 		writel(mcast_h.u.value, reg);
+ 		reg = hnat_priv->fe_base + PPE_MCAST_L_10 + ((index) * 8);
+-		writel(mcast_h.u.value, reg);
++		writel(mcast_l.addr, reg);
+ 	}
+ 
+ 	return 0;
+@@ -125,18 +125,16 @@
+ 	int i, index;
+ 	struct ppe_mcast_group *group;
+ 
+-	rcu_read_lock();
+-	dev = dev_get_by_index_rcu(&init_net, entry->ifindex);
+-	if (!dev) {
+-		rcu_read_unlock();
++	dev = dev_get_by_index(&init_net, entry->ifindex);
++	if (!dev)
+ 		return -ENODEV;
+-	}
+-	rcu_read_unlock();
+ 
+ 	get_mac_from_mdb_entry(entry, &mac_hi, &mac_lo);
+ 	index = mcast_entry_get(entry->vid, mac_hi);
+-	if (index == -1 || !hnat_priv || !hnat_priv->pmcast)
++	if (index == -1 || !hnat_priv || !hnat_priv->pmcast) {
++		dev_put(dev);
+ 		return -1;
++	}
+ 
+ 	group = &hnat_priv->pmcast->mtbl[index];
+ 	group->mac_hi = mac_hi;
+@@ -152,11 +150,13 @@
+ 		break;
+ 	case RTM_DELMDB:
+ 		if (group->valid) {
+-			if (IS_LAN(dev) || IS_WAN(dev))
+-				group->eif--;
+-			else
++			if (IS_LAN(dev) || IS_WAN(dev)) {
++				if (group->eif)
++					group->eif--;
++			} else if (group->oif) {
+ 				group->oif--;
+ 			}
++		}
+ 		break;
+ 	}
+ 	pr_debug("%s:devname=%s,eif=%d,oif=%d\n", __func__,
+@@ -164,7 +164,7 @@
+ 	if (group->valid) {
+ 		if (group->oif && group->eif)
+ 			/*eth&wifi both in group,forward to cpu&GDMA1*/
+-			group->mc_port = (MCAST_TO_PDMA || MCAST_TO_GDMA1);
++			group->mc_port = (MCAST_TO_PDMA | MCAST_TO_GDMA1);
+ 		else if (group->oif)
+ 			/*only wifi in group,forward to cpu only*/
+ 			group->mc_port = MCAST_TO_PDMA;
+@@ -179,6 +179,7 @@
+ 			set_hnat_mtbl(group, i, index);
+ 	}
+ 
++	dev_put(dev);
+ 	return 0;
+ }
+ 

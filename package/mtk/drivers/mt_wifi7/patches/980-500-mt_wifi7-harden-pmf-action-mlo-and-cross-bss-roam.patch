@@ -1,0 +1,681 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi7: harden PMF action, MLO clear, and cross-BSS assoc
+
+Enforce minimum management frame lengths before dispatching Action/Auth
+frames, drop MSB-set Action Error frames before HTC offset parsing, classify
+received SUBTYPE_ACTION_NO_ACK as potentially robust on RX while masking bit
+7, drop unprotected group robust frames for AP clients, route
+PMF_MlmeSAQueryReq() through entry->pAd and entry->wdev->bssid, preserve
+pEntry after MLO auth request setup while avoiding pre-PMF Auth/Assoc/MLD
+teardown or overwrite, and guard bss_mngr MLD acquire against unauthenticated
+Auth teardown of PMF-secured peers.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/mt_wifi/ap/ap_mlme.c
++++ b/mt_wifi/ap/ap_mlme.c
+@@ -671,27 +671,23 @@ BOOLEAN APMsgTypeSubst(
+ 		break;
+ 
+ 	case SUBTYPE_ACTION:
+-	case SUBTYPE_ACTION_NO_ACK:
++	case SUBTYPE_ACTION_NO_ACK: {
++		UCHAR cat = pFrame->Hdr.FC.Order ? pFrame->Octet[4] : pFrame->Octet[0];
++
+ 		*Machine = ACTION_STATE_MACHINE;
+-		/*  Sometimes Sta will return with category bytes with MSB = 1, if they receive catogory out of their support */
+-			if ((pFrame->Octet[0]&0x7F) == CATEGORY_VSP ||
+-				(pFrame->Octet[0]&0x7F) == CATEGORY_VENDOR_SPECIFIC_WFD)
+-				*MsgType = MT2_CATEGORY_VSP; /* subtype.*/
+-			else if ((pFrame->Octet[0]&0x7F) > MAX_PEER_CATE_MSG)
+-				*MsgType = MT2_ACT_INVALID;
+-			else {
+-				if (pFrame->Hdr.FC.Order) {
+-					/* Bypass HTC 4 bytes to get correct CategoryCode */
+-					if ((pFrame->Octet[4]&0x7F) > MAX_PEER_CATE_MSG)
+-						*MsgType = MT2_ACT_INVALID;
+-					else
+-						*MsgType = (pFrame->Octet[4]&0x7F);
+-				} else {
+-					*MsgType = (pFrame->Octet[0]&0x7F);
+-				}
+-			}
++		/* Action Error frames (MSB=1) must never dispatch as Action requests. */
++		if (cat & 0x80)
++			*MsgType = MT2_ACT_INVALID;
++		else if (cat == CATEGORY_VSP ||
++			 cat == CATEGORY_VENDOR_SPECIFIC_WFD)
++			*MsgType = MT2_CATEGORY_VSP; /* subtype.*/
++		else if (cat > MAX_PEER_CATE_MSG)
++			*MsgType = MT2_ACT_INVALID;
++		else
++			*MsgType = cat;
+ 
+ 		break;
++	}
+ 
+ 	default:
+ 		return FALSE;
+--- a/mt_wifi/common/fsm/ap_mgmt_assoc.c
++++ b/mt_wifi/common/fsm/ap_mgmt_assoc.c
+@@ -2044,6 +2044,91 @@ static VOID ap_cmm_peer_assoc_req_action
+ 			MAC2STR(ie_list->Addr2), is_mlo_setup_link ? "" : "(NS)");
+ 	}
+ 
++	wdev = wdev_search_by_address(pAd, ie_list->Addr1);
++	if (wdev == NULL) {
++		MTWF_DBG(pAd, DBG_CAT_MLME, CATMLME_ASSOC, DBG_LVL_ERROR,
++			"Wrong Addr1 - "MACSTR"\n", MAC2STR(ie_list->Addr1));
++		goto LabelOK;
++	}
++
++	pEntry = MacTableLookup(pAd, ie_list->Addr2);
++#ifdef DOT11W_PMF_SUPPORT
++	if (pEntry && IS_ENTRY_CLIENT(pEntry)) {
++		PRTMP_ADAPTER pmf_entry_ad = pEntry->pAd ?
++			(PRTMP_ADAPTER)pEntry->pAd : pAd;
++		STA_TR_ENTRY *pmf_tr = IS_WCID_VALID(pmf_entry_ad, pEntry->wcid) ?
++			tr_entry_get(pmf_entry_ad, pEntry->wcid) : NULL;
++
++		if (pmf_tr &&
++		    (READ_ONCE(pmf_tr->PortSecured) == WPA_802_1X_PORT_SECURED) &&
++		    (pEntry->SecConfig.PmfCfg.UsePMFConnect == TRUE)) {
++			BOOLEAN allow_pmf_pass = FALSE;
++
++#ifdef DOT11R_FT_SUPPORT
++			if (isReassoc && IS_FT_RSN_STA(pEntry) &&
++			    ie_list->FtInfo.FtIeInfo.Len > 0)
++				allow_pmf_pass = TRUE;
++#endif
++#ifdef OCE_FILS_SUPPORT
++			if (!allow_pmf_pass && (pEntry->wdev == wdev) &&
++			    (pEntry->filsInfo.auth_algo == AUTH_MODE_FILS))
++				allow_pmf_pass = TRUE;
++#endif
++			if (!allow_pmf_pass) {
++				StatusCode = MLME_ASSOC_REJ_TEMPORARILY;
++#ifdef WAPP_SUPPORT
++				wapp_assoc_fail = MLME_ASSOC_REJ_TEMP;
++#endif /* WAPP_SUPPORT */
++				if (1
++#ifdef DOT11_EHT_BE
++				    && !Elem->Others
++#endif
++				) {
++					USHORT cap_info = 0;
++					USHORT aid_val = 0xc000;
++					UCHAR ie_type = IE_TIMEOUT_INTERVAL;
++					UCHAR ie_len = 5;
++					UCHAR ti_type = 3;
++					UINT32 units = cpu2le32(1 << 10);
++					ULONG tmp_len = 0;
++					UCHAR sup_len;
++
++					if (wdev->func_idx < MAX_BEACON_NUM)
++						cap_info = pAd->ApCfg.MBSSID[wdev->func_idx].CapabilityInfo;
++					if (MlmeAllocateMemory(pAd, &pOutBuffer) == NDIS_STATUS_SUCCESS) {
++						SubType = isReassoc ? SUBTYPE_REASSOC_RSP : SUBTYPE_ASSOC_RSP;
++						MgtMacHeaderInit(pAd, &AssocRspHdr, SubType, 0,
++								 ie_list->Addr2, wdev->if_addr,
++								 wdev->bssid);
++						MakeOutgoingFrame(pOutBuffer, &FrameLen,
++								  sizeof(HEADER_802_11), &AssocRspHdr,
++								  2, &cap_info,
++								  2, &StatusCode,
++								  2, &aid_val,
++								  END_OF_ARGS);
++						sup_len = min_t(UCHAR, wdev->rate.legacy_rate.sup_rate_len, 4);
++						FrameLen += build_support_rate_ie(wdev,
++								wdev->rate.legacy_rate.sup_rate,
++								sup_len, pOutBuffer + FrameLen);
++						MakeOutgoingFrame(pOutBuffer + FrameLen, &tmp_len,
++								  1, &ie_type,
++								  1, &ie_len,
++								  1, &ti_type,
++								  4, &units,
++								  END_OF_ARGS);
++						FrameLen += tmp_len;
++						MiniportMMRequest(pAd, 0, pOutBuffer, FrameLen, NULL);
++						MlmeFreeMemory((PVOID)pOutBuffer);
++						pOutBuffer = NULL;
++					}
++				}
++				PMF_MlmeSAQueryReq(pmf_entry_ad, pEntry);
++				goto LabelOK;
++			}
++		}
++	}
++#endif /* DOT11W_PMF_SUPPORT */
++
+ #if defined(CONFIG_MAP_SUPPORT)
+ #ifdef MAP_R6
+ 	pEntry = MacTableLookup(pAd, ie_list->Addr2);
+--- a/mt_wifi/common/fsm/ap_mgmt_auth.c
++++ b/mt_wifi/common/fsm/ap_mgmt_auth.c
+@@ -601,6 +601,9 @@ VOID ap_peer_auth_req_at_idle_action(RTM
+ #endif
+ 	uint16_t mld_sta_idx = MLD_STA_NONE;
+ 	UINT8 mld_addr[MAC_ADDR_LEN] = {0};
++#ifdef DOT11_EHT_BE
++	BOOLEAN mlo_req_created = FALSE;
++#endif /* DOT11_EHT_BE */
+ #ifdef CUSTOMISED_MGMT_TRANS_SUPPORT
+ 	enum mtk_nl80211_vendor_connect_failed_reason FailConnReason = MTK_NL80211_VENDOR_CONN_FAIL_UNDEFINED;
+ #endif
+@@ -701,41 +704,85 @@ VOID ap_peer_auth_req_at_idle_action(RTM
+ 
+ 	ASSERT((wdev->func_idx == apidx));
+ 
++	pEntry = MacTableLookup(pAd, pAuth_info->addr2);
++#ifdef DOT11W_PMF_SUPPORT
++	if (pEntry && IS_ENTRY_CLIENT(pEntry)) {
++		PRTMP_ADAPTER entry_ad = pEntry->pAd ?
++			(PRTMP_ADAPTER)pEntry->pAd : pAd;
++		STA_TR_ENTRY *pmf_tr = IS_WCID_VALID(entry_ad, pEntry->wcid) ?
++			tr_entry_get(entry_ad, pEntry->wcid) : NULL;
++
++		if (pEntry->SecConfig.PmfCfg.UsePMFConnect == TRUE &&
++		    pmf_tr &&
++		    READ_ONCE(pmf_tr->PortSecured) == WPA_802_1X_PORT_SECURED)
++			is_pmf_secured = TRUE;
+ #ifdef DOT11_EHT_BE
+-	/* sanity the peer mlo-capability if peer existing */
+-	MacTableAuthReqClearMloEntry(pAd, pAuth_info->addr2,
+-			HAS_EHT_MLD_EXIST(pAuth_info->cmm_ies.ie_exists) ? TRUE : FALSE);
++		if (!is_pmf_secured && IS_ENTRY_MLO(pEntry)) {
++			struct mld_entry_t *mld_entry = NULL;
+ 
+-	/* build multi-link connect request */
+-	if (HAS_EHT_MLD_EXIST(pAuth_info->cmm_ies.ie_exists)) {
++			mt_rcu_read_lock();
++			mld_entry = rcu_dereference(pEntry->mld_entry);
++			if (mld_entry) {
++				for (i = 0; i < MLD_LINK_MAX; i++) {
++					MAC_TABLE_ENTRY *link_entry =
++						mld_entry->link_entry[i];
++					PRTMP_ADAPTER link_ad;
++					STA_TR_ENTRY *link_tr;
++
++					if (!link_entry)
++						continue;
++					link_ad = link_entry->pAd ?
++						(PRTMP_ADAPTER)link_entry->pAd : pAd;
++					link_tr = IS_WCID_VALID(link_ad, link_entry->wcid) ?
++						tr_entry_get(link_ad, link_entry->wcid) : NULL;
++					if (link_entry->SecConfig.PmfCfg.UsePMFConnect == TRUE &&
++					    link_tr &&
++					    READ_ONCE(link_tr->PortSecured) == WPA_802_1X_PORT_SECURED) {
++						is_pmf_secured = TRUE;
++						break;
++					}
++				}
++			}
++			mt_rcu_read_unlock();
++		}
++#endif /* DOT11_EHT_BE */
++	}
++#endif /* DOT11W_PMF_SUPPORT */
++
++#ifdef DOT11_EHT_BE
++	if (1
++#ifdef DOT11W_PMF_SUPPORT
++	    && !is_pmf_secured
++#endif
++	) {
++		/* sanity the peer mlo-capability if peer existing */
++		MacTableAuthReqClearMloEntry(pAd, pAuth_info->addr2,
++				HAS_EHT_MLD_EXIST(pAuth_info->cmm_ies.ie_exists) ? TRUE : FALSE);
++		pEntry = MacTableLookup(pAd, pAuth_info->addr2);
++
++		/* build multi-link connect request */
++		if (HAS_EHT_MLD_EXIST(pAuth_info->cmm_ies.ie_exists)) {
+ #ifdef RT_CFG80211_SUPPORT
+-		wdev->do_not_send_sta_del_event_flag = 1;
++			wdev->do_not_send_sta_del_event_flag = 1;
+ #endif
+-		mld_sta_idx = eht_build_multi_link_conn_req(wdev, SUBTYPE_AUTH,
+-						pAuth_info->cmm_ies.ml_ie, NULL, pAuth_info->cmm_ies.t2l_ie,
+-						pAuth_info->addr2, mld_addr, 0);
++			mld_sta_idx = eht_build_multi_link_conn_req(wdev, SUBTYPE_AUTH,
++							pAuth_info->cmm_ies.ml_ie, NULL, pAuth_info->cmm_ies.t2l_ie,
++							pAuth_info->addr2, mld_addr, 0);
+ #ifdef RT_CFG80211_SUPPORT
+-		wdev->do_not_send_sta_del_event_flag = 0;
++			wdev->do_not_send_sta_del_event_flag = 0;
+ #endif
+-		if (mld_sta_idx == MLD_STA_NONE) {
+-			MTWF_DBG(pAd, DBG_CAT_MLME, CATMLME_AUTH, DBG_LVL_ERROR,
+-				"Fail: mld conn request (bss:%s, setup addr:%pM)\n",
+-				RtmpOsGetNetDevName(wdev->if_dev), pAuth_info->addr2);
+-			wapp_auth_fail = BSSID_IF_NOT_READY;
+-			goto auth_failure;
++			if (mld_sta_idx == MLD_STA_NONE) {
++				MTWF_DBG(pAd, DBG_CAT_MLME, CATMLME_AUTH, DBG_LVL_ERROR,
++					"Fail: mld conn request (bss:%s, setup addr:%pM)\n",
++					RtmpOsGetNetDevName(wdev->if_dev), pAuth_info->addr2);
++				wapp_auth_fail = BSSID_IF_NOT_READY;
++				goto auth_failure;
++			}
++			mlo_req_created = TRUE;
++			pEntry = MacTableLookup(pAd, pAuth_info->addr2);
+ 		}
+ 	}
+ #endif /* DOT11_EHT_BE */
+-	pEntry = MacTableLookup(pAd, pAuth_info->addr2);
+-#ifdef DOT11W_PMF_SUPPORT
+-	if (pEntry && IS_ENTRY_CLIENT(pEntry)) {
+-		STA_TR_ENTRY *pmf_tr = tr_entry_get(pAd, pEntry->wcid);
+-
+-		if (pEntry->SecConfig.PmfCfg.UsePMFConnect == TRUE &&
+-		    pmf_tr && pmf_tr->PortSecured == WPA_802_1X_PORT_SECURED)
+-			is_pmf_secured = TRUE;
+-	}
+-#endif /* DOT11W_PMF_SUPPORT */
+ 
+ #ifdef DOT11_HE_AX
+ #ifdef WIFI_TWT_SUPPORT
+@@ -750,7 +797,11 @@ VOID ap_peer_auth_req_at_idle_action(RTM
+ #endif /* DOT11_HE_AX */
+ 
+ #ifdef SW_CONNECT_SUPPORT
+-	if (pEntry && hc_is_sw_sta_enable(pAd)) {
++	if (pEntry && hc_is_sw_sta_enable(pAd)
++#ifdef DOT11W_PMF_SUPPORT
++	    && !is_pmf_secured
++#endif
++	) {
+ 		tr_entry = tr_entry_get(pAd, pEntry->tr_tb_idx);
+ 		MTWF_DBG(pAd, DBG_CAT_MLME, CATMLME_AUTH, DBG_LVL_NOTICE,
+ 			"Force Del Entry=%p , wcid=%d, bSw=%d, MAC="MACSTR"\n", pEntry, pEntry->wcid, tr_entry->bSw, MAC2STR(pAuth_info->addr2));
+@@ -785,9 +836,15 @@ VOID ap_peer_auth_req_at_idle_action(RTM
+ #endif
+ 
+ 	if (pEntry && IS_ENTRY_CLIENT(pEntry)) {
+-		tr_entry = tr_entry_get(pAd, pEntry->wcid);
+-		/* reset NoDataIdleCount to prevent unexpected STA assoc timeout and kicked by MacTableMaintenance */
+-		pEntry->NoDataIdleCount = 0;
++		tr_entry = tr_entry_get(pEntry->pAd ?
++			(PRTMP_ADAPTER)pEntry->pAd : pAd, pEntry->wcid);
++		/* reset NoDataIdleCount only for non-PMF-secured re-auth attempts */
++		if (1
++#ifdef DOT11W_PMF_SUPPORT
++		    && !is_pmf_secured
++#endif
++		)
++			pEntry->NoDataIdleCount = 0;
+ 		/* WPA2-PSK Case : To prevent from auth flood aatack */
+ 		if (!IS_AKM_SHA256(wdev->SecConfig.AKMMap)) {
+ 			if ((pAuth_info->auth_alg == AUTH_MODE_SAE) || (pAuth_info->auth_alg == AUTH_MODE_FT) ||
+@@ -836,7 +893,9 @@ VOID ap_peer_auth_req_at_idle_action(RTM
+ 							wdev,
+ 							pAuth_info,
+ 							MLME_ASSOC_REJ_TEMPORARILY);
+-					PMF_MlmeSAQueryReq(pAd, pEntry);
++					PMF_MlmeSAQueryReq(pEntry->pAd ?
++						(PRTMP_ADAPTER)pEntry->pAd : pAd,
++						pEntry);
+ 				}
+ 				goto auth_failure;
+ 			}
+@@ -1254,10 +1313,19 @@ VOID ap_peer_auth_req_at_idle_action(RTM
+ #ifdef DOT11W_PMF_SUPPORT
+ 
+ 		if (pEntry) {
+-			tr_entry = tr_entry_get(pAd, pEntry->wcid);
++			PRTMP_ADAPTER sae_entry_ad = pEntry->pAd ?
++				(PRTMP_ADAPTER)pEntry->pAd : pAd;
++			BOOLEAN sae_pmf_secured = is_pmf_secured;
++
++			tr_entry = IS_WCID_VALID(sae_entry_ad, pEntry->wcid) ?
++				tr_entry_get(sae_entry_ad, pEntry->wcid) : NULL;
++			if (!sae_pmf_secured &&
++			    (pEntry->SecConfig.PmfCfg.UsePMFConnect == TRUE) &&
++			    tr_entry &&
++			    (READ_ONCE(tr_entry->PortSecured) == WPA_802_1X_PORT_SECURED))
++				sae_pmf_secured = TRUE;
+ 
+-			if ((pEntry->SecConfig.PmfCfg.UsePMFConnect == TRUE)
+-				&& (tr_entry->PortSecured == WPA_802_1X_PORT_SECURED)) {
++			if (sae_pmf_secured) {
+ #ifdef WAPP_SUPPORT
+ 				status_code = MLME_ASSOC_REJ_TEMPORARILY;
+ #endif
+@@ -1266,7 +1334,7 @@ VOID ap_peer_auth_req_at_idle_action(RTM
+ 									wdev,
+ 								    pAuth_info,
+ 								    MLME_ASSOC_REJ_TEMPORARILY);
+-					PMF_MlmeSAQueryReq(pAd, pEntry);
++					PMF_MlmeSAQueryReq(sae_entry_ad, pEntry);
+ 				}
+ #ifdef WAPP_SUPPORT
+ 				wapp_auth_fail = MLME_ASSOC_REJ_TEMP;
+@@ -1399,51 +1467,61 @@ VOID ap_peer_auth_req_at_idle_action(RTM
+ 				pEntry->is_mbo_bndstr_sta = is_mbo_bndstr_sta;
+ #endif/* MBO_SUPPORT*/
+ 
+-				tr_entry = tr_entry_get(pAd, pEntry->wcid);
++				{
++					PRTMP_ADAPTER open_entry_ad = pEntry->pAd ?
++						(PRTMP_ADAPTER)pEntry->pAd : pAd;
++#ifdef DOT11W_PMF_SUPPORT
++					BOOLEAN open_pmf_secured = is_pmf_secured;
++#endif
+ 
+-				MTWF_DBG(pAd, DBG_CAT_MLME, CATMLME_AUTH, DBG_LVL_INFO,
+-					"%d-%d-%d\n",
+-					pEntry->SecConfig.PmfCfg.UsePMFConnect,
+-					tr_entry->PortSecured,
+-					IS_AKM_SAE_SHA256(pMbss->wdev.SecConfig.AKMMap));
++					tr_entry = IS_WCID_VALID(open_entry_ad, pEntry->wcid) ?
++						tr_entry_get(open_entry_ad, pEntry->wcid) : NULL;
++
++					MTWF_DBG(pAd, DBG_CAT_MLME, CATMLME_AUTH, DBG_LVL_INFO,
++						"%d-%d-%d\n",
++						pEntry->SecConfig.PmfCfg.UsePMFConnect,
++						tr_entry ? tr_entry->PortSecured : 0,
++						IS_AKM_SAE_SHA256(pMbss->wdev.SecConfig.AKMMap));
+ 
+ #ifdef DOT11W_PMF_SUPPORT
++					if (!open_pmf_secured &&
++					    (pEntry->SecConfig.PmfCfg.UsePMFConnect == TRUE) &&
++					    tr_entry &&
++					    (READ_ONCE(tr_entry->PortSecured) == WPA_802_1X_PORT_SECURED))
++						open_pmf_secured = TRUE;
+ 
+-				if ((pEntry->SecConfig.PmfCfg.UsePMFConnect == TRUE)
+-					&& (tr_entry->PortSecured == WPA_802_1X_PORT_SECURED)) {
++					if (open_pmf_secured) {
+ #ifdef WAPP_SUPPORT
+-					status_code = MLME_ASSOC_REJ_TEMPORARILY;
++						status_code = MLME_ASSOC_REJ_TEMPORARILY;
+ #endif
+-					if (pEntry->SecConfig.PmfCfg.SAQueryStatus == SAQ_IDLE) {
+-						ap_peer_auth_simple_rsp_gen_and_send(pAd,
++						if (pEntry->SecConfig.PmfCfg.SAQueryStatus == SAQ_IDLE) {
++							ap_peer_auth_simple_rsp_gen_and_send(pAd,
+ 											&pMbss->wdev,
+ 											pAuth_info,
+ 											MLME_ASSOC_REJ_TEMPORARILY);
+-						PMF_MlmeSAQueryReq(pAd, pEntry);
+-					}
++							PMF_MlmeSAQueryReq(open_entry_ad, pEntry);
++						}
+ #ifdef WAPP_SUPPORT
+-					wapp_auth_fail = MLME_ASSOC_REJ_TEMP;
++						wapp_auth_fail = MLME_ASSOC_REJ_TEMP;
+ #endif /* WAPP_SUPPORT */
+ #ifdef WIFI_DIAG
+-					diag_conn_error(pAd, apidx, pAuth_info->addr2,
+-						DIAG_CONN_AUTH_FAIL, REASON_REJ_TEMPORARILY);
++						diag_conn_error(pAd, apidx, pAuth_info->addr2,
++							DIAG_CONN_AUTH_FAIL, REASON_REJ_TEMPORARILY);
+ #endif
+ #ifdef CONN_FAIL_EVENT
+-					ApSendConnFailMsg(pAd,
+-						pAd->ApCfg.MBSSID[apidx].Ssid,
+-						pAd->ApCfg.MBSSID[apidx].SsidLen,
+-						pAuth_info->addr2,
+-						REASON_CIPHER_SUITE_REJECTED);
++						ApSendConnFailMsg(pAd,
++							pAd->ApCfg.MBSSID[apidx].Ssid,
++							pAd->ApCfg.MBSSID[apidx].SsidLen,
++							pAuth_info->addr2,
++							REASON_CIPHER_SUITE_REJECTED);
+ #endif
+ #ifdef CUSTOMISED_MGMT_TRANS_SUPPORT
+-					FailConnReason = MTK_NL80211_VENDOR_CONN_FAIL_PMF_REJ_TEMP;
++						FailConnReason = MTK_NL80211_VENDOR_CONN_FAIL_PMF_REJ_TEMP;
+ #endif
+-					goto auth_failure;
+-				}
+-
+-				if ((pEntry->SecConfig.PmfCfg.UsePMFConnect == FALSE)
+-					|| (tr_entry->PortSecured != WPA_802_1X_PORT_SECURED))
++						goto auth_failure;
++					}
+ #endif /* DOT11W_PMF_SUPPORT */
++				}
+ 				{
+ #if defined(CONFIG_MAP_SUPPORT) && defined(A4_CONN)
+ 					map_a4_peer_disable(pAd, pEntry, TRUE);
+--- a/mt_wifi/common/mgmt/mgmt_entrytb.c
++++ b/mt_wifi/common/mgmt/mgmt_entrytb.c
+@@ -4152,6 +4152,55 @@ void MacTableAuthReqClearMloEntry(struct
+ 	/* sanity the peer's mlo-capability if peer existing */
+ 	pEntry = MacTableLookup(pAd, link_addr);
+ 	if (pEntry && IS_ENTRY_CLIENT(pEntry)) {
++#ifdef DOT11W_PMF_SUPPORT
++		BOOLEAN pmf_protected = FALSE;
++		PRTMP_ADAPTER entry_ad = pEntry->pAd ?
++			(PRTMP_ADAPTER)pEntry->pAd : pAd;
++		STA_TR_ENTRY *tr_entry = IS_WCID_VALID(entry_ad, pEntry->wcid) ?
++			tr_entry_get(entry_ad, pEntry->wcid) : NULL;
++
++		if (pEntry->SecConfig.PmfCfg.UsePMFConnect == TRUE &&
++		    tr_entry &&
++		    READ_ONCE(tr_entry->PortSecured) == WPA_802_1X_PORT_SECURED)
++			pmf_protected = TRUE;
++#ifdef DOT11_EHT_BE
++		if (!pmf_protected && IS_ENTRY_MLO(pEntry)) {
++			struct mld_entry_t *mld_entry = NULL;
++			u8 i;
++
++			mt_rcu_read_lock();
++			mld_entry = rcu_dereference(pEntry->mld_entry);
++			if (mld_entry) {
++				for (i = 0; i < MLD_LINK_MAX; i++) {
++					struct _MAC_TABLE_ENTRY *link_entry =
++						mld_entry->link_entry[i];
++					PRTMP_ADAPTER link_ad;
++					STA_TR_ENTRY *link_tr;
++
++					if (!link_entry)
++						continue;
++					link_ad = link_entry->pAd ?
++						(PRTMP_ADAPTER)link_entry->pAd : pAd;
++					link_tr = IS_WCID_VALID(link_ad, link_entry->wcid) ?
++						tr_entry_get(link_ad, link_entry->wcid) : NULL;
++					if (link_entry->SecConfig.PmfCfg.UsePMFConnect == TRUE &&
++					    link_tr &&
++					    READ_ONCE(link_tr->PortSecured) == WPA_802_1X_PORT_SECURED) {
++						pmf_protected = TRUE;
++						break;
++					}
++				}
++			}
++			mt_rcu_read_unlock();
++		}
++#endif /* DOT11_EHT_BE */
++		if (pmf_protected) {
++			MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_PMF, DBG_LVL_WARN,
++				 "Skip MLO entry clear for PMF-secured STA %pM (wcid=%d)\n",
++				 pEntry->Addr, pEntry->wcid);
++			return;
++		}
++#endif /* DOT11W_PMF_SUPPORT */
+ 		/* (mlo -> non-mlo/mlo) || (non-mlo -> mlo) */
+ 		if (IS_ENTRY_MLO(pEntry) || is_mlo_auth) {
+ 			MTWF_DBG(NULL, DBG_CAT_MLO, CATMLO_ENTRY, DBG_LVL_ERROR,
+--- a/mt_wifi/common/mlme.c
++++ b/mt_wifi/common/mlme.c
+@@ -5365,6 +5365,29 @@ BOOLEAN MlmeEnqueueForRecv(
+ 		return FALSE;
+ 	}
+ 
++	if (MsgLen < LENGTH_802_11) {
++		MTWF_DBG(pAd, DBG_CAT_MLME, CATMLME_ROUTINE, DBG_LVL_ERROR,
++			 "frame too short, size = %ld\n", MsgLen);
++		return FALSE;
++	}
++
++	if (pFrame->Hdr.FC.Type == FC_TYPE_MGMT) {
++		if ((pFrame->Hdr.FC.SubType == SUBTYPE_ACTION ||
++		     pFrame->Hdr.FC.SubType == SUBTYPE_ACTION_NO_ACK) &&
++		    MsgLen < (LENGTH_802_11 + (pFrame->Hdr.FC.Order ? 5 : 1))) {
++			MTWF_DBG(pAd, DBG_CAT_MLME, CATMLME_ROUTINE, DBG_LVL_ERROR,
++				 "action frame too short, size = %ld\n", MsgLen);
++			return FALSE;
++		}
++
++		if (pFrame->Hdr.FC.SubType == SUBTYPE_AUTH &&
++		    MsgLen < (LENGTH_802_11 + 4)) {
++			MTWF_DBG(pAd, DBG_CAT_MLME, CATMLME_ROUTINE, DBG_LVL_ERROR,
++				 "auth frame too short, size = %ld\n", MsgLen);
++			return FALSE;
++		}
++	}
++
+ 	if (MlmeQueueFull(Queue, 0)
+ #ifdef MLME_MULTI_QUEUE_SUPPORT
+ 		&& !pAd->Mlme.MultiQEnable
+@@ -6179,23 +6202,25 @@ BOOLEAN MsgTypeSubst(RTMP_ADAPTER *pAd,
+ 		break;
+ 
+ 	case SUBTYPE_ACTION:
+-	case SUBTYPE_ACTION_NO_ACK:
++	case SUBTYPE_ACTION_NO_ACK: {
++		UCHAR cat = pFrame->Hdr.FC.Order ? pFrame->Octet[4] : pFrame->Octet[0];
++
+ 		*Machine = ACTION_STATE_MACHINE;
++		if (cat & 0x80)
++			*MsgType = MT2_ACT_INVALID;
+ #ifdef DOT11R_FT_SUPPORT
+-
+-		if ((pFrame->Octet[0] & 0x7F) == FT_CATEGORY_BSS_TRANSITION) {
++		else if (cat == FT_CATEGORY_BSS_TRANSITION) {
+ 			*Machine = FT_OTD_ACT_STATE_MACHINE;
+ 			*MsgType = FT_OTD_MT2_PEER_EVEN;
+-		} else
++		}
+ #endif /* DOT11R_FT_SUPPORT */
+-
+-			/*  Sometimes Sta will return with category bytes with MSB = 1, if they receive catogory out of their support*/
+-			if ((pFrame->Octet[0] & 0x7F) > MAX_PEER_CATE_MSG)
+-				*MsgType = MT2_ACT_INVALID;
+-			else
+-				*MsgType = (pFrame->Octet[0] & 0x7F);
++		else if (cat > MAX_PEER_CATE_MSG)
++			*MsgType = MT2_ACT_INVALID;
++		else
++			*MsgType = cat;
+ 
+ 		break;
++	}
+ 
+ 	default:
+ 		return FALSE;
+--- a/mt_wifi/common/security/pmf/pmf.c
++++ b/mt_wifi/common/security/pmf/pmf.c
+@@ -81,6 +81,9 @@ VOID PMF_MlmeSAQueryReq(
+ 		return;
+ 	}
+ 
++	if (pEntry->pAd)
++		pAd = (PRTMP_ADAPTER)pEntry->pAd;
++
+ 	pPmfCfg = &pEntry->SecConfig.PmfCfg;
+ 
+ 	if (pPmfCfg) {
+@@ -112,9 +115,11 @@ VOID PMF_MlmeSAQueryReq(
+ 			} else
+ #endif /* APCLI_SUPPORT */
+ 			{
++				UCHAR *sa_bssid = pEntry->wdev ? pEntry->wdev->bssid :
++					pAd->ApCfg.MBSSID[pEntry->func_tb_idx].wdev.bssid;
++
+ 				MgtMacHeaderInit(pAd, &SAQReqHdr, SUBTYPE_ACTION, 0, pEntry->Addr,
+-								 pAd->ApCfg.MBSSID[pEntry->func_tb_idx].wdev.bssid,
+-								 pAd->ApCfg.MBSSID[pEntry->func_tb_idx].wdev.bssid);
++						 sa_bssid, sa_bssid);
+ 			}
+ 		}
+ #endif /* CONFIG_AP_SUPPORT */
+@@ -1055,12 +1060,16 @@ INT PMF_RobustFrameClassify(
+ 	case SUBTYPE_DEAUTH:
+ 		break;
+ 
++	case SUBTYPE_ACTION_NO_ACK:
++		if (!IsRx)
++			return NORMAL_FRAME;
++		fallthrough;
+ 	case SUBTYPE_ACTION: {
+-		if  ((IsRx == FALSE)
+-			 || (IsRx && (pHdr->FC.Wep == 0))) {
++		if ((IsRx == FALSE)
++			|| (IsRx && (pHdr->FC.Wep == 0))) {
+ 			if (frame_len < (octet_idx + 1))
+ 				return NORMAL_FRAME;
+-			Category = (UCHAR) (pHdr->Octet[octet_idx]);
++			Category = (UCHAR)(pHdr->Octet[octet_idx] & 0x7F);
+ 
+ 			switch (Category) {
+ 			/* Refer to IEEE 802.11w Table7-24 */
+@@ -1847,10 +1856,21 @@ BOOLEAN PMF_PerformRxFrameAction(RTMP_AD
+ 	STA_TR_ENTRY *tr_entry = NULL;
+ 	FRAME_CONTROL *FC = (FRAME_CONTROL *)pRxBlk->FC;
+ 	PHEADER_802_11 pHdr = (HEADER_802_11 *)pRxBlk->FC;
+-	UCHAR Category = (UCHAR) (pHdr->Octet[(pHdr->FC.Order ? 4 : 0)]);
++	UCHAR Category = 0;
+ 
+ 	pMgmtFrame = (PUCHAR)FC;
+ 	mgmt_len = pRxBlk->MPDUtotalByteCnt;
++	if (mgmt_len < LENGTH_802_11)
++		return FALSE;
++	if ((FC->Type == FC_TYPE_MGMT) &&
++	    ((FC->SubType == SUBTYPE_ACTION) ||
++	     (FC->SubType == SUBTYPE_ACTION_NO_ACK))) {
++		UINT min_len = LENGTH_802_11 + (pHdr->FC.Order ? 5 : 1);
++
++		if (mgmt_len < min_len)
++			return FALSE;
++		Category = (UCHAR)(pHdr->Octet[(pHdr->FC.Order ? 4 : 0)] & 0x7F);
++	}
+ 
+ 	if (VALID_UCAST_ENTRY_WCID(pAd, pRxBlk->wcid)) {
+ 		pEntry = entry_get(pAd, pRxBlk->wcid);
+@@ -1893,6 +1913,9 @@ BOOLEAN PMF_PerformRxFrameAction(RTMP_AD
+ 			break;
+ 
+ 		case NOT_ROBUST_GROUP_FRAME:
++			if (pEntry && IS_ENTRY_CLIENT(pEntry) &&
++			    (pEntry->SecConfig.PmfCfg.UsePMFConnect == TRUE))
++				return FALSE;
+ #ifdef APCLI_SUPPORT
+ 
+ 			/* H/W Decrypt case won't fall into below case */
+--- a/mt_wifi/common/bss_mngr/bss_mngr.c
++++ b/mt_wifi/common/bss_mngr/bss_mngr.c
+@@ -303,6 +303,33 @@ static u16 mld_sta_acquire(u8 *mld_addr,
+ 			first_unused_idx = idx;
+ 		} else if (mld_sta->valid && NdisEqualMemory(mld_sta->mld_addr, mld_addr, MAC_ADDR_LEN)) {
+ 			if (frm_subtype == SUBTYPE_AUTH) {
++#ifdef DOT11W_PMF_SUPPORT
++				u8 link_id;
++
++				for (link_id = 0; link_id < BSS_MNGR_MAX_BAND_NUM; link_id++) {
++					MAC_TABLE_ENTRY *link_entry;
++					PRTMP_ADAPTER link_ad;
++					STA_TR_ENTRY *link_tr;
++
++					if (!mld_sta->mld_link[link_id].active ||
++					    !mld_sta->mld_link[link_id].priv_ptr)
++						continue;
++					link_entry = (MAC_TABLE_ENTRY *)mld_sta->mld_link[link_id].priv_ptr;
++					link_ad = (PRTMP_ADAPTER)link_entry->pAd;
++					if (!link_ad || !IS_ENTRY_CLIENT(link_entry) ||
++					    !IS_WCID_VALID(link_ad, link_entry->wcid))
++						continue;
++					link_tr = tr_entry_get(link_ad, link_entry->wcid);
++					if (link_entry->SecConfig.PmfCfg.UsePMFConnect == TRUE &&
++					    link_tr &&
++					    READ_ONCE(link_tr->PortSecured) == WPA_802_1X_PORT_SECURED) {
++						MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_PMF, DBG_LVL_WARN,
++							"Skip Auth teardown for PMF-secured MLD(%d)(%pM)\n",
++							idx, mld_addr);
++						return BMGR_MAX_MLD_STA_CNT;
++					}
++				}
++#endif /* DOT11W_PMF_SUPPORT */
+ 				/* clear mld_sta and all pEntry if receive
+ 					Auth.Req again from the same MLD */
+ 				MTWF_DBG(NULL, DBG_CAT_MLO, CATMLO_BMGR, DBG_LVL_WARN,

@@ -1,0 +1,419 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: hnat: add ndo_flow_offload_stats64_add for VLAN/PPP
+
+Add the ndo_flow_offload_stats64_add() net_device_ops callback and wire
+it into VLAN (8021q) and PPP virtual devices plus mtk_hnat per-flow
+accounting so offloaded flows update upper virtual interface byte/packet
+counters accurately:
+
+1. Declare ndo_flow_offload_stats64_add() in include/linux/netdevice.h and
+   implement it in net/8021q/vlan_dev.c and drivers/net/ppp/ppp_generic.c,
+   guarding this_cpu_ptr() and u64_stats_update_begin()/end() updates with
+   local_bh_disable()/local_bh_enable() so process-context MIB reads
+   cannot race with softirq TX/RX stats updates.
+2. Reconcile keepalive/FIN accounting with 99993-050's deferred
+   __hnat_mib_finish_pending_locked() state machine: track iif/oif in
+   struct hnat_accounting, capture hardware deltas in struct
+   hnat_vif_delta under mib->lock, and flush hnat_vif_acct_flush()
+   strictly after spin_unlock_irqrestore() in both hnat_mib_sample_entry()
+   exits and hnat_mib_bind_end().
+3. Record ingress and egress skb->dev->ifindex via
+   mtk_hnat_update_acct_ifindex() on HIT_BIND_KEEPALIVE_DUP_OLD_HDR in
+   pre-routing/br_local_in and post-routing (using skb->dev rather than
+   unwrapped out), and handle keepalive in mtk_hnat_nf_post_routing() with
+   the same nf_stat_en / hnat_get_count(..., NULL) fallback as
+   TCP_FIN_SYN_RST while preserving nf_nat_bcm_expect_refresh().
+
+Origin: mtk-openwrt-feeds:be0adc082db
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+@@ -929,6 +929,8 @@
+ struct hnat_accounting {
+ 	u64 bytes;
+ 	u64 packets;
++	int iif; /* ingress device ifindex */
++	int oif; /* egress device ifindex */
+ };
+ 
+ struct hnat_ct_cursor {
+@@ -967,9 +969,17 @@
+ 	bool stopping;
+ };
+ 
++struct hnat_vif_delta {
++	u64 bytes;
++	u64 packets;
++	int iif;
++	int oif;
++};
++
+ struct hnat_mib_bind_guard {
+ 	unsigned long flags;
+ 	bool locked;
++	struct hnat_vif_delta vif;
+ };
+ 
+ enum hnat_mib_op {
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
+@@ -1027,8 +1027,50 @@
+ 	[12] = set_macvlan_support,
+ };
+ 
++static void hnat_vif_acct_update_dev(int ifindex,
++				     const struct rtnl_link_stats64 *stats64)
++{
++	struct net_device *dev;
++
++	rcu_read_lock();
++
++	dev = dev_get_by_index_rcu(&init_net, ifindex);
++	if (!dev)
++		goto out_unlock;
++
++	if (dev->netdev_ops &&
++	    dev->netdev_ops->ndo_flow_offload_stats64_add)
++		dev->netdev_ops->ndo_flow_offload_stats64_add(dev, stats64);
++out_unlock:
++	rcu_read_unlock();
++}
++
++static void hnat_vif_acct_flush(const struct hnat_vif_delta *vif)
++{
++	struct rtnl_link_stats64 stats;
++
++	if (!vif || (!vif->bytes && !vif->packets) ||
++	    (!vif->iif && !vif->oif))
++		return;
++
++	if (vif->iif) {
++		memset(&stats, 0, sizeof(stats));
++		stats.rx_packets = vif->packets;
++		stats.rx_bytes = vif->bytes;
++		hnat_vif_acct_update_dev(vif->iif, &stats);
++	}
++
++	if (vif->oif) {
++		memset(&stats, 0, sizeof(stats));
++		stats.tx_packets = vif->packets;
++		stats.tx_bytes = vif->bytes;
++		hnat_vif_acct_update_dev(vif->oif, &stats);
++	}
++}
++
+ static void __hnat_mib_finish_pending_locked(struct mtk_hnat *h, u32 ppe_id,
+-				     u64 *last_bytes, u64 *last_packets)
++				     u64 *last_bytes, u64 *last_packets,
++				     struct hnat_vif_delta *vif)
+ {
+ 	struct hnat_mib_ppe *mib = &h->mib[ppe_id];
+ 	u32 cmd_index = mib->pending.index;
+@@ -1057,6 +1099,12 @@
+ 	    h->ct_cursor[ppe_id][cmd_index].generation == cmd_gen) {
+ 		h->acct[ppe_id][cmd_index].bytes += hw_bytes;
+ 		h->acct[ppe_id][cmd_index].packets += hw_packets;
++		if (vif && (hw_bytes || hw_packets)) {
++			vif->bytes = hw_bytes;
++			vif->packets = hw_packets;
++			vif->iif = READ_ONCE(h->acct[ppe_id][cmd_index].iif);
++			vif->oif = READ_ONCE(h->acct[ppe_id][cmd_index].oif);
++		}
+ 	}
+ 
+ 	mib->pending.valid = false;
+@@ -1074,6 +1122,7 @@
+ 	struct hnat_mib_ppe *mib;
+ 	struct hnat_ct_cursor *cursor;
+ 	struct hnat_accounting *total;
++	struct hnat_vif_delta vif = { 0 };
+ 	unsigned long flags;
+ 	u32 cmd_index, cmd_gen;
+ 	u32 val;
+@@ -1134,10 +1183,12 @@
+ 
+ 	cmd_index = mib->pending.index;
+ 	cmd_gen = mib->pending.generation;
+-	__hnat_mib_finish_pending_locked(h, ppe_id, &hw_bytes, &hw_packets);
++	__hnat_mib_finish_pending_locked(h, ppe_id, &hw_bytes, &hw_packets,
++					 &vif);
+ 
+ 	if (cmd_index != index || h->ct_cursor[ppe_id][index].generation != cmd_gen) {
+ 		spin_unlock_irqrestore(&mib->lock, flags);
++		hnat_vif_acct_flush(&vif);
+ 		wake_up(&mib->idle);
+ 		return -EAGAIN;
+ 	}
+@@ -1166,6 +1217,7 @@
+ 	}
+ 
+ 	spin_unlock_irqrestore(&mib->lock, flags);
++	hnat_vif_acct_flush(&vif);
+ 	wake_up(&mib->idle);
+ 	return 0;
+ }
+@@ -1237,6 +1289,7 @@
+ 
+ 	guard->locked = false;
+ 	guard->flags = 0;
++	memset(&guard->vif, 0, sizeof(guard->vif));
+ 
+ 	if (!h || ppe_id >= CFG_PPE_NUM || index >= h->foe_etry_num)
+ 		return false;
+@@ -1255,7 +1308,8 @@
+ 			goto reject;
+ 		if (readl(h->ppe_base[ppe_id] + PPE_MIB_SER_CR) & BIT_MIB_BUSY)
+ 			goto reject;
+-		__hnat_mib_finish_pending_locked(h, ppe_id, NULL, NULL);
++		__hnat_mib_finish_pending_locked(h, ppe_id, NULL, NULL,
++						 &guard->vif);
+ 	}
+ 
+ 	cursor = &h->ct_cursor[ppe_id][index];
+@@ -1277,14 +1331,19 @@
+ void hnat_mib_bind_end(struct mtk_hnat *h, u32 ppe_id,
+ 		       struct hnat_mib_bind_guard *guard)
+ {
++	struct hnat_vif_delta vif;
++
+ 	if (!guard || !guard->locked)
+ 		return;
+ 
+ 	if (!h || ppe_id >= CFG_PPE_NUM)
+ 		return;
+ 
++	vif = guard->vif;
++	memset(&guard->vif, 0, sizeof(guard->vif));
+ 	guard->locked = false;
+ 	spin_unlock_irqrestore(&h->mib[ppe_id].lock, guard->flags);
++	hnat_vif_acct_flush(&vif);
+ }
+ EXPORT_SYMBOL(hnat_mib_bind_end);
+ 
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -2783,6 +2783,40 @@
+ 	return true;
+ }
+ 
++static void mtk_hnat_update_acct_ifindex(struct sk_buff *skb, bool is_ingress)
++{
++	struct hnat_accounting *acct;
++	struct foe_entry *entry;
++	u32 ppe_id, foe_idx;
++
++	if (!hnat_priv || !hnat_priv->data ||
++	    !hnat_priv->data->per_flow_accounting)
++		return;
++
++	if (!IS_SPACE_AVAILABLE_HEAD(skb) || !is_magic_tag_valid(skb) ||
++	    skb_hnat_reason(skb) != HIT_BIND_KEEPALIVE_DUP_OLD_HDR)
++		return;
++
++	if (!skb->dev || netif_is_bridge_master(skb->dev))
++		return;
++
++	ppe_id = skb_hnat_ppe(skb);
++	foe_idx = skb_hnat_entry(skb);
++	if (!skb_hnat_is_hashed(skb) || ppe_id >= CFG_PPE_NUM ||
++	    foe_idx >= hnat_priv->foe_etry_num ||
++	    !hnat_priv->foe_table_cpu[ppe_id] ||
++	    !hnat_priv->acct[ppe_id])
++		return;
++
++	entry = &hnat_priv->foe_table_cpu[ppe_id][foe_idx];
++	acct = &hnat_priv->acct[ppe_id][foe_idx];
++
++	/* save iface index for virtual device counter update */
++	if (entry_hnat_is_bound(entry))
++		cmpxchg(is_ingress ? &acct->iif : &acct->oif, 0,
++			skb->dev->ifindex);
++}
++
+ static unsigned int
+ mtk_hnat_ipv6_nf_pre_routing(void *priv, struct sk_buff *skb,
+ 			     const struct nf_hook_state *state)
+@@ -2843,6 +2877,9 @@
+ 	if (xlat_toggle)
+ 		mtk_464xlat_pre_process(skb);
+ 
++	/* save input iface index for virtual device counter update */
++	mtk_hnat_update_acct_ifindex(skb, true);
++
+ 	return NF_ACCEPT;
+ drop:
+ 	if (skb)
+@@ -2974,6 +3011,9 @@
+ 	if (xlat_toggle)
+ 		mtk_464xlat_pre_process(skb);
+ 
++	/* save input iface index for virtual device counter update */
++	mtk_hnat_update_acct_ifindex(skb, true);
++
+ 	return NF_ACCEPT;
+ drop:
+ 	if (skb)
+@@ -3147,6 +3187,9 @@
+ 			return NF_ACCEPT;
+ 	}
+ #endif
++	/* save input iface index for virtual device counter update */
++	mtk_hnat_update_acct_ifindex(skb, true);
++
+ 	return NF_ACCEPT;
+ drop:
+ 	if (skb)
+@@ -6580,9 +6623,26 @@
+ 		atomic64_inc(&hnat_priv->hash_collision_cnt[skb_hnat_ppe(skb)]);
+ 		break;
+ 	case HIT_BIND_KEEPALIVE_DUP_OLD_HDR:
+-		/* update hnat count to nf_conntrack by keepalive */
+-		if (hnat_priv->data->per_flow_accounting && hnat_priv->nf_stat_en) {
+-			mtk_hnat_nf_update(skb);
++		/* update hnat count to virtual interface/nf_conntrack by keepalive */
++		if (hnat_priv->data->per_flow_accounting) {
++			enum ip_conntrack_info ctinfo;
++			struct nf_conn *ct = nf_ct_get(skb, &ctinfo);
++
++			/* save output iface index for virtual device counter update */
++			mtk_hnat_update_acct_ifindex(skb, false);
++
++			if (hnat_priv->nf_stat_en && ct &&
++			    nf_conn_acct_find(ct) &&
++			    skb_mac_header_was_set(skb) &&
++			    (skb->protocol != htons(ETH_P_IPV6) ||
++			     hnat_priv->ipv6_en)) {
++				mtk_hnat_nf_update(skb);
++			} else {
++				if (ct)
++					nf_nat_bcm_expect_refresh(ct);
++				hnat_get_count(hnat_priv, skb_hnat_ppe(skb),
++					       skb_hnat_entry(skb), NULL);
++			}
+ 		} else {
+ 			enum ip_conntrack_info ctinfo;
+ 			struct nf_conn *ct = nf_ct_get(skb, &ctinfo);
+--- a/drivers/net/ppp/ppp_generic.c
++++ b/drivers/net/ppp/ppp_generic.c
+@@ -39,6 +39,7 @@
+ #include <linux/ip.h>
+ #include <linux/tcp.h>
+ #include <linux/spinlock.h>
++#include <linux/bottom_half.h>
+ #include <linux/rwsem.h>
+ #include <linux/stddef.h>
+ #include <linux/device.h>
+@@ -1550,6 +1551,27 @@
+ 	dev_fetch_sw_netstats(stats64, dev->tstats);
+ }
+ 
++static int ppp_flow_offload_stats64_add(struct net_device *dev,
++					const struct rtnl_link_stats64 *stats64)
++{
++	struct pcpu_sw_netstats *tstats;
++
++	if (!dev->tstats)
++		return -EINVAL;
++
++	local_bh_disable();
++	tstats = this_cpu_ptr(dev->tstats);
++	u64_stats_update_begin(&tstats->syncp);
++	u64_stats_add(&tstats->rx_packets, stats64->rx_packets);
++	u64_stats_add(&tstats->rx_bytes, stats64->rx_bytes);
++	u64_stats_add(&tstats->tx_packets, stats64->tx_packets);
++	u64_stats_add(&tstats->tx_bytes, stats64->tx_bytes);
++	u64_stats_update_end(&tstats->syncp);
++	local_bh_enable();
++
++	return 0;
++}
++
+ static int ppp_dev_init(struct net_device *dev)
+ {
+ 	struct ppp *ppp;
+@@ -1659,6 +1681,7 @@
+ #if IS_ENABLED(CONFIG_NF_FLOW_TABLE)
+ 	.ndo_flow_offload_check = ppp_flow_offload_check,
+ #endif
++	.ndo_flow_offload_stats64_add = ppp_flow_offload_stats64_add,
+ 	.ndo_fill_forward_path = ppp_fill_forward_path,
+ };
+ 
+--- a/include/linux/netdevice.h
++++ b/include/linux/netdevice.h
+@@ -1359,6 +1359,18 @@
+  *	underlying network device that can be used for offloading connections.
+  *	Return an error if offloading is not supported.
+  *
++ * int (*ndo_flow_offload_stats64_add)(struct net_device *dev,
++ *				       const struct rtnl_link_stats64 *stats64);
++ *	Updates the software statistics for a virtual upper device (e.g., VLAN)
++ *	to account for hardware-offloaded traffic.
++ *	When a flow is offloaded to hardware, packets bypass the CPU, and thus
++ *	the software counters of such virtual devices become inaccurate. This
++ *	function corrects this by adding the hardware-reported byte and packet
++ *	counts (@stats64) to the device's per-CPU software statistics.
++ *	As a result, ndo_get_stats64() can return an accurate total that
++ *	includes both software-path and offloaded traffic.
++ *	Returns 0 on success, or a negative errno on failure.
++ *
+  * int (*ndo_change_carrier)(struct net_device *dev, bool new_carrier);
+  *	Called to change device carrier. Soft-devices (like dummy, team, etc)
+  *	which do not represent real hardware may define this to allow their
+@@ -1653,6 +1665,8 @@
+ 						      struct nlmsghdr *nlh,
+ 						      u16 flags);
+ 	int			(*ndo_flow_offload_check)(struct flow_offload_hw_path *path);
++	int			(*ndo_flow_offload_stats64_add)(struct net_device *dev,
++						       const struct rtnl_link_stats64 *stats64);
+ 	int			(*ndo_change_carrier)(struct net_device *dev,
+ 						      bool new_carrier);
+ 	int			(*ndo_get_phys_port_id)(struct net_device *dev,
+--- a/net/8021q/vlan_dev.c
++++ b/net/8021q/vlan_dev.c
+@@ -37,6 +37,7 @@
+ #include "vlanproc.h"
+ #include <linux/if_vlan.h>
+ #include <linux/netpoll.h>
++#include <linux/bottom_half.h>
+ 
+ /*
+  *	Create the VLAN header for an arbitrary protocol layer
+@@ -749,6 +750,28 @@
+ 	stats->tx_dropped = tx_dropped;
+ }
+ 
++static int vlan_dev_flow_offload_stats64_add(struct net_device *dev,
++					     const struct rtnl_link_stats64 *stats64)
++{
++	struct vlan_dev_priv *vlan = vlan_dev_priv(dev);
++	struct vlan_pcpu_stats *vstats;
++
++	if (!vlan->vlan_pcpu_stats)
++		return -EINVAL;
++
++	local_bh_disable();
++	vstats = this_cpu_ptr(vlan->vlan_pcpu_stats);
++	u64_stats_update_begin(&vstats->syncp);
++	u64_stats_add(&vstats->rx_packets, stats64->rx_packets);
++	u64_stats_add(&vstats->rx_bytes, stats64->rx_bytes);
++	u64_stats_add(&vstats->tx_packets, stats64->tx_packets);
++	u64_stats_add(&vstats->tx_bytes, stats64->tx_bytes);
++	u64_stats_update_end(&vstats->syncp);
++	local_bh_enable();
++
++	return 0;
++}
++
+ #ifdef CONFIG_NET_POLL_CONTROLLER
+ static void vlan_dev_poll_controller(struct net_device *dev)
+ {
+@@ -1139,6 +1162,7 @@
+ #if IS_ENABLED(CONFIG_NF_FLOW_TABLE)
+ 	.ndo_flow_offload_check = vlan_dev_flow_offload_check,
+ #endif
++	.ndo_flow_offload_stats64_add = vlan_dev_flow_offload_stats64_add,
+ 	.ndo_fill_forward_path	= vlan_dev_fill_forward_path,
+ 	.ndo_hwtstamp_get	= vlan_hwtstamp_get,
+ 	.ndo_hwtstamp_set	= vlan_hwtstamp_set,

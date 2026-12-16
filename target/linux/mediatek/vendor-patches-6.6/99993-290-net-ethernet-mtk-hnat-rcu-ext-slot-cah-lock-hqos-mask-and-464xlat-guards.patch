@@ -1,0 +1,362 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk_hnat: RCU ext_slot lookup, cah_lock, HQoS mask, and 464xlat guards
+
+- Replace spinlocked O(N) search in get_dev_from_index() with lockless RCU
+  ext_slot_dev[] array synchronized on all writers under ext_if_lock.
+- Serialize hnat_cache_ebl() with cah_lock, move hnat_sma_build_entry_timer setup
+  before hook registration, and respect hook_toggle in warm init / clear helpers.
+- Switch HQoS FOE index masks to 15-bit, fix strip_hqos skb_unshare ownership &
+  L2 headers, zero-init hw_path, use netif_receive_skb in do_hnat_ext_to_ge2(),
+  and guard 464xlat helpers against truncated headers / short link addresses.
+
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+@@ -1037,6 +1037,7 @@ struct mtk_hnat {
+ 	struct net_device *g_wandev;
+ 	struct net_device *wifi_hook_if[MAX_IF_NUM];
+ 	struct extdev_entry *ext_if[MAX_EXT_DEVS];
++	struct net_device __rcu *ext_slot_dev[MAX_EXT_DEVS];
+ 	const char *ext_if_prefix[MAX_EXT_PREFIX_NUM];
+ 	spinlock_t		ext_if_lock;
+ 	struct timer_list hnat_sma_build_entry_timer;
+@@ -1340,6 +1341,15 @@ enum FoeIpAct {
+ 
+ #define UDF_PINGPONG_IFIDX GENMASK(6, 0)
+ #define HNAT_EXT_SLOT_BASE 64
++static inline void hnat_ext_slot_set_locked(struct mtk_hnat *priv,
++					    int slot_id,
++					    struct net_device *dev)
++{
++	if (!priv || slot_id < HNAT_EXT_SLOT_BASE ||
++	    slot_id >= HNAT_EXT_SLOT_BASE + MAX_EXT_DEVS)
++		return;
++	rcu_assign_pointer(priv->ext_slot_dev[slot_id - HNAT_EXT_SLOT_BASE], dev);
++}
+ #define HNAT_MAPE_WAN_IFIDX 127
+ #define UDF_HNAT_PRE_FILLED BIT(7)
+ 
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+@@ -95,12 +95,21 @@ static void hnat_sma_build_entry(struct
+ 
+ void hnat_cache_ebl(int enable)
+ {
++	unsigned long flags;
+ 	int i;
++
++	if (!hnat_priv)
++		return;
++
++	spin_lock_irqsave(&hnat_priv->cah_lock, flags);
+ 	for (i = 0; i < CFG_PPE_NUM; i++) {
++		if (!hnat_priv->ppe_base[i])
++			continue;
+ 		cr_set_field(hnat_priv->ppe_base[i] + PPE_CAH_CTRL, CAH_X_MODE, 1);
+ 		cr_set_field(hnat_priv->ppe_base[i] + PPE_CAH_CTRL, CAH_X_MODE, 0);
+ 		cr_set_field(hnat_priv->ppe_base[i] + PPE_CAH_CTRL, CAH_EN, enable);
+ 	}
++	spin_unlock_irqrestore(&hnat_priv->cah_lock, flags);
+ }
+ EXPORT_SYMBOL(hnat_cache_ebl);
+ 
+@@ -547,7 +556,8 @@ static int hnat_hw_init(u32 ppe_id)
+ 		     (hnat_priv->data->version == MTK_HNAT_V3) ? ENTRY_128B :
+ 		     (hnat_priv->data->version == MTK_HNAT_V2) ? ENTRY_96B :
+ 								 ENTRY_80B);
+-	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_TB_CFG, SMA, SMA_FWD_CPU_BUILD_ENTRY);
++	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_TB_CFG, SMA,
++		     READ_ONCE(hook_toggle) ? SMA_FWD_CPU_BUILD_ENTRY : SMA_ONLY_FWD_CPU);
+ 
+ 	/* set ip proto */
+ 	writel(0xFFFFFFFF, hnat_priv->ppe_base[ppe_id] + PPE_IP_PROT_CHK);
+@@ -1202,6 +1212,7 @@ static void hnat_release_netdev(void)
+ 		if (ext_entry) {
+ 			old_dev = ext_entry->dev;
+ 			WRITE_ONCE(ext_entry->dev, NULL);
++			hnat_ext_slot_set_locked(hnat_priv, ext_entry->ext_slot_id, NULL);
+ 			ext_if_del_locked(ext_entry);
+ 		}
+ 		spin_unlock_bh(&hnat_priv->ext_if_lock);
+@@ -1512,6 +1523,7 @@ static int hnat_probe(struct platform_de
+ 	spin_lock_init(&hnat_priv->cah_lock);
+ 	spin_lock_init(&hnat_priv->entry_lock);
+ 	spin_lock_init(&hnat_priv->ext_if_lock);
++	timer_setup(&hnat_priv->hnat_sma_build_entry_timer, hnat_sma_build_entry, 0);
+ 	INIT_DELAYED_WORK(&hnat_priv->ppe_occupancy_work, hnat_sample_ppe_occupancy);
+ 	atomic64_set(&hnat_priv->ppe_occupancy, 0);
+ 
+@@ -1693,7 +1705,6 @@ static int hnat_probe(struct platform_de
+ 			hnat_mcast_enable(i);
+ 	}
+ 
+-	timer_setup(&hnat_priv->hnat_sma_build_entry_timer, hnat_sma_build_entry, 0);
+ 	if (hnat_priv->data->version == MTK_HNAT_V1_3) {
+ 		timer_setup(&hnat_priv->hnat_reset_timestamp_timer, hnat_reset_timestamp, 0);
+ 		hnat_priv->hnat_reset_timestamp_timer.expires = jiffies;
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -135,28 +135,14 @@ static inline int get_index_from_dev(con
+ 
+ static inline struct net_device *get_dev_from_index(int index)
+ {
+-	int i;
+-	struct extdev_entry *ext_entry;
+-	struct net_device *dev = NULL;
+-
+ 	if (index == 1234)
+ 		return READ_ONCE(ppd_dev);
+ 
+-	if (index < HNAT_EXT_SLOT_BASE ||
++	if (!hnat_priv || index < HNAT_EXT_SLOT_BASE ||
+ 	    index >= HNAT_EXT_SLOT_BASE + MAX_EXT_DEVS)
+ 		return NULL;
+ 
+-	spin_lock_bh(&hnat_priv->ext_if_lock);
+-	for (i = 0; i < MAX_EXT_DEVS && hnat_priv->ext_if[i]; i++) {
+-		ext_entry = hnat_priv->ext_if[i];
+-		if (ext_entry->ext_slot_id == index &&
+-		    READ_ONCE(ext_entry->dev)) {
+-			dev = READ_ONCE(ext_entry->dev);
+-			break;
+-		}
+-	}
+-	spin_unlock_bh(&hnat_priv->ext_if_lock);
+-	return dev;
++	return rcu_dereference(hnat_priv->ext_slot_dev[index - HNAT_EXT_SLOT_BASE]);
+ }
+ 
+ static inline struct net_device *get_wandev_from_index(int index)
+@@ -266,6 +252,7 @@ static inline int extif_set_dev(struct n
+ 			dev_hold(dev);
+ 			WRITE_ONCE(ext_entry->dev, dev);
+ 			slot_id = ext_entry->ext_slot_id;
++			hnat_ext_slot_set_locked(hnat_priv, slot_id, dev);
+ 			spin_unlock_bh(&hnat_priv->ext_if_lock);
+ 			kfree(pre_alloc);
+ 			pr_info("%s(%s) slot=%d\n", __func__, dev->name, slot_id);
+@@ -296,6 +283,7 @@ static inline int extif_set_dev(struct n
+ 			return -1;
+ 		}
+ 		slot_id = pre_alloc->ext_slot_id;
++		hnat_ext_slot_set_locked(hnat_priv, slot_id, dev);
+ 		pre_alloc = NULL;
+ 		spin_unlock_bh(&hnat_priv->ext_if_lock);
+ 		pr_info("%s prefix match (%s) slot=%d\n", __func__, dev->name,
+@@ -324,6 +312,7 @@ static inline int extif_put_dev(struct n
+ 		if (READ_ONCE(ext_entry->dev) == dev) {
+ 			old_dev = ext_entry->dev;
+ 			WRITE_ONCE(ext_entry->dev, NULL);
++			hnat_ext_slot_set_locked(hnat_priv, ext_entry->ext_slot_id, NULL);
+ 			break;
+ 		}
+ 	}
+@@ -451,7 +440,12 @@ void foe_clear_all_bind_entries(void)
+ 	int i, hash_index;
+ 	struct foe_entry *entry;
+ 
++	if (!hnat_priv || !READ_ONCE(hnat_priv->fe_base))
++		return;
++
+ 	for (i = 0; i < CFG_PPE_NUM; i++) {
++		if (!hnat_priv->ppe_base[i] || !hnat_priv->foe_table_cpu[i])
++			continue;
+ 		cr_set_field(hnat_priv->ppe_base[i] + PPE_TB_CFG,
+ 			     SMA, SMA_ONLY_FWD_CPU);
+ 
+@@ -469,7 +463,8 @@ void foe_clear_all_bind_entries(void)
+ 	hnat_qos_invalidate_caches();
+ 	hnat_cache_ebl(1);
+ 
+-	mod_timer(&hnat_priv->hnat_sma_build_entry_timer, jiffies + 3 * HZ);
++	if (READ_ONCE(hook_toggle))
++		mod_timer(&hnat_priv->hnat_sma_build_entry_timer, jiffies + 3 * HZ);
+ }
+ 
+ static bool hnat_is_wireless_ifname(const char *name)
+@@ -705,6 +700,9 @@ int nf_hnat_netdevice_event(struct notif
+ 				} else {
+ 					old_dev = ext_entry->dev;
+ 					WRITE_ONCE(ext_entry->dev, NULL);
++					hnat_ext_slot_set_locked(hnat_priv,
++								 ext_entry->ext_slot_id,
++								 NULL);
+ 				}
+ 				need_rebind = true;
+ 				break;
+@@ -2033,7 +2031,7 @@ unsigned int do_hnat_ext_to_ge2(struct s
+ 		} else {
+ 			fix_skb_packet_type(skb, skb->dev, eth);
+ 		}
+-		netif_rx(skb);
++		netif_receive_skb(skb);
+ 		return 0;
+ 	} else {
+ 		/* MapE WAN --> LAN/WLAN PingPong. */
+@@ -2051,7 +2049,7 @@ unsigned int do_hnat_ext_to_ge2(struct s
+ 				fix_skb_packet_type(skb, skb->dev, eth_hdr(skb));
+ 				entry = &hnat_priv->foe_table_cpu[skb_hnat_ppe(skb)][skb_hnat_entry(skb)];
+ 				entry->bfib1.pkt_type = IPV4_HNAPT;
+-				netif_rx(skb);
++				netif_receive_skb(skb);
+ 				return 0;
+ 			}
+ 		}
+@@ -2069,7 +2067,6 @@ static int do_hnat_ge_to_ext(struct sk_b
+ 	unsigned int len = skb->len;
+ 	unsigned int mtu;
+ 	bool strip_hqos;
+-	bool was_cloned;
+ 	bool skb_owned = false;
+ 
+ 	if (skb_hnat_entry(skb) >= hnat_priv->foe_etry_num ||
+@@ -2161,12 +2158,11 @@ static int do_hnat_ge_to_ext(struct sk_b
+ 
+ 	if (strip_hqos) {
+ 		if (skb_shared(skb)) {
+-			was_cloned = skb_cloned(skb);
+ 			skb = skb_unshare(skb, GFP_ATOMIC);
+ 			if (!skb)
+ 				return 0;
+ 
+-			skb_owned = was_cloned;
++			skb_owned = true;
+ 		} else if (skb_cloned(skb) && unlikely(skb_cow_head(skb, ETH_HLEN))) {
+ 			return -1;
+ 		}
+@@ -2185,6 +2181,8 @@ static int do_hnat_ge_to_ext(struct sk_b
+ 
+ 		memmove(skb->data - ETH_HLEN, skb->data - ETH_HLEN - VLAN_HLEN,
+ 			2 * ETH_ALEN);
++		skb_set_mac_header(skb, -ETH_HLEN);
++		skb->protocol = *(__be16 *)(skb->data - 2);
+ 	}
+ 
+ 	if (hnat_dev_is_rawip_ext(dev)) {
+@@ -2734,7 +2732,7 @@ static unsigned int
+ mtk_hnat_ipv4_nf_pre_routing(void *priv, struct sk_buff *skb,
+ 			     const struct nf_hook_state *state)
+ {
+-	struct flow_offload_hw_path hw_path;
++	struct flow_offload_hw_path hw_path = {};
+ 
+ 	if (!skb)
+ 		goto drop;
+@@ -2831,7 +2829,7 @@ mtk_hnat_br_nf_local_in(void *priv, stru
+ 		veth = (struct vlan_ethhdr *)skb_mac_header(skb);
+ 
+ 		if (eth_hdr(skb)->h_proto == HQOS_MAGIC_TAG) {
+-			skb_hnat_entry(skb) = ntohs(veth->h_vlan_TCI) & 0x3fff;
++			skb_hnat_entry(skb) = ntohs(veth->h_vlan_TCI) & HNAT_FOE_ENTRY_INVALID;
+ 			skb_hnat_reason(skb) = HIT_BIND_FORCE_TO_CPU;
+ 		}
+ 	}
+@@ -2926,7 +2924,7 @@ bool mtk_hnat_rx_fastpath(struct sk_buff
+ 		if (!pskb_may_pull(skb, VLAN_HLEN))
+ 			return false;
+ 		veth = (struct vlan_ethhdr *)skb_mac_header(skb);
+-		skb_hnat_entry(skb) = ntohs(veth->h_vlan_TCI) & 0x3fff;
++		skb_hnat_entry(skb) = ntohs(veth->h_vlan_TCI) & 0x7fff;
+ 		skb_hnat_reason(skb) = HIT_BIND_FORCE_TO_CPU;
+ 	}
+ 
+@@ -5064,6 +5062,9 @@ void mtk_ppe_dev_register_hook(struct ne
+ 				    !READ_ONCE(ext_entry->dev)) {
+ 					dev_hold(dev);
+ 					WRITE_ONCE(ext_entry->dev, dev);
++					hnat_ext_slot_set_locked(hnat_priv,
++								 ext_entry->ext_slot_id,
++								 dev);
+ 					attached = true;
+ 					break;
+ 				}
+@@ -5088,6 +5089,9 @@ void mtk_ppe_dev_register_hook(struct ne
+ 					kfree(pre_alloc);
+ 					return;
+ 				}
++				hnat_ext_slot_set_locked(hnat_priv,
++							 pre_alloc->ext_slot_id,
++							 dev);
+ 				pre_alloc = NULL;
+ 			}
+ 			spin_unlock_bh(&hnat_priv->ext_if_lock);
+@@ -5225,6 +5229,9 @@ int mtk_464xlat_fill_mac(struct foe_entr
+ 		if (!dst || !dst->dev)
+ 			return -1;
+ 
++		if (!pskb_may_pull(skb, l2w ? sizeof(struct ipv6hdr) : sizeof(struct iphdr)))
++			return -1;
++
+ 		rcu_read_lock_bh();
+ 		if (l2w) {
+ 			ipv6_nexthop = rt6_nexthop((struct rt6_info *)dst,
+@@ -5268,6 +5275,9 @@ int mtk_464xlat_get_hash(struct sk_buff
+ 	struct foe_entry tmp;
+ 	u32 addr, protoff;
+ 
++	if (!pskb_may_pull(skb, l2w ? sizeof(struct ipv6hdr) : sizeof(struct iphdr)))
++		return -1;
++
+ 	if (l2w) {
+ 		ip6h = ipv6_hdr(skb);
+ 		if (mtk_ppe_get_xlat_v4_by_v6(&ip6h->daddr, &addr))
+@@ -5279,6 +5289,9 @@ int mtk_464xlat_get_hash(struct sk_buff
+ 		tmp.ipv4_hnapt.dip = ntohl(addr);
+ 	} else {
+ 		iph = ip_hdr(skb);
++		if (iph->ihl < 5 || !pskb_may_pull(skb, iph->ihl * 4))
++			return -1;
++		iph = ip_hdr(skb);
+ 		if (mtk_ppe_get_xlat_v6_by_v4(&iph->saddr, &addr_v6, &prefix))
+ 			return -1;
+ 
+@@ -5473,6 +5486,9 @@ int mtk_464xlat_fill_l2(struct foe_entry
+ 	int port_index;
+ 	u16 sp_tag;
+ 
++	if (!dev || (!IS_EXT(dev) && dev->addr_len < ETH_ALEN))
++		return -1;
++
+ 	if (l2w)
+ 		entry->ipv4_dslite.etype = htons(ETH_P_IP);
+ 	else {
+@@ -5885,7 +5901,7 @@ mtk_pong_hqos_handler(void *priv, struct
+ 	veth = (struct vlan_ethhdr *)skb_mac_header(skb);
+ 
+ 	if (IS_HQOS_MODE && eth_hdr(skb)->h_proto == HQOS_MAGIC_TAG) {
+-		skb_hnat_entry(skb) = ntohs(veth->h_vlan_TCI) & 0x3fff;
++		skb_hnat_entry(skb) = ntohs(veth->h_vlan_TCI) & HNAT_FOE_ENTRY_INVALID;
+ 		skb_hnat_reason(skb) = HIT_BIND_FORCE_TO_CPU;
+ 	}
+ 
+@@ -6113,7 +6129,7 @@ int mtk_hqos_ptype_cb(struct sk_buff *sk
+ {
+ 	struct vlan_ethhdr *veth = (struct vlan_ethhdr *)skb_mac_header(skb);
+ 
+-	skb_hnat_entry(skb) = ntohs(veth->h_vlan_TCI) & 0x3fff;
++	skb_hnat_entry(skb) = ntohs(veth->h_vlan_TCI) & HNAT_FOE_ENTRY_INVALID;
+ 	skb_hnat_reason(skb) = HIT_BIND_FORCE_TO_CPU;
+ 
+ 	if (do_hnat_ge_to_ext(skb, __func__) != 0) {
+@@ -6208,18 +6224,10 @@ static bool hnat_multitier_roam_flush(co
+ 	}
+ 
+ 	if (invalidated) {
+-		for (i = 0; i < CFG_PPE_NUM && i < MAX_PPE_NUM; i++) {
+-			if (!hnat_priv->ppe_base[i])
+-				continue;
+-			cr_set_field(hnat_priv->ppe_base[i] + PPE_CAH_CTRL,
+-				     CAH_X_MODE, 1);
+-			cr_set_field(hnat_priv->ppe_base[i] + PPE_CAH_CTRL,
+-				     CAH_X_MODE, 0);
+-			cr_set_field(hnat_priv->ppe_base[i] + PPE_CAH_CTRL,
+-				     CAH_EN, 1);
+-		}
+-		mod_timer(&hnat_priv->hnat_sma_build_entry_timer,
+-			  jiffies + 3 * HZ);
++		hnat_cache_ebl(1);
++		if (READ_ONCE(hook_toggle))
++			mod_timer(&hnat_priv->hnat_sma_build_entry_timer,
++				  jiffies + 3 * HZ);
+ 	}
+ 	spin_unlock_bh(&hnat_priv->entry_lock);
+ 

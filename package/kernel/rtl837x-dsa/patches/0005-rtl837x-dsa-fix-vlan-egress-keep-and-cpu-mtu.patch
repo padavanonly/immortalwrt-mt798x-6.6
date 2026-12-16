@@ -1,0 +1,165 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] rtl837x-dsa: fix VLAN egress-keep, CPU MTU overhead, and stack init
+
+Do not force EGRESS_VLAN_KEEP enabled when clearing a port's PVID under
+vlan_filtering (keep it disabled for user ports when filtering, and keep
+the CPU port untouched to avoid emitting spurious VID 0 tags). Also sync
+EGRESS_VLAN_KEEP on port_vlan_filtering changes when no PVID is active,
+reserve CPU DSA tag overhead in CPU port MTU calculation, and
+zero-initialize vlan_data in rtl8372n_teardown_tag_8021q().
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff -ruN r05_base/src/rtl8372n.c r05_work/src/rtl8372n.c
+--- a/src/rtl8372n.c
++++ b/src/rtl8372n.c
+@@ -93,6 +93,7 @@
+ #define   RTL837X_MAC_MAX_LEN_LO_MASK                   GENMASK(13, 0)
+ #define   RTL837X_MAC_MAX_LEN_HI_MASK                   GENMASK(27, 14)
+ #define RTL837X_MAC_MAX_LEN_MAX                         0x3FFF
++#define RTL837X_CPU_TAG_OVERHEAD			8
+ 
+ /* Energy Efficient Ethernet control and status */
+ #define RTL837X_EEE_CTRL_REG(_p)                        (0x125C + (((_p) << 8)))
+@@ -695,7 +696,9 @@
+ {
+ 	enum rtl837x_frame_ingress accepted_frame, prev_accepted_frame;
+ 	struct rtl8372n *chip_data = priv->chip_data;
++	bool prev_pvid_enabled = chip_data->pvid_enabled[port];
+ 	struct dsa_switch *ds = priv->ds;
++	bool vlan_filtering;
+ 	u32 configured_ports = 0;
+ 	struct dsa_port *dp;
+ 	u16 prev_pvid;
+@@ -715,10 +718,12 @@
+ 		return ret;
+ 	}
+ 
++	vlan_filtering = dsa_port_is_vlan_filtering(dsa_to_port(ds, port));
++
+ 	/* When a port doesn't have pvid, and it enable vlan filter,
+ 	 * Only accept tagged frame came in
+ 	 */
+-	if (dsa_port_is_vlan_filtering(dsa_to_port(ds, port))) {
++	if (vlan_filtering) {
+ 		accepted_frame = RTL837X_FRAME_TYPE_TAGGED_ONLY;
+ 
+ 		ret = rtl837x_vlan_port_set_framefilter(priv, port,
+@@ -740,15 +745,21 @@
+ 
+ 	chip_data->pvid_enabled[port] = false;
+ 
+-	/* When a port doesn't have pvid, the untagged frame must be
+-	 * forwarded as-is and must not carry a VID 0.
++	/*
++	 * Keep the CPU port egress VLAN keep enabled (hardware resets it to 0)
++	 * so untagged host TX with PVID 0 does not emit VID 0. User ports
++	 * without a PVID enable keep only while vlan_filtering is disabled.
+ 	 */
+-	dsa_switch_for_each_available_port(dp, ds) {
+-		ret = rtl837x_vlan_port_set_egress_vlan_keep(priv, port, dp->index, true);
+-		if (ret)
+-			goto undo_vlan_keep;
++	{
++		bool keep_val = dsa_is_cpu_port(ds, port) ? true : !vlan_filtering;
+ 
+-		configured_ports |= BIT(dp->index);
++		dsa_switch_for_each_available_port(dp, ds) {
++			ret = rtl837x_vlan_port_set_egress_vlan_keep(priv, port, dp->index, keep_val);
++			if (ret)
++				goto undo_vlan_keep;
++
++			configured_ports |= BIT(dp->index);
++		}
+ 	}
+ 
+ 	return 0;
+@@ -757,10 +768,12 @@
+ 	dsa_switch_for_each_port(dp, ds) {
+ 		if (configured_ports & BIT(dp->index))
+ 			(void)rtl837x_vlan_port_set_egress_vlan_keep(priv, port, dp->index,
+-						       false);
++						       !prev_pvid_enabled &&
++						       (dsa_is_cpu_port(ds, port) || !vlan_filtering));
+ 	}
+ 
+ 	(void)rtl837x_vlan_port_set_pvid(priv, port, prev_pvid);
++	chip_data->pvid_enabled[port] = prev_pvid_enabled;
+ 
+ undo_set_framefilter:
+ 	if (prev_accepted_frame != accepted_frame)
+@@ -1339,7 +1352,7 @@
+ 
+ static int rtl8372n_teardown_tag_8021q(struct dsa_switch *ds)
+ {
+-	struct rtl837x_vlan_data vlan_data;
++	struct rtl837x_vlan_data vlan_data = { 0 };
+ 	struct rtl8372n *chip_data;
+ 	struct realtek_priv *priv = ds->priv;
+ 	struct dsa_port *dp = NULL;
+@@ -1687,6 +1700,7 @@
+ 	struct rtl8372n *chip_data;
+ 	struct realtek_priv *priv = ds->priv;
+ 	u32 configured_ports = 0;
++	u32 keep_ports = 0;
+ 	struct dsa_port *dp;
+ 	int ret;
+ 
+@@ -1741,6 +1755,17 @@
+ 		}
+ 	}
+ 
++	if (!chip_data->pvid_enabled[port] && (!dsa_is_cpu_port(ds, port) || !vlan_filtering)) {
++		dsa_switch_for_each_available_port(dp, ds) {
++			ret = rtl837x_vlan_port_set_egress_vlan_keep(priv, port, dp->index,
++								     !vlan_filtering);
++			if (ret)
++				goto undo_vlan_keep;
++
++			keep_ports |= BIT(dp->index);
++		}
++	}
++
+ 	/* When VLAN filtering is disabled, preserve frames exactly as received.
+ 	 * Otherwise, the VLAN egress pipeline may still alter tag state
+ 	 * according to VLAN membership and untag configuration.
+@@ -1752,11 +1777,17 @@
+ 
+ 	ret = rtl837x_vlan_port_set_vlan_egress_mode(priv, port, mode);
+ 	if (ret)
+-		goto undo_set_framefilter;
++		goto undo_vlan_keep;
+ 
+ 	return ret;
+ 
+-undo_set_framefilter:
++undo_vlan_keep:
++	dsa_switch_for_each_port(dp, ds) {
++		if (keep_ports & BIT(dp->index))
++			(void)rtl837x_vlan_port_set_egress_vlan_keep(priv, port, dp->index,
++								     vlan_filtering);
++	}
++
+ 	if (prev_accepted_frame != accepted_frame)
+ 		rtl837x_vlan_port_set_framefilter(priv, port,
+ 						  prev_accepted_frame);
+@@ -1997,6 +2028,9 @@
+ 	struct realtek_priv *priv = ds->priv;
+ 	u32 len = new_mtu + VLAN_ETH_HLEN + ETH_FCS_LEN;
+ 
++	if (dsa_is_cpu_port(ds, port))
++		len += RTL837X_CPU_TAG_OVERHEAD;
++
+ 	if (len > RTL837X_MAC_MAX_LEN_MAX)
+ 		return -EINVAL;
+ 
+@@ -2009,7 +2043,8 @@
+ 
+ static int rtl8372n_port_max_mtu(struct dsa_switch *ds, int port)
+ {
+-	return RTL837X_MAC_MAX_LEN_MAX - VLAN_ETH_HLEN - ETH_FCS_LEN;
++	return RTL837X_MAC_MAX_LEN_MAX - VLAN_ETH_HLEN - ETH_FCS_LEN -
++	       RTL837X_CPU_TAG_OVERHEAD;
+ }
+ 
+ static int rtl8372n_port_pre_bridge_flags(struct dsa_switch *ds, int port,

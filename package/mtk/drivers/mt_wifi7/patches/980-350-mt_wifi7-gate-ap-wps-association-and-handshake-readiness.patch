@@ -1,0 +1,322 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi7: gate AP WPS association and handshake readiness
+
+Require an active, timed WPS session and a supported BSS before accepting a
+WPS association candidate. Parse the current request, keep ordinary secured
+RSN associations on the normal validation path, and keep WPS candidates'
+controlled port closed while WSC runs. Require associated AP state before
+building pairwise message 1 and only suppress WPA handling for an active WPS
+candidate.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/mt_wifi/common/fsm/ap_mgmt_assoc.c
++++ b/mt_wifi/common/fsm/ap_mgmt_assoc.c
+@@ -27,6 +27,11 @@
+ 
+ #include "rt_config.h"
+ 
++#ifdef WSC_AP_SUPPORT
++static BOOLEAN ap_wps_assoc_session_active(
++	PRTMP_ADAPTER pAd,
++	MAC_TABLE_ENTRY *pEntry);
++#endif /* WSC_AP_SUPPORT */
+ 
+ extern UCHAR	CISCO_OUI[];
+ extern UCHAR	WPA_OUI[];
+@@ -719,7 +724,13 @@
+ 		if (!CLIENT_STATUS_TEST_FLAG(pEntry, fCLIENT_STATUS_OSEN_CAPABLE))
+ #endif
+ 		{
+-			if (pEntry->bWscCapable == FALSE)
++			if ((pEntry->bWscCapable == FALSE) ||
++				(ie_list->RSNIE_Len != 0)
++#ifdef CFG_RSNO_SUPPORT
++				|| (ie_list->rsneo_ie_len != 0)
++				|| (ie_list->rsnxeo_ie_len != 0)
++#endif /* CFG_RSNO_SUPPORT */
++			  )
+ 			{
+ 				/* check the validity of the received RSNIE */
+ 				StatusCode = WPAValidateRSNIE(wdev,
+@@ -842,7 +853,11 @@
+ 			/* Here should be MAC table full */
+ 			StatusCode = MLME_ASSOC_REJ_UNABLE_HANDLE_STA;
+ 		else if ((pEntry->RSNIE_Len == 0) &&
+-				 (IS_AKM_WPA_CAPABILITY_Entry(pEntry))
++				 (IS_AKM_WPA_CAPABILITY_Entry(pEntry)
++#ifdef WSC_AP_SUPPORT
++				  || pEntry->bWscCapable
++#endif /* WSC_AP_SUPPORT */
++				 )
+ #ifdef RT_CFG80211_SUPPORT
+ 				 && (wdev->Hostapd == Hostapd_CFG)
+ #endif /*RT_CFG80211_SUPPORT*/
+@@ -851,7 +866,8 @@
+ 			wsc_ctrl = &pAd->ApCfg.MBSSID[pEntry->func_tb_idx].wdev.WscControl;
+ 
+ 			if (((wsc_ctrl->WscConfMode != WSC_DISABLE) &&
+-				 pEntry->bWscCapable
++				 pEntry->bWscCapable &&
++				 ap_wps_assoc_session_active(pAd, pEntry)
+ #ifdef WSC_V2_SUPPORT
+ 				 && (wsc_ctrl->WscV2Info.bWpsEnable ||
+ 					 (wsc_ctrl->WscV2Info.bEnableWpsV2 == FALSE))
+@@ -865,19 +881,19 @@
+ 				StatusCode = MLME_SUCCESS;
+ 
+ 				/* In WPA or 802.1x mode, the port is not secured. */
+-				if (IS_AKM_WPA_CAPABILITY(pEntry->SecConfig.AKMMap)
+-#ifdef DOT1X_SUPPORT
+-					|| IS_IEEE8021X_Entry(wdev)
+-#endif /* DOT1X_SUPPORT */
+-				   )
+-					tr_entry->PortSecured = WPA_802_1X_PORT_NOT_SECURED;
+-				else
+-					tr_entry->PortSecured = WPA_802_1X_PORT_SECURED;
+-
+-				if (IS_AKM_PSK(pEntry->SecConfig.AKMMap)) {
+-					pEntry->PrivacyFilter = Ndis802_11PrivFilter8021xWEP;
++				/* WPS association is provisional; keep the controlled port closed. */
++				tr_entry->PortSecured = WPA_802_1X_PORT_NOT_SECURED;
++				pEntry->PrivacyFilter = Ndis802_11PrivFilter8021xWEP;
++				if ((pEntry->SecConfig.AKMMap == 0) &&
++					pEntry->bWscCapable &&
++					ap_wps_assoc_session_active(pAd, pEntry)) {
++					SET_AKM_OPEN(pEntry->SecConfig.AKMMap);
++					SET_CIPHER_NONE(pEntry->SecConfig.PairwiseCipher);
++					SET_CIPHER_NONE(pEntry->SecConfig.GroupCipher);
++				}
++
++				if (IS_AKM_PSK(pEntry->SecConfig.AKMMap))
+ 					pEntry->SecConfig.Handshake.WpaState = AS_INITPSK;
+-				}
+ 
+ #ifdef DOT1X_SUPPORT
+ 				else if (IS_AKM_1X(pEntry->SecConfig.AKMMap) || IS_IEEE8021X_Entry(wdev)) {
+@@ -936,6 +952,51 @@
+ 	return TRUE;
+ }
+ 
++#ifdef WSC_AP_SUPPORT
++static BOOLEAN ap_wps_assoc_session_active(
++	PRTMP_ADAPTER pAd,
++	MAC_TABLE_ENTRY *pEntry)
++{
++	struct wifi_dev *wdev;
++	WSC_CTRL *wsc_ctrl;
++	UINT32 akm_map;
++	const UINT32 wps_open_akm_map =
++		(1U << SEC_AKM_OPEN) |
++		(1U << SEC_AKM_SHARED) |
++		(1U << SEC_AKM_AUTOSWITCH);
++	const UINT32 wps_psk_akm_map =
++		(1U << SEC_AKM_WPA1PSK) |
++		(1U << SEC_AKM_WPA2PSK);
++	const UINT32 wps_akm_map = wps_open_akm_map | wps_psk_akm_map;
++
++	if (!pAd || !pEntry || pEntry->func_tb_idx >= pAd->ApCfg.BssidNum)
++		return FALSE;
++
++	wdev = &pAd->ApCfg.MBSSID[pEntry->func_tb_idx].wdev;
++	wsc_ctrl = &wdev->WscControl;
++
++	if ((wsc_ctrl->WscConfMode == WSC_DISABLE) ||
++		(wsc_ctrl->bWscTrigger == FALSE) ||
++		(wsc_ctrl->Wsc2MinsTimerRunning == FALSE))
++		return FALSE;
++#ifdef WSC_V2_SUPPORT
++	if (wsc_ctrl->WscV2Info.bEnableWpsV2 &&
++		(wsc_ctrl->WscV2Info.bWpsEnable == FALSE))
++		return FALSE;
++#endif /* WSC_V2_SUPPORT */
++
++	akm_map = wdev->SecConfig.AKMMap;
++	if ((akm_map & ~wps_akm_map) != 0 ||
++		((akm_map & wps_open_akm_map) && (akm_map & wps_psk_akm_map)) ||
++		(!(akm_map & wps_psk_akm_map) &&
++		 !IS_CIPHER_NONE(wdev->SecConfig.PairwiseCipher)))
++		return FALSE;
++
++	return MAC_ADDR_EQUAL(wsc_ctrl->EntryAddr, ZERO_MAC_ADDR) ||
++		MAC_ADDR_EQUAL(wsc_ctrl->EntryAddr, pEntry->Addr);
++}
++#endif /* WSC_AP_SUPPORT */
++
+ BOOLEAN PeerAssocReqCmmSanity
+ (
+ 	RTMP_ADAPTER *pAd,
+@@ -1277,17 +1338,11 @@
+ #endif /* CONFIG_HOTSPOT_R3 */
+ 			if (NdisEqualMemory(eid_ptr->Octet, WPS_OUI, 4)) {
+ #ifdef WSC_AP_SUPPORT
+-#ifdef WSC_V2_SUPPORT
+-
+-				if ((pAd->ApCfg.MBSSID[pEntry->func_tb_idx].wdev.WscControl.WscV2Info.bWpsEnable) ||
+-					(pAd->ApCfg.MBSSID[pEntry->func_tb_idx].wdev.WscControl.WscV2Info.bEnableWpsV2 == FALSE))
+-#endif /* WSC_V2_SUPPORT */
++				if (ap_wps_assoc_session_active(pAd, pEntry))
+ 					ie_lists->bWscCapable = TRUE;
++#elif defined(RT_CFG80211_SUPPORT)
++				ie_lists->bWscCapable = TRUE;
+ #endif /* WSC_AP_SUPPORT */
+-
+-#ifdef RT_CFG80211_SUPPORT
+-				ie_lists->bWscCapable = TRUE;
+-#endif
+ 
+ 				break;
+ 			}
+@@ -2366,7 +2418,19 @@
+ 		os_free_mem(Info);
+ 	}
+ 
++#ifdef WSC_AP_SUPPORT
++	pEntry->bWscCapable = FALSE;
++	if ((ie_list->RSNIE_Len == 0
++#ifdef CFG_RSNO_SUPPORT
++		&& (ie_list->rsneo_ie_len == 0)
++		&& (ie_list->rsnxeo_ie_len == 0)
++#endif /* CFG_RSNO_SUPPORT */
++		) && ie_list->bWscCapable &&
++		ap_wps_assoc_session_active(pAd, pEntry))
++		pEntry->bWscCapable = TRUE;
++#else
+ 	pEntry->bWscCapable = ie_list->bWscCapable;
++#endif /* WSC_AP_SUPPORT */
+ #ifdef WSC_AP_SUPPORT
+ 	/* since sta has been left, ap should receive EapolStart and EapRspId again. */
+ 	pEntry->Receive_EapolStart_EapRspId = 0;
+@@ -2395,7 +2459,8 @@
+ #endif /* CFG_RSNO_SUPPORT */
+ 				)
+ 			&& (IS_AKM_WPA_CAPABILITY_Entry(wdev))
+-			&& (wsc_ctrl->WscConfMode != WSC_DISABLE))
++			&& ie_list->bWscCapable
++			&& ap_wps_assoc_session_active(pAd, pEntry))
+ 			pEntry->bWscCapable = TRUE;
+ 	}
+ #endif /* WSC_AP_SUPPORT */
+@@ -2417,7 +2482,9 @@
+ #else
+ 	if ((pMbss->wdev.WscControl.WscConfMode != WSC_DISABLE) &&
+ 			(pMbss->wdev.WscControl.bWscTrigger) &&
++			(pMbss->wdev.WscControl.Wsc2MinsTimerRunning) &&
+ 			(pMbss->wdev.WscControl.WscV2Info.bWpsEnable) &&
++			(pEntry->bWscCapable) &&
+ 			(pMbss->AccessControlList.Policy == 1))
+ 		;
+ #endif
+@@ -3653,7 +3707,7 @@
+ 		|| wdev->IsCFG1xWdev
+ #endif /* RT_CFG80211_SUPPORT */
+ #ifdef WSC_INCLUDED
+-		|| (pEntry->bWscCapable && IS_AKM_WPA_CAPABILITY_Entry(wdev))
++		|| pEntry->bWscCapable
+ #endif /* WSC_INCLUDED */
+ 	   ))
+ 		tr_entry->PortSecured = WPA_802_1X_PORT_SECURED;
+--- a/mt_wifi/ap/ap_mlme.c
++++ b/mt_wifi/ap/ap_mlme.c
+@@ -556,7 +556,15 @@
+ 				if ((MAC_ADDR_EQUAL(wsc_ctrl->EntryAddr, pEntry->Addr) ||
+ 					 MAC_ADDR_EQUAL(wsc_ctrl->EntryAddr, ZERO_MAC_ADDR)) &&
+ 					IS_ENTRY_CLIENT(pEntry) &&
+-					(wsc_ctrl->WscConfMode != WSC_DISABLE)) {
++					pEntry->bWscCapable &&
++					(wsc_ctrl->WscConfMode != WSC_DISABLE) &&
++					(wsc_ctrl->bWscTrigger == TRUE) &&
++					(wsc_ctrl->Wsc2MinsTimerRunning == TRUE)
++#ifdef WSC_V2_SUPPORT
++					&& (!wsc_ctrl->WscV2Info.bEnableWpsV2 ||
++					    wsc_ctrl->WscV2Info.bWpsEnable)
++#endif /* WSC_V2_SUPPORT */
++				   ) {
+ 					*Machine = WSC_STATE_MACHINE;
+ 					EAPType = *((UCHAR *)pFrame + hdr_len + LENGTH_802_1_H + 1);
+ 					EAPCode = *((UCHAR *)pFrame + hdr_len + LENGTH_802_1_H + 4);
+--- a/mt_wifi/common/security/cmm_wpa.c
++++ b/mt_wifi/common/security/cmm_wpa.c
+@@ -5183,9 +5183,6 @@
+ 	PHANDSHAKE_PROFILE pHandshake4Way  = NULL;
+ 	UINT GroupMsg1Len = 0;
+ 
+-	MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_INFO,
+-		"===> wcid = %d\n", pEntry->wcid);
+-
+ 	if (RTMP_TEST_FLAG(pAd, fRTMP_ADAPTER_HALT_IN_PROGRESS)) {
+ 		MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_ERROR,
+ 			"[ERROR] : The interface is closed...\n");
+@@ -5198,6 +5195,9 @@
+ 		return;
+ 	}
+ 
++	MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_INFO,
++		"===> wcid = %d\n", pEntry->wcid);
++
+ #ifdef CONFIG_AP_SUPPORT
+ 	IF_DEV_CONFIG_OPMODE_ON_AP(pAd)
+ 	{
+@@ -5207,8 +5207,13 @@
+ 			MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_ERROR, "[ERROR] : cannot get binding wdev(%p).\n", pEntry->wdev);
+ 			return;
+ 		}
+-	}
+-
++
++		if (pEntry->Sst != SST_ASSOC) {
++			MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_WARN,
++				"Drop 4-way handshake for non-associated entry %d\n", pEntry->wcid);
++			return;
++		}
++	}
+ #endif /* CONFIG_AP_SUPPORT */
+ 	pHandshake4Way = &pSecConfig->Handshake;
+ 	MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_INFO,
+@@ -7406,6 +7411,9 @@
+ 	struct wifi_dev *wdev;
+ 	struct wifi_dev_ops *ops;
+ 	struct time_log tl;
++#ifdef WSC_AP_SUPPORT
++	WSC_CTRL *wsc_ctrl;
++#endif /* WSC_AP_SUPPORT */
+ 
+ 	log_time_begin(LOG_TIME_UNIT_US, &tl);
+ 
+@@ -7424,18 +7432,24 @@
+ 
+ #ifdef WSC_AP_SUPPORT
+ 
+-		/*
+-		    a WSC enabled AP must ignore EAPOL-Start frames received from clients that associated to
+-		    the AP with an RSN IE or SSN IE indicating a WPA2-PSK/WPA-PSK authentication method in
+-		    the assication request.  <<from page52 in Wi-Fi Simple Config Specification version 1.0g>>
+-		*/
+-		if (pEntry &&
+-			(pEntry->func_tb_idx == MAIN_MBSSID) &&
+-			(pAd->ApCfg.MBSSID[pEntry->func_tb_idx].wdev.WscControl.WscConfMode != WSC_DISABLE) &&
+-			(IS_AKM_PSK_Entry(pEntry)) && pEntry->bWscCapable) {
+-			MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_INFO,
+-				"WPS enabled AP: Ignore EAPOL-Start frames received from clients.\n");
+-			return;
++		/* Active WPS candidates stay in the WSC state machine, not WPA-PSK. */
++		if (pEntry && (pEntry->func_tb_idx < pAd->ApCfg.BssidNum)) {
++			wsc_ctrl = &pAd->ApCfg.MBSSID[pEntry->func_tb_idx].wdev.WscControl;
++			if ((wsc_ctrl->WscConfMode != WSC_DISABLE) &&
++				(wsc_ctrl->bWscTrigger == TRUE) &&
++				(wsc_ctrl->Wsc2MinsTimerRunning == TRUE) &&
++				(IS_AKM_PSK_Entry(pEntry)) && pEntry->bWscCapable &&
++				(MAC_ADDR_EQUAL(wsc_ctrl->EntryAddr, ZERO_MAC_ADDR) ||
++				 MAC_ADDR_EQUAL(wsc_ctrl->EntryAddr, pEntry->Addr))
++#ifdef WSC_V2_SUPPORT
++				&& (!wsc_ctrl->WscV2Info.bEnableWpsV2 ||
++				    wsc_ctrl->WscV2Info.bWpsEnable)
++#endif /* WSC_V2_SUPPORT */
++			   ) {
++				MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_INFO,
++					"WPS enabled AP: Ignore EAPOL-Start for active WPS candidate.\n");
++				return;
++			}
+ 		}
+ 
+ #endif /* WSC_AP_SUPPORT */

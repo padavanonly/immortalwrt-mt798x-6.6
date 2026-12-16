@@ -1,0 +1,105 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] mt_wifi: guard show ioctl NULL args and os_str_tol/os_str_toul
+
+Mirror mt_wifi7 show-ioctl NULL-argument hardening into mt_wifi 7.6.6.1.
+When an iwpriv show subcommand is invoked without '=', RTMPAPPrivIoctlShow()
+passes arg == NULL. Unchecked simple_strtol()/os_str_tol() calls panic
+inside simple_strtol().
+
+Guard os_str_tol() and os_str_toul() against str == NULL, and add
+explicit '!arg || !*arg' early returns to show_mem_proc(),
+show_dfs_debug_proc(), ShowMuruLastSplByQid(), ShowMuruMuEdcaParam(), and
+Show_SimSectionUlm_Proc().
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/mt_wifi/os/linux/rt_linux.c
++++ b/mt_wifi/os/linux/rt_linux.c
+@@ -5390,11 +5390,21 @@
+ 
+ LONG os_str_tol(const CHAR *str, CHAR **endptr, INT32 base)
+ {
++	if (!str) {
++		if (endptr)
++			*endptr = NULL;
++		return 0;
++	}
+ 	return simple_strtol(str, (char **)endptr, base);
+ }
+ 
+ LONG os_str_toul(const CHAR *str, CHAR **endptr, INT32 base)
+ {
++	if (!str) {
++		if (endptr)
++			*endptr = NULL;
++		return 0;
++	}
+ 	return simple_strtoul(str, (char **)endptr, base);
+ }
+ 
+--- a/mt_wifi/embedded/common/cmm_info.c
++++ b/mt_wifi/embedded/common/cmm_info.c
+@@ -12593,7 +12593,12 @@
+ 	RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
+ 	INT32 Ret = NDIS_STATUS_SUCCESS;
+ #endif /* WIFI_UNIFIED_COMMAND */
+-	UINT Addr = os_str_tol(arg, 0, 16);
++	UINT Addr;
++
++	if (!arg || !*arg)
++		return FALSE;
++
++	Addr = os_str_tol(arg, 0, 16);
+ 
+ #ifdef WIFI_UNIFIED_COMMAND
+ 	if (cap->uni_cmd_support) {
+--- a/mt_wifi/embedded/common/cmm_rdm_mt.c
++++ b/mt_wifi/embedded/common/cmm_rdm_mt.c
+@@ -2592,6 +2592,9 @@
+ 	INT16 value = 0;
+ 	UCHAR pls_idx = 0, rdd_idx = 0;
+ 
++	if (!arg || !*arg)
++		return FALSE;
++
+ 	value = (INT16)simple_strtol(arg, 0, 10);
+ 
+ 	if (value == 1) {
+--- a/mt_wifi/embedded/ap/ap_muru.c
++++ b/mt_wifi/embedded/ap/ap_muru.c
+@@ -1951,6 +1951,9 @@
+ {
+ 	INT32 Ret = TRUE;
+ 
++	if (!arg || !*arg)
++		return FALSE;
++
+ 	if (os_str_tol(arg, 0, 10) > 0)
+ 		pAd->CommonCfg.bShowMuEdcaParam = TRUE;
+ 	else
+@@ -5783,7 +5786,12 @@
+ 	UINT32 cmd = MURU_GET_LAST_SPL;
+ 	struct cmd_msg *msg = NULL;
+ 	struct _CMD_ATTRIBUTE attr = {0};
+-	UINT8 u1Qid = os_str_tol(arg, 0, 10);
++	UINT8 u1Qid;
++
++	if (!arg || !*arg)
++		return FALSE;
++
++	u1Qid = os_str_tol(arg, 0, 10);
+ 
+ 	MTWF_PRINT("%s: u1Qid = %d\n", __func__, u1Qid);
+ 
+--- a/mt_wifi/embedded/ap/ap_cfg.c
++++ b/mt_wifi/embedded/ap/ap_cfg.c
+@@ -17404,6 +17404,9 @@
+ 	UINT Idx;/* enable load from bin */
+ 	int ret;
+ 
++	if (!arg || !*arg)
++		return FALSE;
++
+ 	Idx = os_str_tol(arg, 0, 10);
+ 
+ 	NdisZeroMemory(fileName, 64);

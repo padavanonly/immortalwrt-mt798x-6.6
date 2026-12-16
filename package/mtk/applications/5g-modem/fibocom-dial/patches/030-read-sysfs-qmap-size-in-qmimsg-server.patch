@@ -1,0 +1,81 @@
+Subject: [PATCH] fibocom-dial: read sysfs qmap_size in qmi_proxy_init USB path
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/fibo_qmimsg_server.c
++++ b/fibo_qmimsg_server.c
+@@ -770,6 +770,65 @@
+    return NULL;
+ }
+ 
++static unsigned fibo_read_usb_qmap_size(const char *qmi_device) {
++    static const char * const subsys[] = { "usbmisc", "usb" };
++    const char *slash;
++    const char *base;
++    size_t i;
++
++    if (!qmi_device)
++        return 4 * 1024;
++    slash = strrchr(qmi_device, '/');
++    base = slash ? slash + 1 : qmi_device;
++    if (!base[0] || !strcmp(base, ".") || !strcmp(base, ".."))
++        return 4 * 1024;
++
++    for (i = 0; i < sizeof(subsys) / sizeof(subsys[0]); i++) {
++        char netdir[256];
++        DIR *dir;
++        struct dirent *de;
++        int n;
++
++        n = snprintf(netdir, sizeof(netdir), "/sys/class/%s/%s/device/net", subsys[i], base);
++        if (n <= 0 || (size_t)n >= sizeof(netdir))
++            continue;
++        dir = opendir(netdir);
++        if (!dir)
++            continue;
++        while ((de = readdir(dir)) != NULL) {
++            char path[544];
++            char buf[32];
++            FILE *fp;
++
++            if (de->d_name[0] == '.')
++                continue;
++            n = snprintf(path, sizeof(path), "%s/%s/qmap_size", netdir, de->d_name);
++            if (n <= 0 || (size_t)n >= sizeof(path))
++                continue;
++            fp = fopen(path, "r");
++            if (!fp)
++                continue;
++            if (fgets(buf, sizeof(buf), fp) != NULL) {
++                char *end = NULL;
++                unsigned long val;
++
++                errno = 0;
++                val = strtoul(buf, &end, 10);
++                if (errno == 0 && end != buf && (*end == '\0' || *end == '\n' || *end == '\r') &&
++                    val >= 1500 && val <= 31 * 1024) {
++                    fclose(fp);
++                    closedir(dir);
++                    return (unsigned)val;
++                }
++            }
++            fclose(fp);
++        }
++        closedir(dir);
++    }
++
++    return 4 * 1024;
++}
++
+ static int qmi_proxy_init(char *qmi_device, char* getidproduct) {
+     unsigned i;
+     int ret;
+@@ -868,7 +927,7 @@
+     }
+     else
+     {
+-        rx_urb_size = 4*1024; //must same as rx_urb_size defined in GobiNet&qmi_wwan driver //SDX24&SDX55 support 32KB
++        rx_urb_size = fibo_read_usb_qmap_size(qmi_device);
+         ep_type = 0x02;
+     }
+ 
