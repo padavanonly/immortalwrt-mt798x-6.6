@@ -1,0 +1,53 @@
+diff --git a/mt_wifi/embedded/fsm/ap_mgmt_assoc.c b/mt_wifi/embedded/fsm/ap_mgmt_assoc.c
+--- a/mt_wifi/embedded/fsm/ap_mgmt_assoc.c
++++ b/mt_wifi/embedded/fsm/ap_mgmt_assoc.c
+@@ -639,22 +639,33 @@
+ 				{
+ #ifndef HOSTAPD_WPA3_SUPPORT
+ #ifdef DOT11_SAE_SUPPORT
+-					INT cacheidx;
+-
+-					if ((StatusCode == MLME_SUCCESS)
+-						&& IS_AKM_WPA3PSK(pEntry->SecConfig.AKMMap)
+-						&& (is_rsne_pmkid_cache_match(ie_list->RSN_IE,
+-									   ie_list->RSNIE_Len,
+-									   &pAd->ApCfg.PMKIDCache,
+-									   pEntry->func_tb_idx,
+-									   pEntry->Addr,
+-									   &cacheidx))
+-						&& (cacheidx == INVALID_PMKID_IDX))
+-						StatusCode = MLME_INVALID_PMKID;
+-					else if ((StatusCode == MLME_SUCCESS)
+-						&& IS_AKM_WPA3PSK(pEntry->SecConfig.AKMMap)
+-						&& !sae_get_pmk_cache(&pAd->SaeCfg, wdev->bssid, pEntry->Addr, NULL, NULL))
+-						StatusCode = MLME_UNSPECIFY_FAIL;
++					if (StatusCode == MLME_SUCCESS &&
++					    IS_AKM_WPA3PSK(pEntry->SecConfig.AKMMap)) {
++						INT cacheidx = INVALID_PMKID_IDX;
++						UCHAR sae_pmk[LEN_PMK] = {0};
++						BOOLEAN has_pmkid;
++						UINT n;
++						UCHAR mismatch = 0;
++
++						has_pmkid = is_rsne_pmkid_cache_match(
++							ie_list->RSN_IE, ie_list->RSNIE_Len,
++							&pAd->ApCfg.PMKIDCache,
++							pEntry->func_tb_idx, pEntry->Addr,
++							&cacheidx);
++						if (has_pmkid && cacheidx == INVALID_PMKID_IDX)
++							StatusCode = MLME_INVALID_PMKID;
++						else if (!sae_get_pmk_cache(&pAd->SaeCfg, wdev->bssid,
++									    pEntry->Addr, NULL, sae_pmk))
++							StatusCode = MLME_UNSPECIFY_FAIL;
++						else if (!has_pmkid) {
++							/* Require the peer entry's key to match accepted SAE. */
++							for (n = 0; n < LEN_PMK; n++)
++								mismatch |= sae_pmk[n] ^ pEntry->SecConfig.PMK[n];
++							if (mismatch)
++								StatusCode = MLME_UNSPECIFY_FAIL;
++						}
++						memzero_explicit(sae_pmk, sizeof(sae_pmk));
++					}
+ 
+ #endif /* DOT11_SAE_SUPPORT */
+ #ifdef CONFIG_OWE_SUPPORT

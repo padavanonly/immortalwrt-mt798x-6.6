@@ -1,0 +1,61 @@
+diff --git a/mt_wifi/embedded/fsm/ap_mgmt_assoc.c b/mt_wifi/embedded/fsm/ap_mgmt_assoc.c
+--- a/mt_wifi/embedded/fsm/ap_mgmt_assoc.c
++++ b/mt_wifi/embedded/fsm/ap_mgmt_assoc.c
+@@ -625,7 +625,9 @@
+ 		{
+ #ifdef WSC_AP_SUPPORT
+ 
+-			if (pEntry->bWscCapable == FALSE)
++			if (!pEntry->bWscCapable || ie_list->RSNIE_Len ||
++			    wdev->WscControl.WscConfMode == WSC_DISABLE ||
++			    !wdev->WscControl.bWscTrigger)
+ #endif /* WSC_AP_SUPPORT */
+ 			{
+ 				/* check the validity of the received RSNIE */
+@@ -1155,18 +1157,18 @@
+ 
+ #endif /* P2P_SUPPORT */
+ 
+-			if (NdisEqualMemory(eid_ptr->Octet, WPS_OUI, 4)) {
++			if (eid_ptr->Len >= 4 && NdisEqualMemory(eid_ptr->Octet, WPS_OUI, 4)) {
+ #ifdef WSC_AP_SUPPORT
++				if (pEntry && pEntry->func_tb_idx < pAd->ApCfg.BssidNum) {
++					WSC_CTRL *ctrl = &pAd->ApCfg.MBSSID[pEntry->func_tb_idx].wdev.WscControl;
++
++					if (ctrl->WscConfMode != WSC_DISABLE && ctrl->bWscTrigger
+ #ifdef WSC_V2_SUPPORT
+-
+-				if ((pAd->ApCfg.MBSSID[pEntry->func_tb_idx].wdev.WscControl.WscV2Info.bWpsEnable) ||
+-					(pAd->ApCfg.MBSSID[pEntry->func_tb_idx].wdev.WscControl.WscV2Info.bEnableWpsV2 == FALSE))
+-#endif /* WSC_V2_SUPPORT */
+-					ie_lists->bWscCapable = TRUE;
+-
+-#ifdef RT_CFG80211_SUPPORT
+-				ie_lists->bWscCapable = TRUE;
+-#endif
++					    && (!ctrl->WscV2Info.bEnableWpsV2 || ctrl->WscV2Info.bWpsEnable)
++#endif
++					   )
++						ie_lists->bWscCapable = TRUE;
++				}
+ #endif /* WSC_AP_SUPPORT */
+ 				break;
+ 			}
+@@ -2011,6 +2013,17 @@
+ 			pEntry->bWscCapable = TRUE;
+ 	}
+ 
++	/* An RSN association must always follow normal security negotiation. */
++	if (ie_list->RSNIE_Len || wsc_ctrl->WscConfMode == WSC_DISABLE ||
++	    !wsc_ctrl->bWscTrigger
++#ifdef WSC_V2_SUPPORT
++	    || (wsc_ctrl->WscV2Info.bEnableWpsV2 &&
++		!wsc_ctrl->WscV2Info.bWpsEnable)
++#endif
++	   ) {
++		ie_list->bWscCapable = FALSE;
++		pEntry->bWscCapable = FALSE;
++	}
+ #endif /* WSC_AP_SUPPORT */
+ 
+ 		/* for hidden SSID sake, SSID in AssociateRequest should be fully verified */

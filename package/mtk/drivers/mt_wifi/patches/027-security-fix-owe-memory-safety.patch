@@ -1,0 +1,68 @@
+diff --git a/mt_wifi/embedded/security/owe.c b/mt_wifi/embedded/security/owe.c
+--- a/mt_wifi/embedded/security/owe.c
++++ b/mt_wifi/embedded/security/owe.c
+@@ -168,8 +168,14 @@
+ 	struct _SECURITY_CONFIG *sec_config = &entry->SecConfig;
+ 	BOOLEAN ret = MLME_SUCCESS;
+ 
++	if (!ext_ie_ptr)
++		return MLME_UNSPECIFY_FAIL;
++
+ 	if ((ext_ie_ptr->ext_ie_id == 0) && (ext_ie_ptr->length == 0))
+ 		return MLME_SUCCESS;
++
++	if (ie_len <= 1 + sizeof(UINT16))
++		return MLME_UNSPECIFY_FAIL;
+ 
+ 	remain_len = ie_len - 1;/*the length which starts from group field directly.*/
+ 	pos = (UCHAR *)&ext_ie_ptr->group;/*start from group field directly.*/
+@@ -351,7 +357,7 @@
+ 		  UCHAR *buf,
+ 		  UCHAR group)
+ {
+-	OWE_INFO *owe = &pentry->SecConfig.owe;
++	OWE_INFO *owe;
+ 
+ 	EC_GROUP_INFO *ec_group = NULL;
+ 	EC_GROUP_INFO_BI *ec_group_bi = NULL;
+@@ -364,10 +370,19 @@
+ 	UINT16 g = group;
+ 	UINT pub_buf_length = 0;
+ 
++	if (!pentry || !buf)
++		return 0;
++
++	owe = &pentry->SecConfig.owe;
+ 	ec_group = (EC_GROUP_INFO *)owe->group_info;
+ 	ec_group_bi = (EC_GROUP_INFO_BI *)owe->group_info_bi;
+ 
+ 	my_pub_key = (BIG_INTEGER_EC_POINT *)owe->pub_key;
++
++	/* The extension ID and group occupy three bytes of the IE payload. */
++	if (!ec_group || !ec_group_bi || !ec_group->prime_len || ec_group->prime_len > 252 ||
++	    !my_pub_key || !my_pub_key->x)
++		return 0;
+ 
+ 	if (os_alloc_mem(NULL, (UCHAR **)&pub_buf, ec_group->prime_len) == NDIS_STATUS_FAILURE) {
+ 		MTWF_DBG(ad, DBG_CAT_SEC, CATSEC_OWE, DBG_LVL_ERROR,
+diff --git a/mt_wifi/embedded/fsm/ap_mgmt_assoc.c b/mt_wifi/embedded/fsm/ap_mgmt_assoc.c
+--- a/mt_wifi/embedded/fsm/ap_mgmt_assoc.c
++++ b/mt_wifi/embedded/fsm/ap_mgmt_assoc.c
+@@ -2822,10 +2822,16 @@
+ 			need_ecdh_ie = TRUE;
+ 
+ 		if (need_ecdh_ie == TRUE) {
+-			FrameLen +=  build_owe_dh_ie(pAd,
++			INT dh_len = build_owe_dh_ie(pAd,
+ 						     pEntry,
+ 						     (UCHAR *)pOutBuffer + FrameLen,
+ 						     pEntry->SecConfig.owe.last_try_group);
++
++			if (dh_len <= 0) {
++				StatusCode = MLME_UNSPECIFY_FAIL;
++				goto LabelOK;
++			}
++			FrameLen += dh_len;
+ 		}
+ 	}
+ #endif /*CONFIG_OWE_SUPPORT*/

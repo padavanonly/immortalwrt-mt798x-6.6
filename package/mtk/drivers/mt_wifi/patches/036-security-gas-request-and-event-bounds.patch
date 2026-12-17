@@ -1,0 +1,124 @@
+diff --git a/mt_wifi/embedded/common/gas.c b/mt_wifi/embedded/common/gas.c
+--- a/mt_wifi/embedded/common/gas.c
++++ b/mt_wifi/embedded/common/gas.c
+@@ -105,10 +105,14 @@
+ {
+ 	struct location_IE *query_data;
+ 	u16 buflen = 0;
+-	char *buf;
+-
++	char *buf = NULL;
++
++	if (!net_dev || !location_buf ||
++	    location_buf_len > 0xffff - (sizeof(*query_data)))
++		return;
+ 	buflen = sizeof(*query_data) + location_buf_len;
+-	os_alloc_mem(NULL, (UCHAR **)&buf, buflen);
++	if (os_alloc_mem(NULL, (UCHAR **)&buf, buflen) != NDIS_STATUS_SUCCESS || !buf)
++		return;
+ 	NdisZeroMemory(buf, buflen);
+ 	query_data = (struct location_IE *)buf;
+ 	/* query_data->ifindex = RtmpOsGetNetIfIndex(net_dev); */
+@@ -136,10 +140,14 @@
+ {
+ 	struct anqp_req_data *req_data;
+ 	UINT16 buflen = 0;
+-	char *buf;
+-
++	char *buf = NULL;
++
++	if (!net_dev || !peer_mac_addr || !anqp_req ||
++	    anqp_req_len > 0xffff - (sizeof(*req_data)))
++		return;
+ 	buflen = sizeof(*req_data) + anqp_req_len;
+-	os_alloc_mem(NULL, (UCHAR **)&buf, buflen);
++	if (os_alloc_mem(NULL, (UCHAR **)&buf, buflen) != NDIS_STATUS_SUCCESS || !buf)
++		return;
+ 	NdisZeroMemory(buf, buflen);
+ 	req_data = (struct anqp_req_data *)buf;
+ 	req_data->ifindex = RtmpOsGetNetIfIndex(net_dev);
+@@ -204,10 +212,8 @@
+ 	if (bPeerFound == FALSE)
+ 		return;
+ 
+-	if (Event->u.GAS_RSP_DATA.AdvertisementProID == ACCESS_NETWORK_QUERY_PROTOCOL) {
+-		/* Advertisement protocol element + Query response length field */
+-		VarLen += 6;
+-	}
++	/* Reserve the advertisement element and query length for all protocols. */
++	VarLen += 6;
+ 
+ 	if (Event->EventType == GAS_RSP && Event->u.GAS_RSP_DATA.QueryRspLen > pGASCtrl->MMPDUSize) {
+ 		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_WNM, DBG_LVL_WARN, "Data is too big\n");
+@@ -424,12 +430,16 @@
+ 	BOOLEAN IsFound = FALSE;
+ 	PNET_DEV NetDev;
+ 
++	if (Elem->MsgLen < sizeof(HEADER_802_11) + 9)
++		return;
++
+ 	MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_WNM, DBG_LVL_INFO,
+ 		"Addr2 = "MACSTR", Dialog Token = %d\n",
+ 		MAC2STR(GASFrame->Hdr.Addr2), GASFrame->u.GAS_INIT_REQ.DialogToken);
+ 
+ #ifdef DPP_SUPPORT
+-	if ((GASFrame->u.GAS_INIT_REQ.Variable[GAS_WFA_DPP_Length_Index] > GAS_WFA_DPP_Min_Length) &&
++	if (Elem->MsgLen >= sizeof(HEADER_802_11) + 4 + GAS_WFA_DPP_Subtype_Index &&
++	    (GASFrame->u.GAS_INIT_REQ.Variable[GAS_WFA_DPP_Length_Index] > GAS_WFA_DPP_Min_Length) &&
+ 		NdisEqualMemory(&GASFrame->u.GAS_INIT_REQ.Variable[GAS_OUI_Index], DPP_OUI, OUI_LEN) &&
+ 		GASFrame->u.GAS_INIT_REQ.Variable[GAS_WFA_DPP_Subtype_Index] == WFA_DPP_SUBTYPE) {
+ 		if (pAd->bDppEnable) {
+@@ -458,13 +468,21 @@
+ 			break;
+ 		}
+ 	}
+-	NetDev = pAd->ApCfg.MBSSID[APIndex].wdev.if_dev;
+ 
+ 	if (!pGASCtrl) {
+ 		MTWF_DBG(pAd, DBG_CAT_ALL, DBG_SUBCAT_ALL, DBG_LVL_INFO,
+ 				 "Can not find Peer Control DA="MACSTR"\n", MAC2STR(GASFrame->Hdr.Addr1));
+ 		return;
+ 	}
++
++	NetDev = pAd->ApCfg.MBSSID[APIndex].wdev.if_dev;
++	if (!NetDev)
++		return;
++	NdisMoveMemory(&VarLen, GASFrame->u.GAS_INIT_REQ.Variable + 4, 2);
++	VarLen = le2cpu16(VarLen);
++	if (VarLen > Elem->MsgLen - sizeof(HEADER_802_11) - 9 ||
++	    VarLen > 0xffff - sizeof(*Event) - 9)
++		return;
+ 
+ 	RTMP_SEM_LOCK(&pGASCtrl->GASPeerListLock);
+ 	DlListForEach(GASPeerEntry, &pGASCtrl->GASPeerList, GAS_PEER_ENTRY, List) {
+@@ -543,8 +561,6 @@
+ 	RTMP_SEM_LOCK(&pGASCtrl->GASPeerListLock);
+ 	DlListAddTail(&pGASCtrl->GASPeerList, &GASPeerEntry->List);
+ 	RTMP_SEM_UNLOCK(&pGASCtrl->GASPeerListLock);
+-	NdisMoveMemory(&VarLen, GASFrame->u.GAS_INIT_REQ.Variable + 4, 2);
+-	VarLen = le2cpu16(VarLen);
+ 	os_alloc_mem(NULL, (UCHAR **)&Buf, sizeof(*Event) + VarLen);
+ 
+ 	if (!Buf) {
+@@ -587,8 +603,9 @@
+ 	os_free_mem(Buf);
+ 	return;
+ error:
+-	DlListDel(&GASPeerEntry->List);
+-	os_free_mem(GASPeerEntry);
++	RTMP_SEM_LOCK(&pGASCtrl->GASPeerListLock);
++	FreeGasPeerEntry(GASPeerEntry);
++	RTMP_SEM_UNLOCK(&pGASCtrl->GASPeerListLock);
+ }
+ 
+ VOID FreeGasPeerEntryTimers(IN GAS_PEER_ENTRY *GASPeerEntry)
+@@ -827,6 +844,9 @@
+ 	UINT32 Len = 0;
+ 	BOOLEAN IsGASCBReqMore = FALSE;
+ 	BOOLEAN IsFound = FALSE;
++
++	if (Elem->MsgLen < sizeof(HEADER_802_11) + 3)
++		return;
+ 
+ 	MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_WNM, DBG_LVL_INFO,
+ 		"Addr2 = "MACSTR", Dialog Token = %d\n",

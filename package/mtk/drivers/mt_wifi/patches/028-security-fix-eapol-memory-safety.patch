@@ -1,0 +1,54 @@
+diff --git a/mt_wifi/embedded/security/cmm_wpa.c b/mt_wifi/embedded/security/cmm_wpa.c
+--- a/mt_wifi/embedded/security/cmm_wpa.c
++++ b/mt_wifi/embedded/security/cmm_wpa.c
+@@ -6483,6 +6483,14 @@
+ 	BOOLEAN bWPA2 = TRUE;
+ 	struct time_log tl;
+ 
++	if (!pAd || !pEntry || !pEntry->wdev || !pSecConfig || !Elem ||
++	    Elem->MsgLen < LENGTH_802_11)
++		return;
++
++	/* An AP acting as authenticator must not run the supplicant path. */
++	if (pEntry->wdev->wdev_type == WDEV_TYPE_AP && IS_ENTRY_CLIENT(pEntry))
++		return;
++
+ 	log_time_begin(LOG_TIME_UNIT_US, &tl);
+ 
+ 	/* Choose WPA2 or not*/
+@@ -7286,17 +7294,22 @@
+ 	PSECURITY_CONFIG pSecConfig  = NULL;
+ 	PHANDSHAKE_PROFILE pHandshake4Way  = NULL;
+ 	unsigned char hdr_len = LENGTH_802_11;
++	if (!Elem || Elem->MsgLen < LENGTH_802_11)
++		return;
+ 	pHeader = (PHEADER_802_11)Elem->Msg;
+ #ifdef A4_CONN
+ 	if (pHeader->FC.FrDs == 1 && pHeader->FC.ToDs == 1)
+ 		hdr_len = LENGTH_802_11_WITH_ADDR4;
+ #endif
+ 
++	if (Elem->MsgLen < hdr_len + LENGTH_802_1_H + LENGTH_EAPOL_H)
++		return;
+ 	pEapol_packet = (PEAPOL_PACKET)&Elem->Msg[hdr_len + LENGTH_802_1_H];
+ 	eapol_len = CONV_ARRARY_TO_UINT16(pEapol_packet->Body_Len) + LENGTH_EAPOL_H;
+ 	MTWF_DBG(pAd, DBG_CAT_SEC, DBG_SUBCAT_ALL, DBG_LVL_INFO, "Receive EAPoL-Key frame from "MACSTR"\n", MAC2STR(pHeader->Addr2));
+ 
+-	if (eapol_len > Elem->MsgLen - hdr_len - LENGTH_802_1_H) {
++	if (eapol_len < LENGTH_EAPOL_H + MIN_LEN_OF_EAPOL_KEY_MSG ||
++	    eapol_len > Elem->MsgLen - hdr_len - LENGTH_802_1_H) {
+ 		MTWF_DBG(pAd, DBG_CAT_SEC, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "The length of EAPoL packet is invalid from "MACSTR"\n", MAC2STR(pHeader->Addr2));
+ 		return;
+ 	}
+@@ -7386,6 +7399,11 @@
+ 		/* Check the Key Ack (bit 7) of the Key Information to determine the Authenticator or not.*/
+ 		/* An EAPOL-Key frame that is sent by the Supplicant in response to an EAPOL-*/
+ 		/* Key frame from the Authenticator must not have the Ack bit set.*/
++		/* Reject role mismatches before dispatching any key message. */
++		if ((peerKeyInfo.KeyAck && IS_ENTRY_CLIENT(pEntry)) ||
++		    (!peerKeyInfo.KeyAck && IS_ENTRY_PEER_AP(pEntry)))
++			return;
++
+ 		if (peerKeyInfo.KeyAck == 1) {
+ 			/* The frame is snet by Authenticator. So the Supplicant side shall handle this.*/
+ 			/*

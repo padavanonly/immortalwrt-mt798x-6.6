@@ -1,0 +1,128 @@
+diff --git a/mt_wifi/embedded/security/pmf.c b/mt_wifi/embedded/security/pmf.c
+--- a/mt_wifi/embedded/security/pmf.c
++++ b/mt_wifi/embedded/security/pmf.c
+@@ -899,10 +899,17 @@
+ 	case SUBTYPE_DEAUTH:
+ 		break;
+ 
++	case SUBTYPE_ACTION_NO_ACK:
+ 	case SUBTYPE_ACTION: {
+ 		if  ((IsRx == FALSE)
+ 			 || (IsRx && (pHdr->FC.Wep == 0))) {
+-			UCHAR Category = (UCHAR) (pHdr->Octet[(pHdr->FC.Order ? 4 : 0)]);
++			UINT offset = pHdr->FC.Order ? 4 : 0;
++			UCHAR Category;
++
++			if (frame_len <= offset)
++				break;
++			/* Match the category used by the action state machine. */
++			Category = pHdr->Octet[offset] & 0x7f;
+ 
+ 			switch (Category) {
+ 			/* Refer to IEEE 802.11w Table7-24 */
+diff --git a/mt_wifi/embedded/include/ap.h b/mt_wifi/embedded/include/ap.h
+--- a/mt_wifi/embedded/include/ap.h
++++ b/mt_wifi/embedded/include/ap.h
+@@ -342,6 +342,7 @@
+ BOOLEAN APMsgTypeSubst(
+ 	IN PRTMP_ADAPTER pAd,
+ 	IN PFRAME_802_11 pFrame,
++	IN ULONG frame_len,
+ 	OUT INT *Machine,
+ 	OUT INT *MsgType);
+ 
+diff --git a/mt_wifi/embedded/ap/ap_mlme.c b/mt_wifi/embedded/ap/ap_mlme.c
+--- a/mt_wifi/embedded/ap/ap_mlme.c
++++ b/mt_wifi/embedded/ap/ap_mlme.c
+@@ -579,6 +579,7 @@
+ BOOLEAN APMsgTypeSubst(
+ 	IN PRTMP_ADAPTER pAd,
+ 	IN PFRAME_802_11 pFrame,
++	IN ULONG frame_len,
+ 	OUT INT *Machine,
+ 	OUT INT *MsgType)
+ {
+@@ -736,45 +737,35 @@
+ 		break;
+ 
+ 	case SUBTYPE_ACTION:
+-	case SUBTYPE_ACTION_NO_ACK:
++	case SUBTYPE_ACTION_NO_ACK: {
++		UINT offset = pFrame->Hdr.FC.Order ? 4 : 0;
++		UCHAR category;
++
++		if (frame_len < LENGTH_802_11 + offset + 2)
++			return FALSE;
++		category = pFrame->Octet[offset] & 0x7f;
+ 		*Machine = ACTION_STATE_MACHINE;
+-		/*  Sometimes Sta will return with category bytes with MSB = 1, if they receive catogory out of their support */
+ #ifdef P2P_SUPPORT
+-
+-		/*	Vendor specific usage. */
+-		if ((pFrame->Octet[0] & 0x7F) == MT2_ACT_VENDOR) { /*  Sometimes Sta will return with category bytes with MSB = 1, if they receive catogory out of their support */
+-			UCHAR	P2POUIBYTE[4] = {0x50, 0x6f, 0x9a, 0x9};
+-
+-			MTWF_DBG(pAd, DBG_CAT_AP, DBG_SUBCAT_ALL, DBG_LVL_INFO, "Vendor Action frame OUI= 0x%x\n", *(PULONG)&pFrame->Octet[1]);
+-
+-			/* Now support WFA P2P */
+-			if (RTMPEqualMemory(&pFrame->Octet[1], P2POUIBYTE, 4) && (P2P_INF_ON(pAd))) {
+-				MTWF_DBG(pAd, DBG_CAT_AP, DBG_SUBCAT_ALL, DBG_LVL_INFO, "Vendor Action frame P2P OUI= 0x%x\n", *(PULONG)&pFrame->Octet[1]);
+-				*Machine = P2P_ACTION_STATE_MACHINE;
+-
+-				if (pFrame->Octet[5] <= MT2_MAX_PEER_SUPPORT)
+-					*MsgType = pFrame->Octet[5]; /* subtype.  */
+-				else
+-					return FALSE;
+-			} else
++		if (category == MT2_ACT_VENDOR) {
++			static const UCHAR oui[] = {0x50, 0x6f, 0x9a, 0x09};
++
++			if (frame_len < LENGTH_802_11 + offset + 6 ||
++			    !RTMPEqualMemory(&pFrame->Octet[offset + 1], oui, sizeof(oui)) ||
++			    !P2P_INF_ON(pAd) || pFrame->Octet[offset + 5] > MT2_MAX_PEER_SUPPORT)
+ 				return FALSE;
+-		} else
+-#endif /* P2P_SUPPORT */
+-			if ((pFrame->Octet[0]&0x7F) == CATEGORY_VSP ||
+-				(pFrame->Octet[0]&0x7F) == CATEGORY_VENDOR_SPECIFIC_WFD)
+-				*MsgType = MT2_CATEGORY_VSP; /* subtype.*/
+-			else if ((pFrame->Octet[0]&0x7F) > MAX_PEER_CATE_MSG)
+-				*MsgType = MT2_ACT_INVALID;
+-			else {
+-				if (pFrame->Hdr.FC.Order) {
+-					/* Bypass HTC 4 bytes to get correct CategoryCode */
+-					*MsgType = (pFrame->Octet[4]&0x7F);
+-				} else {
+-					*MsgType = (pFrame->Octet[0]&0x7F);
+-				}
+-			}
+-
+-		break;
++			*Machine = P2P_ACTION_STATE_MACHINE;
++			*MsgType = pFrame->Octet[offset + 5];
++			break;
++		}
++#endif
++		if (category == CATEGORY_VSP || category == CATEGORY_VENDOR_SPECIFIC_WFD)
++			*MsgType = MT2_CATEGORY_VSP;
++		else if (category > MAX_PEER_CATE_MSG)
++			*MsgType = MT2_ACT_INVALID;
++		else
++			*MsgType = category;
++		break;
++	}
+ 
+ 	default:
+ 		return FALSE;
+diff --git a/mt_wifi/embedded/common/mlme.c b/mt_wifi/embedded/common/mlme.c
+--- a/mt_wifi/embedded/common/mlme.c
++++ b/mt_wifi/embedded/common/mlme.c
+@@ -5989,7 +5989,7 @@
+ 			}
+ #endif
+ 
+-			if (APMsgTypeSubst(pAd, pFrame, &Machine, &MsgType)) {
++			if (APMsgTypeSubst(pAd, pFrame, MsgLen, &Machine, &MsgType)) {
+ 				/* ap case */
+ 				if (!msg_recv_wdev->DevInfo.WdevActive) {
+ 					struct wifi_dev *wdev_temp;

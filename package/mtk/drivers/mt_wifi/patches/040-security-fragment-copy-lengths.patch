@@ -1,0 +1,43 @@
+diff --git a/mt_wifi/embedded/common/cmm_data.c b/mt_wifi/embedded/common/cmm_data.c
+--- a/mt_wifi/embedded/common/cmm_data.c
++++ b/mt_wifi/embedded/common/cmm_data.c
+@@ -4040,21 +4040,27 @@
+ 		/* Frag. Number is 0 : First frag or only one pkt*/
+ 		/* the first pkt of fragment, record it.*/
+ 		if (FC->MoreFrag && pAd->FragFrame.pFragPacket) {
+-			pFragBuffer = GET_OS_PKT_DATAPTR(pAd->FragFrame.pFragPacket);
++			UINT payload_len = DataSize + HeaderRoom;
++			const VOID *payload = FC;
++
++			pAd->FragFrame.Header_802_3 = FALSE;
+ #ifdef HDR_TRANS_RX_SUPPORT
+ 			if (RX_BLK_TEST_FLAG(pRxBlk, fRX_HDR_TRANS)) {
+-				pAd->FragFrame.RxSize = DataSize + RXWISize;
++				payload_len = DataSize;
++				payload = pData;
++				pAd->FragFrame.Header_802_3 = TRUE;
++			}
++#endif
++			if (payload_len > MAX_FRAME_SIZE || (RXWISize && !pRxWI)) {
++				RESET_FRAGFRAME(pAd->FragFrame);
++				goto done;
++			}
++			pFragBuffer = GET_OS_PKT_DATAPTR(pAd->FragFrame.pFragPacket);
++			pAd->FragFrame.RxSize = payload_len + RXWISize;
++			if (RXWISize)
+ 				NdisMoveMemory(pFragBuffer, pRxWI, RXWISize);
+-				NdisMoveMemory(pFragBuffer + RXWISize, pData, pAd->FragFrame.RxSize);
+-				pAd->FragFrame.Header_802_3 = TRUE;
+-			} else
+-#endif /* HDR_TRANS_RX_SUPPORT */
+-			{
+-				pAd->FragFrame.RxSize = DataSize + HeaderRoom + RXWISize;
+-				NdisMoveMemory(pFragBuffer, pRxWI, RXWISize);
+-				NdisMoveMemory(pFragBuffer + RXWISize, FC, pAd->FragFrame.RxSize - RXWISize);
+-				pAd->FragFrame.Header_802_3 = FALSE;
+-			}
++			if (payload_len)
++				NdisMoveMemory(pFragBuffer + RXWISize, payload, payload_len);
+ 
+ 			pAd->FragFrame.Sequence = pRxBlk->SN;
+ 			pAd->FragFrame.LastFrag = pRxBlk->FN;	   /* Should be 0*/
