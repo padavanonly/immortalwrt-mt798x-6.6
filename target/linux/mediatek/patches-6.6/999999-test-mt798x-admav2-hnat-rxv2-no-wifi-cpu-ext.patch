@@ -1,0 +1,521 @@
+Subject: [PATCH] net: mediatek: test MT7981/86 ADMAv2 with HNAT RXv2
+
+Use the pre-rollback single RX ring and FE interrupt layout on NETSYS
+v2. Keep the board's leading four PDMA IRQ resources in the DT lookup.
+Do not program ADMAv1 LRO or NETSYS v3 DIM registers on this hardware.
+Keep the 15-bit FOE index consistent with the Wi-Fi head descriptor.
+
+Fix ADMA monitor stride and history bounds. Disable WED local input
+binding and skip non-WHNAT EXT binding, retaining WHNAT destinations.
+
+Test only. ADMAv2 can hang on malformed frames (see 4d572e867bdb).
+Remove this patch and rebuild the kernel and Wi-Fi modules to revert.
+
+---
+--- a/drivers/net/ethernet/mediatek/Kconfig
++++ b/drivers/net/ethernet/mediatek/Kconfig
+@@ -38,6 +38,9 @@
+ 	help
+ 	  This options enable MTK Ethernet NETSYS V2 support
+ 
++config MEDIATEK_NETSYS_RX_V2
++	def_bool MEDIATEK_NETSYS_V2 && !MEDIATEK_NETSYS_V3
++
+ config MEDIATEK_NETSYS_V3
+ 	tristate "MediaTek Ethernet NETSYS V3 support"
+ 	depends on ARCH_MEDIATEK && NET_MEDIATEK_SOC
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -421,8 +421,10 @@
+ 
+ #define MTK_RX_DONE_INT_V2(ring_no)	BIT(24 + (ring_no))
+ 
++/* ADMAv2.0 uses the combined delay interrupt on FE IRQ 2. */
+ #define MTK_RX_DONE_INT(ring_no)		\
+-	(mtk_is_netsys_v3_or_greater(eth) ?  \
++	(mtk_admav2_test(eth) ? BIT(14) : \
++	 mtk_is_netsys_v3_or_greater(eth) ? \
+ 	 MTK_RX_DONE_INT_V2(ring_no) : \
+ 	 MTK_RX_DONE_INT_V1(ring_no))
+ 
+@@ -1725,7 +1727,7 @@
+ 		struct delayed_work monitor_work;
+ 		atomic_t force;
+ 		u32 wdidx[3];
+-		u32 adidx[3];
++		u32 adidx[MTK_MAX_RX_RING_NUM];
+ 		u32 gdm_txgp_cnt[3];
+ 		u32 gdm_rxgp_cnt[3];
+ 		u32 gdm_rxfc_cnt[3];
+@@ -1825,6 +1827,16 @@
+ }
+ #endif
+ 
++static inline bool mtk_admav2_test(const struct mtk_eth *eth)
++{
++	return IS_ENABLED(CONFIG_MEDIATEK_NETSYS_RX_V2) && eth->soc->version == 2;
++}
++
++static inline bool mtk_rx_desc_v2(const struct mtk_eth *eth)
++{
++	return eth->soc->rx.desc_size == sizeof(struct mtk_rx_dma_v2);
++}
++
+ static inline struct mtk_foe_entry *
+ mtk_foe_get_entry(struct mtk_ppe *ppe, u16 hash)
+ {
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -136,6 +136,19 @@
+ 	.tx_irq_mask		= 0x461c,
+ 	.tx_irq_status		= 0x4618,
+ 	.pdma = {
++#ifdef CONFIG_MEDIATEK_NETSYS_RX_V2
++		.rx_ptr		= 0x6100,
++		.rx_cnt_cfg	= 0x6104,
++		.pcrx_ptr	= 0x6108,
++		.pdrx_ptr	= 0x610c,
++		.glo_cfg	= 0x6204,
++		.rst_idx	= 0x6208,
++		.delay_irq	= 0x620c,
++		.irq_status	= 0x6220,
++		.irq_mask	= 0x6228,
++		.adma_rx_dbg0	= 0x6238,
++		.int_grp	= 0x6250,
++#else
+ 		.rss_glo_cfg    = 0x2800,
+ 		.rx_ptr		= 0x4100,
+ 		.rx_cnt_cfg	= 0x4104,
+@@ -154,6 +167,7 @@
+ 		.lro_rx1_dly_int	= 0x4270,
+ 		.lro_ring_dip_dw0	= 0x4304,
+ 		.lro_ring_ctrl_dw1	= 0x4328,
++#endif
+ 	},
+ 	.qdma = {
+ 		.qtx_cfg	= 0x4400,
+@@ -1534,7 +1548,7 @@
+ 	rxd->rxd1 = READ_ONCE(dma_rxd->rxd1);
+ 	rxd->rxd3 = READ_ONCE(dma_rxd->rxd3);
+ 	rxd->rxd4 = READ_ONCE(dma_rxd->rxd4);
+-	if (mtk_is_netsys_v3_or_greater(eth)) {
++	if (mtk_rx_desc_v2(eth)) {
+ 		rxd->rxd5 = READ_ONCE(dma_rxd->rxd5);
+ 		rxd->rxd6 = READ_ONCE(dma_rxd->rxd6);
+ 		rxd->rxd7 = READ_ONCE(dma_rxd->rxd7);
+@@ -2565,10 +2579,14 @@
+ 			break;
+ 
+ 		/* find out which mac the packet come from. values start at 1 */
+-		if (mtk_is_netsys_v3_or_greater(eth)) {
++		if (mtk_rx_desc_v2(eth)) {
+ 			u32 val = RX_DMA_GET_SPORT_V2(trxd.rxd5);
+ 
+ 			switch (val) {
++			case PSE_QDMA_TX_PORT:
++				if (mtk_admav2_test(eth))
++					sent_ppd = 1;
++				break;
+ 			case PSE_GDM1_PORT:
+ 			case PSE_GDM2_PORT:
+ 				mac = val - 1;
+@@ -2584,11 +2602,14 @@
+ 			mac = RX_DMA_GET_SPORT(trxd.rxd4) - 1;
+ 		}
+ 
+-		if ( (mac == 4) || ((FIELD_GET(MTK_RXD4_PPE_CPU_REASON, trxd.rxd4)) == HIT_BIND_FORCE_TO_CPU))
+-		{
+-		
+-		mac = atomic_read(&eth1_in_br);
+-		sent_ppd = 1;
++		if (mtk_rx_desc_v2(eth))
++			reason = FIELD_GET(MTK_RXD5_PPE_CPU_REASON, trxd.rxd5);
++		else
++			reason = FIELD_GET(MTK_RXD4_PPE_CPU_REASON, trxd.rxd4);
++
++		if (sent_ppd || mac == 4 || reason == HIT_BIND_FORCE_TO_CPU) {
++			mac = atomic_read(&eth1_in_br);
++			sent_ppd = 1;
+ 		}
+ 		if (unlikely(mac < 0 || mac >= MTK_MAX_DEVS ||
+ 			     !eth->netdev[mac]))
+@@ -2601,6 +2622,12 @@
+ 			goto release_desc;
+ 
+ 		pktlen = RX_DMA_GET_PLEN0(trxd.rxd2);
++		if (unlikely(mtk_admav2_test(eth) &&
++			     (pktlen < ETH_HLEN || pktlen > ring->buf_size))) {
++			netdev->stats.rx_length_errors++;
++			netdev->stats.rx_dropped++;
++			goto release_desc;
++		}
+ 
+ 		/* alloc new buffer */
+ 		if (ring->page_pool) {
+@@ -2684,15 +2711,13 @@
+ 		skb->dev = netdev;
+ 		bytes += skb->len;
+ 
+-		if (mtk_is_netsys_v3_or_greater(eth)) {
+-			reason = FIELD_GET(MTK_RXD5_PPE_CPU_REASON, trxd.rxd5);
++		if (mtk_rx_desc_v2(eth)) {
+ 			hash = trxd.rxd5 & MTK_RXD5_FOE_ENTRY;
+ 			if (hash != MTK_RXD5_FOE_ENTRY)
+ 				skb_set_hash(skb, jhash_1word(hash, 0),
+ 					     PKT_HASH_TYPE_L4);
+ 			rxdcsum = &trxd.rxd3;
+ 		} else {
+-			reason = FIELD_GET(MTK_RXD4_PPE_CPU_REASON, trxd.rxd4);
+ 			hash = trxd.rxd4 & MTK_RXD4_FOE_ENTRY;
+ 			if (hash != MTK_RXD4_FOE_ENTRY)
+ 				skb_set_hash(skb, jhash_1word(hash, 0),
+@@ -2719,7 +2744,7 @@
+ 		}
+ 
+ #if defined(CONFIG_NET_MEDIATEK_HNAT) || defined(CONFIG_NET_MEDIATEK_HNAT_MODULE)
+-		if (mtk_is_netsys_v3_or_greater(eth))
++		if (mtk_rx_desc_v2(eth))
+ 			*(u32 *)(skb->head) = trxd.rxd5;
+ 		else
+ 			*(u32 *)(skb->head) = trxd.rxd4;
+@@ -3282,7 +3307,7 @@
+ 
+ 		rxd->rxd3 = 0;
+ 		rxd->rxd4 = 0;
+-		if (mtk_is_netsys_v3_or_greater(eth)) {
++		if (mtk_rx_desc_v2(eth)) {
+ 			rxd->rxd5 = 0;
+ 			rxd->rxd6 = 0;
+ 			rxd->rxd7 = 0;
+@@ -4646,11 +4671,13 @@
+ 		mtk_m32(eth, MTK_PDMA_DELAY_TX_MASK,
+ 			val << MTK_PDMA_DELAY_TX_PTIME_SHIFT, reg_map->qdma.delay_irq);
+ 
+-	if (eth->soc->rx.desc_size == sizeof(struct mtk_rx_dma)) {
++	if (!mtk_rx_desc_v2(eth) || mtk_admav2_test(eth)) {
+ 		mtk_m32(eth, MTK_PDMA_DELAY_RX_MASK, val, reg_map->pdma.delay_irq);
+-		mtk_w32(eth, val, reg_map->pdma.lro_rx1_dly_int);
+-		mtk_w32(eth, val, reg_map->pdma.lro_rx1_dly_int + 0x4);
+-		mtk_w32(eth, val, reg_map->pdma.lro_rx1_dly_int + 0x8);
++		if (!mtk_admav2_test(eth)) {
++			mtk_w32(eth, val, reg_map->pdma.lro_rx1_dly_int);
++			mtk_w32(eth, val, reg_map->pdma.lro_rx1_dly_int + 0x4);
++			mtk_w32(eth, val, reg_map->pdma.lro_rx1_dly_int + 0x8);
++		}
+ 	} else {
+ 		val = val | (val << MTK_PDMA_DELAY_RX_RING_SHIFT);
+ 		mtk_w32(eth, val, reg_map->pdma.rx_delay_irq);
+@@ -4685,7 +4712,7 @@
+ 		mtk_m32(eth, MTK_PDMA_DELAY_RX_MASK,
+ 			val >> MTK_PDMA_DELAY_TX_PTIME_SHIFT, reg_map->qdma.delay_irq);
+ 
+-	if (eth->soc->rx.desc_size == sizeof(struct mtk_rx_dma)) {
++	if (!mtk_rx_desc_v2(eth) || mtk_admav2_test(eth)) {
+ 		mtk_m32(eth, MTK_PDMA_DELAY_TX_MASK, val, reg_map->pdma.delay_irq);
+ 	} else {
+ 		mtk_w32(eth, val >> MTK_PDMA_DELAY_TX_PTIME_SHIFT,
+@@ -4934,7 +4961,8 @@
+ 
+ 	/* WDMA sanity checks */
+ 	for (i = 0; i < 3; i++) {
+-		if (!mtk_r32(eth, reg_map->wdma_base[i] + 0xc))
++		if (!reg_map->wdma_base[i] ||
++		    !mtk_r32(eth, reg_map->wdma_base[i] + 0xc))
+ 			continue;
+ 
+ 		wdidx = mtk_r32(eth, reg_map->wdma_base[i] + 0xc);
+@@ -5076,12 +5104,14 @@
+ 		eth->reset.gdm_rxgp_cnt[i] = rxgp_cnt;
+ 	}
+ 
+-	/* ADMA sanity checks */
+-	for (i = 0; i < 4; i++) {
+-		if (!mtk_r32(eth, reg_map->pdma.rx_ptr + (i * 0x100)))
++	/* Only sample configured rings, using the allocation stride. */
++	for (i = 0; i < ARRAY_SIZE(eth->reset.adidx); i++) {
++		u32 offset = i * MTK_QRX_OFFSET;
++
++		if (!READ_ONCE(eth->rx_ring[i].dma))
+ 			continue;
+ 
+-		adidx = mtk_r32(eth, reg_map->pdma.rx_ptr + (i * 0x100) + 0xc);
++		adidx = mtk_r32(eth, reg_map->pdma.rx_ptr + offset + 0xc);
+ 		if (adidx != eth->reset.adidx[i])
+ 			adma_hang = false;
+ 
+@@ -5205,7 +5235,7 @@
+ 	if (!MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7628))
+ 		mtk_mdio_config(eth);
+ 
+-	if (mtk_is_netsys_v3_or_greater(eth)) {
++	if (mtk_rx_desc_v2(eth)) {
+ 		/* Set FE to PDMAv2 if necessary */
+ 		val = mtk_r32(eth, MTK_FE_GLO_MISC);
+ 		mtk_w32(eth,  val | BIT(4), MTK_FE_GLO_MISC);
+@@ -5257,7 +5287,7 @@
+ 	mtk_w32(eth, MTK_TX_DONE_INT, reg_map->qdma.int_grp);
+ 	mtk_w32(eth, MTK_RX_DONE_INT(0), reg_map->qdma.int_grp + 4);
+ 
+-	if (MTK_HAS_CAPS(eth->soc->caps, MTK_PDMA_INT)) {
++	if (MTK_HAS_CAPS(eth->soc->caps, MTK_PDMA_INT) && !mtk_admav2_test(eth)) {
+ 		mtk_w32(eth, 0x210FFFF2, MTK_FE_INT_GRP);
+ 	} else {
+ 		mtk_w32(eth, MTK_TX_DONE_INT, reg_map->pdma.int_grp);
+@@ -5923,6 +5953,9 @@
+ 	struct mtk_rss_params *rss_params = &eth->rss_params;
+ 	int i;
+ 
++	if (mtk_admav2_test(eth))
++		return -EOPNOTSUPP;
++
+ 	if (hfunc)
+ 		*hfunc = ETH_RSS_HASH_TOP;	/* Toeplitz */
+ 
+@@ -5947,6 +5980,9 @@
+ 	struct mtk_rss_params *rss_params = &eth->rss_params;
+ 	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
+ 	int i;
++
++	if (mtk_admav2_test(eth))
++		return -EOPNOTSUPP;
+ 
+ 	if (hfunc != ETH_RSS_HASH_NO_CHANGE &&
+ 	    hfunc != ETH_RSS_HASH_TOP)
+@@ -6719,7 +6755,9 @@
+ 	if (err)
+ 		goto err_wed_exit;
+ 
+-	eth->hwlro = MTK_HAS_CAPS(eth->soc->caps, MTK_HWLRO);
++	eth->hwlro = MTK_HAS_CAPS(eth->soc->caps, MTK_HWLRO) && !mtk_admav2_test(eth);
++	if (mtk_admav2_test(eth))
++		dev_warn(eth->dev, "ADMAv2 test: RXD5, FE IRQ2, HW LRO disabled\n");
+ 
+ 	for_each_child_of_node(pdev->dev.of_node, mac_np) {
+ 		if (!of_device_is_compatible(mac_np,
+@@ -6789,7 +6827,8 @@
+ 		if (err)
+ 			goto err_free_dev;
+ 
+-		if (MTK_HAS_CAPS(eth->soc->caps, MTK_PDMA_INT)) {
++		if (MTK_HAS_CAPS(eth->soc->caps, MTK_PDMA_INT) &&
++		    !mtk_admav2_test(eth)) {
+ 			err = devm_request_irq(eth->dev, eth->irq_pdma[0],
+ 					       mtk_handle_irq_rx, IRQF_SHARED,
+ 					       dev_name(eth->dev), &eth->rx_napi[0]);
+@@ -7125,10 +7164,17 @@
+ 		.fq_dma_size = MTK_DMA_SIZE(2K),
+ 	},
+ 	.rx = {
++#ifdef CONFIG_MEDIATEK_NETSYS_RX_V2
++		.desc_size = sizeof(struct mtk_rx_dma_v2),
++		.dma_l4_valid = RX_DMA_L4_VALID_V2,
++		.dma_max_len = MTK_TX_DMA_BUF_LEN_V2,
++		.dma_len_offset = 8,
++#else
+ 		.desc_size = sizeof(struct mtk_rx_dma),
+ 		.dma_l4_valid = RX_DMA_L4_VALID,
+ 		.dma_max_len = MTK_TX_DMA_BUF_LEN,
+ 		.dma_len_offset = 16,
++#endif
+ 		.dma_size = MTK_DMA_SIZE(2K),
+ 	},
+ };
+@@ -7155,10 +7201,17 @@
+ 		.fq_dma_size = MTK_DMA_SIZE(2K),
+ 	},
+ 	.rx = {
++#ifdef CONFIG_MEDIATEK_NETSYS_RX_V2
++		.desc_size = sizeof(struct mtk_rx_dma_v2),
++		.dma_l4_valid = RX_DMA_L4_VALID_V2,
++		.dma_max_len = MTK_TX_DMA_BUF_LEN_V2,
++		.dma_len_offset = 8,
++#else
+ 		.desc_size = sizeof(struct mtk_rx_dma),
+ 		.dma_l4_valid = RX_DMA_L4_VALID,
+ 		.dma_max_len = MTK_TX_DMA_BUF_LEN,
+ 		.dma_len_offset = 16,
++#endif
+ 		.dma_size = MTK_DMA_SIZE(2K),
+ 	},
+ };
+--- a/drivers/net/ethernet/mediatek/mtk_eth_dbg.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_dbg.c
+@@ -1405,7 +1405,7 @@
+ 			continue;
+ 
+ 		seq_printf(seq, "[Ring%d] next to read: %d\n", j,
+-			   NEXT_DESP_IDX(ring->calc_idx, eth->soc->rx.dma_size));
++			   NEXT_DESP_IDX(ring->calc_idx, ring->dma_size));
+ 		for (i = 0; i < ring->dma_size; i++) {
+ 			rx_ring = ring->dma + i * eth->soc->rx.desc_size;
+ 
+@@ -1413,7 +1413,7 @@
+ 				   rx_ring->rxd1, rx_ring->rxd2,
+ 				   rx_ring->rxd3, rx_ring->rxd4);
+ 
+-			if (mtk_is_netsys_v3_or_greater(eth)) {
++			if (mtk_rx_desc_v2(eth)) {
+ 				seq_printf(seq, " %08x %08x %08x %08x",
+ 					   rx_ring->rxd5, rx_ring->rxd6,
+ 					   rx_ring->rxd7, rx_ring->rxd8);
+@@ -1520,7 +1520,7 @@
+ 					   i * MTK_QRX_OFFSET));
+ 		}
+ 	}
+-	if (MTK_HAS_CAPS(eth->soc->caps, MTK_HWLRO)) {
++	if (eth->hwlro) {
+ 		for (i = 0; i < MTK_HW_LRO_RING_NUM; i++) {
+ 			seq_printf(seq, "| PDMA_CRX_IDX%d	: %08x |\n",
+ 				   MTK_HW_LRO_RING(i),
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+@@ -627,10 +627,12 @@
+  
+  
+ #if defined(CONFIG_MEDIATEK_NETSYS_RX_V2)
++#define HNAT_FOE_INDEX_MASK	0x7fff
+ #define DEF_ETRY_NUM		32768
+ /* feasible values : 32768, 16384, 8192, 4096, 2048, 1024 */
+ #define DEF_ETRY_NUM_CFG	TABLE_32K
+ #else
++#define HNAT_FOE_INDEX_MASK	0x3fff
+ #define DEF_ETRY_NUM		16384
+ /* feasible values : 32768, 16384, 8192, 4096, 2048, 1024 */
+ #define DEF_ETRY_NUM_CFG	TABLE_16K
+@@ -860,7 +862,8 @@
+ #define entry_hnat_state(e) (e->bfib1.state)
+ 
+ #define skb_hnat_is_hashed(skb)                                                \
+-	(skb_hnat_entry(skb) != 0x3fff && skb_hnat_entry(skb) < hnat_priv->foe_etry_num)
++	(skb_hnat_entry(skb) != HNAT_FOE_INDEX_MASK && \
++	 skb_hnat_entry(skb) < hnat_priv->foe_etry_num)
+ #define FROM_GE_LAN(skb) (skb_hnat_iface(skb) == FOE_MAGIC_GE_LAN)
+ #define FROM_GE_WAN(skb) (skb_hnat_iface(skb) == FOE_MAGIC_GE_WAN)
+ #define FROM_GE_PPD(skb) (skb_hnat_iface(skb) == FOE_MAGIC_GE_PPD)
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
+@@ -112,7 +112,7 @@
+ 	pr_info("SP=%d\n", skb_hnat_sport(skb));
+ 
+ 	/* some special alert occurred, so entry_num is useless (just skip it) */
+-	if (skb_hnat_entry(skb) == 0x3fff)
++	if (skb_hnat_entry(skb) == HNAT_FOE_INDEX_MASK)
+ 		return 1;
+ 
+ 	/* PPE: IPv4 packet=IPV4_HNAT IPv6 packet=IPV6_ROUTE */
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -593,11 +593,7 @@
+ 		if (ext_vlan !=0)
+          		__vlan_hwaccel_put_tag(skb, htons(ETH_P_8021Q), ext_vlan); 
+ 
+-		if (IS_BOND(dev) &&
+-		    (((hnat_priv->data->version == MTK_HNAT_V4) &&
+-				(skb_hnat_entry(skb) != 0x7fff)) ||
+-		     ((hnat_priv->data->version != MTK_HNAT_V4) &&
+-				(skb_hnat_entry(skb) != 0x3fff))))
++		if (IS_BOND(dev) && skb_hnat_is_hashed(skb))
+ 			skb_set_hash(skb, skb_hnat_entry(skb) >> 1, PKT_HASH_TYPE_L4);
+ 
+ 		set_from_extge(skb);
+@@ -2350,6 +2346,11 @@
+ 	if (unlikely(skb->mark == HNAT_EXCEPTION_TAG))
+ 		return 0;
+ 
++	/* Check the logical egress before resolving a lower device. */
++	if (IS_ENABLED(CONFIG_MEDIATEK_NETSYS_RX_V2) && FROM_WED(skb) &&
++	    IS_EXT(out) && !IS_WHNAT(out))
++		return 0;
++
+ 	if (out->netdev_ops->ndo_flow_offload_check) {
+ 		out->netdev_ops->ndo_flow_offload_check(&hw_path);
+ 		out = (IS_GMAC1_MODE) ? hw_path.virt_dev : hw_path.dev;
+@@ -2358,7 +2359,9 @@
+ 	if (!IS_LAN(out) && !IS_WAN(out) && !IS_EXT(out))
+ 		return 0;
+ 
+-	if (!IS_WHNAT(out) && IS_EXT(out) && !FROM_WED(skb))
++	/* The test also excludes WED sources, but keeps WHNAT egress. */
++	if (IS_EXT(out) && !IS_WHNAT(out) &&
++	    (IS_ENABLED(CONFIG_MEDIATEK_NETSYS_RX_V2) || !FROM_WED(skb)))
+ 		return 0;
+  
+ 	trace_printk("[%s] case hit, %x-->%s, reason=%x\n", __func__,
+@@ -2410,6 +2413,7 @@
+ 	return 0;
+ }
+ 
++#ifndef CONFIG_MEDIATEK_NETSYS_RX_V2
+ static unsigned int
+ mtk_hnat_inet_local_in(void *priv,
+                        struct sk_buff *skb,
+@@ -2435,6 +2439,8 @@
+                 return NF_ACCEPT;
+ }
+ 
++#endif
++
+ static unsigned int
+ mtk_hnat_br_nf_local_in(void *priv, struct sk_buff *skb,
+ 			const struct nf_hook_state *state)
+@@ -2461,7 +2467,7 @@
+ 		veth = (struct vlan_ethhdr *)skb_mac_header(skb);
+ 
+ 		if (eth_hdr(skb)->h_proto == HQOS_MAGIC_TAG) {
+-			skb_hnat_entry(skb) = ntohs(veth->h_vlan_TCI) & 0x3fff;
++			skb_hnat_entry(skb) = ntohs(veth->h_vlan_TCI) & HNAT_FOE_INDEX_MASK;
+ 			skb_hnat_reason(skb) = HIT_BIND_FORCE_TO_CPU;
+ 		}
+ 	}
+@@ -2674,7 +2680,7 @@
+ 	veth = (struct vlan_ethhdr *)skb_mac_header(skb);
+ 
+ 	if (IS_HQOS_MODE && eth_hdr(skb)->h_proto == HQOS_MAGIC_TAG) {
+-		skb_hnat_entry(skb) = ntohs(veth->h_vlan_TCI) & 0x3fff;
++		skb_hnat_entry(skb) = ntohs(veth->h_vlan_TCI) & HNAT_FOE_INDEX_MASK;
+ 		skb_hnat_reason(skb) = HIT_BIND_FORCE_TO_CPU;
+ 	}
+ 
+@@ -2779,6 +2785,7 @@
+ }
+ 
+ static struct nf_hook_ops mtk_hnat_nf_ops[] __read_mostly = {
++#ifndef CONFIG_MEDIATEK_NETSYS_RX_V2
+ 	{
+         .hook     = mtk_hnat_inet_local_in,
+         .pf       = NFPROTO_IPV4,
+@@ -2791,6 +2798,7 @@
+         .hooknum  = NF_INET_LOCAL_IN,
+         .priority = NF_IP_PRI_LAST,
+ 	},
++#endif
+ 	{
+ 		.hook = mtk_hnat_nf_conntrack,
+ 		.pf = NFPROTO_IPV4,
+@@ -2895,7 +2903,7 @@
+ {
+ 	struct vlan_ethhdr *veth = (struct vlan_ethhdr *)skb_mac_header(skb);
+ 
+-	skb_hnat_entry(skb) = ntohs(veth->h_vlan_TCI) & 0x3fff;
++	skb_hnat_entry(skb) = ntohs(veth->h_vlan_TCI) & HNAT_FOE_INDEX_MASK;
+ 	skb_hnat_reason(skb) = HIT_BIND_FORCE_TO_CPU;
+ 
+ 	do_hnat_ge_to_ext(skb, __func__);
+--- a/include/net/ra_nat.h
++++ b/include/net/ra_nat.h
+@@ -199,11 +199,13 @@
+ 
+ #if defined(CONFIG_MEDIATEK_NETSYS_RX_V2)
+ struct head_rx_descinfo4 {
++	/* Match RXD5 and the HNAT descriptor stored at skb->head. */
+ 	uint32_t foe_entry_num:14;
++	uint32_t foe_entry_num_1:1;
++	uint32_t filled:3;
+ 	uint32_t CRSN:5;
++	uint32_t rsv:3;
+ 	uint32_t SPORT:4;
+-	uint32_t rsv:6;
+-	uint32_t foe_entry_num_1:1;
+ 	uint32_t ppe:1;
+ 	uint32_t ALG:1;
+ 	uint32_t IF:8;

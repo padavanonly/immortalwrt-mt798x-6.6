@@ -86,6 +86,8 @@
 #define PPE_MTU_VLYR_2 0x114
 #define PPE_VPM_TPID 0x118
 #define PPE_CAH_CTRL 0x120
+#define PPE_CAH_DBG 0x190
+#define CAH_DBG_BUSY GENMASK(3, 0)
 #define PPE_CAH_TAG_SRH 0x124
 #define PPE_CAH_LINE_RW 0x128
 #define PPE_CAH_WDATA 0x12C
@@ -1009,6 +1011,9 @@ uint32_t hnat_cpu_reason_cnt(struct sk_buff *skb);
 int hnat_enable_hook(void);
 int hnat_disable_hook(void);
 void hnat_cache_ebl(int enable);
+void hnat_cache_clr(u32 ppe_id);
+void hnat_set_sma(u32 ppe_id, u32 mode);
+void hnat_clear_bound(u32 ppe_id);
 void hnat_qos_shaper_ebl(u32 id, u32 enable);
 void set_gmac_ppe_fwd(int gmac_no, int enable);
 int entry_detail(u32 ppe_id, int index);

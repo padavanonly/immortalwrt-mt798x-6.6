@@ -1,0 +1,52 @@
+Subject: [PATCH] net: mediatek: budget TX descriptors after software GSO
+
+Check the whole segment list under the ring producer lock. If it
+does not fit, free all segments and drop the original before mapping.
+TCP may already have transferred its destructor to the segments.
+
+---
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -2035,6 +2035,26 @@
+ 	}
+ }
+ 
++/* A software segment can itself span multiple QDMA descriptors. */
++static unsigned int mtk_segment_txd_count(struct mtk_eth *eth,
++					  struct sk_buff *segs)
++{
++	unsigned int count = 0;
++	struct sk_buff *seg;
++	int i;
++
++	for (seg = segs; seg; seg = seg->next) {
++		count++;
++		for (i = 0; i < skb_shinfo(seg)->nr_frags; i++) {
++			const skb_frag_t *frag = &skb_shinfo(seg)->frags[i];
++
++			count += DIV_ROUND_UP(skb_frag_size(frag),
++					      eth->soc->tx.dma_max_len);
++		}
++	}
++	return count;
++}
++
+ static bool mtk_skb_has_small_frag(struct sk_buff *skb)
+ {
+ 	int min_size = 16;
+@@ -2092,6 +2112,15 @@
+ 			goto drop;
+ 
+ 		if (segs) {
++			unsigned int needed = mtk_segment_txd_count(eth, segs);
++
++			/* TCP may have transferred its destructor to the segments.
++			 * Do not return BUSY with the original after segmentation.
++			 */
++			if (unlikely(atomic_read(&ring->free_count) <= needed)) {
++				kfree_skb_list(segs);
++				goto drop;
++			}
+ 			consume_skb(skb);
+ 			skb = segs;
+ 		}

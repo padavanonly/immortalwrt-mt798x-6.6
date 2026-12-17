@@ -1,0 +1,178 @@
+Subject: [PATCH] net: mediatek: hnat: wait for idle before disabling PPE
+
+Stop timers and invalidate IB1 before disabling the cache and aging.
+Use the upstream polling interval and timeout. On timeout leave DMA
+allocations intact because hardware may still be accessing them.
+Continue stopping the other PPE and report the error.
+
+---
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+@@ -639,78 +639,44 @@
+ 	return 0;
+ }
+ 
+-static int ppe_busy_wait(u32 ppe_id)
+-{
+-	unsigned long t_start = jiffies;
+-	u32 r = 0;
++static int hnat_stop(u32 ppe_id)
++{
++	void __iomem *base;
++	u32 foe_table_sz;
++	u32 foe_mib_tb_sz;
++	u32 val, i;
++	int ret;
+ 
+ 	if (ppe_id >= CFG_PPE_NUM)
+ 		return -EINVAL;
+-
+-	while (1) {
+-		r = readl((hnat_priv->ppe_base[ppe_id] + 0x0));
+-		if (!(r & BIT(31)))
+-			return 0;
+-		if (time_after(jiffies, t_start + HZ))
+-			break;
+-		mdelay(10);
+-	}
+-
+-	dev_notice(hnat_priv->dev, "ppe:%s timeout\n", __func__);
+-
+-	return -1;
+-}
+-
+-static void hnat_stop(u32 ppe_id)
+-{
+-	u32 foe_table_sz;
+-	u32 foe_mib_tb_sz;
+-	struct foe_entry *entry, *end;
+-
+-	if (ppe_id >= CFG_PPE_NUM)
+-		return;
+-
+-	/* send all traffic back to the DMA engine */
++	if (!hnat_priv->foe_table_cpu[ppe_id])
++		return 0;
++
++	base = hnat_priv->ppe_base[ppe_id];
+ 	set_gmac_ppe_fwd(0, 0);
+ 	set_gmac_ppe_fwd(1, 0);
+ 
+-	dev_info(hnat_priv->dev, "hwnat stop\n");
+-
+-	if (hnat_priv->foe_table_cpu[ppe_id]) {
+-		entry = hnat_priv->foe_table_cpu[ppe_id];
+-		end = hnat_priv->foe_table_cpu[ppe_id] + hnat_priv->foe_etry_num;
+-		while (entry < end) {
+-			entry->bfib1.state = INVALID;
+-			entry++;
+-		}
+-	}
++	for (i = 0; i < hnat_priv->foe_etry_num; i++)
++		WRITE_ONCE(hnat_priv->foe_table_cpu[ppe_id][i].ib1, 0);
+ 
+ 	hnat_cache_update(ppe_id, 0);
+-	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_GLO_CFG, PPE_EN, 0);
+-
+-	/* disable scan mode and keep-alive */
+-	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_TB_CFG, SCAN_MODE, 0);
+-	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_TB_CFG, KA_CFG, 0);
+-
+-	ppe_busy_wait(ppe_id);
+-
+-	/* disable FOE */
+-	cr_clr_bits(hnat_priv->ppe_base[ppe_id] + PPE_FLOW_CFG,
+-		    BIT_IPV4_NAPT_EN | BIT_IPV4_NAT_EN | BIT_IPV4_NAT_FRAG_EN |
+-		    BIT_IPV6_HASH_GREK | BIT_IPV4_DSL_EN |
+-		    BIT_IPV6_6RD_EN | BIT_IPV6_3T_ROUTE_EN |
+-		    BIT_IPV6_5T_ROUTE_EN | BIT_FUC_FOE | BIT_FMC_FOE);
+-
+-	if (hnat_priv->data->version == MTK_HNAT_V4)
+-		cr_clr_bits(hnat_priv->ppe_base[ppe_id] + PPE_FLOW_CFG,
+-			    BIT_IPV4_MAPE_EN | BIT_IPV4_MAPT_EN);
+-
+-	/* disable FOE aging */
+-	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_TB_CFG, NTU_AGE, 0);
+-	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_TB_CFG, UNBD_AGE, 0);
+-	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_TB_CFG, TCP_AGE, 0);
+-	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_TB_CFG, UDP_AGE, 0);
+-	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_TB_CFG, FIN_AGE, 0);
++	cr_clr_bits(base + PPE_TB_CFG, NTU_AGE | UNBD_AGE | TCP_AGE |
++		    UDP_AGE | FIN_AGE | SCAN_MODE | KA_CFG);
++	ret = readl_poll_timeout(base + PPE_GLO_CFG, val, !(val & BIT(31)),
++				 20, 1000000);
++	if (ret) {
++		dev_err(hnat_priv->dev,
++			"PPE%u busy (GLO_CFG=%#x), retaining DMA tables\n",
++			ppe_id, val);
++		return ret;
++	}
++
++	cr_clr_bits(base + PPE_GLO_CFG, PPE_EN);
++	writel(0, base + PPE_FLOW_CFG);
++	writel(0, base + PPE_TB_BASE);
++	if (hnat_priv->data->per_flow_accounting)
++		writel(0, base + PPE_MIB_TB_BASE);
++	readl(base + PPE_GLO_CFG);
+ 
+ 	/* free the FOE table */
+ 	foe_table_sz = hnat_priv->foe_etry_num * sizeof(struct foe_entry);
+@@ -719,7 +685,6 @@
+ 				  hnat_priv->foe_table_cpu[ppe_id],
+ 				  hnat_priv->foe_table_dev[ppe_id]);
+ 	hnat_priv->foe_table_cpu[ppe_id] = NULL;
+-	writel(0, hnat_priv->ppe_base[ppe_id] + PPE_TB_BASE);
+ 
+ 	if (hnat_priv->data->per_flow_accounting) {
+ 		foe_mib_tb_sz = hnat_priv->foe_etry_num * sizeof(struct mib_entry);
+@@ -727,9 +692,12 @@
+ 			dma_free_coherent(hnat_priv->dev, foe_mib_tb_sz,
+ 					  hnat_priv->foe_mib_cpu[ppe_id],
+ 					  hnat_priv->foe_mib_dev[ppe_id]);
+-		writel(0, hnat_priv->ppe_base[ppe_id] + PPE_MIB_TB_BASE);
++		hnat_priv->foe_mib_cpu[ppe_id] = NULL;
+ 		kfree(hnat_priv->acct[ppe_id]);
+-	}
++		hnat_priv->acct[ppe_id] = NULL;
++	}
++
++	return 0;
+ }
+ 
+ static void hnat_release_netdev(void)
+@@ -1028,7 +996,7 @@
+ 
+ static int hnat_remove(struct platform_device *pdev)
+ {
+-	int i;
++	int i, ret, err = 0;
+ 
+ 	hnat_deinit_debugfs(hnat_priv);
+ 	hnat_roaming_disable();
+@@ -1039,18 +1007,21 @@
+ 	if (hnat_priv->data->mcast)
+ 		hnat_mcast_disable();
+ 
+-	for (i = 0; i < CFG_PPE_NUM; i++)
+-		hnat_stop(i);
+-
+-	hnat_release_netdev();
+ 	del_timer_sync(&hnat_priv->hnat_sma_build_entry_timer);
+ 	if (hnat_priv->data->version == MTK_HNAT_V3)
+ 		del_timer_sync(&hnat_priv->hnat_reset_timestamp_timer);
+ 
++	for (i = 0; i < CFG_PPE_NUM; i++) {
++		ret = hnat_stop(i);
++		if (ret)
++			err = ret;
++	}
++
++	hnat_release_netdev();
+ 	if (IS_HQOS_MODE && IS_GMAC1_MODE)
+ 		dev_remove_pack(&mtk_pack_type);
+ 
+-	return 0;
++	return err;
+ }
+ 
+ static const struct mtk_hnat_data hnat_data_v1 = {

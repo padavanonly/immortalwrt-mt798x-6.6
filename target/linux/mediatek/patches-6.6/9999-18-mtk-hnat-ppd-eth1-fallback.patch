@@ -1,0 +1,40 @@
+Subject: [PATCH] net: mediatek: fall back to eth1 for PPD transmit
+
+Prefer eth0 only when it is up and has carrier. Clear an unusable eth0
+before trying eth1, and accept eth1 whenever it is up, even without
+carrier. This avoids retaining a down eth0 when eth1 is available.
+
+Restore PPD receive/transmit device logging with safe null handling.
+
+---
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -348,18 +348,22 @@ static void ppd_dev_setting(struct net_device *skip)
+ 		}
+ 	}
+ 
+ 	tx = __dev_get_by_name(&init_net, "eth0");
+-	if (tx == skip)
++	if (tx == skip || (tx && (!(tx->flags & IFF_UP) ||
++				 !netif_carrier_ok(tx))))
+ 		tx = NULL;
+-	if (!tx || !(tx->flags & IFF_UP) || !netif_carrier_ok(tx)) {
+-		dev = __dev_get_by_name(&init_net, "eth1");
+-		if (dev && dev != skip && (dev->flags & IFF_UP) &&
+-		    netif_carrier_ok(dev))
+-			tx = dev;
++
++	if (!tx) {
++		tx = __dev_get_by_name(&init_net, "eth1");
++		if (tx == skip || (tx && !(tx->flags & IFF_UP)))
++			tx = NULL;
+ 	}
++
+ 	WRITE_ONCE(hnat_priv->ppd_ifindex, tx ? tx->ifindex : 0);
+ 	rcu_assign_pointer(ppd_dev, rx);
++	pr_info("%s: now rx dev: %s, tx dev: %s\n", __func__,
++		rx ? rx->name : "none", tx ? tx->name : "none");
+ }
+ 
+ void hnat_ppd_clear(void)
+ {

@@ -1,0 +1,99 @@
+diff -u -r a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c	2026-12-15 22:21:03.758000167 +0800
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c	2026-12-17 00:31:10.264002945 +0800
+@@ -2085,8 +2085,7 @@
+ 		return NETDEV_TX_BUSY;
+ 	}
+ 
+-	if (mtk_is_netsys_v1(eth) &&
+-	    skb_is_gso(skb) && mtk_skb_has_small_frag(skb)) {
++	if (skb_is_gso(skb) && mtk_skb_has_small_frag(skb)) {
+ 		segs = skb_gso_segment(skb, dev->features & ~NETIF_F_ALL_TSO);
+ 		if (IS_ERR(segs))
+ 			goto drop;
+@@ -2113,8 +2112,7 @@
+ 	}
+ 
+ 	skb_list_walk_safe(skb, skb, next) {
+-		if ((mtk_is_netsys_v1(eth) &&
+-		     mtk_skb_has_small_frag(skb) && skb_linearize(skb)) ||
++		if ((mtk_skb_has_small_frag(skb) && skb_linearize(skb)) ||
+ 		    mtk_tx_map(skb, dev, tx_num, ring, gso) < 0) {
+ 				stats->tx_dropped++;
+ 				dev_kfree_skb_any(skb);
+@@ -2136,6 +2134,56 @@
+ 	return NETDEV_TX_OK;
+ }
+ 
++int mtk_eth_ppd_xmit(struct sk_buff *skb, struct net_device *dev)
++{
++	struct sk_buff *orig_skb = skb;
++	struct netdev_queue *txq;
++	struct mtk_eth *eth;
++	bool again = false;
++	u16 queue;
++	int ret;
++
++	if (unlikely(!skb))
++		return -EINVAL;
++
++	if (unlikely(!dev || !netif_running(dev) ||
++		     !dev->real_num_tx_queues ||
++		     dev->netdev_ops->ndo_start_xmit != mtk_start_xmit))
++		goto drop;
++
++	eth = ((struct mtk_mac *)netdev_priv(dev))->hw;
++	queue = min_t(unsigned int, 16,
++		      dev->real_num_tx_queues) - 1;
++	skb->dev = dev;
++	skb_set_queue_mapping(skb, queue);
++
++	skb = validate_xmit_skb_list(skb, dev, &again);
++	if (unlikely(skb != orig_skb || again))
++		goto drop;
++
++	txq = netdev_get_tx_queue(dev, queue);
++	ret = NETDEV_TX_BUSY;
++
++	local_bh_disable();
++	dev_xmit_recursion_inc();
++	HARD_TX_LOCK(dev, txq, smp_processor_id());
++	if (!netif_xmit_frozen_or_drv_stopped(txq))
++		ret = netdev_start_xmit(skb, dev, txq, false);
++	HARD_TX_UNLOCK(dev, txq);
++	dev_xmit_recursion_dec();
++	local_bh_enable();
++
++	if (unlikely(!dev_xmit_complete(ret)))
++		goto drop;
++
++	return 0;
++
++drop:
++	kfree_skb_list(skb);
++	return -ENETDOWN;
++}
++EXPORT_SYMBOL_GPL(mtk_eth_ppd_xmit);
++
+ static void mtk_update_rx_cpu_idx(struct mtk_eth *eth, struct mtk_rx_ring *ring)
+ {
+ 	mtk_w32(eth, ring->calc_idx, ring->crx_idx_reg);
+@@ -5232,6 +5280,7 @@
+ 
+ 		/* PSE should drop packets to port 8/9 on WDMA Rx ring full */
+ 		mtk_w32(eth, 0x00000300, PSE_PPE_DROP(0));
++		mtk_w32(eth, 0x00000300, PSE_PPE_DROP(1));
+ 
+ 		/* PSE Free Queue Flow Control  */
+ 		mtk_w32(eth, 0x01fa01f4, PSE_FQFC_CFG2);
+diff -u -r a/drivers/net/ethernet/mediatek/mtk_eth_soc.h b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h	2026-12-15 22:21:03.755000167 +0800
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h	2026-12-15 23:00:56.131000169 +0800
+@@ -1990,6 +1990,7 @@
+ int mtk_gmac_rgmii_path_setup(struct mtk_eth *eth, int mac_id);
+ int mtk_gmac_usxgmii_path_setup(struct mtk_eth *eth, int mac_id);
+ 
++int mtk_eth_ppd_xmit(struct sk_buff *skb, struct net_device *dev);
+ int mtk_eth_offload_init(struct mtk_eth *eth, u8 id);
+ int mtk_eth_setup_tc(struct net_device *dev, enum tc_setup_type type,
+ 		     void *type_data);

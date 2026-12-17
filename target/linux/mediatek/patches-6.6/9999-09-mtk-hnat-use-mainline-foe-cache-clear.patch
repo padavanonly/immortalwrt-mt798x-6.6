@@ -1,0 +1,147 @@
+Subject: [PATCH] net: mediatek: hnat: use the Linux 6.12 FOE cache clear sequence
+
+Pulse the clear bit on the owning PPE after publishing a bound entry
+and on invalidation. Clear before changing the cache enable bit.
+Keep debugfs access serialized and leave staged Wi-Fi entries alone.
+
+This intentionally omits the vendor line zero reservation for testing
+against upstream behavior on NETSYS v2.
+
+---
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+@@ -156,65 +156,22 @@
+ 	return err;
+ }
+ 
+-/* NETSYS v2 uses the local MTK_HNAT_V4 version number. */
+-static int hnat_cache_clear_locked(void __iomem *base)
+-{
+-	void __iomem *ctrl = base + PPE_CAH_CTRL;
+-	u32 flow, scan, enabled, val;
+-	int err = -ETIMEDOUT;
+-
+-	lockdep_assert_held(&hnat_priv->cah_lock);
+-	if (hnat_priv->data->version != MTK_HNAT_V4) {
+-		cr_set_field(ctrl, CAH_X_MODE, 1);
+-		cr_set_field(ctrl, CAH_X_MODE, 0);
+-		return 0;
+-	}
+-
+-	flow = readl(base + PPE_FLOW_CFG);
+-	if (!hnat_cache_pause_learning(base, flow))
+-		goto restore_flow;
+-
+-	scan = FIELD_GET(SCAN_MODE, readl(base + PPE_TB_CFG));
+-	cr_set_field(base + PPE_TB_CFG, SCAN_MODE, 0);
+-	enabled = readl(ctrl) & CAH_EN;
+-	cr_set_field(ctrl, CAH_EN, 0);
++static void hnat_cache_update(u32 id, int enable)
++{
++	void __iomem *ctrl;
++
++	if (id >= CFG_PPE_NUM || id >= MAX_PPE_NUM)
++		return;
++
++	ctrl = hnat_priv->ppe_base[id] + PPE_CAH_CTRL;
++	spin_lock_bh(&hnat_priv->cah_lock);
++	/* Publish FOE writes before invalidating this PPE's entire cache. */
++	dma_wmb();
+ 	cr_set_field(ctrl, CAH_X_MODE, 1);
+ 	cr_set_field(ctrl, CAH_X_MODE, 0);
+-
+-	/* Reserve line zero by writing its tag word with state LOCK. */
+-	cr_set_field(base + PPE_CAH_LINE_RW, LINE_RW, 0);
+-	cr_set_field(base + PPE_CAH_LINE_RW, OFFSET_RW, 0x1f);
+-	cr_set_field(ctrl, CAH_DATA_SEL, 0);
+-	writel((3U << 16) | 0x7fff, base + PPE_CAH_WDATA);
+-	cr_set_field(ctrl, CAH_CMD, 3);
+-	cr_set_field(ctrl, CAH_REQ, 1);
+-	err = readl_poll_timeout_atomic(ctrl, val, !(val & CAH_REQ), 1, 1000);
+-	/* Never replay a pending request during a control register update. */
+-	writel((val & ~(CAH_REQ | CAH_EN)) | enabled, ctrl);
+-	cr_set_field(base + PPE_TB_CFG, SCAN_MODE, scan);
+-restore_flow:
+-	writel(flow, base + PPE_FLOW_CFG);
+-	return err;
+-}
+-
+-static void hnat_cache_update(u32 id, int enable)
+-{
+-	void __iomem *base;
+-	int err = 0;
+-
+-	if (id >= CFG_PPE_NUM)
+-		return;
+-	base = hnat_priv->ppe_base[id];
+-	spin_lock_bh(&hnat_priv->cah_lock);
+-	if (enable)
+-		err = hnat_cache_clear_locked(base);
+-	if (enable >= 0 && !err)
+-		cr_set_field(base + PPE_CAH_CTRL, CAH_EN, enable);
++	if (enable >= 0)
++		cr_set_field(ctrl, CAH_EN, !!enable);
+ 	spin_unlock_bh(&hnat_priv->cah_lock);
+-	if (err)
+-		pr_warn_ratelimited("hnat: PPE%u cache timeout, ctrl=%#x dbg=%#x\n",
+-				    id, readl(base + PPE_CAH_CTRL),
+-				    readl(base + PPE_CAH_DBG));
+ }
+ 
+ void hnat_cache_clr(u32 id)
+@@ -514,6 +471,7 @@
+ 
+ 	/* set ip proto */
+ 	writel(0xFFFFFFFF, hnat_priv->ppe_base[ppe_id] + PPE_IP_PROT_CHK);
++	hnat_cache_update(ppe_id, 1);
+ 
+ 	/* enable FOE */
+ 	cr_set_bits(hnat_priv->ppe_base[ppe_id] + PPE_FLOW_CFG,
+@@ -569,7 +527,6 @@
+ 	/* writel(0x55555555, hnat_priv->ppe_base[ppe_id] + PPE_DFT_CPORT); */ /* qdma */
+ 	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_GLO_CFG, TTL0_DRP, 0);
+ 	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_GLO_CFG, MCAST_TB_EN, 1);
+-	hnat_cache_update(ppe_id, 1);
+ 
+ 	if (hnat_priv->data->version == MTK_HNAT_V4) {
+ 		writel(0xcb777, hnat_priv->ppe_base[ppe_id] + PPE_DFT_CPORT1);
+@@ -683,9 +640,6 @@
+ 
+ 	dev_info(hnat_priv->dev, "hwnat stop\n");
+ 
+-	/* disable caching */
+-	hnat_cache_update(ppe_id, 0);
+-
+ 	if (hnat_priv->foe_table_cpu[ppe_id]) {
+ 		entry = hnat_priv->foe_table_cpu[ppe_id];
+ 		end = hnat_priv->foe_table_cpu[ppe_id] + hnat_priv->foe_etry_num;
+@@ -694,7 +648,8 @@
+ 			entry++;
+ 		}
+ 	}
+-	/* flush cache has to be ahead of hnat disable --*/
++
++	hnat_cache_update(ppe_id, 0);
+ 	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_GLO_CFG, PPE_EN, 0);
+ 
+ 	/* disable scan mode and keep-alive */
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -1964,6 +1964,9 @@
+ 	memcpy(foe, &entry, sizeof(entry));
+ 	dma_wmb();
+ 	spin_unlock(&hnat_priv->entry_lock);
++	if (bind_state == BIND)
++		hnat_cache_clr(skb_hnat_ppe(skb));
++
+ 	/*reset statistic for this entry*/
+ 	if (hnat_priv->data->per_flow_accounting)
+ 		memset(&hnat_priv->acct[skb_hnat_ppe(skb)][skb_hnat_entry(skb)],
+@@ -2160,6 +2163,7 @@
+ 	memcpy(&entry->bfib1, &bfib1_tx, sizeof(bfib1_tx));
+ 	dma_wmb();
+ 	spin_unlock(&hnat_priv->entry_lock);
++	hnat_cache_clr(skb_hnat_ppe(skb));
+ 	return NF_ACCEPT;
+ }
+ 

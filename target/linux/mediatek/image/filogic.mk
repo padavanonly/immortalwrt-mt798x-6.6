@@ -656,6 +656,8 @@ define Device/cmcc_rax3000m-emmc-mtk
   DEVICE_VARIANT := (MTK layout)
   DEVICE_DTS := mt7981b-cmcc-rax3000m-emmc-mtk
   DEVICE_DTS_DIR := ../dts
+  # Match the CONTROL path expected by installed systems using the DTS board name.
+  BOARD_NAME := cmcc_rax3000m-emmc
   DEVICE_PACKAGES := kmod-usb3 f2fsck mkf2fs
   SUPPORTED_DEVICES += cmcc,rax3000m-emmc
   KERNEL := kernel-bin | lzma | fit lzma $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb

@@ -1,0 +1,54 @@
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+@@ -114,6 +114,7 @@
+ #else
+ #define PDMA_BASE               0x4000
+ #endif
++#define HNAT_PDMA_GLO_CFG       (PDMA_BASE + 0x204)
+ #define QDMA_BASE               0x4400
+ #define WDMA_BASE(x)		(0x4800 + ((x) * 0x400))
+ #define PPE_BASE(x)		(0x2200 + ((x) * 0x400))
+@@ -219,10 +220,10 @@
+ #define MIB_CAH_EN (0X1 << 0) /* RW */
+ 
+ /*GDMA_FWD_CFG mask */
+-#define GDM_UFRC_MASK (0x7 << 12) /* RW */
+-#define GDM_BFRC_MASK (0x7 << 8) /*RW*/
+-#define GDM_MFRC_MASK (0x7 << 4) /*RW*/
+-#define GDM_OFRC_MASK (0x7 << 0) /*RW*/
++#define GDM_UFRC_MASK (0xF << 12) /* RW */
++#define GDM_BFRC_MASK (0xF << 8) /*RW*/
++#define GDM_MFRC_MASK (0xF << 4) /*RW*/
++#define GDM_OFRC_MASK (0xF << 0) /*RW*/
+ #define GDM_ALL_FRC_MASK                                                      \
+ 	(GDM_UFRC_MASK | GDM_BFRC_MASK | GDM_MFRC_MASK | GDM_OFRC_MASK)
+ 
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+@@ -254,14 +254,18 @@
+ 	reg = hnat_priv->fe_base + (id ? GDMA2_FWD_CFG : GDMA1_FWD_CFG);
+ 
+ 	if (enable) {
+-		if (id == 0)
+- 			cr_set_bits(reg, BITS_GDM_ALL_FRC_P_PPE);
+- 		else {
+- 			if(CFG_PPE_NUM>1)
+- 				cr_set_bits(reg, BITS_GDM_ALL_FRC_P_PPE1);
+- 			else
+- 				cr_set_bits(reg, BITS_GDM_ALL_FRC_P_PPE);
+-			} 
++#if IS_ENABLED(CONFIG_MEDIATEK_NETSYS_V2)
++		/* DROP_ALL is also the reset value. Check the shared RX DMA
++		 * before restoring forwarding on a netdevice notification.
++		 */
++		if (!(readl(hnat_priv->fe_base + HNAT_PDMA_GLO_CFG) &
++		      MTK_RX_DMA_EN))
++			return;
++#endif
++		if (id == 1 && CFG_PPE_NUM > 1)
++			cr_set_field(reg, GDM_ALL_FRC_MASK, BITS_GDM_ALL_FRC_P_PPE1);
++		else
++			cr_set_field(reg, GDM_ALL_FRC_MASK, BITS_GDM_ALL_FRC_P_PPE);
+ 		return;
+ 	}
+ 

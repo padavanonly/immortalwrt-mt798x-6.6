@@ -1,0 +1,171 @@
+Subject: [PATCH] net: mediatek: hnat: publish FOE IB1 last
+
+Prepare Wi-Fi updates in a private copy. Serialize both paths through
+the final cache clear. The clear helper in 09 supplies dma_wmb().
+Keep the intermediate Wi-Fi entry unbound until WDMA fills in its data.
+
+---
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+@@ -610,6 +610,7 @@
+ 
+ struct foe_entry {
+ 	union {
++		u32 ib1;
+ 		struct hnat_unbind_info_blk udib1;
+ 		struct hnat_bind_info_blk bfib1;
+ 		struct hnat_ipv4_hnapt ipv4_hnapt;
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -1375,9 +1375,6 @@
+ 	entry.bfib1.vlan_layer += (hw_path->flags & BIT(DEV_PATH_VLAN)) ? 1 : 0;
+ 	entry.bfib1.vpm = (entry.bfib1.vlan_layer) ? 1 : 0;
+ 	entry.bfib1.cah = 1;
+-	entry.bfib1.time_stamp = (hnat_priv->data->version == MTK_HNAT_V4) ?
+-		readl(hnat_priv->fe_base + 0x0010) & (0xFF) :
+-		readl(hnat_priv->fe_base + 0x0010) & (0x7FFF);
+ 
+ 	switch (entry.bfib1.pkt_type) {
+ 	case IPV4_HNAPT:
+@@ -1419,6 +1416,24 @@
+ 	return entry;
+ }
+ 
++/* Publish IB1 only after the rest of the coherent FOE entry is visible. */
++static void hnat_commit_entry(struct foe_entry *foe, struct foe_entry *src,
++			      u32 ppe_id)
++{
++	size_t off = sizeof(foe->ib1);
++
++	lockdep_assert_held(&hnat_priv->entry_lock);
++	src->bfib1.time_stamp = readl(hnat_priv->fe_base + 0x10);
++	memcpy((u8 *)foe + off, (u8 *)src + off, sizeof(*foe) - off);
++	/* Make all payload stores visible before publishing BIND. */
++	wmb();
++	WRITE_ONCE(foe->ib1, src->ib1);
++	if (src->bfib1.state == BIND)
++		hnat_cache_clr(ppe_id);
++	else
++		dma_wmb();
++}
++
+ static unsigned int skb_to_hnat_info(struct sk_buff *skb,
+ 				     const struct net_device *dev,
+ 				     struct foe_entry *foe,
+@@ -1439,7 +1454,6 @@
+ 	int mape = 0;
+ 	u8  dscp = 0;
+ 	u16 h_proto = 0;
+-	int bind_state = 0;
+ 	struct net_device *master_dev = (struct net_device *)dev;
+ 	struct mtk_mac *mac;
+ 	
+@@ -1948,29 +1962,18 @@
+ 		entry.bfib1.state = BIND;
+ 	}
+  
+-	bind_state = entry.bfib1.state;
+-	entry.bfib1.state = UNBIND;
+-	spin_lock(&hnat_priv->entry_lock);
++	spin_lock_bh(&hnat_priv->entry_lock);
+ 	if (unlikely(foe->udib1.state != UNBIND)) {
+-		spin_unlock(&hnat_priv->entry_lock);
++		spin_unlock_bh(&hnat_priv->entry_lock);
+ 		return 0;
+ 	}
+ 
+-	wmb();
+-	memcpy(foe, &entry, sizeof(entry));
+-	dma_wmb();
+-	entry.bfib1.state = bind_state;
+-	wmb();
+-	memcpy(foe, &entry, sizeof(entry));
+-	dma_wmb();
+-	spin_unlock(&hnat_priv->entry_lock);
+-	if (bind_state == BIND)
+-		hnat_cache_clr(skb_hnat_ppe(skb));
+-
+-	/*reset statistic for this entry*/
+ 	if (hnat_priv->data->per_flow_accounting)
+ 		memset(&hnat_priv->acct[skb_hnat_ppe(skb)][skb_hnat_entry(skb)],
+-		       0, sizeof(struct mib_entry));
++		       0, sizeof(struct hnat_accounting));
++
++	hnat_commit_entry(foe, &entry, skb_hnat_ppe(skb));
++	spin_unlock_bh(&hnat_priv->entry_lock);
+ 
+ 	skb_hnat_filled(skb) = HNAT_INFO_FILLED;
+ 
+@@ -1979,13 +1982,12 @@
+ 
+ int mtk_sw_nat_hook_tx(struct sk_buff *skb, int gmac_no)
+ {
+-	struct foe_entry *entry;
++	struct foe_entry staged, *foe, *entry = &staged;
+ 	struct ethhdr *eth;
+ 	struct hnat_bind_info_blk bfib1_tx;
+ 	struct iphdr *iph;
+ 	struct ipv6hdr *ip6h;
+ 	u32 dscp = 0;
+-	int bind_state = 0;
+ 	if (skb_hnat_alg(skb) || !is_hnat_info_filled(skb) ||
+ 	    !is_magic_tag_valid(skb) || !IS_SPACE_AVAILABLE_HEAD(skb))
+ 		return NF_ACCEPT;
+@@ -2010,23 +2012,23 @@
+ 	    skb_hnat_ppe(skb) >= CFG_PPE_NUM)
+ 		return NF_ACCEPT;
+ 
+-	entry = &hnat_priv->foe_table_cpu[skb_hnat_ppe(skb)][skb_hnat_entry(skb)];
+-	
+-	if (entry_hnat_is_bound(entry))
+-		return NF_ACCEPT;
+-
+ 	if (skb_hnat_reason(skb) != HIT_UNBIND_RATE_REACH)
+ 		return NF_ACCEPT;
+ 
+-
+ 	eth = eth_hdr(skb);
+-	memcpy(&bfib1_tx, &entry->bfib1, sizeof(entry->bfib1));
+-
+-	/*not bind multicast if PPE mcast not enable*/
++	if (!hnat_priv->data->mcast && is_multicast_ether_addr(eth->h_dest))
++		return NF_ACCEPT;
++
++	foe = &hnat_priv->foe_table_cpu[skb_hnat_ppe(skb)][skb_hnat_entry(skb)];
++	spin_lock_bh(&hnat_priv->entry_lock);
++	staged = *foe;
++	if (staged.udib1.state != UNBIND) {
++		spin_unlock_bh(&hnat_priv->entry_lock);
++		return NF_ACCEPT;
++	}
++
++	bfib1_tx = staged.bfib1;
+ 	if (!hnat_priv->data->mcast) {
+-		if (is_multicast_ether_addr(eth->h_dest))
+-			return NF_ACCEPT;	
+-
+ 		if (IS_IPV4_GRP(entry))
+ 			entry->ipv4_hnapt.iblk2.mcast = 0;
+ 		else
+@@ -2152,18 +2154,9 @@
+ 
+ 	bfib1_tx.ttl = 1;
+ 	bfib1_tx.state = BIND;
+-	bind_state = bfib1_tx.state;
+-	bfib1_tx.state = UNBIND;
+-	spin_lock(&hnat_priv->entry_lock);
+-	wmb();
+-	memcpy(&entry->bfib1, &bfib1_tx, sizeof(bfib1_tx));
+-	dma_wmb();
+-	bfib1_tx.state = bind_state;
+-	wmb();
+-	memcpy(&entry->bfib1, &bfib1_tx, sizeof(bfib1_tx));
+-	dma_wmb();
+-	spin_unlock(&hnat_priv->entry_lock);
+-	hnat_cache_clr(skb_hnat_ppe(skb));
++	staged.bfib1 = bfib1_tx;
++	hnat_commit_entry(foe, &staged, skb_hnat_ppe(skb));
++	spin_unlock_bh(&hnat_priv->entry_lock);
+ 	return NF_ACCEPT;
+ }
+ 

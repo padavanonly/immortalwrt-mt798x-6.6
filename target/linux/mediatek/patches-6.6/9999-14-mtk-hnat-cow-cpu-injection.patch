@@ -1,0 +1,82 @@
+Subject: [PATCH] net: mediatek: unshare CPU packets before HNAT injection
+
+Check for shared skb metadata and make cloned heads writable even
+when there is already enough space for the HNAT descriptor.
+
+---
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -995,43 +995,42 @@
+ 
+ static unsigned int do_hnat_cpu_to_ge(struct sk_buff *skb)
+ {
+-	if (unlikely(skb_shinfo(skb)->frag_list))
+-                return -1;
+-	if (unlikely(skb->mark == HNAT_EXCEPTION_TAG))
+-				return -1;
+-	if (unlikely(skb_headroom(skb) < (FOE_INFO_LEN + ETH_HLEN))) {
+-                if(unlikely(skb_cow(skb, FOE_INFO_LEN + ETH_HLEN)))
+-                return -1;
+-    }
++	if (unlikely(skb_shinfo(skb)->frag_list ||
++		     skb->mark == HNAT_EXCEPTION_TAG))
++		return -1;
++
++	if (!hnat_priv->g_ppdev || !(hnat_priv->g_ppdev->flags & IFF_UP))
++		return -1;
++
++	/* The HNAT descriptor lives at head, outside the Ethernet header. */
++	if (unlikely(skb_shared(skb) || skb_cow(skb, FOE_INFO_LEN + ETH_HLEN)))
++		return -1;
++
+ 	skb_hnat_alg(skb) = 0;
+ 	skb_hnat_magic_tag(skb) = HNAT_MAGIC_TAG;
+ 	skb_hnat_filled(skb) = 0;
+ 
+ 	if (unlikely(!is_ppe_support_type(skb))) {
+ 		skb_hnat_alg(skb) = 1;
+-                return -1;
+-        }
+-        if (hnat_priv->g_ppdev && hnat_priv->g_ppdev->flags & IFF_UP) {
+-                u16 vlan_id = 0;
+-                skb_set_network_header(skb, 0);
+-                skb_push(skb, ETH_HLEN);
+-		set_to_ppe(skb);
+-                vlan_id = skb_vlan_tag_get_id(skb);
+-                if (unlikely(vlan_id)) {
+-			/* vlan_insert_tag() consumes the skb on failure. */
+-			skb = vlan_insert_tag(skb, skb->vlan_proto, skb->vlan_tci);
+-			if (!skb)
+-				return 0;
+-                }
+-
+-                /*set where we come from */
+-                __vlan_hwaccel_put_tag(skb, htons(ETH_P_8021Q), VLAN_CFI_MASK | (1234 & VLAN_VID_MASK));
+-                skb->dev = hnat_priv->g_ppdev;
+-                mtk_eth_ppd_xmit(skb, hnat_priv->g_ppdev);
+-     		return 0;
+-        }
+-	return -1;
+-}
++		return -1;
++	}
++
++	skb_reset_network_header(skb);
++	skb_push(skb, ETH_HLEN);
++	set_to_ppe(skb);
++	if (unlikely(skb_vlan_tag_get_id(skb))) {
++		/* vlan_insert_tag() consumes the skb on failure. */
++		skb = vlan_insert_tag(skb, skb->vlan_proto, skb->vlan_tci);
++		if (!skb)
++			return 0;
++	}
++
++	__vlan_hwaccel_put_tag(skb, htons(ETH_P_8021Q), VLAN_CFI_MASK | 1234);
++	skb->dev = hnat_priv->g_ppdev;
++	mtk_eth_ppd_xmit(skb, hnat_priv->g_ppdev);
++	return 0;
++}
++
+ static void mtk_hnat_nf_update(struct sk_buff *skb)
+ {
+ 	struct nf_conn *ct;

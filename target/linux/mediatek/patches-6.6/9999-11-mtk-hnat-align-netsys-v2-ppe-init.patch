@@ -1,0 +1,162 @@
+Subject: [PATCH] net: mediatek: hnat: align NETSYS v2 PPE setup with Linux 6.12
+
+Program deterministic table, flow, age, rate and global registers.
+Keep HNAT keepalive and the corrected MIB cache enable bit. Publish
+table addresses after clearing memory on probe and warm reset.
+Require the configured table size on NETSYS v2 for both PPEs.
+
+---
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+@@ -456,10 +456,59 @@
+ 	pr_info("hnat roaming work disable\n");
+ }
+ 
++/* NETSYS v2, with duplicate keepalive packets for the HNAT hooks. */
++static void hnat_init_v4(u32 id)
++{
++	void __iomem *base = hnat_priv->ppe_base[id];
++	u32 cfg;
++
++	cfg = NTU_AGE | UNBD_AGE | TCP_AGE | UDP_AGE | FIN_AGE |
++	      FIELD_PREP(SMA, SMA_FWD_CPU_BUILD_ENTRY) |
++	      FIELD_PREP(HASH_MODE, HASH_MODE_1) | TB_ENTRY_SIZE |
++	      FIELD_PREP(TB_ETRY_NUM, hnat_priv->etry_num_cfg) |
++	      BIT(20); /* INFO_SEL */
++	writel(cfg, base + PPE_TB_CFG);
++	writel(U32_MAX, base + PPE_IP_PROT_CHK);
++	hnat_cache_update(id, 1);
++
++	/* MD_TOAP bypass reasons 0..2 and the upstream IPv4/IPv6 flows. */
++	writel(GENMASK(3, 1) | BIT_IPV4_NAT_EN | BIT_IPV4_NAPT_EN |
++	       BIT_IPV4_NAT_FRAG_EN | BIT_IPV4_HASH_GREK | BIT_IPV4_DSL_EN |
++	       BIT_IPV6_6RD_EN | BIT_IPV6_3T_ROUTE_EN | BIT_IPV6_5T_ROUTE_EN,
++	       base + PPE_FLOW_CFG);
++	writel(FIELD_PREP(GENMASK(31, 16), 1000) | 3, base + PPE_UNB_AGE);
++	writel(FIELD_PREP(GENMASK(30, 16), 1) | 12, base + PPE_BND_AGE_0);
++	writel(FIELD_PREP(GENMASK(30, 16), 1) | 7, base + PPE_BND_AGE_1);
++
++	/* Retain the vendor keepalive restart interval and tick source. */
++	writel(0, base + PPE_BIND_LMT_1);
++	writel(0, base + PPE_KA);
++	mdelay(10);
++	writel(cfg | FIELD_PREP(SCAN_MODE, 2) | FIELD_PREP(KA_CFG, 3),
++	       base + PPE_TB_CFG);
++	writel(BIT(24) | BIT(16) | 1, base + PPE_KA);
++	writel(GENMASK(29, 16) | GENMASK(13, 0), base + PPE_BIND_LMT_0);
++	writel(FIELD_PREP(NTU_KA, 1) | FULL_LMT, base + PPE_BIND_LMT_1);
++	writel(BIT(16) | 30, base + PPE_BNDR);
++
++	/* Drop IPv4 checksum errors and update dropped flows. */
++	writel(PPE_EN | BIT(2) | BIT(3) | BIT(9), base + PPE_GLO_CFG);
++	writel(0, base + PPE_DFT_CPORT);
++	writel(0xcb777, base + PPE_DFT_CPORT1);
++	writel(0x7f, base + PPE_SBW_CTRL);
++}
++
+ static int hnat_hw_init(u32 ppe_id)
+ {
+ 	if (ppe_id >= CFG_PPE_NUM)
+ 		return -EINVAL;
++
++	writel(hnat_priv->foe_table_dev[ppe_id],
++	       hnat_priv->ppe_base[ppe_id] + PPE_TB_BASE);
++	if (hnat_priv->data->version == MTK_HNAT_V4) {
++		hnat_init_v4(ppe_id);
++		goto accounting;
++	}
+ 
+ 	/* setup hashing */
+ 	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_TB_CFG, TB_ETRY_NUM, hnat_priv->etry_num_cfg);
+@@ -479,11 +528,6 @@
+ 		    BIT_IPV4_NAT_FRAG_EN | BIT_IPV4_HASH_GREK |
+ 		    BIT_IPV4_DSL_EN | BIT_IPV6_6RD_EN |
+ 		    BIT_IPV6_3T_ROUTE_EN | BIT_IPV6_5T_ROUTE_EN);
+-
+-
+-	if (hnat_priv->data->version == MTK_HNAT_V4)
+-		cr_set_bits(hnat_priv->ppe_base[ppe_id] + PPE_FLOW_CFG,
+-			    BIT_IPV4_MAPE_EN | BIT_IPV4_MAPT_EN);
+ 
+ 	/* setup FOE aging */
+ 	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_TB_CFG, NTU_AGE, 1);
+@@ -528,14 +572,10 @@
+ 	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_GLO_CFG, TTL0_DRP, 0);
+ 	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_GLO_CFG, MCAST_TB_EN, 1);
+ 
+-	if (hnat_priv->data->version == MTK_HNAT_V4) {
+-		writel(0xcb777, hnat_priv->ppe_base[ppe_id] + PPE_DFT_CPORT1);
+-		writel(0x7f, hnat_priv->ppe_base[ppe_id] + PPE_SBW_CTRL);
+-		cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_GLO_CFG, SP_CMP_EN, 1);
+-	}
+-
+-	/*enable ppe mib counter*/
++accounting:
+ 	if (hnat_priv->data->per_flow_accounting) {
++		writel(hnat_priv->foe_mib_dev[ppe_id],
++		       hnat_priv->ppe_base[ppe_id] + PPE_MIB_TB_BASE);
+ 		cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_MIB_CFG, MIB_EN, 1);
+ 		cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_MIB_CFG, MIB_READ_CLEAR, 1);
+ 		cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_MIB_CAH_CTRL, MIB_CAH_EN, 1);
+@@ -556,24 +596,22 @@
+ 	if (ppe_id >= CFG_PPE_NUM)
+ 		return -EINVAL;
+ 
+-	/* mapp the FOE table */
+-	for (etry_num_cfg = DEF_ETRY_NUM_CFG ; etry_num_cfg >= 0 ;
+-	     etry_num_cfg--, hnat_priv->foe_etry_num /= 2) {
++	/* Both PPEs share the table geometry. Never shrink only PPE1. */
++	for (etry_num_cfg = DEF_ETRY_NUM_CFG; ; etry_num_cfg--) {
+ 		foe_table_sz = hnat_priv->foe_etry_num * sizeof(struct foe_entry);
+-		hnat_priv->foe_table_cpu[ppe_id] = dma_alloc_coherent(
+-				hnat_priv->dev, foe_table_sz,
+-				&hnat_priv->foe_table_dev[ppe_id], GFP_KERNEL);
+-
++		hnat_priv->foe_table_cpu[ppe_id] =
++			dma_alloc_coherent(hnat_priv->dev, foe_table_sz,
++					   &hnat_priv->foe_table_dev[ppe_id], GFP_KERNEL);
+ 		if (hnat_priv->foe_table_cpu[ppe_id])
+ 			break;
+-	}
+-
+-	if (!hnat_priv->foe_table_cpu[ppe_id])
+-		return -1;
++		if (hnat_priv->data->version == MTK_HNAT_V4 || !etry_num_cfg)
++			return -ENOMEM;
++		hnat_priv->foe_etry_num /= 2;
++	}
++
+ 	dev_info(hnat_priv->dev, "PPE%d entry number = %d\n",
+ 		 ppe_id, hnat_priv->foe_etry_num);
+ 
+-	writel(hnat_priv->foe_table_dev[ppe_id], hnat_priv->ppe_base[ppe_id] + PPE_TB_BASE);
+ 	memset(hnat_priv->foe_table_cpu[ppe_id], 0, foe_table_sz);
+ 
+ 	if (hnat_priv->data->version == MTK_HNAT_V1)
+@@ -586,8 +624,6 @@
+ 					   &hnat_priv->foe_mib_dev[ppe_id], GFP_KERNEL);
+ 		if (!hnat_priv->foe_mib_cpu[ppe_id])
+ 			return -1;
+-		writel(hnat_priv->foe_mib_dev[ppe_id],
+-		       hnat_priv->ppe_base[ppe_id] + PPE_MIB_TB_BASE);
+ 		memset(hnat_priv->foe_mib_cpu[ppe_id], 0, foe_mib_tb_sz);
+ 
+ 		hnat_priv->acct[ppe_id] =
+@@ -776,8 +812,6 @@
+ 	for (ppe_id = 0; ppe_id < CFG_PPE_NUM; ppe_id++) {
+ 		foe_table_sz =
+ 			hnat_priv->foe_etry_num * sizeof(struct foe_entry);
+-		writel(hnat_priv->foe_table_dev[ppe_id],
+-		       hnat_priv->ppe_base[ppe_id] + PPE_TB_BASE);
+ 		memset(hnat_priv->foe_table_cpu[ppe_id], 0, foe_table_sz);
+ 
+ 		if (hnat_priv->data->version == MTK_HNAT_V1)
+@@ -786,8 +820,6 @@
+ 		if (hnat_priv->data->per_flow_accounting) {
+ 			foe_mib_tb_sz =
+ 				hnat_priv->foe_etry_num * sizeof(struct mib_entry);
+-			writel(hnat_priv->foe_mib_dev[ppe_id],
+-			       hnat_priv->ppe_base[ppe_id] + PPE_MIB_TB_BASE);
+ 			memset(hnat_priv->foe_mib_cpu[ppe_id], 0,
+ 			       foe_mib_tb_sz);
+ 		}

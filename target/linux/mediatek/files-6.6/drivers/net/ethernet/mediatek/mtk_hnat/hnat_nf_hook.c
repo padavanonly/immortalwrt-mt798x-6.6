@@ -270,6 +270,7 @@ static void foe_clear_ethdev_bind_entries(struct net_device *dev)
 			dsa_tag = BIT(port_id);
 	}
 	for (i = 0; i < CFG_PPE_NUM; i++) {
+		total = 0;
 		for (hash_index = 0; hash_index < hnat_priv->foe_etry_num; hash_index++) {
 			entry = hnat_priv->foe_table_cpu[i] + hash_index;
 			if (!entry_hnat_is_bound(entry))
@@ -294,38 +295,22 @@ static void foe_clear_ethdev_bind_entries(struct net_device *dev)
 				total++;
 			}
 		}
+		if (total)
+			hnat_cache_clr(i);
 	}
-	/* clear HWNAT cache */
-	if (total > 0)
-		hnat_cache_ebl(1);
 }
 
 void foe_clear_all_bind_entries(struct net_device *dev)
 {
-	int i, hash_index;
-	struct foe_entry *entry;
+	int i;
 
 	if (!IS_LAN(dev) && !IS_WAN(dev) &&
 	    !find_extif_from_devname(dev->name) &&
 	    !dev->netdev_ops->ndo_flow_offload_check)
 		return;
 
-	for (i = 0; i < CFG_PPE_NUM; i++) {
-		cr_set_field(hnat_priv->ppe_base[i] + PPE_TB_CFG,
-			     SMA, SMA_ONLY_FWD_CPU);
-
-		for (hash_index = 0; hash_index < hnat_priv->foe_etry_num; hash_index++) {
-			entry = hnat_priv->foe_table_cpu[i] + hash_index;
-			if (entry->bfib1.state == BIND) {
-				entry->ipv4_hnapt.udib1.state = INVALID;
-				entry->ipv4_hnapt.udib1.time_stamp =
-					readl((hnat_priv->fe_base + 0x0010)) & 0xFF;
-			}
-		}
-	}
-
-	/* clear HWNAT cache */
-	hnat_cache_ebl(1);
+	for (i = 0; i < CFG_PPE_NUM; i++)
+		hnat_clear_bound(i);
 
 	mod_timer(&hnat_priv->hnat_sma_build_entry_timer, jiffies + 3 * HZ);
 }
@@ -457,6 +442,8 @@ void foe_clear_entry(struct neighbour *neigh)
 	dip = (u32)(*daddr);
 
 	for (i = 0; i < CFG_PPE_NUM; i++) {
+		bool changed = false;
+
 		if (!hnat_priv->foe_table_cpu[i])
 			continue;
 
@@ -469,18 +456,14 @@ void foe_clear_entry(struct neighbour *neigh)
 				*((u16 *)&h_dest[4]) =
 					swab16(entry->ipv4_hnapt.dmac_lo);
 				if (!ether_addr_equal(h_dest, neigh->ha)) {
-					cr_set_field(hnat_priv->ppe_base[i] + PPE_TB_CFG,
-						     SMA, SMA_ONLY_FWD_CPU);
+					if (!changed)
+						hnat_set_sma(i, SMA_ONLY_FWD_CPU);
+					changed = true;
 
 					entry->ipv4_hnapt.udib1.state = INVALID;
 					entry->ipv4_hnapt.udib1.time_stamp =
 						readl((hnat_priv->fe_base + 0x0010)) & 0xFF;
 
-					/* clear HWNAT cache */
-					hnat_cache_ebl(1);
-
-					mod_timer(&hnat_priv->hnat_sma_build_entry_timer,
-						  jiffies + 3 * HZ);
 					if (debug_level >= 7) {
 						pr_info("%s: state=%d\n", __func__,
 							neigh->nud_state);
@@ -490,6 +473,11 @@ void foe_clear_entry(struct neighbour *neigh)
 					}
 				}
 			}
+		}
+		if (changed) {
+			hnat_cache_clr(i);
+			mod_timer(&hnat_priv->hnat_sma_build_entry_timer,
+				  jiffies + 3 * HZ);
 		}
 	}
 }
@@ -574,7 +562,7 @@ unsigned int do_hnat_ext_to_ge(struct sk_buff *skb, const struct net_device *in,
 		}
 		__vlan_hwaccel_put_tag(skb, htons(ETH_P_8021Q), VLAN_CFI_MASK | (in->ifindex & VLAN_VID_MASK)); 
 		skb->dev = hnat_priv->g_ppdev;
-		dev_queue_xmit(skb);
+		mtk_eth_ppd_xmit(skb, hnat_priv->g_ppdev);
 		return 0;
 	}
 
@@ -723,7 +711,7 @@ unsigned int do_hnat_ge_to_ext(struct sk_buff *skb, const char *func)
 			entry->ipv6_5t_route.act_dp = 0;
 
 		/* clear HWNAT cache */
-		hnat_cache_ebl(1);
+		hnat_cache_clr(skb_hnat_ppe(skb));
 	}
 	trace_printk("%s: called from %s fail, index=%x\n", __func__,
 		     func, index);
@@ -1034,7 +1022,7 @@ static unsigned int do_hnat_cpu_to_ge(struct sk_buff *skb)
                 /*set where we come from */
                 __vlan_hwaccel_put_tag(skb, htons(ETH_P_8021Q), VLAN_CFI_MASK | (1234 & VLAN_VID_MASK));
                 skb->dev = hnat_priv->g_ppdev;
-                dev_queue_xmit(skb);
+                mtk_eth_ppd_xmit(skb, hnat_priv->g_ppdev);
      		return 0;
         }
 	return -1;
@@ -1960,6 +1948,11 @@ static unsigned int skb_to_hnat_info(struct sk_buff *skb,
 	bind_state = entry.bfib1.state;
 	entry.bfib1.state = UNBIND;
 	spin_lock(&hnat_priv->entry_lock);
+	if (unlikely(foe->udib1.state != UNBIND)) {
+		spin_unlock(&hnat_priv->entry_lock);
+		return 0;
+	}
+
 	wmb();
 	memcpy(foe, &entry, sizeof(entry));
 	dma_wmb();
@@ -2310,7 +2303,7 @@ static void mtk_hnat_dscp_update(struct sk_buff *skb, struct foe_entry *entry)
 		if (debug_level >= 2)
 			pr_info("Delete entry idx=%d.\n", skb_hnat_entry(skb));
 		memset(entry, 0, sizeof(struct foe_entry));
-		hnat_cache_ebl(1);
+		hnat_cache_clr(skb_hnat_ppe(skb));
 	}
 }
 

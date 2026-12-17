@@ -1,0 +1,287 @@
+Subject: [PATCH] net: mediatek: expose per-PPE HNAT cache tag snapshots
+
+Expose read-only cache0 and cache1 in debugfs for NETSYS v2. Take
+one snapshot per open under the cache lock and format it afterwards.
+Pause learning, scanning and cache access only for the sampled PPE.
+Restore the saved settings even when a tag read times out.
+
+Set the regdump name before registering each PPE register set.
+
+---
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+@@ -983,6 +983,17 @@
+ }
+ 
+ 
++#define HNAT_CACHE_LINES 128U
++struct hnat_cache_dump {
++	u32 id;
++	u32 ctrl;
++	u32 dbg;
++	u32 entries;
++	u32 tag[HNAT_CACHE_LINES];
++};
++
++int hnat_cache_snapshot(struct mtk_hnat *h, struct hnat_cache_dump *dump);
++void hnat_init_cache_debugfs(struct mtk_hnat *h);
+ void hnat_deinit_debugfs(struct mtk_hnat *h);
+ int hnat_init_debugfs(struct mtk_hnat *h);
+ int hnat_register_nf_hooks(void);
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+@@ -63,24 +63,15 @@
+ 	spin_unlock_bh(&hnat_priv->cah_lock);
+ }
+ 
+-/* NETSYS v2 uses the local MTK_HNAT_V4 version number. */
+-static int hnat_cache_clear_locked(void __iomem *base)
++/* Caller holds cah_lock and restores FLOW_CFG even on timeout. */
++static bool hnat_cache_pause_learning(void __iomem *base, u32 flow)
+ {
+ 	const u32 keep = GENMASK(3, 0) | BIT(16) | BIT_IPV4_NAT_FRAG_EN |
+ 			 BIT_IPV4_HASH_GREK | BIT_IPV6_HASH_GREK |
+ 			 BIT(25) | BIT(29) | BIT(30);
+ 	void __iomem *ctrl = base + PPE_CAH_CTRL;
+-	u32 flow, scan, enabled, val;
+-	int retry, idle, err = -ETIMEDOUT;
+-
+-	lockdep_assert_held(&hnat_priv->cah_lock);
+-	if (hnat_priv->data->version != MTK_HNAT_V4) {
+-		cr_set_field(ctrl, CAH_X_MODE, 1);
+-		cr_set_field(ctrl, CAH_X_MODE, 0);
+-		return 0;
+-	}
+-
+-	flow = readl(base + PPE_FLOW_CFG);
++	int retry, idle;
++
+ 	writel(flow & keep, base + PPE_FLOW_CFG);
+ 	udelay(100);
+ 	for (retry = 0; retry < 10; retry++) {
+@@ -91,7 +82,96 @@
+ 			break;
+ 		udelay(10);
+ 	}
+-	if (retry == 10)
++	return retry < 10;
++}
++
++/* Read tags only. Never trigger cache invalidation or write a cache line. */
++int hnat_cache_snapshot(struct mtk_hnat *h, struct hnat_cache_dump *dump)
++{
++	void __iomem *base, *ctrl;
++	ktime_t deadline;
++	u32 saved, cmd, line, scan, val, flow;
++	unsigned int i;
++	int err = -EBUSY;
++
++	if (dump->id >= h->ppe_num || dump->id >= MAX_PPE_NUM)
++		return -EINVAL;
++	base = h->ppe_base[dump->id];
++	ctrl = base + PPE_CAH_CTRL;
++
++	/* FE reset and reopen run under RTNL. Skip ports already down for SER. */
++	if (!rtnl_trylock())
++		return -EBUSY;
++	if (readl(h->fe_base + MTK_FE_GLO_CFG(PSE_PPE_PORT(dump->id))) &
++	    MTK_FE_LINK_DOWN_P(PSE_PPE_PORT(dump->id)))
++		goto unlock;
++
++	spin_lock_bh(&h->cah_lock);
++	saved = readl(ctrl);
++	if ((saved & (CAH_REQ | CAH_X_MODE)) ||
++	    !(readl(base + PPE_GLO_CFG) & PPE_EN))
++		goto out;
++
++	dump->ctrl = saved;
++	dump->dbg = readl(base + PPE_CAH_DBG);
++	dump->entries = h->foe_etry_num;
++	flow = readl(base + PPE_FLOW_CFG);
++	if (!hnat_cache_pause_learning(base, flow))
++		goto restore_flow;
++
++	line = readl(base + PPE_CAH_LINE_RW);
++	scan = FIELD_GET(SCAN_MODE, readl(base + PPE_TB_CFG));
++	cr_set_field(base + PPE_TB_CFG, SCAN_MODE, 0);
++	writel(saved & ~CAH_EN, ctrl);
++	cmd = (saved & ~(CAH_EN | CAH_CMD | CAH_DATA_SEL)) |
++	      FIELD_PREP(CAH_CMD, 2);
++	/* Bound the time spent with both PPEs sharing cah_lock. */
++	deadline = ktime_add_us(ktime_get(), 1000);
++	for (i = 0; i < HNAT_CACHE_LINES; i++) {
++		if (ktime_after(ktime_get(), deadline)) {
++			err = -ETIMEDOUT;
++			break;
++		}
++		writel((line & ~(LINE_RW | OFFSET_RW)) | FIELD_PREP(LINE_RW, i) |
++		       FIELD_PREP(OFFSET_RW, 0x1f), base + PPE_CAH_LINE_RW);
++		writel(cmd, ctrl);
++		writel(cmd | CAH_REQ, ctrl);
++		err = readl_poll_timeout_atomic(ctrl, val, !(val & CAH_REQ),
++						1, 100);
++		if (err)
++			break;
++		dump->tag[i] = readl(base + PPE_CAH_RDATA);
++	}
++
++	/* saved never contains a pending request or an invalidate command. */
++	writel(saved, ctrl);
++	writel(line, base + PPE_CAH_LINE_RW);
++	cr_set_field(base + PPE_TB_CFG, SCAN_MODE, scan);
++restore_flow:
++	writel(flow, base + PPE_FLOW_CFG);
++out:
++	spin_unlock_bh(&h->cah_lock);
++unlock:
++	rtnl_unlock();
++	return err;
++}
++
++/* NETSYS v2 uses the local MTK_HNAT_V4 version number. */
++static int hnat_cache_clear_locked(void __iomem *base)
++{
++	void __iomem *ctrl = base + PPE_CAH_CTRL;
++	u32 flow, scan, enabled, val;
++	int err = -ETIMEDOUT;
++
++	lockdep_assert_held(&hnat_priv->cah_lock);
++	if (hnat_priv->data->version != MTK_HNAT_V4) {
++		cr_set_field(ctrl, CAH_X_MODE, 1);
++		cr_set_field(ctrl, CAH_X_MODE, 0);
++		return 0;
++	}
++
++	flow = readl(base + PPE_FLOW_CFG);
++	if (!hnat_cache_pause_learning(base, flow))
+ 		goto restore_flow;
+ 
+ 	scan = FIELD_GET(SCAN_MODE, readl(base + PPE_TB_CFG));
+@@ -942,6 +1022,8 @@
+ 	if (err)
+ 		pr_info("hnat roaming work fail\n");
+ 
++	hnat_init_cache_debugfs(hnat_priv);
++
+ 	return 0;
+ 
+ err_out:
+@@ -961,6 +1043,7 @@
+ {
+ 	int i;
+ 
++	hnat_deinit_debugfs(hnat_priv);
+ 	hnat_roaming_disable();
+ 	unregister_netdevice_notifier(&nf_hnat_netdevice_nb);
+ 	unregister_netevent_notifier(&nf_hnat_netevent_nb);
+@@ -972,7 +1055,6 @@
+ 	for (i = 0; i < CFG_PPE_NUM; i++)
+ 		hnat_stop(i);
+ 
+-	hnat_deinit_debugfs(hnat_priv);
+ 	hnat_release_netdev();
+ 	del_timer_sync(&hnat_priv->hnat_sma_build_entry_timer);
+ 	if (hnat_priv->data->version == MTK_HNAT_V3)
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
+@@ -2138,6 +2138,83 @@
+ 	dump_register(CAH_RDATA),
+ };
+ 
++static int hnat_cache_show(struct seq_file *m, void *unused)
++{
++	static const char * const states[] = { "INVALID", "VALID", "DIRTY", "LOCK" };
++	const struct hnat_cache_dump *dump = m->private;
++	unsigned int count[4] = {};
++	unsigned int i, state, tag;
++
++	for (i = 0; i < HNAT_CACHE_LINES; i++)
++		count[(dump->tag[i] >> 16) & 3]++;
++
++	seq_printf(m, "PPE%u  enable=%u  busy=0x%x  ctrl=0x%08x  dbg=0x%08x\n",
++		   dump->id, !!(dump->ctrl & CAH_EN),
++		   (u32)(dump->dbg & CAH_DBG_BUSY), dump->ctrl, dump->dbg);
++	seq_printf(m, "lines=%u  INVALID=%u  VALID=%u  DIRTY=%u  LOCK=%u  line0_reserved=%s\n",
++		   HNAT_CACHE_LINES, count[0], count[1], count[2], count[3],
++		   (dump->tag[0] & GENMASK(17, 0)) == 0x37fff ? "yes" : "no");
++	seq_puts(m, "Line  State    Tag     FOE_Index\n");
++	for (i = 0; i < HNAT_CACHE_LINES; i++) {
++		state = (dump->tag[i] >> 16) & 3;
++		tag = dump->tag[i] & 0xffff;
++		seq_printf(m, "%4u  %-7s  0x%04x  ", i, states[state], tag);
++		if ((state == 1 || state == 2) && tag < dump->entries)
++			seq_printf(m, "%u\n", tag);
++		else
++			seq_puts(m, "-\n");
++	}
++	return 0;
++}
++
++/* Capture once per open. seq_file retries and seeks only use the copy. */
++static int hnat_cache_open(struct inode *inode, struct file *file)
++{
++	struct hnat_cache_dump *dump;
++	int err;
++
++	dump = kzalloc(sizeof(*dump), GFP_KERNEL);
++	if (!dump)
++		return -ENOMEM;
++	dump->id = (unsigned long)inode->i_private;
++	err = hnat_cache_snapshot(hnat_priv, dump);
++	if (!err)
++		err = single_open(file, hnat_cache_show, dump);
++	if (err)
++		kfree(dump);
++	return err;
++}
++
++static int hnat_cache_release(struct inode *inode, struct file *file)
++{
++	struct seq_file *m = file->private_data;
++
++	kfree(m->private);
++	return single_release(inode, file);
++}
++
++static const struct file_operations hnat_cache_fops = {
++	.owner = THIS_MODULE,
++	.open = hnat_cache_open,
++	.read = seq_read,
++	.llseek = seq_lseek,
++	.release = hnat_cache_release,
++};
++
++void hnat_init_cache_debugfs(struct mtk_hnat *h)
++{
++	unsigned long i;
++	char name[16];
++
++	if (h->data->version != MTK_HNAT_V4 || IS_ERR_OR_NULL(h->root))
++		return;
++
++	for (i = 0; i < h->ppe_num && i < MAX_PPE_NUM; i++) {
++		snprintf(name, sizeof(name), "cache%lu", i);
++		debugfs_create_file(name, 0400, h->root, (void *)i, &hnat_cache_fops);
++	}
++}
++
+ int hnat_init_debugfs(struct mtk_hnat *h)
+ {
+ 	int ret = 0;
+@@ -2164,14 +2241,8 @@
+ 		h->regset[i]->nregs = ARRAY_SIZE(hnat_regs);
+ 		h->regset[i]->base = h->ppe_base[i];
+ 
+-		debugfs_create_regset32(name, S_IRUGO,
+-					root, h->regset[i]);
+-		ret = snprintf(name, sizeof(name), "regdump%ld", i);
+-		if (ret != strlen(name)) {
+-			dev_notice(h->dev, "%s:err at %d\n", __func__, __LINE__);
+-			ret = -ENOMEM;
+-			goto err1;
+-		}
++		snprintf(name, sizeof(name), "regdump%ld", i);
++		debugfs_create_regset32(name, 0444, root, h->regset[i]);
+ 	}
+ 
+ 	debugfs_create_file("all_entry", S_IRUGO, root, h, &hnat_debug_fops);

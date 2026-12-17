@@ -549,7 +549,7 @@ int entry_delete(u32 ppe_id, int index)
 	}
 
 	/* clear HWNAT cache */
-	hnat_cache_ebl(1);
+	hnat_cache_clr(ppe_id);
 
 	return 0;
 }
@@ -1845,6 +1845,7 @@ static ssize_t hnat_mape_toggle_write(struct file *file, const char __user *buff
 	}
 
 	for (i = 0; i < CFG_PPE_NUM; i++) {
+		spin_lock_bh(&hnat_priv->cah_lock);
 		ppe_cfg = readl(hnat_priv->ppe_base[i] + PPE_FLOW_CFG);
 
 		if (mape_toggle)
@@ -1853,6 +1854,7 @@ static ssize_t hnat_mape_toggle_write(struct file *file, const char __user *buff
 			ppe_cfg |= BIT_IPV4_DSL_EN;
 
 		writel(ppe_cfg, hnat_priv->ppe_base[i] + PPE_FLOW_CFG);
+		spin_unlock_bh(&hnat_priv->cah_lock);
 	}
 
 	return count;

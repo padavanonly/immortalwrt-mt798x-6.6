@@ -13,6 +13,8 @@
 
 #include <linux/dma-mapping.h>
 #include <linux/delay.h>
+#include <linux/bitfield.h>
+#include <linux/iopoll.h>
 #include <linux/if.h>
 #include <linux/io.h>
 #include <linux/module.h>
@@ -50,19 +52,126 @@ static void hnat_sma_build_entry(struct timer_list *t)
 	int i;
 
 	for (i = 0; i < CFG_PPE_NUM; i++)
-		cr_set_field(hnat_priv->ppe_base[i] + PPE_TB_CFG,
-			     SMA, SMA_FWD_CPU_BUILD_ENTRY);
+		hnat_set_sma(i, SMA_FWD_CPU_BUILD_ENTRY);
+}
+
+/* SMA shares PPE_TB_CFG with the scanner. Serialize both updates. */
+void hnat_set_sma(u32 id, u32 mode)
+{
+	spin_lock_bh(&hnat_priv->cah_lock);
+	cr_set_field(hnat_priv->ppe_base[id] + PPE_TB_CFG, SMA, mode);
+	spin_unlock_bh(&hnat_priv->cah_lock);
+}
+
+/* NETSYS v2 uses the local MTK_HNAT_V4 version number. */
+static int hnat_cache_clear_locked(void __iomem *base)
+{
+	const u32 keep = GENMASK(3, 0) | BIT(16) | BIT_IPV4_NAT_FRAG_EN |
+			 BIT_IPV4_HASH_GREK | BIT_IPV6_HASH_GREK |
+			 BIT(25) | BIT(29) | BIT(30);
+	void __iomem *ctrl = base + PPE_CAH_CTRL;
+	u32 flow, scan, enabled, val;
+	int retry, idle, err = -ETIMEDOUT;
+
+	lockdep_assert_held(&hnat_priv->cah_lock);
+	if (hnat_priv->data->version != MTK_HNAT_V4) {
+		cr_set_field(ctrl, CAH_X_MODE, 1);
+		cr_set_field(ctrl, CAH_X_MODE, 0);
+		return 0;
+	}
+
+	flow = readl(base + PPE_FLOW_CFG);
+	writel(flow & keep, base + PPE_FLOW_CFG);
+	udelay(100);
+	for (retry = 0; retry < 10; retry++) {
+		for (idle = 0; idle < 3; idle++)
+			if (readl(base + PPE_CAH_DBG) & CAH_DBG_BUSY)
+				break;
+		if (idle == 3 && !(readl(ctrl) & CAH_REQ))
+			break;
+		udelay(10);
+	}
+	if (retry == 10)
+		goto restore_flow;
+
+	scan = FIELD_GET(SCAN_MODE, readl(base + PPE_TB_CFG));
+	cr_set_field(base + PPE_TB_CFG, SCAN_MODE, 0);
+	enabled = readl(ctrl) & CAH_EN;
+	cr_set_field(ctrl, CAH_EN, 0);
+	cr_set_field(ctrl, CAH_X_MODE, 1);
+	cr_set_field(ctrl, CAH_X_MODE, 0);
+
+	/* Reserve line zero by writing its tag word with state LOCK. */
+	cr_set_field(base + PPE_CAH_LINE_RW, LINE_RW, 0);
+	cr_set_field(base + PPE_CAH_LINE_RW, OFFSET_RW, 0x1f);
+	cr_set_field(ctrl, CAH_DATA_SEL, 0);
+	writel((3U << 16) | 0x7fff, base + PPE_CAH_WDATA);
+	cr_set_field(ctrl, CAH_CMD, 3);
+	cr_set_field(ctrl, CAH_REQ, 1);
+	err = readl_poll_timeout_atomic(ctrl, val, !(val & CAH_REQ), 1, 1000);
+	/* Never replay a pending request during a control register update. */
+	writel((val & ~(CAH_REQ | CAH_EN)) | enabled, ctrl);
+	cr_set_field(base + PPE_TB_CFG, SCAN_MODE, scan);
+restore_flow:
+	writel(flow, base + PPE_FLOW_CFG);
+	return err;
+}
+
+static void hnat_cache_update(u32 id, int enable)
+{
+	void __iomem *base;
+	int err = 0;
+
+	if (id >= CFG_PPE_NUM)
+		return;
+	base = hnat_priv->ppe_base[id];
+	spin_lock_bh(&hnat_priv->cah_lock);
+	if (enable)
+		err = hnat_cache_clear_locked(base);
+	if (enable >= 0 && !err)
+		cr_set_field(base + PPE_CAH_CTRL, CAH_EN, enable);
+	spin_unlock_bh(&hnat_priv->cah_lock);
+	if (err)
+		pr_warn_ratelimited("hnat: PPE%u cache timeout, ctrl=%#x dbg=%#x\n",
+				    id, readl(base + PPE_CAH_CTRL),
+				    readl(base + PPE_CAH_DBG));
+}
+
+void hnat_cache_clr(u32 id)
+{
+	/* Invalidate without changing the cache enable setting. */
+	hnat_cache_update(id, -1);
 }
 
 void hnat_cache_ebl(int enable)
 {
 	int i;
 
-	for (i = 0; i < CFG_PPE_NUM; i++) {
-		cr_set_field(hnat_priv->ppe_base[i] + PPE_CAH_CTRL, CAH_X_MODE, 1);
-		cr_set_field(hnat_priv->ppe_base[i] + PPE_CAH_CTRL, CAH_X_MODE, 0);
-		cr_set_field(hnat_priv->ppe_base[i] + PPE_CAH_CTRL, CAH_EN, enable);
+	for (i = 0; i < CFG_PPE_NUM; i++)
+		hnat_cache_update(i, enable);
+}
+
+void hnat_clear_bound(u32 id)
+{
+	struct foe_entry *entry;
+	bool changed = false;
+	int index;
+
+	hnat_set_sma(id, SMA_ONLY_FWD_CPU);
+	for (index = 0; index < hnat_priv->foe_etry_num; index++) {
+		entry = &hnat_priv->foe_table_cpu[id][index];
+		if (entry->bfib1.state != BIND)
+			continue;
+		spin_lock_bh(&hnat_priv->entry_lock);
+		if (entry->bfib1.state == BIND) {
+			entry->bfib1.state = INVALID;
+			entry->bfib1.time_stamp = readl(hnat_priv->fe_base + 0x10) & 0xff;
+			changed = true;
+		}
+		spin_unlock_bh(&hnat_priv->entry_lock);
 	}
+	if (changed)
+		hnat_cache_clr(id);
 }
 
 static void hnat_reset_timestamp(struct timer_list *t)
@@ -193,17 +302,26 @@ int entry_delete_by_mac(u8 *mac)
 	struct foe_entry *entry = NULL;
 	int index, i, ret = 0;
 
+	if (!mac)
+		return 0;
+
 	for (i = 0; i < CFG_PPE_NUM; i++) {
+		int count = 0;
+
 		entry = hnat_priv->foe_table_cpu[i];
-		for (index = 0; index < DEF_ETRY_NUM; entry++, index++) {
-			if(entry->bfib1.state == BIND && entry_mac_cmp(entry, mac)) {
+		for (index = 0; index < hnat_priv->foe_etry_num; entry++, index++) {
+			if (entry->bfib1.state != BIND)
+				continue;
+			spin_lock_bh(&hnat_priv->entry_lock);
+			if (entry->bfib1.state == BIND && entry_mac_cmp(entry, mac)) {
 				memset(entry, 0, sizeof(*entry));
-				hnat_cache_ebl(1);
-				if (debug_level >= 2)
-					pr_info("delete entry idx = %d\n", index);
-				ret++;
+				count++;
 			}
+			spin_unlock_bh(&hnat_priv->entry_lock);
 		}
+		if (count)
+			hnat_cache_clr(i);
+		ret += count;
 	}
 
 	if(!ret && debug_level >= 2)
@@ -313,9 +431,6 @@ static int hnat_hw_init(u32 ppe_id)
 	/* set ip proto */
 	writel(0xFFFFFFFF, hnat_priv->ppe_base[ppe_id] + PPE_IP_PROT_CHK);
 
-	/* setup caching */
-	hnat_cache_ebl(1);
-
 	/* enable FOE */
 	cr_set_bits(hnat_priv->ppe_base[ppe_id] + PPE_FLOW_CFG,
 		    BIT_IPV4_NAT_EN | BIT_IPV4_NAPT_EN |
@@ -370,6 +485,7 @@ static int hnat_hw_init(u32 ppe_id)
 	/* writel(0x55555555, hnat_priv->ppe_base[ppe_id] + PPE_DFT_CPORT); */ /* qdma */
 	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_GLO_CFG, TTL0_DRP, 0);
 	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_GLO_CFG, MCAST_TB_EN, 1);
+	hnat_cache_update(ppe_id, 1);
 
 	if (hnat_priv->data->version == MTK_HNAT_V4) {
 		writel(0xcb777, hnat_priv->ppe_base[ppe_id] + PPE_DFT_CPORT1);
@@ -387,9 +503,6 @@ static int hnat_hw_init(u32 ppe_id)
 	hnat_priv->g_wandev = __dev_get_by_name(&init_net, hnat_priv->wan);
 
 	dev_info(hnat_priv->dev, "PPE%d hwnat start\n", ppe_id);
-	
-	spin_lock_init(&hnat_priv->entry_lock);
-
 	return 0;
 }
 
@@ -486,6 +599,9 @@ static void hnat_stop(u32 ppe_id)
 
 	dev_info(hnat_priv->dev, "hwnat stop\n");
 
+	/* disable caching */
+	hnat_cache_update(ppe_id, 0);
+
 	if (hnat_priv->foe_table_cpu[ppe_id]) {
 		entry = hnat_priv->foe_table_cpu[ppe_id];
 		end = hnat_priv->foe_table_cpu[ppe_id] + hnat_priv->foe_etry_num;
@@ -494,9 +610,6 @@ static void hnat_stop(u32 ppe_id)
 			entry++;
 		}
 	}
-	/* disable caching */
-	hnat_cache_ebl(0);
-
 	/* flush cache has to be ahead of hnat disable --*/
 	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_GLO_CFG, PPE_EN, 0);
 
@@ -596,29 +709,14 @@ int hnat_enable_hook(void)
 
 int hnat_disable_hook(void)
 {
-	int i, hash_index;
-	struct foe_entry *entry;
+	int i;
 
 	ra_sw_nat_hook_tx = NULL;
 	ra_sw_nat_hook_rx = NULL;
 	hnat_unregister_nf_hooks();
 
-	for (i = 0; i < CFG_PPE_NUM; i++) {
-		cr_set_field(hnat_priv->ppe_base[i] + PPE_TB_CFG,
-			     SMA, SMA_ONLY_FWD_CPU);
-
-		for (hash_index = 0; hash_index < hnat_priv->foe_etry_num; hash_index++) {
-			entry = hnat_priv->foe_table_cpu[i] + hash_index;
-			if (entry->bfib1.state == BIND) {
-				entry->ipv4_hnapt.udib1.state = INVALID;
-				entry->ipv4_hnapt.udib1.time_stamp =
-					readl((hnat_priv->fe_base + 0x0010)) & 0xFF;
-			}
-		}
-	}
-
-	/* clear HWNAT cache */
-	hnat_cache_ebl(1);
+	for (i = 0; i < CFG_PPE_NUM; i++)
+		hnat_clear_bound(i);
 
 	mod_timer(&hnat_priv->hnat_sma_build_entry_timer, jiffies + 3 * HZ);
 	ppe_del_entry_by_mac = NULL;
@@ -758,6 +856,8 @@ static int hnat_probe(struct platform_device *pdev)
 	hnat_priv->guest_en = true; /* enable guest wifi by default */
 	hnat_priv->dscp_en = false;
 	hnat_priv->macvlan_support = false;
+	spin_lock_init(&hnat_priv->entry_lock);
+	spin_lock_init(&hnat_priv->cah_lock);
 	err = hnat_init_debugfs(hnat_priv);
 	if (err)
 		return err;

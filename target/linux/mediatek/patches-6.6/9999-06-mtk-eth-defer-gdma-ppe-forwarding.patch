@@ -1,0 +1,68 @@
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -149,6 +149,9 @@
+ #define MTK_GDMA_STRP_CRC	BIT(16)
+ #define MTK_GDMA_TO_PDMA	0x0
+ #define MTK_GDMA_DROP_ALL       0x7777
++
++/* Restore GDMA forwarding after an internal reopen without NETDEV_UP. */
++#define MTK_HNAT_FWD_RESTORE	0x4002
+ 
+ /* GDM Egress Control Register */
+ #define MTK_GDMA_EG_CTRL(x)	({ typeof(x) _x = (x); (_x == MTK_GMAC3_ID) ?	\
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -4335,7 +4335,8 @@
+ 				continue;
+ 
+ 			target_mac = netdev_priv(eth->netdev[i]);
+-			if (!soc->offload_version) {
++			if (IS_ENABLED(CONFIG_NET_MEDIATEK_HNAT) ||
++			    !soc->offload_version) {
+ 				target_mac->ppe_idx = 0;
+ 				gdm_config = MTK_GDMA_TO_PDMA;
+ 			} else if (ppe_num >= 3 && target_mac->id == 2) {
+@@ -4527,6 +4528,9 @@
+ 
+ 			return err;
+ 		}
++
++		if (IS_ENABLED(CONFIG_NET_MEDIATEK_HNAT))
++			call_netdevice_notifiers(MTK_HNAT_FWD_RESTORE, dev);
+ 	}
+ 
+ 	if (old_prog)
+@@ -6063,7 +6067,8 @@
+ 
+ 	gpiod_set_value_cansleep(mux->gpio[1], channel);
+ 
+-	mtk_open(dev);
++	if (!mtk_open(dev) && IS_ENABLED(CONFIG_NET_MEDIATEK_HNAT))
++		call_netdevice_notifiers(MTK_HNAT_FWD_RESTORE, dev);
+ 
+ 	rtnl_unlock();
+ 
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -418,6 +418,9 @@
+ 		if (IS_WAN(dev) && !hnat_priv->g_wandev)
+ 			hnat_priv->g_wandev = __dev_get_by_name(&init_net, hnat_priv->wan);
+ 
++		break;
++	case MTK_HNAT_FWD_RESTORE:
++		gmac_ppe_fwd_enable(dev);
+ 		break;
+ 	case MTK_FE_RESET_NAT_DONE:
+ 		pr_info("[%s] HNAT driver starts to do warm init !\n", __func__);
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+@@ -729,6 +729,9 @@
+ {
+ 	u32 foe_table_sz, foe_mib_tb_sz, ppe_id = 0;
+ 
++	/* A second reset notification can arrive after forwarding resumed. */
++	set_gmac_ppe_fwd(0, 0);
++	set_gmac_ppe_fwd(1, 0);
+ 	unregister_netevent_notifier(&nf_hnat_netevent_nb);
+ 
+ 	for (ppe_id = 0; ppe_id < CFG_PPE_NUM; ppe_id++) {

@@ -1,0 +1,116 @@
+Subject: [PATCH] net: mediatek: isolate CPU to Wi-Fi PPE injection
+
+Expose a default-on CPU injection switch and cumulative counters
+for NETSYS v2. A disabled switch leaves normal bridge handling intact.
+Accepted counts driver acceptance, not hardware delivery.
+
+---
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+@@ -713,6 +713,13 @@
+ 	u32 foe_etry_num;
+ 	u32 etry_num_cfg;
+ 	int ppd_ifindex;
++	bool cpu_to_ppe;
++	atomic64_t cpu_candidates;
++	atomic64_t cpu_bypass;
++	atomic64_t cpu_cow_fail;
++	atomic64_t cpu_vlan_fail;
++	atomic64_t cpu_xmit_ok;
++	atomic64_t cpu_xmit_err;
+ 	struct net_device *wifi_hook_if[MAX_IF_NUM];
+ 	struct extdev_entry *ext_if[MAX_EXT_DEVS];
+ 	const char *ext_if_prefix[MAX_EXT_PREFIX_NUM];
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+@@ -892,6 +892,7 @@
+ 	hnat_priv->guest_en = true; /* enable guest wifi by default */
+ 	hnat_priv->dscp_en = false;
+ 	hnat_priv->macvlan_support = false;
++	hnat_priv->cpu_to_ppe = true;
+ 	spin_lock_init(&hnat_priv->entry_lock);
+ 	spin_lock_init(&hnat_priv->cah_lock);
+ 	err = hnat_init_debugfs(hnat_priv);
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -991,6 +991,12 @@
+ {
+ 	struct net_device *tx;
+ 
++	atomic64_inc(&hnat_priv->cpu_candidates);
++	if (!READ_ONCE(hnat_priv->cpu_to_ppe)) {
++		atomic64_inc(&hnat_priv->cpu_bypass);
++		return -1;
++	}
++
+ 	if (unlikely(skb_shinfo(skb)->frag_list ||
+ 		     skb->mark == HNAT_EXCEPTION_TAG))
+ 		return -1;
+@@ -1000,8 +1006,10 @@
+ 		return -1;
+ 
+ 	/* The HNAT descriptor lives at head, outside the Ethernet header. */
+-	if (unlikely(skb_shared(skb) || skb_cow(skb, FOE_INFO_LEN + ETH_HLEN)))
++	if (unlikely(skb_shared(skb) || skb_cow(skb, FOE_INFO_LEN + ETH_HLEN))) {
++		atomic64_inc(&hnat_priv->cpu_cow_fail);
+ 		return -1;
++	}
+ 
+ 	skb_hnat_alg(skb) = 0;
+ 	skb_hnat_magic_tag(skb) = HNAT_MAGIC_TAG;
+@@ -1018,13 +1026,18 @@
+ 	if (unlikely(skb_vlan_tag_get_id(skb))) {
+ 		/* vlan_insert_tag() consumes the skb on failure. */
+ 		skb = vlan_insert_tag(skb, skb->vlan_proto, skb->vlan_tci);
+-		if (!skb)
++		if (!skb) {
++			atomic64_inc(&hnat_priv->cpu_vlan_fail);
+ 			return 0;
++		}
+ 	}
+ 
+ 	__vlan_hwaccel_put_tag(skb, htons(ETH_P_8021Q), VLAN_CFI_MASK | 1234);
+ 	skb->dev = tx;
+-	mtk_eth_ppd_xmit(skb, tx);
++	if (mtk_eth_ppd_xmit(skb, tx))
++		atomic64_inc(&hnat_priv->cpu_xmit_err);
++	else
++		atomic64_inc(&hnat_priv->cpu_xmit_ok);
+ 	return 0;
+ }
+ 
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
+@@ -2195,6 +2195,21 @@
+ 	.release = hnat_cache_release,
+ };
+ 
++static int hnat_cpu_to_ppe_show(struct seq_file *m, void *unused)
++{
++	struct mtk_hnat *h = m->private;
++
++	seq_printf(m, "enabled=%u\n", READ_ONCE(h->cpu_to_ppe));
++	seq_printf(m, "candidates=%lld\n", atomic64_read(&h->cpu_candidates));
++	seq_printf(m, "bypass_disabled=%lld\n", atomic64_read(&h->cpu_bypass));
++	seq_printf(m, "shared_or_cow_failed=%lld\n", atomic64_read(&h->cpu_cow_fail));
++	seq_printf(m, "vlan_failed=%lld\n", atomic64_read(&h->cpu_vlan_fail));
++	seq_printf(m, "xmit_accepted=%lld\n", atomic64_read(&h->cpu_xmit_ok));
++	seq_printf(m, "xmit_error=%lld\n", atomic64_read(&h->cpu_xmit_err));
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(hnat_cpu_to_ppe);
++
+ void hnat_init_cache_debugfs(struct mtk_hnat *h)
+ {
+ 	unsigned long i;
+@@ -2202,6 +2217,10 @@
+ 
+ 	if (h->data->version != MTK_HNAT_V4 || IS_ERR_OR_NULL(h->root))
+ 		return;
++
++	debugfs_create_bool("cpu_to_ppe", 0600, h->root, &h->cpu_to_ppe);
++	debugfs_create_file("cpu_to_ppe_stats", 0400, h->root, h,
++			    &hnat_cpu_to_ppe_fops);
+ 
+ 	for (i = 0; i < h->ppe_num && i < MAX_PPE_NUM; i++) {
+ 		snprintf(name, sizeof(name), "cache%lu", i);
